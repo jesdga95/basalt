@@ -13,10 +13,21 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/loop/flags.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
+# the looped adapter any model may take (include/basalt/model/loop/): the pass schedule and the checkpoint
+# reader (host only), then its device tables and fixed-order row kernels. Its flag reader sits in `model`
+# instead: the flag table dispatches --loop-adapter and --loop-passes for every model, so a build of one
+# model that does not support the adapter - the single-model CI jobs - would otherwise link a binary with
+# an undefined read_loop_flag.
+add_library(model_loop STATIC src/model/loop/schedule.cpp src/model/loop/checkpoint.cpp)
+target_include_directories(model_loop PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(model_loop PUBLIC model model_file tiers warnings)
+add_library(model_loop_kernels STATIC src/model/loop/kernels.cu src/model/loop/adapter.cpp)
+target_include_directories(model_loop_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_loop_kernels PUBLIC model_loop ${_gpu_runtime_target})
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp

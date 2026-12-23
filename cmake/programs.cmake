@@ -64,6 +64,10 @@ if(BUILD_TESTING AND NOT WIN32)
 endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
+# The exe's own translation units (src/program/cli) reach for the C runtime's errno and environment names
+# (strerror, getenv); MSVC marks those C4996, and the `warnings` INTERFACE that quiets them is linked PRIVATE
+# into the libraries, so it does not reach the executable. Same suppressions, same scope, no /W4 added here.
+target_compile_definitions(basalt PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
 basalt_embed_manifest(basalt)
 if(BASALT_BOLT)
   target_link_options(basalt PRIVATE LINKER:--emit-relocs,--no-relax)

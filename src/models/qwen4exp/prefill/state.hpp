@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/model/loop/kernels.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -78,8 +79,16 @@ struct Prefill::Impl {
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* gated = nullptr;
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
-    uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
+    uint16_t* yn = nullptr;   // the GDN norm's rows for an out projection: BF16 from the BF16 recurrence, FP16 from the FP32 one
+    float* yf = nullptr;   // the GDN norm's FP32 rows (the LoRA route only): the out LoRA's input, as in the verify window
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
+    // the looped adapter (loop_hooks.hpp): the kept residuals, the entry/mixer scratch of loop_rows rows, the LoRA scratch
+    float *R_anchor = nullptr, *R_mprev = nullptr, *lora_tmp = nullptr;
+    uint8_t* sh_q8 = nullptr;   // the shared-expert LoRA route's q8_1 activation plane
+                                // (native_q8_1_bytes(N, min(T, kernels::kSharedMultiRows)); shared_expert_multi
+                                // reuses this plane across its 320-row calls, so 320 rows is the whole need)
+    basalt::kernels::LoopScratch loop_sc;
+    int64_t loop_rows = 0;
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
     float *ab = nullptr, *gate = nullptr, *beta = nullptr;
@@ -90,6 +99,10 @@ struct Prefill::Impl {
     /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
     bool qsa_bf16 = false;
+    bool qsa_staging = false;   // the BF16 layout holds the q/k/v products in FP32 and narrows them
+    float* bo_f32 = nullptr;        // the out projection's FP32 rows, narrowed once into bo
+    float* attn_h_f32 = nullptr;    // the attention's FP16 rows widened to FP32 for the out delta
+    bool qsa_o_staging = false;     // an out-projection LoRA is staged in FP32
     uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;

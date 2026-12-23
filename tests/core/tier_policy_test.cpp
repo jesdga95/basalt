@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <vector>
@@ -641,6 +642,13 @@ int main() {
         CHECK(hs.main == 0 && hs.ram == 384 && hs.file == 0);
     }
 
+    {   // visit_weights: a layer run once counts 1, one run v times v^-kVisitPower (3 visits: about 0.44 each), below one
+        // per visit but more in all
+        const std::vector<float> w = visit_weights({1, 3, 3, 2, 0});
+        CHECK(w.size() == 5 && w[0] == 1.0f && w[4] == 1.0f);
+        CHECK(w[1] == (float) std::pow(3.0, -kVisitPower) && w[1] == w[2]);
+        CHECK(w[1] > 0.43f && w[1] < 0.44f && 3.0f * w[1] > 1.0f && w[3] > w[1] && w[3] < 1.0f);
+        CHECK(visit_weights({}).empty() && visit_weights(std::vector<int>(40, 1)) == std::vector<float>(40, 1.0f));    }
     // unified-memory GPU (e.g. GB10 / DGX Spark): GPU VRAM and host RAM share one physical pool, so the RAM tier sees
     // only what remains after the main card's homes + prompt reserve, never duplicates into copies-only, and carves a
     // small pinned RAM LRU cache when experts spill to the file so async reads and VRAM promotion stay active.

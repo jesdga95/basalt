@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -96,8 +97,10 @@ bool Verifier::capture_commit_side_batch(int R, std::string& err) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
-    const int64_t ID = g.idx_key_dim, MT = max_t_;
+    const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
     const int64_t CB = 2 + MT;
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t HS = (int64_t) NG_HIST * ple_hc_dim();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch commit capture failed";
@@ -109,22 +112,39 @@ bool Verifier::capture_commit_side_batch(int R, std::string& err) {
         copy_i32_from_mapped((int32_t*) segb_, (const int32_t*) m_segb_, (int64_t) R * kSegRowWords, cs_);
         copy_i32_from_mapped((int32_t*) segf_, (const int32_t*) m_segf_, (int64_t) std::min<int64_t>(R, segf_cap_) * kSegRowWords, cs_);
         copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs_);
+        int64_t gdn_index = 0;
+        for (int64_t l = 0; l < lb_; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
+        {   // every segment's GDN layers in one launch (the keep counts come from the table)
+            GdnCommitSeg ga;
+            ga.rows = segf_; ga.state_off = (size_t) gdn_index * gdn_floats; ga.state_stride = gdn_floats;
+            ga.h = h_L_ + (size_t) gdn_index * MT * C; ga.qkv = qkv_L_ + (size_t) gdn_index * MT * C;
+            ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
+            ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
+            ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = (int) std::min<int64_t>(R, segf_cap_);
+            ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
+            for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+            ga.n_layers += (int) loop_extra_gdn(g, lp_, lb_, le_);
+            gdn_commit_layers_seg(ga, cs_, kCommitBlocks);
+        }
         int64_t qsa_index = 0;
         for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
         {   // every QSA layer's indexer tail restore and appends, per segment, in one launch
             QsaSegCommit qc;
             qc.segs = d_qsegs_; qc.pos = commitb_ + 2; qc.pos_stride = (int) CB; qc.epsilon = EPS; qc.n_seg = R;
             qc.rope_pos = pos_ + MT * g.n_head; qc.rope_stride = (int) g.n_head_kv;   // the window's rows, as its appends rotated them
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
-                if (!is_qsa_layer(g, l)) continue;
-                const LayerView v(*wt_, l);
+            for (const auto& visit : steps_) {
+                if (visit.qsa_slot < 0) continue;
+                const LayerView v(*wt_, visit.layer);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
-                if (!wikn || qc.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
+                if (!wikn) { ok = false; break; }
+                if (qc.n_layers == kQsaCommitMaxLayers) {
+                    native_qsa_indexer_commit_seg(qc, s, rope_scaling(), cs_);
+                    qc.n_layers = 0;
+                }
                 QsaSegCommitLayer& q = qc.layer[qc.n_layers++];
-                q.slots = d_qslots_[(size_t) qsa_index];
-                q.raw = idx_raw_L_ + (size_t) (qsa_index * MT) * ID;
+                q.slots = d_qslots_[(size_t) visit.qsa_slot];
+                q.raw = idx_raw_L_ + (size_t) (visit.qsa_slot * MT) * ID;
                 q.gamma = (const float*) wikn->data;
-                ++qsa_index;
             }
             if (ok) native_qsa_indexer_commit_seg(qc, s, rope_scaling(), cs_);
         }

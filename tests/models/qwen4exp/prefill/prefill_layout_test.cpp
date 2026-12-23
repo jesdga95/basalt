@@ -4,12 +4,16 @@
 // same sequence over a region of exactly that count and fails when a buffer or an aliased set overruns it.  Swept over
 // chunk sizes around every threshold (the FP4 minimum, the streamed walk, the largest chunk), with and without an
 // expert source, a resident and a streamed KV, the ring depths, and BF16 or 8-bit hyper-connection matrices;
+// `passes` runs three cases: no adapter, the adapter alone, and the adapter with a LoRA on every target of one
+// visit, so the LoRA route's staging (qsa's FP32 products, bo and the widened attention rows, the GDN and the
+// shared-expert staging) is the one sized and carved; bytes_needed must grow over the LoRA-free case.
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
-// layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
-// CUDA device for the MMQ plan (exit 77 without).
+// layout is process-wide, so the layout is the argument (with and without a looped adapter's buffers): nvfp4 (every
+// layer NVFP4 with a tail: the FP4 path), mixed (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native
+// layout, as in the IQ and Q2_0 packs).  Needs a CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -19,6 +23,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -62,16 +67,74 @@ int main(int argc, char** argv) {
     }
     int fails = 0, cases = 0;
     uint64_t worst_headroom = ~0ull;
+    uint64_t need_no_lora = 0;   // the same geometry's bytes_needed with the adapter on but no LoRA
+    for (int case_i : {0, 1, 2}) {   // 0: no adapter, 1: the adapter alone, 2: the adapter with LoRAs
+    const int passes = case_i ? 4 : 0;   // a looped adapter adds its buffers to the carve (host-only configuration)
+    basalt::model::loop::Checkpoint ck;   // the configuration alone: the carve reads no table
+    if (passes > 0) {
+        basalt::model::loop::Config& lc = ck.cfg;
+        lc.passes = passes; lc.n_layers = g.n_layers; lc.core_lb = 16; lc.core_le = 32; lc.coda = 8; lc.n_slots = 7;
+        ck.gs.assign((size_t) passes - 1, {});
+        ck.gm.assign((size_t) passes - 1, {});
+        if (case_i == 2) {
+            // Attach every target to one visit's LoRA set (set 0 = pass 1, core index 0; see
+            // src/model/loop/schedule.cpp:89 for the set index). The widths mirror
+            // src/models/qwen4exp/loop/hooks.cpp:30-33, the reader's ModelSpec for this geometry.
+            // One visit carries both families here, which no real checkpoint does: it is enough to
+            // select every staging flag, since each of them returns true when ANY visit has that
+            // target (layout.cpp:109, :117, :125, :405), and it keeps the device blob small.
+            using basalt::core::LoopTarget;
+            const int64_t N = g.n_embd;
+            const int64_t in_of[basalt::core::kLoopTargets] = {N, N, N, N, g.ssm_value_dim, N, N, N,
+                                                                g.n_head * g.head_dim, N, N, N, g.n_ff};
+            const int64_t out_of[basalt::core::kLoopTargets] = {g.ssm_conv_channels, g.ssm_value_dim,
+                g.ssm_v_heads, g.ssm_v_heads, N, g.n_head * g.head_dim * 2, g.n_head_kv * g.head_dim,
+                g.n_head_kv * g.head_dim, N, g.n_expert, g.n_ff, g.n_ff, N};
+            for (int t = 0; t < basalt::core::kLoopTargets; ++t) {
+                basalt::model::loop::HostLora h;
+                h.set = 0; h.target = t; h.rank = 16;
+                h.a.assign((size_t) h.rank * in_of[t], 0.001f);   // [rank, in]
+                h.b.assign((size_t) out_of[t] * h.rank, 0.001f);  // [out, rank]
+                ck.loras.push_back(std::move(h));
+            }
+        }
+    }
+    basalt::core::LoopAdapter loop;
+    if (!loop.upload(ck, err)) {
+        std::printf("loop adapter: %s\n", err.c_str());
+        return 1;
+    }
     for (int pass = 0; pass < 4; ++pass) {
         const int kv_mode = pass % 2;
         g.hc_bf16 = pass >= 2;   // BF16 hyper-connection matrices (a pack without int8 or FP8 hc rows)
         basalt::core::SessionState ss;
+        ss.layer_lo = 0;
+        ss.layer_hi = g.n_layers;
+        ss.loop = loop.on() ? &loop : nullptr;
         basalt::core::QsaState qs;
         qs.max_cells = 300000;
         qs.kv_mode = kv_mode;
         qs.kv_int8 = true;
         qs.n_pages = 1024;
         ss.qsa_states = &qs;
+        if (mode == "nvfp4" && g.hc_bf16 == false && kv_mode == 0) {   // one fixed setting, both cases
+            Prefill::set_ring_depth(384);
+            Prefill::set_stream_all_min(1024);
+            const uint64_t need = Prefill::bytes_needed(g, ss, 2048);
+            if (case_i == 1) need_no_lora = need;
+            else if (case_i == 2) {
+                ++cases;
+                if (need <= need_no_lora) {
+                    ++fails;
+                    std::printf("  FAIL LoRA staging not selected: bytes_needed %llu with LoRAs vs %llu without\n",
+                                (unsigned long long) need, (unsigned long long) need_no_lora);
+                } else {
+                    std::printf("  CHK LoRA staging selected: bytes_needed %llu vs %llu without (+%llu B)\n",
+                                (unsigned long long) need, (unsigned long long) need_no_lora,
+                                (unsigned long long) (need - need_no_lora));
+                }
+            }
+        }
         for (int64_t stream_min : {int64_t{1024}, int64_t{6144}}) {
             Prefill::set_stream_all_min(stream_min);
             for (int ring : {9, 40, 256, 384}) {
@@ -93,8 +156,8 @@ int main(int argc, char** argv) {
                         if (cap >= used) worst_headroom = std::min<uint64_t>(worst_headroom, cap - used);
                         if (!ok) {
                             ++fails;
-                            std::printf("  FAIL layout=%s kv_mode=%d hc_bf16=%d stream_min=%lld ring=%d T=%lld src=%d tp=%d: used %llu of %llu\n",
-                                        mode.c_str(), kv_mode, (int) g.hc_bf16, (long long) stream_min, ring, (long long) T, (int) src, (int) tp,
+                             std::printf("  FAIL layout=%s loop=%d kv_mode=%d hc_bf16=%d stream_min=%lld ring=%d T=%lld src=%d tp=%d: used %llu of %llu\n",
+                                        mode.c_str(), passes, kv_mode, (int) g.hc_bf16, (long long) stream_min, ring, (long long) T, (int) src, (int) tp,
                                         (unsigned long long) used, (unsigned long long) cap);
                         }
                     }
@@ -115,6 +178,7 @@ int main(int argc, char** argv) {
             }
         }
         ss.qsa_states = nullptr;
+    }
     }
     std::printf("layout %s: %d cases, %d failed, least headroom %llu B\n", mode.c_str(), cases, fails,
                 (unsigned long long) (worst_headroom == ~0ull ? 0 : worst_headroom));

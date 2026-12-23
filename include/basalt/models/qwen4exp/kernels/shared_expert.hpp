@@ -16,9 +16,18 @@
 
 #include <cstdint>
 
+#include "basalt/model/loop/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 
 namespace basalt::kernels {
+
+/// The looped adapter's shared-expert LoRAs; `tmp` holds n_tok * the adapter's max_rank() floats.
+struct LoopSharedLora {
+    const LoopLora* gate = nullptr;
+    const LoopLora* up = nullptr;
+    const LoopLora* down = nullptr;
+    float* tmp = nullptr;
+};
 
 /// Optional native GGUF projections. Each supported type with nonnull data
 /// replaces only that canonical projection; absent or unsupported entries fall
@@ -57,16 +66,31 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32 = nullptr,
                    const NativeSharedWeights* native = nullptr);
 
+/// The widest window one `shared_expert_multi` / `shared_expert_multi_rows` call runs at once; a wider
+/// window splits itself into calls of this many rows. Exported here because `prefill/layout.cpp` has to
+/// reserve the q8_1 plane for exactly this width: `native_q8_1_bytes` throws above 320 columns, and the
+/// split calls reuse the plane from its start. The kernels used to keep this number to themselves, which
+/// is how `layout.cpp` came to reserve `min(T, kLoopRows = 256)` rows and overrun at a 321-row chunk.
+constexpr int kSharedMultiRows = 320;
+
 /// The shared expert for `n_tok` <= 8 tokens (a verify window) with all three projections native:
 /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
 /// `x` (n_tok, n_embd) f32, `gate`/`up`
-/// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
+/// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold
+/// `min(n_tok, kSharedMultiRows)` columns of n_embd: `shared_expert_multi` splits a wider window into
+/// calls of `kSharedMultiRows` rows that all reuse the plane from its start (its rows are scratch,
+/// written and read back inside the same call); `gate`/`up`/`g`/`out` are what carry the row offsets.
+/// `shared_expert_multi_rows` is the exception: it runs gate and up on two streams, so its chunks keep
+/// their own slices and its plane is `native_q8_1_bytes(n_embd, 320) * ceil(n_tok / 320)`.
 /// A null `gate_inp_bf16`: `g` already holds the per-token gate inputs (bf16_gemv_fp32_mmvf's, as from the router's
 /// bf16_gemv_fp32_mmvf_pair launch), ready once `g_ready` (an event, optional) is: the stream waits for it before the
 /// gate is applied.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
+/// With `lora` (the looped adapter's pairs, any of them null) each LoRA is added after its projection, and the
+/// SwiGLU runs unfused so the down LoRA reads its float rows.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready = nullptr);
+                         int64_t n_ff, void* stream, void* g_ready = nullptr,
+                         const LoopSharedLora* lora = nullptr);
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's
