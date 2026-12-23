@@ -19,12 +19,13 @@ from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy,
                                  ModelBusy, ModelChangeRefused, ModelUnavailable, QueueFull, QueueTimeout,
                                  ServerPaused, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
+from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
@@ -80,6 +81,12 @@ OWN_PAGE_ROUTES = {
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
+    "/api/salty/propose": "a config change can be proposed",
+    "/api/salty/save": "the config can be changed",
+    "/api/config/read": "the config can be read",
+    "/api/config/check": "a config can be checked",
+    "/api/config/merge": "a config edit can be merged",
+    "/api/config/save": "the config can be changed",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -104,6 +111,8 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
+    "/api/config/merge", "/api/config/save",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -184,6 +193,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
             return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
+        def _session_date_kw(self, kw, req, session, *, pin: bool = True):
+            """Template kwargs with the session's pinned date, and the call that pins it once the prompt has rendered."""
+            return session_date_kw(router.session_dates, self.svc.dialect, kw, req, session, pin=pin)
+
         def log_message(self, fmt, *args):
             pass
 
@@ -193,10 +206,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_header("X-Request-Id", self.live.id)
             super().end_headers()
 
-        def _open_live(self, rid: str, req: dict) -> None:
+        def _open_live(self, rid: str, req: dict, session=None) -> None:
             """Register this request under its response id (and the client's x-client-request-id) for answer now."""
-            client = (self.headers.get("x-client-request-id") or "").strip()[:256] or None
-            self.live = router.live.open(rid, self._session_id(req), client)
+            self.live = router.live.open(rid, self._session_id(req) if session is None else session, (self.headers.get("x-client-request-id") or "").strip()[:256] or None)
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
@@ -238,7 +250,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", explicit: bool = False) -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", explicit: bool = False,
+                       forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone).
             `explicit`: an explicit load (POST /v1/load), which may switch models with `auto-change-model` off."""
@@ -259,7 +272,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix, explicit=explicit)
+                                    prefix=prefix, explicit=explicit, forced=forced)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -312,7 +325,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.end_headers()
 
         def _stream_error(self, obj) -> None:
-            """An error after the stream's headers went out (a request that waited for a swap), in the API's own form."""
+            """An error after the stream's headers went out, in the API's own form."""
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
             if path == "/v1/messages":
@@ -494,7 +507,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
                 if self._authorized():
-                    stream_state(self, self.server.ui_state)
+                    stream_state(self, self.server.ui_state,
+                                 may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
@@ -624,6 +638,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path in ("/api/salty/propose", "/api/salty/save"):
+                    return self._salty_change(path, req)
+                if path.startswith("/api/config/"):
+                    return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')
@@ -922,10 +940,44 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
+def listen_socket(fd: int) -> socket.socket:
+    """The listening TCP socket already open on descriptor `fd` (--listen-fd), as systemd socket activation passes
+    one. ValueError when the descriptor holds something else."""
+    if fd < 0:
+        raise ValueError(f"--listen-fd {fd}: not a socket")
+    try:
+        sock = socket.socket(fileno=fd)
+    except OSError as e:
+        raise ValueError(f"--listen-fd {fd}: not a socket ({e.strerror or e})") from None
+    why = ""
+    try:
+        listening = (sock.family in (socket.AF_INET, socket.AF_INET6) and sock.type == socket.SOCK_STREAM
+                     and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+    except OSError as e:                # a state that can't be read is refused, never assumed
+        listening, why = False, f" ({e.strerror or e})"
+    if not listening:
+        sock.detach()
+        raise ValueError(f"--listen-fd {fd}: not a listening TCP socket{why}")
+    sock.set_inheritable(False)     # systemd passes it inheritable; no process the server starts may hold the API's socket
+    return sock
+
+
+def _server(address, handler, sock: socket.socket | None) -> Server:
+    """A Server bound to `address`, or on `sock` when one is given (bound and listening already)."""
+    if sock is None:
+        return Server(address, handler)
+    httpd = Server(address, handler, bind_and_activate=False)
+    httpd.socket.close()
+    httpd.socket, httpd.server_address = sock, sock.getsockname()
+    return httpd
+
+
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
+          sock: socket.socket | None = None) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Without `web_port`: one socket."""
+    page-side one, and both end with it. Without `web_port`: one socket. `sock` (--listen-fd), when given, is the
+    API-side socket in place of binding `host`:`port`."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
     split = web_port is not None
@@ -936,12 +988,12 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0
     if router.services:                                 # with models still to register, they start it
         router.start_telemetry()
     if not split:
-        httpd = Server((host, port), make_handler(router))
+        httpd = _server((host, port), make_handler(router), sock)
         httpd.ui_state = UIState(router)
     else:
         # the API on an address of its own is named to the page; on any address or the page's, the page uses its own host
         api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
-        httpd = Server((host, port), make_handler(router, surface="api", web_port=web_port))
+        httpd = _server((host, port), make_handler(router, surface="api", web_port=web_port), sock)
         try:
             web = Server((web_host, web_port), make_handler(router, surface="web",
                                                             api_script=api_origin_script(api_host, port)))

@@ -63,6 +63,9 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Split the prompt router input in one pass. The first n values are hi = bf16(x),
+/// the next n are bf16(x - hi) for the correction product.
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
 /// Masked weighted latent sum: out[r] = sum_{j: ids_peer[r * k + j] >= 0} w[r][j] * e[r * k + j].
 void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, int rows, int k, int width, float* out,
                      void* stream);
@@ -101,6 +104,14 @@ constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // Every wait gives up after kPeerWaitNs and sets `lost` (mapped host memory), which releases every other wait.
 constexpr int kPeerFlagStride = 16;                   ///< u64 words between two layers' flags
 constexpr unsigned long long kPeerWaitNs = 10000000000ull;
+/// The wires of a layer's second card, when two second cards share the layer (PeerLink::has is then 1 or 2 a pair).
+struct PeerSide {
+    unsigned long long* go = nullptr;           ///< that card's flag for the layer
+    int32_t* ids = nullptr;                     ///< that card's [kPeerPairs] choices
+    float* lat = nullptr;                       ///< that card's [kPeerRows][width] latent rows
+    const unsigned long long* done = nullptr;   ///< this card's flag, raised by that card to the send count
+    const float* rows = nullptr;                ///< this card's [kPeerPairs][width], that card's rows by pair
+};
 /// One layer's wires as the main card's kernels see them.
 struct PeerLink {
     unsigned long long* go = nullptr;           ///< the peer's flag for the layer
@@ -110,8 +121,9 @@ struct PeerLink {
     unsigned* arrive = nullptr;                 ///< this card's block counter of the send
     const unsigned long long* done = nullptr;   ///< this card's flag, raised by the peer to the send count
     const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
-    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where the peer computes the expert
+    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where a peer computes the expert (1: this link's card, 2: `second`)
     volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+    PeerSide second;                            ///< a second card for the same layer (go null: none)
 };
 /// One layer's wires as the peer card's kernels see them.
 struct PeerChain {
@@ -290,6 +302,11 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
+/// Screen one full 32-row, four-head prompt slice in the 1M bucket. Select 2,048 positions in ascending order.
+/// Positions must be consecutive and end at live - 1.
+/// Uses the ordinary score and selector buffers. False leaves selection to the caller's regular path.
+bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
+                      float* scores, int ld, int32_t* sel, void* scratch, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

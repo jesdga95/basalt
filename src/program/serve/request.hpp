@@ -116,6 +116,7 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool room_admitted_{true};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -158,10 +159,20 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == media_prefix_at; }
+    /// Whether the read stops at `to` to save a conversation checkpoint.
+    bool part_checkpoint(int64_t to) const {
+        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+               stride_checkpoint(to);
+    }
+    /// The read's stops inside its long text parts (stride_stops), ascending.
+    std::vector<int64_t> stride_at{};
+    /// The part being read, between two stops that are no strides.
+    int64_t part_from{};
+    int64_t part_end{};
+    bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
@@ -177,6 +188,8 @@ protected:
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
+    /// Shifts model-specific media placement entries after respell_prompt() resizes the text before the first image.
+    virtual void shift_media(int64_t) {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();
@@ -215,6 +228,8 @@ protected:
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
+    /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.
+    virtual int64_t prompt_checkpoint_rows() const { return 0; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
     virtual bool cvec_wanted() const { return req_cvec != 0; }

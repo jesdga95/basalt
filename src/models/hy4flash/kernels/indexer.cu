@@ -362,6 +362,7 @@ __device__ __forceinline__ int block_excl_scan(int val, int* warp_sums, int t) {
         const int v = __shfl_up_sync(0xffffffffu, x, o);
         if (lane >= o) x += v;
     }
+    __syncthreads();   // the next warp may still read its base of the scan before this one
     if (lane == 31) warp_sums[warp] = x;
     __syncthreads();
     if (warp == 0) {

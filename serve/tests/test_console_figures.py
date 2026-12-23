@@ -42,6 +42,12 @@ class ConvLine(unittest.TestCase):
     def test_a_word_that_is_not_a_number_is_skipped(self):
         self.assertEqual(conversation_facts("CONV parked=2 bytes=x"), {"parked": 2})
 
+    def test_the_retained_and_lost_figures_come_under_their_own_names(self):
+        """`bytes` charges the tier for the K/V it retains for the next turn; `dropped` is the part of `evictions`
+        the tier lost rather than handed to the disk tier. The panel needs them apart to explain an empty tier."""
+        self.assertEqual(conversation_facts("CONV parked=0 bytes=322122547 retained=322122547 evictions=8 dropped=3 refused=0"),
+                         {"parked": 0, "bytes": 322122547, "retained": 322122547, "evictions": 8, "dropped": 3, "refused": 0})
+
 
 FAKE = r'''
 import sys, time

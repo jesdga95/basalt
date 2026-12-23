@@ -3,12 +3,15 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -33,27 +36,27 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
+        const bool no_modifiers =
+            draws_.bias() == nullptr &&
+            (r.sampling == nullptr ||
+             (r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr &&
+              r.sampling->top_ids == nullptr &&
+              (r.sampling->penalty_last_n == 0 ||
+               (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
+                r.sampling->penalty_present == 0.0f))));
+        const bool want_greedy_only =
+            want && !(last && r.logits) && no_modifiers &&
+            (r.history == nullptr || r.history_len == 0) &&
+            (r.sampling == nullptr ||
+             ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
+        // mx_vhead guarantees exact logits only on rows within Delta of the global top-64; require exact full-vocab
+        // MMVQ whenever logits are returned, modifiers/masks/penalties apply, or top_k is unbounded.
+        // (request_prefill sets draw_drafts on every unseeded request; greedy and top_k <= 64 remain exact.)
+        const bool vhead_safe =
+            want_greedy_only ||
+            (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
+             r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax);
         if (m_.tp2()) {
-            const bool no_modifiers =
-                draws_.bias() == nullptr &&
-                (r.sampling == nullptr ||
-                 (r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr &&
-                  r.sampling->top_ids == nullptr &&
-                  (r.sampling->penalty_last_n == 0 ||
-                   (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
-                    r.sampling->penalty_present == 0.0f))));
-            const bool want_greedy_only =
-                want && !(last && r.logits) && no_modifiers &&
-                (r.history == nullptr || r.history_len == 0) &&
-                (r.sampling == nullptr ||
-                 ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
-            // mx_vhead guarantees exact logits only on rows within Delta of the global top-64; require exact full-vocab
-            // MMVQ whenever logits are returned, modifiers/masks/penalties apply, or top_k is unbounded.
-            // (request_prefill sets draw_drafts on every unseeded request; greedy and top_k <= 64 remain exact.)
-            const bool vhead_safe =
-                want_greedy_only ||
-                (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
-                 r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax);
             const int keep_mode = want_greedy_only ? 1 : (vhead_safe ? std::max(2, r.sampling->top_k) : 0);
             const bool exact_logits = !vhead_safe;
             // draft-in-verify (session_internal.hpp): a whole window of picked rows whose MTP cache draft_begin_tp2 left
@@ -123,7 +126,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             }
             continue;
         }
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err)) return {model::Status::Error, "mistral5: " + err};
+        // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
+        const bool to_depth = want && !(last && r.logits) && no_modifiers && r.sampling != nullptr && r.sampling->top_k <= 0 &&
+                              r.sampling->top_p == 1.0f && r.sampling->min_keep <= 1 && r.sampling->min_p <= 1.0f &&
+                              r.sampling->min_p >= std::exp(-kVheadDepth) && r.sampling->tfs_z <= 0.0f &&
+                              (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
+                              r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
+                              r.sampling->dyna_low == r.sampling->dyna_high;
+        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
@@ -168,7 +179,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
-    if (m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
+    if (!ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
@@ -179,7 +190,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
-    if (std::string e; m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
+    if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
@@ -189,7 +200,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
-    if (std::string e; m_.tp2() && !ensure_full_logits_tp2(e)) return {model::Status::Error, "mistral5: " + e};
+    if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
@@ -203,7 +214,8 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 std::string Session::info_words() const {
     if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8") +
+           (can_resize() ? " vram_elastic=1" : "");
 }
 
 Session::ExpertCounts Session::expert_counts() const {
@@ -212,7 +224,7 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 
@@ -220,6 +232,62 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     core::ExpertTier* const t = m_.tier();
     return core::tier_cards({&t, 1});
+}
+
+bool Session::can_resize() const {
+    const auto* t = m_.tier();
+    return m_.slots() == 1 && t && t->partial_lend() && !t->frozen();
+}
+
+// Between requests: finish any staging loan, settle pending promotions and refresh the tables used by the graphs.
+bool Session::sync_experts(std::string& err) {
+    if (cudaStreamSynchronize(stream_) == cudaSuccess && prompt_end(err) && m_.experts()->prompt_begin(stream_, err) &&
+        cudaStreamSynchronize(stream_) == cudaSuccess)
+        return true;
+    if (err.empty()) err = "the session stream failed";
+    return false;
+}
+
+model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
+    if (!can_resize())
+        return {model::Status::NotImplemented, "mistral5: VRAM needs one slot and a segmented, unfrozen expert cache"};
+    auto* t = m_.tier();
+    const int64_t before = (int64_t) (t->free_floor() >> 20);
+    const int64_t target = mib < 0 ? m_.reserve_mib() : mib;
+    std::string err;
+    if (!sync_experts(err)) return {model::Status::Error, "mistral5: " + err};
+    const int64_t positions = backed_;
+    if (target > before) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
+            return {model::Status::Error, "mistral5: cannot query free VRAM"};
+        if ((uint64_t) target > (total_b >> 20))
+            return {model::Status::Refused, "mistral5: reserve exceeds the card's capacity"};
+        // Back this slot before lending. A longer turn must not have to allocate pages from the external grant.
+        if (target > m_.reserve_mib() && !m_.vram_loan()) {
+            if (auto r = ensured(m_.context()); !r.ok()) return r;
+        }
+    }
+    t->settle();
+    t->set_free_floor(target);
+    const bool refused = target > before && !t->lend(0);
+    if (refused) {
+        t->set_free_floor(before);
+        if (backed_ > positions) kv_trim(positions);
+    }
+    if (refused || target < before || (target == before && !m_.vram_loan())) {
+        if (!t->reclaim(err, true)) {
+            t->set_free_floor(before);
+            std::string sync_err;
+            if (!sync_experts(sync_err)) err += " (" + sync_err + ")";
+            return {model::Status::Error, "mistral5: " + err};
+        }
+        if (!m_.vram_loan()) t->grow();
+    }
+    if (!sync_experts(err)) return {model::Status::Error, "mistral5: " + err};
+    expert_slots = t->gpu_slots();
+    if (refused) return {model::Status::Refused, "mistral5: reserve exceeds the lendable expert cache"};
+    return {};
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -242,18 +310,17 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
     std::string e;
     core::ExpertTier* t = m_.tier();
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
-    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: " + e};
+    if (!low) m_.experts()->set_parked(false);
+    if (!sync_experts(e)) return {model::Status::Error, "mistral5: " + e};
     if (low) {
         t->lend_all();
     } else {
         if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
-        t->grow();
+        if (!m_.vram_loan()) t->grow();
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
+    if (low) m_.experts()->set_parked(true);
     expert_slots = t->gpu_slots();
     return {};
 }

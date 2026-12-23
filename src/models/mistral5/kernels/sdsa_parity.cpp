@@ -389,7 +389,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         int top_k;
         int64_t max_keys;
         int64_t n_keys;
-        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero
+        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero, 10=exactly top_k keys above zeros
         int align_off;
         bool null_scratch;
     };
@@ -423,7 +423,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"chunk_bin_5800_ties_r32", 32, 2048, 150000, 150000, 4, 0, false}, {"chunk_bin_6250_ties_r32", 32, 2048, 150000, 150000, 5, 0, false},
         {"chunk_exponential_partial_r32", 32, 2048, 150000, 90001, 9, 0, false}, {"chunk_exponential_unaligned3", 32, 2048, 150000, 149997, 9, 3, false},
         {"chunk_exponential_topk3000_r32", 32, 3000, 150000, 150000, 9, 0, false}, {"chunk_exponential_r16_400000", 16, 2048, 400000, 400000, 9, 0, false},
-        {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false},
+        {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false}, {"sampled_exactly_topk_r512", 512, 2048, 70000, 70000, 10, 0, false},
     };
     for (const Case& c : cases) {
         const int64_t ld = c.max_keys + 4;
@@ -435,8 +435,9 @@ void test_idx_topk_parity(cudaStream_t st) {
             float* row = h_sc.data() + (size_t) r * ld + c.align_off;
             if (c.mode == 0) {
                 for (int64_t i = 0; i < c.n_keys; ++i) row[i] = dist(rng);
-            } else if (c.mode == 1) {
+            } else if (c.mode == 1 || c.mode == 10) {
                 std::fill(row, row + c.n_keys, 0.f);
+                for (int i = 0; c.mode == 10 && i < c.top_k; ++i) row[(i * 31 + r) % c.n_keys] = 2.f + 1e-3f * (float) i;
             } else if (c.mode == 2 || c.mode == 4 || c.mode == 5) {
                 const int members = c.mode == 2 ? 4000 : (c.mode == 4 ? 5800 : 6300);
                 for (int64_t i = 0; i < c.n_keys; ++i) row[i] = -1.f;
@@ -463,11 +464,14 @@ void test_idx_topk_parity(cudaStream_t st) {
         const size_t scr_b = std::max<size_t>(idx_topk_scratch_bytes(c.rows, c.top_k, c.max_keys), 256);
         void* d_scr = c.null_scratch ? nullptr : zeros<uint8_t>(scr_b);
 
-        idx_topk(d_sc + c.align_off, ld, d_pos, c.rows, c.top_k, c.max_keys, d_sel, d_scr, st);
-        ck(cudaStreamSynchronize(st), "idx_topk");
-        const auto got = host(d_sel, (size_t) c.rows * c.top_k);
-
-        bool ok = true;
+        std::vector<int32_t> got; bool ok = true;
+        for (int rep = c.mode == 10 ? 200 : 1; rep > 0; --rep) {   // a race in the select shows on a few launches in a hundred
+            ck(cudaMemsetAsync(d_sel, 0xff, (size_t) c.rows * c.top_k * sizeof(int32_t), st), "clear");   // a pick left out shows
+            idx_topk(d_sc + c.align_off, ld, d_pos, c.rows, c.top_k, c.max_keys, d_sel, d_scr, st);
+            ck(cudaStreamSynchronize(st), "idx_topk");
+            const auto sel = host(d_sel, (size_t) c.rows * c.top_k);
+            ok = ok && (got.empty() || sel == got); got = sel;
+        }
         for (int r = 0; r < c.rows; ++r) {
             const auto ref = cpu_topk_ref(h_sc.data() + (size_t) r * ld + c.align_off, c.n_keys, c.top_k);
             for (int i = 0; i < c.top_k; ++i) if (got[(size_t) r * c.top_k + i] != ref[(size_t) i]) { ok = false; break; }
@@ -691,7 +695,8 @@ void test_attend_and_q8_parity(cudaStream_t st) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
             } else {
-                const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                float sc[4];
+                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
                 for (int d = 0; d < kSdsaHeadDim; ++d) {
                     const uint8_t c = row[part * kSdsaHeadDim + d];
                     const double raw = fmt == KvFmt::Fp8 ? (double) host_e4m3(c) : (double) (int8_t) c;
@@ -794,7 +799,8 @@ void test_attend_h8_parity(cudaStream_t st) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
             } else {
-                const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                float sc[4];
+                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
                 for (int d = 0; d < kSdsaHeadDim; ++d) {
                     const uint8_t cd = row[part * kSdsaHeadDim + d];
                     out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(cd) : (double) (int8_t) cd) * (double) sc[part * 2 + (d >= 128)];
@@ -913,7 +919,9 @@ void test_attend_stress(cudaStream_t st) {
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         const auto hkv = host(c.kv, (size_t) n_keys * kv_row_bytes(fmt)); const size_t rb = kv_row_bytes(fmt);
         auto dec = [&](int64_t key, int part, double out_v[kSdsaHeadDim]) {
-            const uint8_t* row = hkv.data() + (size_t) key * rb; const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+            const uint8_t* row = hkv.data() + (size_t) key * rb;
+            float sc[4];
+            std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
             for (int d = 0; d < kSdsaHeadDim; ++d)
                 out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(row[part * kSdsaHeadDim + d]) : (double) (int8_t) row[part * kSdsaHeadDim + d]) * (double) sc[part * 2 + (d >= 128)];
         };
@@ -959,6 +967,7 @@ void test_attend_stress(cudaStream_t st) {
 }
 
 #include "sdsa_parity_panels.inc"
+#include "sdsa_parity_tiny.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -973,14 +982,15 @@ int main(int argc, char** argv) {
     }
     cudaStream_t st = nullptr; ck(cudaStreamCreate(&st), "cudaStreamCreate");
     if (bench_rows) bench_rows_tc(st);
-    else if (panels_only) { test_idx_panels_parity(st); bench_idx_panels(st); }
+    else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
     else if (panels_bench) bench_idx_panels(st);
     else if (wide_only) test_idx_scores_wide(st, do_bench);
     else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
     else {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
-        test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
+        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
+        test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
