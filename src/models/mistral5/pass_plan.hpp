@@ -6,6 +6,14 @@
 
 namespace basalt::models::mistral5 {
 
+/// The rows from which a prompt read runs as a chunk rather than windows: a chunk copies in every expert the card lacks,
+/// while a decode window streams its rows through the tier and, in a batch slot, folds into the decode rounds beside other
+/// requests. With experts off the card a read is a chunk from kPromptChunkFromOffCard rows, else from two windows.
+inline constexpr int kPromptChunkFromOffCard = 1024;
+inline int prompt_chunk_from(bool experts_off, int window_rows) {
+    return experts_off ? kPromptChunkFromOffCard : 2 * window_rows;
+}
+
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
 /// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
 inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {

@@ -6,7 +6,9 @@
 #include <cstdio>
 
 namespace {
+using basalt::models::mistral5::kPromptChunkFromOffCard;
 using basalt::models::mistral5::pass_chunks;
+using basalt::models::mistral5::prompt_chunk_from;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::staging_need;
 
@@ -36,6 +38,12 @@ int main_chunks(int rows, int chunk, int cap, int window_rows) {
 }  // namespace
 
 int main() {
+    // a read runs in chunks from 1,024 rows with experts off the card, else from two decode windows
+    expect(kPromptChunkFromOffCard, 1024, "off-card chunk threshold");
+    expect(prompt_chunk_from(true, W), 1024, "off-card: short reads stay on decode windows");
+    expect(prompt_chunk_from(true, 31), 1024, "off-card: threshold does not follow the window size");
+    expect(prompt_chunk_from(false, W), 2 * W, "on-card: threshold is two windows");
+    expect(prompt_chunk_from(false, 31), 62, "on-card: threshold follows the window size");
     // no stream for a short chunk
     expect(pass_chunks(R, R, 1, 0, W), 1, "one chunk");
     expect(pass_chunks(2 * R + 3000, R, 1, 0, W), 1, "one slot, more rows: the next pass takes the rest");
