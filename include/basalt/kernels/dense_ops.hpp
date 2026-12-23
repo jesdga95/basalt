@@ -47,6 +47,9 @@ void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream);
 /// y[t][n] = x[t] . w[n]  for fp32 rows w [N][K] (a router's gate over a prompt chunk), in fp32, each output summed in k order
 /// (K a multiple of 16).
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);
+/// Same as f32_rows_dot with BF16 rows w [N][K] widened exactly to fp32 in registers (0-ULP match to fp32 weights with
+/// zero low 16 bits, half the weight memory traffic).
+void f32_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);
 /// The GDN a/b projections of a prompt chunk with the gates fused: w_ab BF16 [2 HV][K] (the a rows, then the b rows),
 /// gate[t][h] = softplus(a + dt[h]) * ssm_a[h], beta[t][h] = sigmoid(b).  Replaces bf16_rows_dot + gdn_gates (HV = 32, 48 or 64, K % 512 == 0).
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
