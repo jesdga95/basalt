@@ -109,7 +109,7 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
                                          src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx2_vnni.cpp
-                                         src/kernels/cpu/kq_avx512.cpp
+                                         src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_novbmi_avx512.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
                                          src/kernels/cpu/exl3_avx2_vnni.cpp src/kernels/cpu/exl3_avx512.cpp
@@ -121,12 +121,12 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
 if(MSVC)
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "${_isa_avx512_flags}")
-  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp src/kernels/cpu/kq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1")
 else()
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "${_isa_avx512_flags};-mbmi2")
-  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp src/kernels/cpu/kq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "-march=x86-64;-mavx2;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mf16c;-mfma;-mbmi2")
 endif()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
