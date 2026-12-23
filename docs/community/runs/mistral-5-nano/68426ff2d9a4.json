@@ -44,5 +44,5 @@
   "draft_len_struct": 11.0,
   "draft_len_prose": 2.0,
   "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8",
-  "notes": "Peer vs 1 GPU (medians of 10, v0.11.0). Decode 1005.2 to 888.3 tok/s (-11.6%), JSON -24.8%, 64K prefill -18.4%, GPU J/1k tokens +42.8%. Host RAM transfers, 80 GiB RAM limit. Best of 10. PR #4232"
+  "notes": "Best decode of 10. With 2 GPUs vs 1 on v0.11.0 (10 runs each), median decode fell 11.6%, JSON fell 24.8% and 64K prefill fell 18.4%. GPU J/1k tokens +42.8%. Peer via host RAM, 80 GiB RAM limit."
 }
