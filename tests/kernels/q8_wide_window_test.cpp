@@ -135,7 +135,7 @@ void run(const char* name, std::vector<int64_t> rows, int64_t K, bool add_bf16, 
 // activations make every product and partial sum exactly representable, including at -128.
 void sliced_pairs() {
     namespace q8 = basalt::kernels::q8mma;
-    constexpr int rows = 2560, k = 2048, cols = 16;
+    constexpr int rows = 2048, k = 4096, cols = 16;
     std::mt19937 gen(123);
     std::vector<int8_t> codes(rows * k);
     for (auto& v : codes) v = (int8_t) ((int) (gen() % 256) - 128);
@@ -168,8 +168,8 @@ void sliced_pairs() {
                        cudaMemcpy(d, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
                        cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess && y;
     const q8::Seg seg{w, d, rows, y, rows};
-    for (int t : {4, 8, 16}) {
-        if (ready) q8::run(q8::Table::Split, &seg, 1, k, dx, t, nullptr);
+    for (int t : {4, 5, 6, 7, 8, 9, 16}) {
+        if (ready) q8::run(q8::Table::Projection, &seg, 1, k, dx, t, nullptr);
         const size_t bytes = (size_t) t * rows * sizeof(float);
         const bool ok = ready && cudaMemcpy(got.data(), y, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
                         std::equal(got.begin(), got.begin() + t * rows, want.begin());
