@@ -2,6 +2,7 @@
 #pragma once
 
 #include "models/mistral5/tp_experts_homes.hpp"
+#include "models/mistral5/tp_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -35,7 +36,12 @@ struct AsyncState {
     std::vector<InflightPromo> inflight;   // transferring on copy_st[r] until done_ev signals
     std::vector<uint8_t> slot_busy;        // [total_slots] 1 while reserved as old_slot or new_slot
     bool busy = false;
+    bool d2h_armed = false;
     cudaEvent_t done_ev = nullptr;         // recorded on copy_st[r] strictly for async promotion batches
+    cudaEvent_t d2h_done_ev = nullptr;     // recorded on d2h_st when victim D2H runs on a second copy engine
+    cudaEvent_t start_ev = nullptr;        // recorded on copy_st[r] before async H2D copies to estimate copy rate
+    cudaStream_t d2h_st = nullptr;         // optional dedicated D2H copy stream on dual-copy-engine GPUs
+    double dma_ms_per_item = 0.0;          // EMA of copy_st elapsed ms per promotion item
 
     void init(int64_t n_stage, int64_t total_slots) {
         stage_n = n_stage;
@@ -48,6 +54,46 @@ struct AsyncState {
         inflight.clear();
         slot_busy.assign((size_t) total_slots, 0);
         busy = false;
+        d2h_armed = false;
+    }
+
+    void record_batch_ms() {
+        if (!start_ev || !done_ev) return;
+        float ems = 0.0f;
+        if (cudaEventElapsedTime(&ems, start_ev, done_ev) == cudaSuccess)
+            dma_ms_per_item = tp_ema_dma_ms(dma_ms_per_item, (double) ems, inflight.size());
+        else (void) cudaGetLastError();
+    }
+
+    bool init_events(int dev, bool homes_mode, std::string& err) {
+        if (cudaEventCreateWithFlags(&done_ev, cudaEventDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&start_ev, cudaEventDefault) != cudaSuccess) {
+            err = std::string("promo event: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        int ae = 0;
+        if (homes_mode && cudaDeviceGetAttribute(&ae, cudaDevAttrAsyncEngineCount, dev) == cudaSuccess && ae >= 2) {
+            if (cudaStreamCreateWithFlags(&d2h_st, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&d2h_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+                err = std::string("promo d2h stream: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+        return true;
+    }
+
+    cudaError_t sync_d2h() const { return d2h_armed && d2h_st ? cudaStreamSynchronize(d2h_st) : cudaSuccess; }
+
+    void destroy_events() {
+        if (d2h_st) (void) cudaStreamSynchronize(d2h_st), (void) cudaStreamDestroy(d2h_st);
+        if (d2h_done_ev) (void) cudaEventDestroy(d2h_done_ev);
+        if (start_ev) (void) cudaEventDestroy(start_ev);
+        if (done_ev) (void) cudaEventDestroy(done_ev);
+        d2h_st = nullptr;
+        d2h_done_ev = start_ev = done_ev = nullptr;
+        d2h_armed = false;
     }
 
     bool uses_async() const { return !free_slots.empty() || !retiring_slots.empty() || !queued.empty() || busy; }
@@ -112,15 +158,23 @@ inline void queue_promo(AsyncState& a, int l, int e, int n_expert, bool empty, i
     a.queued.push_back(p);
 }
 
-// Issues all queued async promotions on copy_st with no event wait on compute streams:
-// new_slot is unused staging/empty VRAM, and old_slot is read-only immutable weights.
+// Issues queued async promotions on copy_st (and copy_d2h_st when available so victim D2H saves overlap with
+// incoming H2D loads on dual-copy-engine GPUs) without waiting on compute streams: new_slot is unused staging/empty
+// VRAM, old_slot is read-only immutable weights, and dst_spare/src_host are disjoint RAM slots.
 template <class SlotPtrFn>
-inline bool issue_batch(AsyncState& a, bool homes_mode, cudaStream_t copy_st, SlotPtrFn&& slot_ptr, std::string& err) {
+inline bool issue_batch(AsyncState& a, bool homes_mode, cudaStream_t copy_st, SlotPtrFn&& slot_ptr,
+                        std::string& err) {
     if (a.queued.empty() || a.busy) return true;
+    const bool dual = homes_mode && a.d2h_st != nullptr && a.d2h_st != copy_st && a.d2h_done_ev != nullptr;
+    if (a.start_ev) (void) cudaEventRecord(a.start_ev, copy_st);
     cudaError_t ce = cudaSuccess;
+    bool issued_d2h = false;
     for (const InflightPromo& p : a.queued) {
-        if (ce == cudaSuccess && homes_mode && p.victim >= 0 && p.dst_spare)
-            ce = cudaMemcpyAsync(p.dst_spare, slot_ptr(p.old_slot), p.bytes, cudaMemcpyDeviceToHost, copy_st);
+        if (ce == cudaSuccess && homes_mode && p.victim >= 0 && p.dst_spare) {
+            ce = cudaMemcpyAsync(p.dst_spare, slot_ptr(p.old_slot), p.bytes, cudaMemcpyDeviceToHost,
+                                 dual ? a.d2h_st : copy_st);
+            issued_d2h = issued_d2h || (dual && ce == cudaSuccess);
+        }
         if (ce == cudaSuccess)
             ce = cudaMemcpyAsync(slot_ptr(p.new_slot), p.src_host, p.bytes, cudaMemcpyHostToDevice, copy_st);
         if (ce != cudaSuccess) {
@@ -131,6 +185,14 @@ inline bool issue_batch(AsyncState& a, bool homes_mode, cudaStream_t copy_st, Sl
     if (const cudaError_t ev_e = cudaEventRecord(a.done_ev, copy_st); ev_e != cudaSuccess) {
         err = std::string("async promotion event: ") + cudaGetErrorString(ev_e);
         return false;
+    }
+    a.d2h_armed = false;
+    if (issued_d2h) {
+        if (const cudaError_t ev_e = cudaEventRecord(a.d2h_done_ev, a.d2h_st); ev_e != cudaSuccess) {
+            err = std::string("async promotion D2H event: ") + cudaGetErrorString(ev_e);
+            return false;
+        }
+        a.d2h_armed = true;
     }
     a.inflight.swap(a.queued);
     a.queued.clear();
@@ -175,6 +237,7 @@ inline void commit_batch(int r, int dev_r, int n_expert, bool homes_mode, AsyncS
     }
     a.inflight.clear();
     a.busy = false;
+    a.d2h_armed = false;
     (void) r;
     if (homes_mode) std::fill(swap_used_r.begin(), swap_used_r.end(), (uint8_t) 0);
 }
