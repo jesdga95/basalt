@@ -193,7 +193,7 @@ bool Session::evict_graphs(int64_t keep_keys) {
             }
         }
         for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();) {
-            if ((int64_t) (it->first >> 8) != keep_keys) {
+            if (draft_graph_keys(it->first) != keep_keys) {
                 it = ds_.graphs.erase(it);
                 removed = true;
             } else {
