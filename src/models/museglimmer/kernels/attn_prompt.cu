@@ -182,14 +182,14 @@ struct PromptArgs {
     int key_begin, key_end;   // absolute keys in this stage, [begin, end)
 };
 
-constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3, NVFP4)
-constexpr int kSelfWarps = 12;  // or, over fp16 tiles of 32 keys, all of a block's warps compute and the first lane stages
+constexpr int kConsumers = 7;   // a block's computing warps when a dedicated warp fetches and converts compressed KV
+constexpr int kSelfWarps = 12;  // over fp16 tiles (direct or staged), every warp computes and lane 0 of warp 0 stages
 
 // KF: the cache format (KvType); kKeys keys a tile, kStages fp16 tile stages, kRawStages raw ones (int8, E4M3, NVFP4)
 template <int KF, int kKeys, int kStages, int kRawStages>
 struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
-    static constexpr bool kSelf = kDirect && kKeys == 32;
+    static constexpr bool kSelf = kDirect;
     static constexpr int kCons = kSelf ? kSelfWarps : kConsumers;
     static constexpr int kThreads = (kSelf ? kCons : kCons + 1) * 32;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
@@ -267,10 +267,6 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     if constexpr (C::kSelf) {
         if (tid == 0)
             for (int i = 0; i < kStages && t0 + i <= t1; ++i) stage_tile(i);
-    } else if (wp == kConsumers && C::kDirect) {
-        if (lane != 0) return;   // the producer
-        for (int i = 0; t0 + i <= t1; ++i) stage_tile(i);
-        return;
     }
     if constexpr (!C::kDirect) if (wp == kConsumers) {   // int8, E4M3, NVFP4: tile i's raw rows into raw stage i % kRawStages
                                                        // (lane 0), converted into stage i % kStages by the warp
@@ -647,13 +643,13 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+    if (p.kv_type == KvType::F16) launch<F16, 48, 4>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) {
         if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) {
         if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
     } else {
-        if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+        if (!try_launch_staged<F8, 48, 4>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
