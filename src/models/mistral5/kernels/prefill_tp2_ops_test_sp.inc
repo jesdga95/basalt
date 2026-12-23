@@ -515,12 +515,12 @@ void test_sp_multipass() {
     bk::tp_sync_free(sync);
 }
 
-void test_idx_prepare_pack_unpack() {
+void test_idx_prepare_pack_unpack_for(int kH) {
     CK(cudaSetDevice(0));
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
-    Rng rng{0x1d4ea57bull};
-    constexpr int kR = 517, kH = 4, kLd = 144, kCap = 1024;
+    Rng rng{0x1d4ea57bull + (uint64_t) kH};
+    constexpr int kR = 517, kLd = 144, kCap = 1024;
     const float eps = 1e-5f, hs = 1.0f / (std::sqrt((float) m5::kIdxDim) * std::sqrt((float) kH));
     std::vector<float> hq((size_t) kR * kH * m5::kIdxDim), hkw((size_t) kR * kLd), hkn(m5::kIdxDim), hkb(m5::kIdxDim);
     for (float& v : hq) v = rng.uni(-3.f, 3.f);
@@ -532,7 +532,7 @@ void test_idx_prepare_pack_unpack() {
     DBuf<float> dq(0, hq.size()), dkw(0, hkw.size()), dkn(0, hkn.size()), dkb(0, hkb.size());
     DBuf<float> dqf_r(0, hq.size()), dqf_g(0, hq.size()), dqw_r(0, (size_t) kR * kH), dqw_g(0, (size_t) kR * kH);
     DBuf<int32_t> dpos(0, kR);
-    DBuf<uint8_t> dpk(0, (size_t) kR * (size_t) m5::kSpIdxPackBytes);
+    DBuf<uint8_t> dpk(0, (size_t) kR * (size_t) m5::sp_idx_pack_bytes(kH));
     dq.up(hq); dkw.up(hkw); dkn.up(hkn); dkb.up(hkb); dpos.up(hpos);
     for (int64_t cs : {(int64_t) 0, (int64_t) 192}) {
         const int64_t stride = cs ? cs : (int64_t) m5::kIdxRowBytes;
@@ -549,10 +549,15 @@ void test_idx_prepare_pack_unpack() {
         const size_t dq_d = byte_diffs(qr.data(), qg.data(), qr.size() * 4);
         const size_t dw_d = byte_diffs(wr.data(), wg.data(), wr.size() * 4);
         expect(di == 0 && dq_d == 0 && dw_d == 0,
-               "idx_prepare_pack+unpack bit-exact vs idx_prepare (cs=%lld diffs=%zu/%zu/%zu)",
-               (long long) cs, di, dq_d, dw_d);
+               "idx_prepare_pack+unpack bit-exact vs idx_prepare (H=%d, %lld B/row, cs=%lld diffs=%zu/%zu/%zu)", kH,
+               (long long) m5::sp_idx_pack_bytes(kH), (long long) cs, di, dq_d, dw_d);
     }
     CK(cudaStreamDestroy(st));
+}
+
+void test_idx_prepare_pack_unpack() {
+    static_assert(m5::sp_idx_pack_bytes(4) == 672 && m5::sp_idx_pack_bytes(8) == 1200, "packed indexer row sizes");
+    for (const int heads : {4, 8, 3, 6}) test_idx_prepare_pack_unpack_for(heads);
 }
 
 void test_sp_deferred_for(int R) {

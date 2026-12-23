@@ -808,12 +808,17 @@ __device__ __forceinline__ float idx_from_e4m3(uint8_t c) {
     return (float) v;
 }
 
+// A packed row: the key codes and scale (132 B, padded to 144), qw[kSlots] at 144, qf codes [kSlots][128] after it.
+static_assert(sp_idx_pack_bytes(4) == kIdxDim + 16 + 4 * (4 + kIdxDim) &&
+              sp_idx_pack_bytes(8) == kIdxDim + 16 + 8 * (4 + kIdxDim), "packed indexer row");
+template <int kSlots>
 __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                         const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                         int heads, float head_scale, uint8_t* __restrict__ packed) {
+    constexpr int kQw = kIdxDim + 16, kQf = kQw + 4 * kSlots, kRow = kQf + kSlots * kIdxDim;
     bk::pdl_wait();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    uint8_t* dst = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    uint8_t* dst = packed + (size_t) r * (size_t) kRow;
     if (w == 0) {
         const float* x = kw + (size_t) r * ld_kw;
         float v[4], s = 0.f;
@@ -839,9 +844,9 @@ __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float
         for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = idx_to_e4m3(v[i] * qinv);
         if (lane == 0) *reinterpret_cast<float*>(dst + kIdxDim) = sc;
         if (lane < 3) reinterpret_cast<uint32_t*>(dst + 132)[lane] = 0u;
-        if (lane >= heads && lane < 4) reinterpret_cast<float*>(dst + 144)[lane] = 0.0f;
-        for (int uh = heads; uh < 4; ++uh)
-            reinterpret_cast<uint32_t*>(dst + 160 + (size_t) uh * kIdxDim)[lane] = 0u;
+        if (lane >= heads && lane < kSlots) reinterpret_cast<float*>(dst + kQw)[lane] = 0.0f;
+        for (int uh = heads; uh < kSlots; ++uh)
+            reinterpret_cast<uint32_t*>(dst + kQf + (size_t) uh * kIdxDim)[lane] = 0u;
         return;
     }
     const int h = w - 1;
@@ -855,18 +860,20 @@ __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float
     }
     const float s = idx_pow2_scale(idx_warp_max(a));
     const float inv = s == 0.0f ? 0.0f : 1.0f / s;
-    uint8_t* qd = dst + 160 + (size_t) h * kIdxDim;
+    uint8_t* qd = dst + kQf + (size_t) h * kIdxDim;
 #pragma unroll
     for (int i = 0; i < 4; ++i) qd[lane + 32 * i] = idx_to_e4m3(v[i] * inv);
-    if (lane == 0) reinterpret_cast<float*>(dst + 144)[h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
+    if (lane == 0) reinterpret_cast<float*>(dst + kQw)[h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
 }
 
+template <int kSlots>
 __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, const int32_t* __restrict__ pos,
                                           int heads, uint8_t* __restrict__ idx, int64_t cs,
                                           float* __restrict__ qf, float* __restrict__ qw) {
+    constexpr int kQw = kIdxDim + 16, kQf = kQw + 4 * kSlots, kRow = kQf + kSlots * kIdxDim;
     bk::pdl_wait();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const uint8_t* src = packed + (size_t) r * (size_t) kSpIdxPackBytes;
+    const uint8_t* src = packed + (size_t) r * (size_t) kRow;
     if (w == 0) {
         uint8_t* row = idx + (size_t) pos[r] * cs;
         reinterpret_cast<uint32_t*>(row)[lane] = reinterpret_cast<const uint32_t*>(src)[lane];
@@ -875,11 +882,11 @@ __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, co
     }
     const int h = w - 1;
     if (h >= heads) return;
-    const uint8_t* qs = src + 160 + (size_t) h * kIdxDim;
+    const uint8_t* qs = src + kQf + (size_t) h * kIdxDim;
     float* o = qf + ((size_t) r * heads + h) * kIdxDim;
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[lane + 32 * i] = idx_from_e4m3(qs[lane + 32 * i]);
-    if (lane == 0) qw[(size_t) r * heads + h] = reinterpret_cast<const float*>(src + 144)[h];
+    if (lane == 0) qw[(size_t) r * heads + h] = reinterpret_cast<const float*>(src + kQw)[h];
 }
 
 }  // namespace
@@ -887,19 +894,21 @@ __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, co
 void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
                       float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream) {
     if (rows <= 0) return;
-    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_pack: heads must be 0..4");
-    bk::launch_pdl(idx_prepare_pack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw,
-                   k_norm, k_bias, eps, heads, head_scale, packed);
+    if (heads < 0 || heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare_pack: too many heads");
+    const auto kernel = heads <= 4 ? idx_prepare_pack_kernel<4> : idx_prepare_pack_kernel<8>;
+    bk::launch_pdl(kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm, k_bias,
+                   eps, heads, head_scale, packed);
     check("idx_prepare_pack");
 }
 
 void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int heads, const SdsaCache& c,
                         float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
-    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_unpack: heads must be 0..4");
+    if (heads < 0 || heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare_unpack: too many heads");
     const int64_t cs = c.cs ? c.cs : (int64_t) kIdxRowBytes;
-    bk::launch_pdl(idx_prepare_unpack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos,
-                   heads, c.idx, cs, qf, qw);
+    const auto kernel = heads <= 4 ? idx_prepare_unpack_kernel<4> : idx_prepare_unpack_kernel<8>;
+    bk::launch_pdl(kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos, heads, c.idx, cs,
+                   qf, qw);
     check("idx_prepare_unpack");
 }
 
