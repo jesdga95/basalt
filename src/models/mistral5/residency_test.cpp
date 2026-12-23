@@ -2,6 +2,7 @@
 // full -> partial lend -> incremental swaps -> full refill transitions, failed refreshes, and boundary cases.
 #include "models/mistral5/residency.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -51,6 +52,22 @@ void run_incremental(ResidencyState& st, const std::vector<uint8_t>& prev, const
 }  // namespace
 
 int main() {
+    std::vector<uint64_t> seen;
+    for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
+        for (int steps = 1; steps <= 3; ++steps) {
+            for (int first = 0; first < steps; ++first) {
+                for (bool collect : {false, true}) {
+                    for (bool ram : {false, true}) {
+                        const auto key = draft_graph_key(bucket, collect, first, steps, ram);
+                        check(std::find(seen.begin(), seen.end(), key) == seen.end(),
+                              "draft graphs distinguish step bounds, collection and RAM policy");
+                        check(draft_graph_keys(key) == bucket, "draft eviction recovers the original bucket");
+                        seen.push_back(key);
+                    }
+                }
+            }
+        }
+    }
     constexpr size_t kTotal = 8;
 
     // An unpublished bank still consumes memory. A returned bank has a stale table but no allocation.
@@ -180,12 +197,6 @@ int main() {
 
     // Single-window and batch key non-collision checks.
     for (int64_t keys : {int64_t{1024}, int64_t{262144}}) {
-        for (int first : {0, 1}) {
-            const uint64_t a = draft_graph_key(keys, false, first, 3);
-            const uint64_t b = draft_graph_key(keys, true, first, 3);
-            check(a != b && draft_graph_keys(a) == keys && draft_graph_keys(b) == keys,
-                  "draft bucket excludes the collection bit and continuation steps");
-        }
         for (int head : {0, 1, 16}) {
             for (int rows : {1, 4, 16}) {
                 const uint64_t a = single_window_graph_key(keys, false, head, rows);

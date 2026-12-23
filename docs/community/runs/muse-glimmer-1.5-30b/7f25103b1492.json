@@ -1,0 +1,38 @@
+{
+  "submitter": "slow4cyl",
+  "date": "2026-12-23",
+  "commit": "d694f285c2",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.7,
+      "sm_mhz": 3120,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 47,
+  "cpu": "AMD EPYC 4585PX, 16 cores",
+  "ram_gbps": 100.7,
+  "os": "Linux",
+  "quant": "Q8_0",
+  "kv": "int8",
+  "prefill_16k_tps": 6428.1,
+  "prefill_64k_tps": 5575.2,
+  "decode_tps": 458.9,
+  "decode_conv_tps": 221.2,
+  "decode_struct_tps": 875.7,
+  "decode_prose_tps": 167.2,
+  "accept_conv_pct": 19.4,
+  "accept_struct_pct": 97.4,
+  "accept_prose_pct": 12.9,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 15.0,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

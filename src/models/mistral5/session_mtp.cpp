@@ -166,9 +166,10 @@ void Session::draft_chain(int n, int64_t keys, int first) {
         bk::rms_norm_pair(ds_.x, mt.moe.norm, mt.attn_norm, E, eps, w.xr, w.xa, stream_);
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
         // the shared expert (as a window's blocks)
+        const bool ring = j == 0 && m_.experts()->draft_ram_step0();
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
-        const bool overlap = !m_.experts()->peer() && m_.slots() == 1;
+        const bool overlap = !ring && !m_.experts()->peer() && m_.slots() == 1;
         {
             struct SwapStreams {
                 cudaStream_t &a, &b;
@@ -176,7 +177,7 @@ void Session::draft_chain(int n, int64_t keys, int first) {
             } restore{stream_, side_};
             std::swap(stream_, side_);
             const bk::PdlScope pdl(true, true);
-            moe_start(w, mt.moe, w.xr, 1, false);
+            moe_start(w, mt.moe, w.xr, 1, ring);
             // The latent sum and output projection depend only on the routed branch.
             if (overlap) moe_finish(w, mt.moe, 1, false, w.routed);
         }
@@ -186,7 +187,7 @@ void Session::draft_chain(int n, int64_t keys, int first) {
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         bk::pdl_state().plain = 1;  // the first consumer must wait on both branches
-        if (!overlap) moe_finish(w, mt.moe, 1, false, w.routed);
+        if (!overlap) moe_finish(w, mt.moe, 1, ring, w.routed);
         bk::rms_norm_sum(w.routed, w.upd, ds_.res, mt.norm, E, eps, nullptr, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
@@ -244,7 +245,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_pass(int first, int n, int64_t keys) {
     std::string err;
     static_assert(kMaxDrafts < 16);
-    const uint64_t key = draft_graph_key(keys, ds_.collect, first, n);
+    const bool ram = first == 0 && m_.experts()->draft_ram_step0();
+    const uint64_t key = draft_graph_key(keys, ds_.collect, first, n, ram);
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);

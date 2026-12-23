@@ -73,6 +73,8 @@ public:
     bool off_card() const;
     /// Every expert of every layer in the current tables resides on the main card.
     bool all_on_card() const;
+    /// Whether step 0 of solo MTP drafting should wait on RAM experts through the doorbell.
+    bool draft_ram_step0() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 

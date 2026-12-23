@@ -66,11 +66,13 @@ inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head
 
 inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 17); }
 
-inline uint64_t draft_graph_key(int64_t keys, bool collect, int first, int n) {
-    return ((uint64_t) keys << 9) | ((uint64_t) collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
+constexpr int kDraftGraphSuffixBits = 10;   // four bits per step bound, collection and the step-zero RAM policy
+inline uint64_t draft_graph_key(int64_t keys, bool collect, int first, int n, bool ram) {
+    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) ram << 9) | ((uint64_t) collect << 8) |
+           ((uint64_t) first << 4) | (uint64_t) n;
 }
 
-inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> 9); }
+inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftGraphSuffixBits); }
 
 inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card) {
     key.push_back(any_head ? 1u : 0u);
