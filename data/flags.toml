@@ -345,7 +345,7 @@ gpu-stages.flag = {models = ["qwen4exp"], by_hand = true}
 gpu-stages.help = "capture the layer as three graphs (mixer / ffn+router / post)\nand time them from OUTSIDE the capture.  The per-stage table on the\nreal graph that --stage-timing cannot give.  Prints and exits."
 gpu-stages.doc = {binary = "CLI", text = "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."}
 expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp", "deepseek41"], by_hand = true}
-expert-profile-save.help = "--serve: save learned expert placement to P on QUIT and between\nrequests every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only). The next start reads P. Qwen4 ranks resident\nexperts first; DeepSeek ranks by decode lookups within each layer\nand expert size, with --expert-profile taking precedence at start."
+expert-profile-save.help = "--serve: save learned expert placement to P on QUIT and between\nrequests every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only). The next start reads P. Use a separate path\nfor each engine and pack."
 expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B, Flash-Next and DeepSeek-V4.1. Save learned placement on exit and between requests for the next start. Qwen4 ranks resident experts first. DeepSeek counts decode lookups and reorders only experts of equal size in the same layer. On DeepSeek an explicit `--expert-profile` takes precedence over the saved file at startup. Use a separate path per engine and pack."}
 expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp", "deepseek41"]}
 expert-profile-save-every.help_in = "expert-profile-save"
