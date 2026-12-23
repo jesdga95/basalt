@@ -551,14 +551,14 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
-    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
+    if (heads != 4 && heads != 8) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 or 8 heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     if (rows <= 8) {
-        const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
-                        (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
-        bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                       scores, ld);
+        const int dec_rows = 16 / heads;
+        const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys), (unsigned) ((rows + dec_rows - 1) / dec_rows));
+        bk::launch_pdl(heads == 4 ? idx_scores_decode_kernel<4> : idx_scores_decode_kernel<8>, grid, dim3(kDecScoreWarps * 32), 0,
+                       st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld);
     } else {
         // A block runs several tiles of one group of rows (its queries are converted once, and the next tile's keys come in under
         // the MMAs of this one), but a launch with few tiles still gets a block each, up to two a multiprocessor.
@@ -567,8 +567,9 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                                                   (2 * score_sm_count() + groups - 1) / groups);
         const dim3 grid((unsigned) std::min(tiles, workers), (unsigned) groups);
         const bool stream = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);   // more scores than L2 keeps
-        bk::launch_pdl(stream ? idx_scores_kernel<true> : idx_scores_kernel<false>, grid, dim3(kScoreWarps * 32), 0, st, qf,
-                       qw, pos, rows, top_k, c.idx, cs, scores, ld);
+        const auto kernel = heads == 4 ? (stream ? idx_scores_kernel<4, true> : idx_scores_kernel<4, false>)
+                                       : (stream ? idx_scores_kernel<8, true> : idx_scores_kernel<8, false>);
+        bk::launch_pdl(kernel, grid, dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs, scores, ld);
     }
     check("idx_scores");
 }

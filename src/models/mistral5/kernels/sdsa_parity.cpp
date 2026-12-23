@@ -63,8 +63,10 @@ std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
     return out;
 }
 
-void test_idx_scores_parity(cudaStream_t st) {
-    constexpr int kH = 4, kTop = 2048;
+// The indexer's scores at kH heads (4 Nano, 8 Flash): the decode windows' bits against the wide kernel's, and row 0 in FP64.
+void test_idx_scores_parity(cudaStream_t st, int kH = 4) {
+    constexpr int kTop = 2048;
+    std::printf("idx_scores parity: %d heads\n", kH);
     const int64_t n_keys = 4096;
     const int n_wide = 32;
     auto q_raw = rnd((size_t) n_wide * kH * kIdxDim, -2.f, 2.f, 101);
@@ -295,8 +297,9 @@ void test_idx_scores_depth(cudaStream_t st, bool bench) {
     for (void* p : {(void*) c_packed.idx, (void*) c_pooled.idx, (void*) d_qf, (void*) d_qw, (void*) d_sc, d_flush}) cudaFree(p);
 }
 
-void test_idx_scores_wide(cudaStream_t st, bool bench) {
-    constexpr int kH = 4, kTop = 2048, kMaxRows = 1024;
+void test_idx_scores_wide(cudaStream_t st, bool bench, int kH = 4) {
+    constexpr int kTop = 2048, kMaxRows = 1024;
+    std::printf("idx_scores wide: %d heads\n", kH);
     constexpr int64_t kMaxDepth = 131072, kPooled = 720;
     struct Case { int rows; int64_t depth, ld; };
     const Case cases[] = {{33, 5000, 5000}, {100, 30001, 30001}, {128, 131072, 131072}, {1024, 16384, 16384},
@@ -900,10 +903,11 @@ int main(int argc, char** argv) {
     if (bench_rows) bench_rows_tc(st);
     else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
     else if (panels_bench) bench_idx_panels(st);
-    else if (wide_only) test_idx_scores_wide(st, do_bench);
+    else if (wide_only) { test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, do_bench, 8); }
     else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
     else {
-        test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
+        test_idx_scores_parity(st); test_idx_scores_parity(st, 8);
+        test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, false, 8);
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
