@@ -25,6 +25,14 @@ struct PanelScreen {
     uint32_t* counts;
     uint64_t* kept;
 };
+// A filter block's kept keys of a tile, a short list a row in shared memory, written to the global lists a tile later
+// (their slots reserved with one atomic a row while the next tile's products run). A row past kKeepCap in a tile
+// appends the rest straight to the global list.
+constexpr int kKeepCap = 16;
+struct FilterSmem {
+    uint64_t kept[2][32][kKeepCap];
+    unsigned cnt[2][32], n[2][32], base[2][32], bin[2][32];
+};
 
 // A tile's keys are read as 4-byte words (a key's codes, then its scale). Every word of a tile is loaded into registers
 // before any is stored to shared memory, so all of a thread's loads are in flight together.
@@ -149,7 +157,7 @@ template <int H, bool kStream, PanelMode Mode = PanelMode::Full>
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld,
-                                      PanelScreen screen = {}) {
+                                      PanelScreen screen = {}, FilterSmem* fs = nullptr) {
     constexpr int kTau = H / 2;              // MMA tiles of the queries' heads, two heads each
     constexpr int kJJ = H == 4 ? 2 : 1;      // key groups of 8 a part takes (fewer with more heads: the registers)
     const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -198,21 +206,23 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                 a[tau][ks][q] = word;
             }
     const bool pair_ok = ((reinterpret_cast<uintptr_t>(scores) | (uintptr_t) (ld * 4)) & 7u) == 0;   // 8 byte stores
-    // Filter: a part's kept keys are stored after the next part's MMAs, so no warp waits on its slots' atomics.
-    unsigned kept_at[kJJ][2], kept_bin = 0;
-    uint64_t kept_key[kJJ][2];
-    const auto keep = [&] {
-#pragma unroll
-        for (int jj = 0; jj < kJJ; ++jj)
-#pragma unroll
-            for (int e = 0; e < 2; ++e)
-                if (kept_at[jj][e] < kTopThreads) screen.kept[(size_t) kept_bin * kTopThreads + kept_at[jj][e]] = kept_key[jj][e];
-    };
+    // Filter: this thread's row in the block, and (threads < 32) the reservation of the tile before for row threadIdx.x.
+    const int rl = (warp & 3) * 8 + g;
+    unsigned res_n = 0, res_base = 0, res_bin = 0;
     if constexpr (Mode == PanelMode::Filter)
-#pragma unroll
-        for (int jj = 0; jj < kJJ; ++jj) kept_at[jj][0] = kept_at[jj][1] = kTopThreads;
+        if (threadIdx.x < 32) fs->cnt[0][threadIdx.x] = fs->cnt[1][threadIdx.x] = 0;
+    // Copy list `b`'s reserved entries to the global lists, then free it.
+    const auto flush = [&](int b) {
+        for (int i = threadIdx.x; i < 32 * kKeepCap; i += kScoreWarps * 32) {
+            const int r = i / kKeepCap, j = i % kKeepCap;
+            if (j < (int) fs->n[b][r] && fs->base[b][r] + j < (unsigned) kTopThreads)
+                screen.kept[(size_t) fs->bin[b][r] * kTopThreads + fs->base[b][r] + j] = fs->kept[b][r][j];
+        }
+        if (threadIdx.x < 32) fs->cnt[b][threadIdx.x] = 0;
+    };
+    int it = 0;
     int buf = 0;
-    for (int tile = blockIdx.x; tile * kScoreKeys < n_all; tile += step, buf ^= 1) {
+    for (int tile = blockIdx.x; tile * kScoreKeys < n_all; tile += step, buf ^= 1, ++it) {
         const int key0 = tile * kScoreKeys;
         cp_async_wait_all();
         __syncthreads();   // this tile's keys have landed, and every warp is done with the buffer the next tile goes to
@@ -234,10 +244,6 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                     for (int tau = 0; tau < kTau; ++tau) mma_e4m3(acc[tau][jj], a[tau][ks], b0, b1);
                 }
             }
-            if constexpr (Mode == PanelMode::Filter) {
-                keep();
-                kept_bin = (unsigned) rq * kStripes + (tile & (kStripes - 1));
-            }
 #pragma unroll
             for (int jj = 0; jj < kJJ; ++jj) {
                 const int kk = khalf * 64 + (part * kJJ + jj) * 8 + 2 * t;
@@ -257,9 +263,17 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         const uint32_t bits = order_key(s[e]);
-                        const bool kept = key + e < n_row && (bits > cut.key || (bits == cut.key && key + e < cut.equal_end));
-                        kept_key[jj][e] = (uint64_t(bits) << 32) | uint32_t(key + e);
-                        kept_at[jj][e] = kept ? atomicAdd(screen.counts + kept_bin, 1u) : kTopThreads;
+                        if (key + e < n_row && (bits > cut.key || (bits == cut.key && key + e < cut.equal_end))) {
+                            const uint64_t item = (uint64_t(bits) << 32) | uint32_t(key + e);
+                            const unsigned slot = atomicAdd(&fs->cnt[it & 1][rl], 1u);
+                            if (slot < (unsigned) kKeepCap) {
+                                fs->kept[it & 1][rl][slot] = item;
+                            } else {
+                                const unsigned bin = (unsigned) rq * kStripes + (tile & (kStripes - 1));
+                                const unsigned at = atomicAdd(screen.counts + bin, 1u);
+                                if (at < kTopThreads) screen.kept[(size_t) bin * kTopThreads + at] = item;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -273,8 +287,27 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                 }
             }
         }
+        if constexpr (Mode == PanelMode::Filter) {
+            __syncthreads();   // this tile's lists are complete
+            const int cur = it & 1;
+            if (threadIdx.x < 32) {
+                if (it > 0) fs->n[cur ^ 1][threadIdx.x] = res_n, fs->base[cur ^ 1][threadIdx.x] = res_base,
+                            fs->bin[cur ^ 1][threadIdx.x] = res_bin;
+                res_n = min(fs->cnt[cur][threadIdx.x], (unsigned) kKeepCap);
+                res_bin = (unsigned) (r0 + threadIdx.x) * kStripes + (tile & (kStripes - 1));
+                res_base = res_n ? atomicAdd(screen.counts + res_bin, res_n) : 0u;   // read a tile later
+            }
+            __syncthreads();
+            if (it > 0) flush(cur ^ 1);
+        }
     }
-    if constexpr (Mode == PanelMode::Filter) keep();
+    if constexpr (Mode == PanelMode::Filter) {
+        const int last = (it - 1) & 1;
+        if (threadIdx.x < 32) fs->n[last][threadIdx.x] = res_n, fs->base[last][threadIdx.x] = res_base,
+                              fs->bin[last][threadIdx.x] = res_bin;
+        __syncthreads();
+        flush(last);
+    }
 }
 
 // Eight heads hold twice the query fragments: one block an SM keeps them in registers.
@@ -294,7 +327,9 @@ __global__ void __launch_bounds__(kScoreWarps * 32, H == 4 ? 2 : 1) idx_screen_s
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld, PanelScreen screen) {
     bk::pdl_wait();
-    idx_scores_wide_stage<H, false, Mode>(qf, qw, pos, rows, top_k, idx, cs, scores, ld, screen);
+    __shared__ std::conditional_t<Mode == PanelMode::Filter, FilterSmem, char> fs;
+    idx_scores_wide_stage<H, false, Mode>(qf, qw, pos, rows, top_k, idx, cs, scores, ld, screen,
+                                          reinterpret_cast<FilterSmem*>(&fs));
 }
 
 // Narrow (decode) stage: 16 / H rows (16 A rows of their heads) x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM.
