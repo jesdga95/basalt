@@ -66,7 +66,7 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     vision::patchify(planar, sz, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) g_.n_embd);
-    grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge)};
+    grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};
     return {};
 }
 
