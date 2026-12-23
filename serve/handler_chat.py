@@ -53,7 +53,7 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
-        kw = self._session_date_kw(kw, req, session)
+        kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
@@ -62,6 +62,8 @@ class ChatRoutes:
             openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                           session=session, live=self.live, include_usage=include_usage,
                           pin_session=self._pin_session()), "openai"), ids)
+        if commit_date is not None:
+            commit_date()                   # the engine has counted the prompt: the date is this request's
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()
@@ -89,7 +91,7 @@ class ChatRoutes:
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
         try:
-            ids, thinking, tools, max_new, asm, req, force, session = self._responses_prepare(req)
+            ids, thinking, tools, max_new, asm, req, force, session, commit = self._responses_prepare(req)
         except ResponsesError as e:
             return self._json(e.status, e.body())
         except ModelBusy as e:
@@ -124,6 +126,8 @@ class ChatRoutes:
         except ValueError as e:                          # too long for the context: found when the engine counted
             err = ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None)
             return self._json(err.status, err.body())
+        if commit is not None:
+            commit()                            # the engine has counted the prompt: the date is this request's
         if not req.get("stream"):
             try:
                 result = responses_api.collect(items)
@@ -250,7 +254,7 @@ class ChatRoutes:
         self._open_live(responses_api.new_id("resp"), req, session)
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
-        kw = self._session_date_kw(kw, req, session)
+        kw, commit = self._session_date_kw(kw, req, session)
         try:
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                  image_access=self._image_access())
@@ -263,7 +267,7 @@ class ChatRoutes:
         include = req.get("include") if isinstance(req.get("include"), list) else []
         asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
                                       "reasoning.encrypted_content" in include, rid=self.live.id)
-        return ids, thinking, tools, max_new, asm, req, force, session
+        return ids, thinking, tools, max_new, asm, req, force, session, commit
 
     def _anthropic(self, req):
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
@@ -288,7 +292,7 @@ class ChatRoutes:
         self._open_live("msg_" + uuid.uuid4().hex[:24], req, session)
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
-        kw = self._session_date_kw(kw, req, session)
+        kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
@@ -297,6 +301,8 @@ class ChatRoutes:
             anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                               session=session, live=self.live,
                               pin_session=self._pin_session()), "anthropic"), ids)
+        if commit_date is not None:
+            commit_date()                   # the engine has counted the prompt: the date is this request's
         if not req.get("stream"):
             return self._json(200, anthropic_collect(events))
         self._sse()

@@ -11,10 +11,17 @@ import threading
 from datetime import date
 
 
+class _Any:
+    """`seed`'s default: write over whatever the pin holds."""
+
+
+_ANY = _Any()
+
+
 class SessionDates:
     """Session id -> `YYYY-MM-DD`, keyed by a fixed-size hash so a client's string length bounds nothing.
 
-    Thread-safe and LRU-bounded: `get_or_pin` and `seed` refresh recency, `lookup` does not touch the order.
+    Thread-safe and LRU-bounded: `seed` refreshes recency, `lookup` does not touch the order.
     """
 
     def __init__(self, limit: int = 1024):
@@ -26,22 +33,13 @@ class SessionDates:
     def _key(session: str) -> bytes:
         return hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest()
 
-    def get_or_pin(self, session: str, today: str) -> str:
-        """The session's pinned date, pinning `today` on its first render."""
+    def seed(self, session: str, date: str, *, unless=_ANY) -> None:
+        """Pin (or re-pin) `session` to `date`. `unless`: leave the pin untouched unless it still holds that
+        value, so a render that read the session before a concurrent request moved it on does not undo that."""
         with self._lock:
             key = self._key(session)
-            if key in self._dates:
-                self._dates.move_to_end(key)
-                return self._dates[key]
-            self._dates[key] = today
-            while len(self._dates) > self.limit:
-                self._dates.popitem(last=False)
-            return today
-
-    def seed(self, session: str, date: str) -> None:
-        """Pin (or re-pin) `session` to `date`: an explicit date from a request wins over the pin it replaces."""
-        with self._lock:
-            key = self._key(session)
+            if unless is not _ANY and self._dates.get(key) != unless:
+                return
             self._dates[key] = date
             self._dates.move_to_end(key)
             while len(self._dates) > self.limit:
@@ -57,14 +55,16 @@ class SessionDates:
             return len(self._dates)
 
 
-def session_date_kw(store: SessionDates, dialect, kw: dict, req: dict, session, *, pin: bool = True) -> dict:
-    """`kw` with the date the template writes, pinned per session so the prefix survives midnight. An explicit
-    non-null `chat_template_kwargs` date wins and (with `pin`) becomes the session's pin; without one, a session
-    renders its pinned date and a request with no session renders today's. A preview (`pin=False`) reads an
-    existing pin but creates none. A dialect with no clock-dependent text leaves `kw` untouched."""
+def session_date_kw(store: SessionDates, dialect, kw: dict, req: dict, session, *, pin: bool = True):
+    """(`kw`, commit): the template kwargs with the date the template writes, and the call that pins it once the
+    prompt has rendered — None when nothing should be stored. The resolved date is passed on for every render, so
+    a render that crosses midnight keeps the date the request read. An explicit non-null `chat_template_kwargs`
+    date wins and becomes the session's pin; without one, a session renders its pinned date and a request with no
+    session renders today's. A preview (`pin=False`) resolves the same way and stores none. A dialect with no
+    clock-dependent text leaves `kw` untouched."""
     info = dialect.session_date()
     if info is None:
-        return kw
+        return kw, None
     name, today = info
     explicit = kw.get(name)
     if explicit is None:
@@ -77,10 +77,13 @@ def session_date_kw(store: SessionDates, dialect, kw: dict, req: dict, session, 
                 raise ValueError
         except ValueError:
             raise ValueError(f"chat_template_kwargs.{name} must be a date in YYYY-MM-DD format") from None
-        if session and pin:
-            store.seed(session, explicit)
-        return kw if name in kw else {**kw, name: explicit}
+        out = kw if name in kw else {**kw, name: explicit}
+        commit = None if not session or not pin else lambda: store.seed(session, explicit)
+        return out, commit
     if not session:
-        return kw
-    pinned = store.get_or_pin(session, today) if pin else store.lookup(session)
-    return {**kw, name: pinned} if pinned is not None else kw
+        return {**kw, name: today}, None
+    pinned = store.lookup(session)
+    chosen = today if pinned is None else pinned
+    out = {**kw, name: chosen}                     # the resolved date, not the template's own clock
+    commit = None if not pin else lambda: store.seed(session, chosen, unless=pinned)
+    return out, commit

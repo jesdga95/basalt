@@ -193,7 +193,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
         def _session_date_kw(self, kw, req, session, *, pin: bool = True):
-            """Template kwargs with the session's pinned date (see serve.session_dates)."""
+            """Template kwargs with the session's pinned date, and the call that pins it once the prompt has rendered."""
             return session_date_kw(router.session_dates, self.svc.dialect, kw, req, session, pin=pin)
 
         def log_message(self, fmt, *args):
