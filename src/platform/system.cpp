@@ -21,6 +21,8 @@
 #else
 #include <fcntl.h>
 #include <spawn.h>
+#include <linux/ioprio.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -41,6 +43,13 @@ std::string ProcessMemory::stall_line() const {
 #endif
     return "  memory: " + std::to_string(rss_mib) + " MiB resident, " + backing + ", " +
            std::to_string(avail_mib) + " MiB RAM available; " + std::to_string(faults) + kind + "\n";
+}
+
+void low_priority_thread_io() {
+#if defined(SYS_ioprio_set)
+    // A zero IOPRIO_WHO_PROCESS target selects only the calling thread.
+    (void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7));
+#endif
 }
 
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr) {

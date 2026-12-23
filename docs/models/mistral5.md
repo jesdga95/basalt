@@ -105,6 +105,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+  For text-only loads with one GPU and one running slot, if even two layers of staging cannot fit after loading the weights,
+  the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
+  The context budget and VRAM floor still apply. With `--vision dynamic`, the planner keeps the staging reserve
+  because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
   (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
   saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
