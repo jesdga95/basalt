@@ -173,9 +173,11 @@ __global__ void __launch_bounds__(kTpThreads) tp_broadcast_send_kernel(const flo
         ++gen;
         const int buf = (int) (gen & 1ULL);
         const size_t off = ((size_t) buf * tile + slot_r) * (size_t) width;
-        const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t) r * width);
-        uint4* bx = reinterpret_cast<uint4*>(link.bcast_x + off);
-        for (int i = tid; i < n4; i += kTpThreads) st_cs_v4(&bx[i], xv[i]);
+        if (x) {
+            const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t) r * width);
+            uint4* bx = reinterpret_cast<uint4*>(link.bcast_x + off);
+            for (int i = tid; i < n4; i += kTpThreads) st_cs_v4(&bx[i], xv[i]);
+        }
         if (act) {
             const uint4* av = reinterpret_cast<const uint4*>(act + (size_t) r * width);
             uint4* ba = reinterpret_cast<uint4*>(link.bcast_act + off);
@@ -206,9 +208,11 @@ __global__ void __launch_bounds__(kTpThreads) tp_broadcast_recv_kernel(float* __
         if (s_abort) return;
         const int buf = (int) (gen & 1ULL);
         const size_t off = ((size_t) buf * tile + slot_r) * (size_t) width;
-        const uint4* bx = reinterpret_cast<const uint4*>(link.bcast_x + off);
-        uint4* xv = reinterpret_cast<uint4*>(x + (size_t) r * width);
-        for (int i = tid; i < n4; i += kTpThreads) xv[i] = ld_cv_v4(&bx[i]);
+        if (x) {
+            const uint4* bx = reinterpret_cast<const uint4*>(link.bcast_x + off);
+            uint4* xv = reinterpret_cast<uint4*>(x + (size_t) r * width);
+            for (int i = tid; i < n4; i += kTpThreads) xv[i] = ld_cv_v4(&bx[i]);
+        }
         if (act) {
             const uint4* ba = reinterpret_cast<const uint4*>(link.bcast_act + off);
             uint4* av = reinterpret_cast<uint4*>(act + (size_t) r * width);
@@ -218,6 +222,63 @@ __global__ void __launch_bounds__(kTpThreads) tp_broadcast_recv_kernel(float* __
     }
     if (tid == 0) link.gen[slot_r] = gen;
     bk::pdl_launch_dependents();
+}
+
+// A row of partial sums one way, packed (tp_rows.hpp): 16 values a thread, in 16-byte accesses over the link. The row's codes,
+// then its scales, lie at the start of its FP32 slot.
+__global__ void __launch_bounds__(kTpThreads) tp_partial_send_kernel(const float* __restrict__ y, int width, TpLink link) {
+    __shared__ __align__(16) uint16_t s_scale[kTpThreads];
+    bk::pdl_wait();
+    const int r = blockIdx.x, tid = threadIdx.x, n16 = width / 16;
+    const uint64_t gen = link.gen[r] + 1;
+    uint8_t* to = reinterpret_cast<uint8_t*>(link.tx + ((size_t) (gen & 1ULL) * link.tile_rows + r) * (size_t) width);
+    const float4* y4 = reinterpret_cast<const float4*>(y + (size_t) r * width);
+    float4 v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = tid < n16 ? y4[4 * tid + j] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float scale;
+    const uint4 codes = bk::tp_row_codes16(v, scale);
+    if (tid < n16) st_cs_v4(to + (size_t) tid * 16, codes);
+    if ((tid & 1) == 0) {
+        const __nv_bfloat16 b = __float2bfloat16(scale);
+        s_scale[tid >> 1] = *reinterpret_cast<const uint16_t*>(&b);
+    }
+    __syncthreads();
+    if (tid * 8 < width / 32) st_cs_v4(to + width + (size_t) tid * 16, reinterpret_cast<const uint4*>(s_scale)[tid]);
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u64(&link.my_flags[r].val, gen);
+        link.gen[r] = gen;
+    }
+    bk::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(kTpThreads) tp_partial_add_kernel(float* __restrict__ y, int width, TpLink link) {
+    __shared__ int s_abort;
+    __shared__ __align__(16) uint16_t s_scale[kTpThreads];
+    bk::pdl_wait();
+    const int r = blockIdx.x, tid = threadIdx.x, n16 = width / 16;
+    const uint64_t gen = link.gen[r] + 1;
+    const uint8_t* from = reinterpret_cast<const uint8_t*>(link.rx + ((size_t) (gen & 1ULL) * link.tile_rows + r) * (size_t) width);
+    float4* y4 = reinterpret_cast<float4*>(y + (size_t) r * width);
+    if (tid == 0) s_abort = wait_peer(&link.peer_flags[r], gen, link.err_flag) ? 0 : 1;
+    __syncthreads();
+    if (s_abort) return;
+    if (tid * 8 < width / 32) reinterpret_cast<uint4*>(s_scale)[tid] = ld_cv_v4(from + width + (size_t) tid * 16);
+    const uint4 c = tid < n16 ? ld_cv_v4(from + (size_t) tid * 16) : make_uint4(0, 0, 0, 0);
+    __syncthreads();
+    if (tid < n16) {
+        const float scale = bk::f32_from_bf16(s_scale[tid >> 1]);
+        const uint32_t w[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 p = bk::tp_row_values(w[j], scale);
+            float4 v = y4[4 * tid + j];
+            v.x += p.x, v.y += p.y, v.z += p.z, v.w += p.w;
+            y4[4 * tid + j] = v;
+        }
+    }
+    if (tid == 0) link.gen[r] = gen;
 }
 
 // Fused AllReduce (FP32 decode or BF16 prompt exchange) + post-attention RMSNorm + residual add + optional BF16 pack.
@@ -887,6 +948,25 @@ void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& l
     bk::launch_pdl(tp_broadcast_recv_kernel, dim3((unsigned) grid), dim3(kTpThreads), 0, (cudaStream_t) stream, x,
                    static_cast<uint16_t*>(act), rows, width, link);
     check("tp_broadcast_recv");
+}
+
+void check_partial(const char* what, int rows, int width, const TpLink& link) {
+    check_dims(what, width, link);
+    if (width % 256 != 0 || rows > link.tile_rows) throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported rows");
+}
+
+void tp_partial_send(const float* y, int rows, int width, const TpLink& link, void* stream) {
+    if (rows <= 0) return;
+    check_partial("tp_partial_send", rows, width, link);
+    bk::launch_pdl(tp_partial_send_kernel, dim3((unsigned) rows), dim3(kTpThreads), 0, (cudaStream_t) stream, y, width, link);
+    check("tp_partial_send");
+}
+
+void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* stream) {
+    if (rows <= 0) return;
+    check_partial("tp_partial_add", rows, width, link);
+    bk::launch_pdl(tp_partial_add_kernel, dim3((unsigned) rows), dim3(kTpThreads), 0, (cudaStream_t) stream, y, width, link);
+    check("tp_partial_add");
 }
 
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,

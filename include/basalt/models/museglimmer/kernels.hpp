@@ -264,8 +264,13 @@ struct TpEarly {
     int pace = 0;   ///< clocks from one row's early values to the next one's: what the slower card's link takes for a row
 };
 
+/// Rank 0's rows to rank 1: x (null: none) and the bf16 rows of the next product.
 void tp_broadcast_send(const float* x, const void* act, int rows, int width, const TpLink& link, void* stream);
 void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& link, void* stream);
+/// One way only, for a sum one card needs: `y`'s rows cross packed, and the other card adds them to its own. The card that takes
+/// them must send something before the next one leaves (an inbox holds two generations).
+void tp_partial_send(const float* y, int rows, int width, const TpLink& link, void* stream);
+void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* stream);
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
                                 void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
 void tp_allreduce_add_norm(float* x, const float* y_local, const float* w, float eps, int rows, int width, const TpLink& link,
