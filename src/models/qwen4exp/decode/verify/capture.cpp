@@ -48,9 +48,7 @@ bool Verifier::capture(int T, std::string& err) {
     const OnDevice on_device(device_);
     pick_ple_dev();
     const int cv = cvec_slot();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[cv][T] : exec_[cv][T];
-    bool& stale_t = ar_off_ ? stale_nr_[cv][T] : stale_[cv][T];
-    if (exec_t != nullptr && !stale_t) return true;
+    if ((ar_off_ ? exec_nr_[cv][T] : exec_[cv][T]) != nullptr && !(ar_off_ ? stale_nr_[cv][T] : stale_[cv][T])) return true;
     // First graph of a second cvec variant on this session: ask graph_room first, or evict the inactive variant.
     auto has_variant = [&](int v) {
         for (int t = 1; t < kSoloWidths; ++t)
@@ -60,8 +58,18 @@ bool Verifier::capture(int T, std::string& err) {
     if (!has_variant(cv) && has_variant(1 - cv)) {
         constexpr size_t kSoloSetBytes = 48ull << 20;
         std::string room_err;
-        if (graph_room && !graph_room(kSoloSetBytes, room_err)) (void) evict_inactive_solo(cv);
+        if (graph_room) {
+            if (graph_room(kSoloSetBytes, room_err)) {
+                // graph_room may shrink the VRAM expert cache, invalidating all-residency (ar_off_).
+                if (!refresh_ar(err)) return false;
+            } else {
+                (void) evict_inactive_solo(cv);
+            }
+        }
     }
+    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[cv][T] : exec_[cv][T];
+    bool& stale_t = ar_off_ ? stale_nr_[cv][T] : stale_[cv][T];
+    if (exec_t != nullptr && !stale_t) return true;
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
     auto retry_plain = [&](const std::string& why) {

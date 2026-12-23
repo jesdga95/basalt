@@ -192,10 +192,11 @@ bool Verifier::evict_batch_graph(int keep) {
     uint64_t victim_key = 0;
     uint64_t at = UINT64_MAX;
     for (const auto& kv : exec_bm_) {
-        if (kv.second == nullptr || kv.first == keep_key) continue;
+        const int r = qwen4_bkey_rows(kv.first);
+        if (kv.second == nullptr || kv.first == keep_key || r == last_cap_ || r == last_t_) continue;
         const auto u = bm_used_.find(kv.first);
         const uint64_t used = u == bm_used_.end() ? 0 : u->second;
-        if (used < at) { at = used; victim = qwen4_bkey_rows(kv.first); victim_key = kv.first; }
+        if (used < at) { at = used; victim = r; victim_key = kv.first; }
     }
     if (victim < 0) return false;
     (void) cudaDeviceSynchronize();
