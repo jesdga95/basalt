@@ -40,8 +40,8 @@ namespace tp_ex_detail {
 // Admission constants (kAdmitUses, kVictimHalfLife, kAdmitMargin, kClaimsPerRow) are shared with ExpertTier in pack.hpp.
 constexpr int kPromoteCap = 1024;   // a window's promotion claims at most
 // Replacing a live home requires both a victim D2H writeback and an incoming H2D load, so homes mode uses slightly
-// higher admission hysteresis to curb transient swap churn.
-constexpr int kHomeAdmitUses = 3, kHomeAdmitMargin = 3;
+// higher admission hysteresis to curb transient swap churn once queued uses are retained across full async batches.
+constexpr int kHomeAdmitUses = 3, kHomeAdmitMargin = 4;
 constexpr int64_t kSegBytes = 128ll << 20;   // the caches' segments: what a prompt borrows at a time
 constexpr uint8_t kCpu = 2;
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
@@ -519,6 +519,7 @@ struct TpExpertStore::Impl {
             for (uint16_t& u : looks) u >>= 1;
         token += (uint64_t) kept_n;
         const uint64_t pass0 = tick + 1;
+        const int admit_u = homes_mode ? kHomeAdmitUses : kAdmitUses;
         if (layer_cand.size() != (size_t) NM) layer_cand.resize((size_t) NM);
         for (int l = 0; l < NM; ++l) {
             const int32_t* ids = h_log[b] + (size_t) l * pairs;
@@ -542,9 +543,10 @@ struct TpExpertStore::Impl {
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
                 const bool in_ram = !homes_mode || ram_idx[idx] >= 0;
-                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && in_ram && !promo_busy[idx] &&
-                    core::policy::count_use(uses[idx], homes_mode ? kHomeAdmitUses : kAdmitUses))
-                    cand.push_back(e);
+                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && in_ram && !promo_busy[idx]) {
+                    if ((int) uses[idx] < admit_u) ++uses[idx];
+                    if ((int) uses[idx] >= admit_u) cand.push_back(e);
+                }
             }
         }
         int claims = 0;
@@ -563,6 +565,7 @@ struct TpExpertStore::Impl {
                 const int e = layer_cand[(size_t) l][round];
                 const size_t idx = (size_t) l * NE + e;
                 if (owner[idx] == kCpu && !promo_busy[idx] && promote(l, e, pass0, per_card)) {
+                    uses[idx] = 0;  // Clear only once queued so batch-full/margin rejections retry on the next miss.
                     ++claims;
                     next_cursor = (l + 1) % NM;
                     advanced = true;
