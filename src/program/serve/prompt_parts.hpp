@@ -451,7 +451,19 @@ inline std::vector<int64_t> stride_stops(int64_t at, int64_t end, int64_t root, 
     return out;
 }
 
-/// A checkpoint inside a long prompt part (stride_stops), beside the root and the turn ends.
+/// A long system prompt may have aligned edit points before its root. Keep these with the optional
+/// strides so that the first ordinary checkpoint, pinned during turn rotation, is the whole system.
+/// An edit point in the user's document has no turn marker at its synthetic root.
+inline core::ConversationCheckpoint::Source part_checkpoint_source(const std::vector<int64_t>& ids, int64_t to,
+                                                                  int64_t root, int64_t turn_token, bool stride, bool edit) {
+    using Ck = core::ConversationCheckpoint;
+    if (to == root) return Ck::kRoot;
+    const bool system_edit = edit && turn_token >= 0 && to >= 0 && to < root && root < (int64_t) ids.size() &&
+                             ids[(size_t) root] == turn_token;
+    return stride || system_edit ? Ck::kPeriodic : Ck::kTurnEnd;
+}
+
+/// A checkpoint inside a long prompt part, beside the root and the turn ends.
 template <class Checkpoint>
 bool is_stride(const Checkpoint& c) { return c.source == basalt::core::ConversationCheckpoint::kPeriodic; }
 

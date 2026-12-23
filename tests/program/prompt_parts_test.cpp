@@ -769,6 +769,27 @@ int run_prompt_parts_test() {
         using L = std::vector<size_t>;
         const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
         const auto P = Ck::kPeriodic, T = Ck::kTurnEnd, R = Ck::kRoot;
+        std::vector<int64_t> ids(65540, kText);
+        ids[65536] = kTurn;
+        const auto source_at = [&](int n) {
+            return part_checkpoint_source(ids, n, 65536, kTurn, false, n == 32768 || n == 49152);
+        };
+        std::vector<Ck> sys;
+        for (int n : {32768, 49152, 65536, 65539}) sys.push_back(ck(n, source_at(n), sys.size() + 1));
+        check(sys[0].source == P && sys[1].source == P && sys[2].source == R && sys[3].source == T,
+              "aligned cuts inside a long system leave the full system as the first ordinary checkpoint");
+        check(slot_checkpoint_victim(sys) == 3 && pool_stride_victim(std::vector<std::vector<Ck>*>{&sys}) == std::pair<size_t, size_t>{0, 0},
+              "turn rotation and pool pressure both preserve the full system root");
+        ids[65536] = kText;
+        ids[13] = kTurn;
+        check(source_at(32768) == T && source_at(49152) == T,
+              "a user document keeps its original early edit checkpoints");
+        ids.resize(32769);
+        ids[13] = kText;
+        check(root_boundary(ids, 32769, kTurn, -1, 256) < 0, "a shortened system alone cannot promote an edit cut");
+        ids[32768] = kTurn;
+        check(root_boundary(ids, 32769, kTurn, -1, 256) == 32768, "a real turn at the edit cut can promote it");
+
         std::vector<Ck> chain{ck(10, R), ck(20, T), ck(30, T), ck(40, P), ck(50, P), ck(60, P), ck(70, P), ck(80, P), ck(90, T)}, kept;
         check(chain_stride_victim(chain) == 3, "a chain past its strides drops the shallowest");
         select_slot_checkpoints(chain, std::vector<int32_t>(95, 1), same, kept);

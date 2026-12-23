@@ -560,8 +560,8 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     mark_first_phase(FirstTokenTiming::Other);
     if (ck_to >= 0 &&
-        !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : stride_checkpoint(ck_to) ? ConvCheckpoint::kPeriodic : ConvCheckpoint::kTurnEnd, ids)) {
+        !rt_.checkpoint_at(ck_to, part_checkpoint_source(ids, ck_to, root_at, runtime_.o.turn_token,
+                                                         stride_checkpoint(ck_to), ck_to == edit_at || ck_to == pre_root_at), ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
