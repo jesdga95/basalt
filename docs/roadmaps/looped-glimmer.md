@@ -112,10 +112,16 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
 - [x] Fetch PR #2534 head (`loop/shared-core-pr2534`), merge onto our main → branch `loop/shared-core`
       (`3bf8d15b7`), conflict resolved as above. Not built yet.
 - [x] Kanban goal `goal-glimmer-loop` + roadmap items.
+- [x] CUDA 13.4 pip toolkit found at `~/inkling-2-mini-abliterated-ingine/.cuda-toolkit/nvidia/cu13`:
+      no install gate. `tools/flags/gen.py` needed `by_hand = true` on `loop-adapter` after the merge;
+      flag table regenerated. Configure OK with `-DBUILD_TESTING=ON` (5 loop tests registered).
 
 ### Phase 1 — Build + baseline
-- [ ] **GATE Rob:** install CUDA 13.0.2+ toolkit on robert2 (only nvcc 12.9 present; release workflow
-      pins CUDA 13.0.2; runtime libs only in `~/basalt/cuda13-debs/ext/usr/local/cuda-13.2`).
+- [x] **No install needed:** configure passes with the pip-installed CUDA 13.4 toolkit left by the
+      inkling-2-mini work: `~/inkling-2-mini-abliterated-ingine/.cuda-toolkit/nvidia/cu13` (nvcc 13.4.92,
+      cccl, cudart, cublas, nvvm). Configure command:
+      `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=<tk>/bin/nvcc -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON`
+      (system nvcc 12.9 is too old; release workflow pins 13.0.2).
 - [ ] Build `loop/shared-core` on robert2 (`cmake --workflow --preset release`), run `ctest -R loop`
       (expect 5: loop_schedule, loop_checkpoint, loop_kernels_parity, qwen4exp_loop_session, dec_commit_parity_loop);
       `basalt-bench` smoke.
