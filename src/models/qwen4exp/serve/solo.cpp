@@ -225,10 +225,11 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // Usage decays by round. Keep a borrowed series at the weight of an ordinary full round
     // so it cannot drown out the next prompt. Peer promotion uses an absolute margin in routed
     // entries (kPromoteMargin), and a saved routing profile also counts every row.
-    if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
-        drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
+    const bool series_weight = r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty();
+    if (series_weight)
+        drive.d.usage_weight.assign((size_t) g.n_layers, (float) ver.solo_max_t() / (float) r.n_tokens);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
-    drive.d.usage_weight = 1.0f;
+    if (series_weight) drive.d.usage_weight.clear();
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;

@@ -131,13 +131,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (!d.usage.empty()) {
         const float uw = (size_t) d.layers < d.usage_weight.size() ? d.usage_weight[(size_t) d.layers] : 1.0f;
         for (int64_t i = 0; i < n_tok * k; ++i)
-<<<<<<< HEAD
-            if (ids[i] >= 0 && ids[i] < d.n_expert)
-                d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += d.usage_weight;
-=======
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += uw;
     }
->>>>>>> loop/shared-core-pr2534
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
