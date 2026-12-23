@@ -14,11 +14,12 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
-  src/models/museglimmer/batch_draft.cpp)
+  src/models/museglimmer/batch_draft.cpp
+  src/models/museglimmer/loop/hooks.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4
-  prefill_mxfp8 cublas_library core ${_gpu_runtime_target})
+  prefill_mxfp8 cublas_library core model_loop ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 
@@ -28,6 +29,18 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_adapter_test PRIVATE model_museglimmer model_file grammar ${_gpu_runtime_target})
   basalt_cpu_test(NAME museglimmer_adapter COMMAND museglimmer_adapter_test)
+  # the looped adapter's ModelSpec: the core's bounds, the 7+1 targets and where they exist (CPU, host only)
+  add_executable(museglimmer_loop_spec_test tests/models/museglimmer/loop_spec_test.cpp)
+  target_include_directories(museglimmer_loop_spec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_loop_spec_test PRIVATE model_museglimmer model_loop ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_loop_spec_test COMMAND museglimmer_loop_spec_test)
+  set_tests_properties(museglimmer_loop_spec_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
+  # the looped adapter's per-visit KV slots: extra slots, their cells and the §7 bytes of one lane (CPU, host only)
+  add_executable(museglimmer_loop_slots_test tests/models/museglimmer/loop_slots_test.cpp)
+  target_include_directories(museglimmer_loop_slots_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_loop_slots_test PRIVATE model_museglimmer model_loop model_loop_kernels ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_loop_slots_test COMMAND museglimmer_loop_slots_test)
+  set_tests_properties(museglimmer_loop_slots_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
   # dense STQ_PAIR1 pack parsing: stq section, stq.layout, meta.stq and type ids 192..212 (CPU; skips without a pack)
   add_executable(museglimmer_stq_pack_test tests/models/museglimmer/stq_pack_test.cpp)
   target_include_directories(museglimmer_stq_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

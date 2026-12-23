@@ -182,7 +182,15 @@ exam-style run). More thorough testing only if looping + adapter training works 
       section in this file (#1219/#2497/#1161/#1427 review).
 - [ ] Implement `src/models/museglimmer/loop/` hooks + layout staging; `--loop-adapter` / `--loop-passes`
       accepted (1 pass bit-identical; models without hooks still refuse).
+      - [x] 1/4 `loop_model_spec` (52 layers, n_embd 6656, hc 1, bounds 4..48, 7+1 targets, `target_at`) and the
+            per-visit KV slot hooks (`loop_slot`, `loop_extra_global`/`loop_extra_window`, `loop_extra_cells`,
+            `loop_extra_bytes`, `loop_steps`) in `include/basalt/models/museglimmer/loop_hooks.hpp`,
+            `src/models/museglimmer/loop/hooks.cpp` (task-b914b3c3, PR #3).
+      - [ ] layout wiring: `pool_cells` / `kv_floor_shape` / session caches account for the extra slots.
 - [ ] Parity + unit tests for the new hooks; `ctest -R loop` still green.
+      - [x] `museglimmer_loop_spec_test`, `museglimmer_loop_slots_test` (CPU; §7 numbers: 288 MiB global +
+            48.375 MiB window per lane at T=2) pass — `ctest -R museglimmer_loop` 2/2 (task-b914b3c3, PR #3).
+      - [ ] `museglimmer_loop_parity_test`, prompt-vs-decode agreement, save/restore round-trip.
 
 ### Phase 3 — Evaluate training-free loop (Light, no adapter)
 - [ ] Run 2-pass / 3-pass on the frozen base with a zero-init adapter; measure benchmark deltas, token counts,
@@ -266,3 +274,7 @@ Strata's schema.
   would be new local work, not an upstream lift.
 - 2026-12-23 evening: 6/6 loop tests pass on robert2; design doc committed; pending-PR review committed; built
   with -DBASALT_MODEL_QWEN4EXP=ON.
+- 2026-12-23 evening (task-b914b3c3, PR #3): museglimmer loop hooks 1/4 — `loop_model_spec` and the per-visit KV
+  slot hooks (`loop_slot`/`loop_extra_global`/`loop_extra_window`/`loop_extra_cells`/`loop_extra_bytes`/`loop_steps`)
+  in `include/basalt/models/museglimmer/loop_hooks.hpp` + `src/models/museglimmer/loop/hooks.cpp`; CPU tests
+  `museglimmer_loop_spec_test` and `museglimmer_loop_slots_test` pass (`ctest -R museglimmer_loop`, 2/2).
