@@ -49,6 +49,10 @@ Places adapter_places(const core::ModelGeometry& g) {
         put(Proj::Gate, N, F, {whole(b + "ffn_gate" + gs)}, {whole(m + "gate_proj")});
         put(Proj::Up, N, F, {whole(b + "ffn_up" + gs)}, {whole(m + "up_proj")});
         put(Proj::Down, F, N, {whole(b + "ffn_down" + gs)}, {whole(m + "down_proj")});
+        if (!g.dense()) {
+            put(Proj::ExpertDown, (int) g.n_ff, N, {whole(b + "ffn_down_exps.weight")}, {whole(h + "mlp.experts.down_proj")});
+            p.list[(size_t) adapter_place(l, Proj::ExpertDown)].experts = (int) g.n_expert;
+        }
     }
     return p;
 }

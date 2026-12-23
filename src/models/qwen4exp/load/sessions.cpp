@@ -225,6 +225,17 @@ int sessions(Context& context) {
             stages[i]->lb = split_at[i];
             stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
         }
+        if (context.adapters != nullptr) {
+            bool ok = context.adapters->upload_experts(0, split_at[0], err);
+            for (const auto& st : stages) {
+                const basalt::core::OnDevice on(st->dev);
+                ok = ok && context.adapters->upload_experts(st->lb, st->le, err);
+            }
+            if (!ok) {
+                basalt::log::error("basalt generate", "layer split: %s", err.c_str());
+                return 1;
+            }
+        }
     }
 
     // A split with the elastic KV: a slot is a second session on every card.  When a card cannot hold a slot of the

@@ -29,7 +29,8 @@ bool Bank::read(Places places, const std::vector<Named>& named, std::string& err
         for (const Factors& f : a.at) {
             ranks_[(size_t) f.place] = std::max(ranks_[(size_t) f.place], f.rank);
             if (!f.bias.empty()) biased_[(size_t) f.place] = true;
-            max_rank_ = std::max(max_rank_, f.rank);
+            if (places_.list[(size_t) f.place].experts > 0) experts_ = true;
+            else max_rank_ = std::max(max_rank_, f.rank);
         }
         names_.push_back(n.name);
         adapters_.push_back(std::move(a));
@@ -42,6 +43,19 @@ bool Bank::upload(std::string& err) {
     if (cudaGetDevice(&device) != cudaSuccess) { err = "adapters: no current device"; return false; }
     Card& card = cards_[device];
     if (card.table != nullptr) return true;
+    card.rows.assign(adapters_.size() * places_.list.size(), {});
+    return place(card, device, false, 0, 0, err);
+}
+
+bool Bank::upload_experts(int64_t first, int64_t last, std::string& err) {
+    if (!experts_) return true;
+    if (!upload(err)) return false;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) { err = "adapters: no current device"; return false; }
+    return place(cards_[device], device, true, first, last, err);
+}
+
+bool Bank::place(Card& card, int device, bool experts, int64_t first, int64_t last, std::string& err) {
     const size_t P = places_.list.size();
     const auto take = [&](size_t bytes, const void* from) -> void* {
         void* p = nullptr;
@@ -53,11 +67,12 @@ bool Bank::upload(std::string& err) {
         err = "adapters: their factors do not fit CUDA" + std::to_string(device) + " (" + cudaGetErrorString(cudaGetLastError()) + ")";
         return false;
     };
-    std::vector<kernels::adapter::Factors> rows(adapters_.size() * P);
     uint64_t bytes = 0;
     for (size_t a = 0; a < adapters_.size(); ++a)
         for (const Factors& f : adapters_[a].at) {
-            kernels::adapter::Factors& row = rows[a * P + (size_t) f.place];
+            const Place& at = places_.list[(size_t) f.place];
+            kernels::adapter::Factors& row = card.rows[a * P + (size_t) f.place];
+            if ((at.experts > 0) != experts || (experts && (at.layer < first || at.layer >= last)) || row.rank != 0) continue;
             if (f.rank > 0) {
                 row.a = take(f.a.size(), f.a.data());
                 row.b = take(f.b.size(), f.b.data());
@@ -72,11 +87,13 @@ bool Bank::upload(std::string& err) {
             row.type = f.type;
             bytes += f.a.size() + f.b.size() + f.bias.size() * sizeof(float);
         }
-    void* const table = take(rows.size() * sizeof rows[0], rows.data());
-    if (table == nullptr) return fail();
-    card.table = static_cast<kernels::adapter::Factors*>(table);
-    log::info("basalt adapter", "CUDA%d holds %.1f MiB of factors for %zu adapter%s", device, (double) bytes / 1048576.0,
-              adapters_.size(), adapters_.size() == 1 ? "" : "s");
+    const size_t table = card.rows.size() * sizeof card.rows[0];
+    if (card.table == nullptr) card.table = static_cast<kernels::adapter::Factors*>(take(table, card.rows.data()));
+    else if (core::device_copy(card.table, card.rows.data(), table, cudaMemcpyHostToDevice) != cudaSuccess) return fail();
+    if (card.table == nullptr) return fail();
+    if (bytes > 0)
+        log::info("basalt adapter", "CUDA%d holds %.1f MiB of %sfactors for %zu adapter%s", device, (double) bytes / 1048576.0,
+                  experts ? "routed experts' " : "", adapters_.size(), adapters_.size() == 1 ? "" : "s");
     return true;
 }
 
@@ -96,6 +113,13 @@ int Bank::by_id(uint64_t id) const {
 const kernels::adapter::Factors* Bank::slots(int place, int device) const {
     const auto it = cards_.find(device);
     return it == cards_.end() || it->second.table == nullptr ? nullptr : it->second.table + place;
+}
+
+bool Bank::on_card(int place, int adapter, int device, kernels::adapter::Factors& out) const {
+    const auto it = cards_.find(device);
+    if (adapter < 0 || it == cards_.end() || it->second.rows.empty()) return false;
+    out = it->second.rows[(size_t) adapter * places_.list.size() + (size_t) place];
+    return out.rank != 0;
 }
 
 const Factors* Bank::host(int place, int adapter) const {

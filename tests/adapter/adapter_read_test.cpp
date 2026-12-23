@@ -233,10 +233,10 @@ void damage(const char* what, const std::string& whole, size_t header, const std
         const std::string path = store(bytes);
         ad::Adapter a;
         std::string err, merr;
-        uint64_t n = 0;
+        ad::Cost n;
         ++tried;
         const bool ok = ad::read(files(path), places, 1 << 20, a, err);
-        if (ad::measure(files(path), places, n, merr) && ok) sound &= n >= a.bytes();
+        if (ad::measure(files(path), places, n, merr) && ok) sound &= n.dense + n.experts >= a.bytes();
         if (!ok) { sound &= !err.empty(); return; }
         ++read;
         for (const ad::Factors& f : a.at) {
@@ -324,13 +324,13 @@ int main() {
     for (const auto& [what, path] : std::vector<std::pair<std::string, fs::path>>{
              {"PEFT", pdir}, {"PEFT by its file", pdir / "adapter_model.safetensors"}, {"GGUF", dir() / "whole.gguf"}}) {
         ad::Adapter a;
-        uint64_t bytes = 0;
+        ad::Cost bytes;
         const bool ok = ad::read(files(path.string()), places, 1 << 20, a, err);
         check(ok, what + ": read");
         if (!ok) { std::printf("      %s\n", err.c_str()); continue; }
         check(a.at.size() == 6 && a.id != 0, what + ": every place once, an id");
         const bool fused = what == "GGUF";
-        check(ad::measure(files(path.string()), places, bytes, err) && (fused ? bytes > a.bytes() : bytes == a.bytes()),
+        check(ad::measure(files(path.string()), places, bytes, err) && (fused ? bytes.dense + bytes.experts > a.bytes() : bytes.dense + bytes.experts == a.bytes()),
               what + (fused ? ": less than its headers give, without the ranks of the other part" : ": the size its headers give is the size it takes"));
         check(std::all_of(a.at.begin(), a.at.end(), [](const ad::Factors& f) { return f.rank == 2; }), what + ": rank 2 everywhere");
         for (const ad::Factors& f : a.at) {
@@ -338,6 +338,21 @@ int main() {
                 bool all = f.type != ad::Num::F32;
                 for (int e = 0; e < E; ++e) all &= close_to(product(f, places.list[kDown], e), times(be[(size_t) e], ae[(size_t) e], H, R, F, scale));
                 check(all, what + ": every expert's product, in the file's 16 bits");
+                bool cpu = true;
+                for (int e = 0; e < E; ++e) {
+                    const Mat m = product(f, places.list[kDown], e), h = random(1, F);
+                    std::vector<float> hf(h.begin(), h.end()), y((size_t) H, 1.0f);
+                    ad::add_expert(f, places.list[kDown], e, hf.data(), y.data());
+                    for (int j = 0; j < H; ++j) {
+                        double exact = 1.0, size = 1.0;
+                        for (int i = 0; i < F; ++i) {
+                            exact += m[(size_t) j * F + i] * hf[(size_t) i];
+                            size += std::fabs(m[(size_t) j * F + i] * hf[(size_t) i]);
+                        }
+                        cpu &= std::fabs(y[(size_t) j] - exact) <= 1e-5 * size;
+                    }
+                }
+                check(cpu, what + ": the CPU's step for an expert");
             } else {
                 check(f.type == ad::Num::F32 && close_to(product(f, places.list[(size_t) f.place]), want[f.place]),
                       what + ": place " + std::to_string(f.place) + "'s product");
@@ -351,12 +366,12 @@ int main() {
         const Mat a_r32 = random(32, 32);
         write(dir() / "q8.gguf", gguf({{"output.weight.lora_a", {32, 32}, a_r32, Q8}, {"output.weight.lora_b", {32, V}, b32, Q8}}, kLora));
         ad::Adapter a;
-        uint64_t bytes = 0;
+        ad::Cost bytes;
         const std::string p = (dir() / "q8.gguf").string();
         const bool ok = ad::read(files(p), wide, 1 << 20, a, err) && a.at.size() == 1;
         check(ok && a.at[0].type == ad::Num::F32 && a.at[0].scale == 1.0f && close_to(product(a.at[0], wide.list[kHead]), times(b32, a_r32, V, 32, 32, 1.0)),
               "Q8_0 factors, widened; no alpha: the user's scale alone");
-        check(ad::measure(files(p), wide, bytes, err) && bytes == a.bytes(), "Q8_0: the size its headers give is the size it takes");
+        check(ad::measure(files(p), wide, bytes, err) && bytes.dense + bytes.experts == a.bytes(), "Q8_0: the size its headers give is the size it takes");
         write(dir() / "other_key.gguf", gguf({{"output.weight.lora_a", {32, R}, a32}, {"output.weight.lora_b", {R, V}, bh}}, kLora, 6.0, nullptr, "adapter.lora_alpha"));
         check(ad::read(files((dir() / "other_key.gguf").string()), wide, 1 << 20, a, err) && a.at[0].scale == 1.0f, "alpha under another key is not read, as in llama.cpp");
     }
@@ -364,9 +379,9 @@ int main() {
     // ---- 2. sums, scales, layers, vectors
     {
         ad::Adapter none;
-        uint64_t held = 1;
+        ad::Cost held{1, 1, 1};
         none.id = 7;
-        check(ad::read({}, places, 0, none, err) && none.id == 0 && none.at.empty() && ad::measure({}, places, held, err) && held == 0,
+        check(ad::read({}, places, 0, none, err) && none.id == 0 && none.at.empty() && ad::measure({}, places, held, err) && held.dense + held.experts == 0,
               "no files: the base model, and not a byte");
         ad::Adapter one, again, two, range;
         const std::string g = (dir() / "whole.gguf").string();

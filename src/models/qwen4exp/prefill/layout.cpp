@@ -43,9 +43,10 @@ namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
+bool g_adapted_experts = false;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
-    if (!fused::enabled()) return false;
+    if (!fused::enabled() || g_adapted_experts) return false;   // (an adapted chunk's layers run MMQ: Experts::fused_nat)
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) return true;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
@@ -600,6 +601,7 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_adapted_experts(bool on) { g_adapted_experts = on; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_link_gbps(double gbps) { impl_->link_gbps = gbps > 0.0 ? gbps : 0.0; }

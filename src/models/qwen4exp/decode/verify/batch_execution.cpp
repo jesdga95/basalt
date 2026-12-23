@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -29,6 +30,11 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+
+bool Verifier::batch_tail(int R) const {
+    if (!tail_on() || !batch_dm_ || R > dm_rows_) return false;
+    return !(adapted_ && g_->adapters->experts() && dm_->pdev >= 0);
+}
 
 uint64_t Verifier::batch_graph_charge() const {
     const auto count = std::count_if(exec_bm_.begin(), exec_bm_.end(), [](const auto& entry) { return entry.second != nullptr; });
@@ -262,7 +268,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         progress_beat();
         return true;
     }
-    const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
+    const bool dm = batch_tail(R);
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
     if (wait_ev_ != nullptr) {

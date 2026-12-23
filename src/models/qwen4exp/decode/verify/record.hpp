@@ -38,6 +38,10 @@ struct Verifier::WindowRecorder {
     void adapt(int64_t l, std::initializer_list<AdStep> places, const float* x, int64_t in, int region, cudaStream_t on, int t0 = 0,
                int rows = 0);
     bool touched(int64_t l, basalt::models::qwen4exp::Proj at) const;
+    /// The routed experts of one launch: the plan it ran and the scratch and rows it wrote. `tile`: the tile kernels' type, 0 the
+    /// grouped ones, whose layout is `L`.
+    void adapt_experts(int64_t l, int tile, const kernels::NativeExpertLayout& L, const int32_t* start, const int32_t* groups,
+                       const int32_t* dst, void* scratch, float* down);
     /// The same around the shared expert's (a dense model's feed-forward's) products, given to `nw`, which `step` outlives.
     struct AdShared { WindowRecorder* r; int64_t l; const float* x; float *gate, *up, *out; cudaStream_t on; };
     void adapt_shared(AdShared& step, kernels::NativeSharedWeights& nw);
@@ -64,7 +68,7 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.tail_on() && T <= v_.dm_rows_ && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
+    const bool dm = v_.batch_rec_ ? v_.batch_tail(T) : v_.tail_on() && T <= v_.dm_rows_;   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)

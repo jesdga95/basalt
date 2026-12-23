@@ -137,6 +137,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
     const int drawn_n = std::exchange(solo_drawn_n_, 0);
+    drive.d.row_adapter = nullptr;
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};

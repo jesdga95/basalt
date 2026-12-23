@@ -315,13 +315,13 @@ uint64_t Adapter::bytes() const {
     return n;
 }
 
-bool measure(const std::vector<File>& files, const Places& places, uint64_t& bytes, std::string& err, int* rank) {
-    bytes = 0;
-    if (rank != nullptr) *rank = 0;
+bool measure(const std::vector<File>& files, const Places& places, Cost& cost, std::string& err) {
+    cost = Cost{};
     return detail::with_files(files, places, err, [&](const std::map<int, detail::Sum>& sums) {
         for (const auto& [at, m] : sums) {
-            bytes += m.bytes;
-            if (rank != nullptr) *rank = std::max(*rank, m.rank);
+            const bool experts = places.list[(size_t) at].experts > 0;
+            (experts ? cost.experts : cost.dense) += m.bytes;
+            if (!experts) cost.rank = std::max(cost.rank, m.rank);
         }
     });
 }
@@ -406,13 +406,39 @@ bool parse(const std::string& value, std::vector<Named>& out, std::string& err) 
 bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err) {
     out = Cost{};
     for (const Named& n : named) {
-        uint64_t bytes = 0;
-        int rank = 0;
-        if (!measure(n.files, places, bytes, err, &rank)) return false;
-        out.factors += bytes;
-        out.rank = std::max(out.rank, rank);
+        Cost one;
+        if (!measure(n.files, places, one, err)) return false;
+        out.dense += one.dense;
+        out.experts += one.experts;
+        out.rank = std::max(out.rank, one.rank);
     }
     return true;
+}
+
+void add_expert(const Factors& f, const Place& p, int expert, const float* h, float* y) {
+    const size_t in = (size_t) p.in, out = (size_t) p.out, R = (size_t) f.rank, unit = detail::size_of(f.type);
+    const auto widened = [&](const std::vector<uint8_t>& m, size_t row, size_t n, float* v) {   // one rank's values
+        const uint8_t* at = m.data() + ((size_t) expert * R + row) * n * unit;
+        if (f.type == Num::F32) { std::memcpy(v, at, n * 4); return; }
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t u;
+            std::memcpy(&u, at + i * 2, 2);
+            if (f.type == Num::F16) { v[i] = fp16_to_fp32(u); continue; }
+            const uint32_t w = (uint32_t) u << 16;
+            std::memcpy(v + i, &w, 4);
+        }
+    };
+    thread_local std::vector<float> row;
+    row.resize(std::max(in, out));
+    for (size_t r = 0; r < R; ++r) {
+        widened(f.a, r, in, row.data());
+        float lane[16] = {}, z = 0.0f;   // sixteen sums, which a compiler keeps in registers
+        for (size_t i = 0; i < in; ++i) lane[i % 16] += row[i] * h[i];
+        for (const float l : lane) z += l;
+        z *= f.scale;
+        widened(f.b, r, out, row.data());
+        for (size_t j = 0; j < out; ++j) y[j] += z * row[j];
+    }
 }
 
 }  // namespace basalt::adapter

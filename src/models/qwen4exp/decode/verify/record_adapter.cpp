@@ -3,6 +3,7 @@
 #include "record.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/kernels/adapter.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
 namespace basalt::core {
 using basalt::models::qwen4exp::Proj;
@@ -27,6 +28,18 @@ void Verifier::WindowRecorder::adapt(int64_t l, std::initializer_list<AdStep> pl
     if (n == 0) return;
     ka::window(x + (size_t) t0 * in, basalt::adapter::Num::F32, in, (int) in, dests, n, basalt::adapter::Num::F32, rows > 0 ? rows : T,
                {v_.ad_ + t0, 1, g.adapters->stride()}, {v_.ad_z_[region], rank}, on);
+}
+
+void Verifier::WindowRecorder::adapt_experts(int64_t l, int tile, const kernels::NativeExpertLayout& L, const int32_t* start,
+                                             const int32_t* groups, const int32_t* dst, void* scratch, float* down) {
+    if (!touched(l, Proj::ExpertDown)) return;
+    using basalt::adapter::Num;
+    kernels::adapter::WindowExperts p;
+    p.start = start; p.groups = groups; p.dst = dst; p.ids = v_.ids_;
+    p.pairs = T * (int) K; p.used = (int) K; p.experts = (int) NE;
+    const void* h = tile != 0 ? scratch : kernels::native_expert_hidden(L, scratch, (int64_t) T * K, cs);
+    kernels::adapter::window_experts(g.adapters->slots(adapter_place(l, Proj::ExpertDown), v_.device_), {v_.ad_, 1, g.adapters->stride()}, p,
+                                     h, tile == 0 ? Num::F32 : tile == 46 ? Num::BF16 : Num::F16, tile != 0, (int) L.n_ff, down, (int) N, cs);
 }
 
 void Verifier::WindowRecorder::adapt_shared(AdShared& step, kernels::NativeSharedWeights& nw) {

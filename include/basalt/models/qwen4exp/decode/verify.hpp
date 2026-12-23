@@ -484,6 +484,9 @@ private:
     /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
     /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
     bool tail_on() const { return dm_ != nullptr && !ar_on(); }
+    /// An R-row batch window plans its experts on the device. The peers' persistent kernels take no adapter: with one that
+    /// has factors for routed experts the host plans the window, and the peer computes its share by plain launches.
+    bool batch_tail(int R) const;
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
     void hs_init();

@@ -295,6 +295,13 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
+        drive.d.row_adapter = nullptr;
+        if (adapter_of(slots[0]) >= 0 && g.adapters->experts()) {
+            row_adapter.clear();
+            for (int i = 0; i < n; ++i) row_adapter.insert(row_adapter.end(), (size_t) lens[i], adapter_of(slots[i]));
+            drive.d.adapters = g.adapters;
+            drive.d.row_adapter = row_adapter.data();
+        }
     }
     if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
     w.n = n;

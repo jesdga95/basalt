@@ -682,6 +682,7 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     std::vector<int> slot_adapter;   ///< each slot's adapter (an index into the bank); empty without adapters
+    std::vector<int32_t> row_adapter;   ///< the window's rows' (ExpertDispatch::row_adapter)
     int adapter_of(int b) const { return b >= 0 && b < (int) slot_adapter.size() ? slot_adapter[(size_t) b] : -1; }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
     int mtp_store_for_slot(int b) const;

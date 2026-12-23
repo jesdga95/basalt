@@ -21,7 +21,7 @@ int main() {
     for (int64_t l = 0; l < g.n_layers; ++l)
         for (int k = 0; k < (int) Proj::kCount; ++k) {
             const basalt::adapter::Place& q = p.list[(size_t) adapter_place(l, (Proj) k)];
-            const bool attn = basalt::core::is_qsa_layer(g, l), has = k > (int) Proj::Out || (k <= (int) Proj::O) == attn;
+            const bool attn = basalt::core::is_qsa_layer(g, l), has = (k > (int) Proj::Out && (k != (int) Proj::ExpertDown || !g.dense())) || (k <= (int) Proj::Out && (k <= (int) Proj::O) == attn);
             sets = sets && q.gguf.empty() == !has && q.peft.empty() == !has;
             if (has) layers = layers && q.layer == l && q.in > 0 && q.out > 0 && q.gguf[0].name.rfind("blk." + std::to_string(l) + ".", 0) == 0;
         }

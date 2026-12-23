@@ -28,4 +28,35 @@ void Prefill::Run::Chunk::adapt(int64_t l, std::initializer_list<AdStep> places,
     if (n_dest > 0) ka::chunk(x, Num::F16, in, (int) in, dests, n_dest, y_f32 ? Num::F32 : Num::BF16, T, {m.ad_z, rank}, m.cs);
 }
 
+bool Prefill::adapted_experts() const {
+    if (adapter_ < 0) return false;
+    const core::ModelGeometry& g = *impl_->g;
+    if (!g.adapters->experts()) return false;
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        if (g.adapters->host(adapter_place(l, Proj::ExpertDown), adapter_) != nullptr) return true;
+    return false;
+}
+
+void Prefill::Run::Chunk::adapt_experts(int64_t l, const int32_t* experts, int n, int64_t rows, const int32_t* bounds, const void* h,
+                                        basalt::adapter::Num h_num, int64_t h_start, void* down, basalt::adapter::Num down_num,
+                                        const float* const* down_scale) {
+    if (!expert_steps || !adapted(l, Proj::ExpertDown)) return;
+    namespace ka = basalt::kernels::adapter;
+    const int place = adapter_place(l, Proj::ExpertDown);
+    ka::Factors f;   // by value, as a launch argument: the row the card's table has
+    if (!g.adapters->on_card(place, owner.adapter_, m.device, f)) return;
+    for (int i0 = 0; i0 < n; i0 += ka::ChunkExperts::kMax) {
+        ka::ChunkExperts p;
+        p.n = std::min(n - i0, ka::ChunkExperts::kMax);
+        p.rows = std::max<int64_t>(1, rows * p.n / n);
+        p.h_start = h_start;
+        p.bounds = bounds != nullptr ? bounds + i0 : nullptr;
+        for (int i = 0; i < p.n; ++i) {
+            p.expert[i] = experts[i0 + i];
+            p.down_scale[i] = down_scale != nullptr ? down_scale[i0 + i] : nullptr;
+        }
+        ka::chunk_experts(f, p, h, h_num, (int) FF, down, down_num, (int) N, m.cs);
+    }
+}
+
 }  // namespace basalt::prefill

@@ -203,7 +203,7 @@ uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const 
 // paid, the mappings locked after the cache, and the first peer's split and prompt rows beside them
 std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelGeometry& g,
                                           int64_t slots, uint64_t pinned, const core::NativeHead::Form& head,
-                                          int64_t n_vocab, uint64_t prompt_bytes, model::MemoryPlan& p) {
+                                          int64_t n_vocab, uint64_t prompt_bytes, uint64_t adapters, model::MemoryPlan& p) {
     const int64_t n_experts = g.n_layers * g.n_expert;
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
@@ -217,7 +217,7 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
         t.tier = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) + serve::kStartRuntimeBytes;
         t.pin_map = core::pin_mapping_bytes(pinned);
         t.split = i == 1 ? peer_split_bound(o, g, head, n_vocab, ask.cards[0].device, ask.cards[i].device) : 0;
-        t.prompt = i == 1 ? prompt_bytes : 0;
+        t.prompt = (i == 1 ? prompt_bytes : 0) + adapters;
         keep[i] = engine_local::peer_keep_bytes(t, i == 1);
     }
     const size_t first = p.cards.size();
@@ -230,7 +230,7 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 // experts, fills what is left, and the elastic KV's tail comes out of its last slots. False with p.reason.
 bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
                  const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want, model::MemoryPlan& p, int64_t& on_gpus_full,
-                 uint64_t adapters) {
+                 uint64_t adapters) {   // (`adapters`: their factors on a card, an even share of the experts')
     using engine_local::LayerSplit;
     const size_t n = ask.cards.size();
     const int64_t K = g.n_expert_used;
@@ -519,7 +519,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib * kMiB;
 
     // the weights the start lays out before the cache (read_pack), and the adapters' factors
-    c.weights += adapters.factors;
+    c.weights += adapters.dense + (split ? 0 : adapters.experts);
     c.weights += core::cuda_malloc_bytes(k.arena) + core::cuda_malloc_bytes(k.native);
     c.weights += core::cuda_malloc_bytes(k.i8.bytes(0, g.n_layers, true));
     c.weights += k.hc_fp8.bytes > 0 ? core::cuda_malloc_bytes(k.hc_fp8.bytes)
@@ -650,7 +650,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     int64_t on_gpus_full = 0;
     if (split) {
-        if (!split_cards(ask, o, srcs, g, draft_ptr, k.i8, c.reserve, slot, want, p, on_gpus_full, adapters.factors)) return;
+        if (!split_cards(ask, o, srcs, g, draft_ptr, k.i8, c.reserve, slot, want, p, on_gpus_full, adapters.dense + adapters.experts / n_cards)) return;
     } else {
         // the RAM copy of the experts and its mapping on the card
         // the KV floor (--kv-pool), held once everything else is placed (Engine::hold_pool_floor): the conversations of every slot
@@ -688,7 +688,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         on_gpus_full = full;
         if (peer) {   // the peers hold the experts the main card lacks, then copies of its coldest (TierPeers)
             int64_t dealt = 0;
-            for (const model::CardMemory& q : peer_cards(ask, r, g, slots, la.pinned, head_form, n_vocab, peer_prompt.peer, p))
+            for (const model::CardMemory& q : peer_cards(ask, r, g, slots, la.pinned, head_form, n_vocab, peer_prompt.peer, adapters.dense + adapters.experts, p))
                 dealt += q.experts;
             on_gpus_full = std::min<int64_t>(n_experts, full + dealt);
         }

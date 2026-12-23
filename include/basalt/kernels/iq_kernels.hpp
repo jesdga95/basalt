@@ -142,6 +142,10 @@ void native_grouped_set_mma_hint(bool on);
 /// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);
+/// The FP32 rows a native_expert_grouped or dec_moe_glue call of `cap_entries` gave its down product (row e entry e's,
+/// n_ff wide), made again from the gate and up rows it left in `scratch`: after it, before the scratch's next use. The plain
+/// SwiGLU only; null for a layout of another activation or of the EXL3 family.
+const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream);
 /// This thread's grouped calls launch SwiGLU/down plain (no programmatic dependents) while off; the bits are the
 /// same. The peer stream turns it off: there, a dependent launch never completes while the main graph runs.
 bool native_grouped_set_dependents(bool on);   // returns the previous value, for save/restore

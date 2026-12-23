@@ -391,6 +391,10 @@ int prompt_split(Context& context) {
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
     drive.d.peer = peer.valid() ? &peer : nullptr;
+    if (peer.valid() && context.adapters != nullptr && context.adapters->experts() && !peer.open_adapters(err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
 
     context.read_cap = read_cap;
     context.kSplitRefCells = &kSplitRefCells;
