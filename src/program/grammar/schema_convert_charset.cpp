@@ -196,7 +196,9 @@ std::string charset_to_gbnf(const CharSet& s) {
         parts.insert(parts.end(), alts.begin(), alts.end());
     }
     if (parts.empty()) return "[]";
-    if (parts.size() == 1) return parts[0];
+    // only a bare class is one atom; a lone escape alternative is a sequence and keeps its grouping
+    // so a following quantifier binds to the whole encoded character
+    if (parts.size() == 1 && !raw.empty()) return parts[0];
     return "(" + join(parts, " | ") + ")";
 }
 
