@@ -23,7 +23,7 @@ On by default (`--spec` default 8, the most it takes; `--spec 0` turns it off).
 
 - One card, with every cell on it: a second GPU or `--kv-resident` is refused while it drafts.
 - Context: `--max-context`, up to 131,072. `--kv` as [Qwen3.6-35B-A3B](qwen36-35b-a3b.md#memory-and-cards).
-- Several long prompts arriving together can finish later with drafting on than with `--spec 0`: drafts for the requests already answering take time from the prompts still being read.
+- While a prompt is being read beside running requests, those requests do not draft: the passes would delay the prompt. Prompt lookup still fills their windows.
 
 ## Speed
 

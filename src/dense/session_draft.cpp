@@ -34,7 +34,7 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
     if (self_) {   // one pass gives the whole block's drafts whatever was asked: the policy cuts the window
         const int B = m_.w.self.block;
-        if (max_window() < 2 || pos < 1 || pos + B > m_.o.max_context) return {};
+        if (self_rests() || max_window() < 2 || pos < 1 || pos + B > m_.o.max_context) return {};
         if (Result b = kv_back(pos + B); !b.ok()) return b.status == Status::Refused ? Result{} : b;
         if (Result s = settle(pos); !s.ok()) return s;
         std::string err;
@@ -167,6 +167,7 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
 // stream, a pass on its first session's stream, the others waiting for it before their draft_end reads.
 Result Session::draft_batch_self(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, int count) {
     const int B = m_.w.self.block;
+    const bool rests = self_rests();
     std::vector<Session*> act;
     std::vector<SessionState*> sts;
     std::vector<int32_t> anchor;
@@ -175,7 +176,7 @@ Result Session::draft_batch_self(model::ModelSession* const* peers, const int32_
         Session* s = dynamic_cast<Session*>(peers[i]);
         if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": a draft batch of sessions of another model");
         s->n_draft_ = 0;
-        if (s->max_window() < 2 || pos[i] < 1 || pos[i] + B > m_.o.max_context) continue;
+        if (rests || s->max_window() < 2 || pos[i] < 1 || pos[i] + B > m_.o.max_context) continue;
         if (Result b = s->kv_back(pos[i] + B); !b.ok()) {
             if (b.status != Status::Refused) return b;
             continue;

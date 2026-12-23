@@ -184,6 +184,9 @@ private:
     };
 
     static constexpr int kHistoryCap = 4096;
+    /// While a prompt chunk reads beside the windows the self-drafter rests: every round delays the read, and its pass
+    /// makes the round about twice as long.
+    static bool self_rests() { return model::batch_capture_held().load(std::memory_order_relaxed); }
     static constexpr int kSelfDraftSlots = 8;   // the most running slots the self-drafter drafts for (one pass of it): past them a round takes one row a slot
     static constexpr int kOneRowSlots = 16;
     static constexpr int kRoundRows = 64;   // the rows a round of few slots fills (one window gemm group)
