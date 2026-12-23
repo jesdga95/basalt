@@ -153,6 +153,16 @@ int main() {
     leave_background_priority_case();
 #endif
 
+    // the guarded wait sleeps only where a short sleep wakes promptly; the timer slack decides that
+    const bool slack_tightened = tighten_timer_slack();
+#if defined(_WIN32)
+    check(slack_tightened && !short_sleeps_are_prompt(),
+          "Windows has no timer-slack knob: tightening reports success and a short sleep is not prompt");
+#else
+    check(short_sleeps_are_prompt() == slack_tightened,
+          "a short sleep is prompt exactly when the timer slack was tightened");
+#endif
+
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
 

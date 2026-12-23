@@ -27,6 +27,18 @@ std::string python_interpreter(const std::string& root);
 /// such knob.
 void prefer_oom_victim();
 
+/// Asks that this process's short sleeps wake when asked rather than at the next timer-slack boundary: the kernel
+/// holds a sub-millisecond sleep until a slack window (about fifty microseconds by default) closes so timers can
+/// coalesce, and a wait that sleeps between its checks would then notice the GPU tens of microseconds late.  True
+/// where the OS has no such knob (nothing to tighten); false when the OS refused.
+bool tighten_timer_slack();
+
+/// Whether a sub-millisecond sleep wakes promptly, so a wait that sleeps between its checks notices the GPU soon
+/// after it finishes.  False where the kernel holds short sleeps for a slack window that has not been tightened,
+/// and where a sub-millisecond sleep is not prompt at all; a wait that sleeps between its checks yields the core
+/// instead there.
+bool short_sleeps_are_prompt();
+
 /// Asks that this process keep running at full speed while its window is in the background or minimized. Windows
 /// otherwise lowers such a process's quality of service, which on a hybrid CPU keeps its threads on the efficiency
 /// cores, where the CPU expert pool's workers wait on each other. False when the OS refused; true where the OS has no

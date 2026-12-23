@@ -21,6 +21,7 @@
 #else
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -163,6 +164,10 @@ std::string python_interpreter(const std::string& root) {
 
 void prefer_oom_victim() {}
 
+bool tighten_timer_slack() { return true; }   // no timer-slack knob to tighten here
+
+bool short_sleeps_are_prompt() { return false; }   // a sub-millisecond sleep is not prompt here: it requeues or rounds to the timer tick
+
 bool keep_full_speed() {
     PROCESS_POWER_THROTTLING_STATE s{};
     s.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -284,6 +289,16 @@ std::string python_interpreter(const std::string& root) {
 void prefer_oom_victim() {
     if (std::FILE* f = std::fopen("/proc/self/oom_score_adj", "w")) { std::fputs("1000", f); std::fclose(f); }
 }
+
+static bool g_timer_slack_tight = false;   // whether the slack was tightened; short sleeps are prompt only then
+
+bool tighten_timer_slack() {
+    // a one-microsecond slack still lets the kernel coalesce timers while a short sleep wakes promptly
+    g_timer_slack_tight = prctl(PR_SET_TIMERSLACK, 1000, 0, 0, 0) == 0;
+    return g_timer_slack_tight;
+}
+
+bool short_sleeps_are_prompt() { return g_timer_slack_tight; }
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
