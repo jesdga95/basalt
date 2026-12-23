@@ -124,6 +124,7 @@ private:
         // message's whole body so far, still blank or a part of ToolForm::call_start
         std::string said;
         bool opens = false;
+        bool header = false;       // in a message's header, which has to name its recipient (call_head) before it ends
     };
     enum class Hold { pass, refused, started };
 
@@ -151,6 +152,7 @@ private:
     std::vector<std::string> call_names_;   // the tools a reply may call, when known
     std::vector<uint8_t> first_mask_;       // the tokens that start one of their names
     bool must_call_ = false;                // every block that opens is a call
+    int32_t header_open_ = -1;              // hold_calls_: the control token a header follows (the last one of call_join)
     bool hold_calls_ = false;               // the form has a call_start: a call is held from its message's start
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think
