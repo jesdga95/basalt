@@ -343,6 +343,26 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual(pack.read_bytes(), original)
 
+    def test_replace_dspark_rejects_corrupt_old_section_on_rollback(self):
+        old_drafter = self.drafter()
+        new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        convert.convert(self.args(dspark=str(old_drafter)))
+        pack = self.t / "out.basalt"
+        off, size = ModelFile(str(pack)).section("dspark/gguf")
+        convert.add_dspark(self.into_args(dspark=str(new_drafter), replace_dspark=True))
+        with pack.open("r+b") as f:
+            f.seek(off + size - 1)
+            byte = f.read(1)
+            f.seek(off + size - 1)
+            f.write(bytes([byte[0] ^ 1]))
+        corrupted = pack.read_bytes()
+        live = ModelFile(str(pack))
+        for name in live.names():
+            self.assertTrue(live.verify(name), name)
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(roll_back=True))
+        self.assertEqual(pack.read_bytes(), corrupted)
+
     def test_replace_dspark_rolls_back_in_order(self):
         first = self.drafter()
         second = self.drafter(name="second.gguf", fill=b"\x13")

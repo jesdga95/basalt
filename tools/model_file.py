@@ -301,15 +301,7 @@ def undo_append(path: str, undo_dir: str) -> None:
         head = u.read()
     with open(os.path.join(undo_dir, "meta.bin"), "rb") as u:
         old_meta = u.read()
-    if len(head) != HEADER_BYTES:
-        raise ValueError(f"{undo_dir}: not what append_section kept")
-    magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
-        raise ValueError(f"{undo_dir}: not what append_section kept")
-    old_sections: dict[str, tuple[int, int, bytes]] = {}
-    for i in range(n):
-        raw_name, off, size, digest, *_rest = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
-        old_sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
+    file_bytes, old_sections = _undo_header(head, undo_dir, "not what append_section kept")
     if "meta" not in old_sections:
         raise ValueError(f"{undo_dir}: not what append_section kept")
     old_off, old_size, old_digest = old_sections["meta"]
@@ -318,14 +310,22 @@ def undo_append(path: str, undo_dir: str) -> None:
     replacement_path = os.path.join(undo_dir, "replacement-header.bin")
     try:
         replacement = _read_head(replacement_path)
-        if len(replacement) != HEADER_BYTES:
-            raise ValueError(f"{undo_dir}: invalid replacement header")
     except FileNotFoundError:
         replacement = None
+    if os.path.getsize(path) < file_bytes:
+        raise ValueError(f"{path}: shorter than {undo_dir}'s recorded size ({file_bytes})")
     if replacement is not None:
+        _, new_sections = _undo_header(replacement, undo_dir, "invalid replacement header")
+        changed = [k for k, v in old_sections.items() if k != "meta" and new_sections.get(k) != v]
+        if set(new_sections) != set(old_sections) or len(changed) != 1:
+            raise ValueError(f"{undo_dir}: invalid replacement header")
         # The replacement leaves the old section intact. Match the complete committed table before restoring it.
         if _read_head(path) not in (head, replacement):
             raise ValueError(f"{path}: does not match {undo_dir}")
+        replaced = changed[0]
+        sec_off, sec_size, sec_digest = old_sections[replaced]
+        if sec_off + sec_size > file_bytes or not _verify_range(path, sec_off, sec_size, sec_digest):
+            raise ValueError(f"{path}: does not match {undo_dir} (section {replaced})")
     else:
         cur = ModelFile(path)
         for k, v in old_sections.items():
@@ -334,8 +334,6 @@ def undo_append(path: str, undo_dir: str) -> None:
         if cur.sections != old_sections:
             if len(cur.sections) != len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes:
                 raise ValueError(f"{path}: does not match {undo_dir}")
-    if os.path.getsize(path) < file_bytes:
-        raise ValueError(f"{path}: shorter than {undo_dir}'s recorded size ({file_bytes})")
     with open(path, "r+b") as f:
         f.seek(old_off)
         f.write(old_meta)
@@ -345,6 +343,35 @@ def undo_append(path: str, undo_dir: str) -> None:
         _sync(f)
         f.truncate(file_bytes)
         _sync(f)
+
+
+def _undo_header(head: bytes, src: str, msg: str) -> tuple[int, dict[str, tuple[int, int, bytes]]]:
+    if len(head) != HEADER_BYTES:
+        raise ValueError(f"{src}: {msg}")
+    magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
+    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
+        raise ValueError(f"{src}: {msg}")
+    sections: dict[str, tuple[int, int, bytes]] = {}
+    for i in range(n):
+        raw_name, off, size, digest, *_rest = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+        sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
+    if len(sections) != n:
+        raise ValueError(f"{src}: {msg}")
+    return file_bytes, sections
+
+
+def _verify_range(path: str, off: int, size: int, digest: bytes) -> bool:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        f.seek(off)
+        left = size
+        while left > 0:
+            b = f.read(min(COPY_CHUNK, left))
+            if not b:
+                return False
+            h.update(b)
+            left -= len(b)
+    return h.digest() == digest
 
 
 def _read_head(path: str) -> bytes:
@@ -431,17 +458,7 @@ class ModelFile:
     def verify(self, name: str) -> bool:
         digest = self.sections[name][2]
         path, off, size = self.at(name)
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            f.seek(off)
-            left = size
-            while left > 0:
-                b = f.read(min(COPY_CHUNK, left))
-                if not b:
-                    return False
-                h.update(b)
-                left -= len(b)
-        return h.digest() == digest
+        return _verify_range(path, off, size, digest)
 
 
 # ---------------------------------------------------------------------------------------------------------------- parts

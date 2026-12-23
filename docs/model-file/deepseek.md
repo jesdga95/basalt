@@ -14,7 +14,8 @@ python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo
 
 Add `--replace-dspark` to replace an existing drafter in a single-file pack. The new drafter is appended, and the old
 bytes stay in the file for rollback. `--roll-back --into PACK.basalt --undo-dir DIR` restores the previous drafter
-and file size. Roll back successive replacements in reverse order. Use `tools/resplit.py --out DIR` to compact the gaps left by
+and file size. It checks the old drafter against its saved digest before writing and leaves the pack unchanged if the check fails.
+Roll back successive replacements in reverse order. Use `tools/resplit.py --out DIR` to compact the gaps left by
 a replacement when making a new pack.
 
 ## DeepSeek native pack
