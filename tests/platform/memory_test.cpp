@@ -145,6 +145,15 @@ int cgroup_reserve_cases() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto dir = fs::temp_directory_path() / ("basalt-cgroup-test-" + std::to_string(stamp));
     if (!fs::create_directory(dir)) return 1;
+    HostMemory host;
+    auto pin_room = [&](const char* meminfo, uint64_t expected) {
+        std::ofstream(dir / "meminfo") << meminfo;
+        return host_available_memory(host, (dir / "meminfo").string(), (dir / "self").string(), dir.string()) &&
+               host.optional_pin_room() == expected;
+    };
+    check("pending commitments limit optional pins",
+          pin_room("MemTotal: 67108864 kB\nMemAvailable: 62914560 kB\nCommitted_AS: 20971520 kB\n", gib(44)));
+    check("unknown commitments disable optional pins", pin_room("MemTotal: 67108864 kB\nMemAvailable: 62914560 kB\n", 0));
     std::ofstream(dir / "meminfo") << "MemAvailable: 104857600 kB\n";
     for (bool v1 : {false, true}) {
         const auto root = dir / (v1 ? "v1" : "v2");

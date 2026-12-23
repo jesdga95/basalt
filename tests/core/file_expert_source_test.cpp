@@ -600,16 +600,13 @@ void test_host_memory() {
         fs::create_directories((t.path / rel).parent_path());
         std::ofstream(t.path / rel) << text;
     };
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");   // 100 GiB available
     const std::string mi = (t.path / "meminfo").string(), cg = (t.path / "cgroup").string(),
                       root = (t.path / "fs").string();
     auto probe = [&](const std::string& self) {
         put("cgroup", self);
         return host_available_memory(m, mi, cg, root);
     };
-    put("meminfo", "MemTotal: 67108864 kB\nMemAvailable: 62914560 kB\nCommitted_AS: 20971520 kB\n");
-    require(probe("") && m.optional_pin_room() == 44 * GiB, "pending commitments limit optional pins");
-    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
-    require(probe("") && m.optional_pin_room() == 0, "unknown commitments disable optional pins");
     // no cgroup line at all: MemAvailable alone
     require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull &&
                 m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == ~0ull,
