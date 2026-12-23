@@ -92,9 +92,10 @@ __device__ __forceinline__ void q8_1_put4(float4 y, Q81* qrow, int tid) {
     if ((tid & 7) == 0) dst.ds = basalt::kernels::q8_1_ds(d, sum);
 }
 
-// A block per row, a thread per 4 columns (width % 128 == 0, so every warp holds whole 32-value blocks). Every load that
-// does not wait for the peer goes out before the first barrier, so they share one trip to memory.
-template <bool kWords, bool kMulti, bool kHasU2>
+// A block per row, a thread per kVec x 4 columns: vector v = tid + q * blockDim.x for q < kVec (width % (128 kVec) == 0,
+// so every warp holds whole 32-value blocks). Every load that does not wait for the peer goes out before the first barrier,
+// so they share one trip to memory.
+template <bool kWords, bool kMulti, bool kHasU2, int kVec>
 __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArgs a, SyncArgs sa) {
     basalt::kernels::pdl_wait();
     __shared__ uint64_t s_ep;
@@ -103,24 +104,35 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     const int tid = threadIdx.x;
     const int r = blockIdx.x;
     const int W = a.width, nv = W >> 2;
-
-    float4 u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[tid];
-    float4 u2 = make_float4(0.f, 0.f, 0.f, 0.f);
-    if constexpr (kHasU2) u2 = reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[tid];
-    float4* xr = reinterpret_cast<float4*>(a.streams + (size_t) r * kStreams * W);
-    float4 xv[kStreams];
+    int vi[kVec];
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) xv[s] = xr[(size_t) s * nv + tid];
+    for (int q = 0; q < kVec; ++q) vi[q] = tid + q * (int) blockDim.x;
+
+    float4 u[kVec], u2[kVec];
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+        u[q] = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[vi[q]];
+        u2[q] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if constexpr (kHasU2) u2[q] = reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[vi[q]];
+    }
+    float4* xr = reinterpret_cast<float4*>(a.streams + (size_t) r * kStreams * W);
+    float4 xv[kVec][kStreams];
+#pragma unroll
+    for (int q = 0; q < kVec; ++q)
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) xv[q][s] = xr[(size_t) s * nv + vi[q]];
     float wr[kStreams], ret[kStreams], f[2][kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) wr[s] = a.write[s], ret[s] = a.retain[s];
-    float4 nrm[2];
+    float4 nrm[kVec][2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const bool on = j < a.reads;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) f[j][s] = on ? a.read[j].logit[s] : 0.f;
-        nrm[j] = on ? reinterpret_cast<const float4*>(a.read[j].norm)[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int q = 0; q < kVec; ++q)
+            nrm[q][j] = on ? reinterpret_cast<const float4*>(a.read[j].norm)[vi[q]] : make_float4(0.f, 0.f, 0.f, 0.f);
     }
     if (tid == 0) {
         if constexpr (kWords) s_ep = *reinterpret_cast<const volatile uint64_t*>(sa.my_epoch) + 1;
@@ -129,17 +141,22 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     __syncthreads();
     const uint64_t ep = s_ep;
     const size_t slot = (size_t) (ep & (basalt::kernels::TpSync::kSlots - 1));
-    const size_t word = slot * (size_t) (sa.stride >> 2) + (size_t) r * nv + tid;
+    const size_t word = slot * (size_t) (sa.stride >> 2) + (size_t) r * nv;
     const size_t vec = slot * (size_t) sa.stride + (size_t) r * W;
 
-    if constexpr (kHasU2) u = add4(u, u2);
     uint32_t arrived = 0u;
-    if constexpr (kWords) {
-        const uint64_t mine = wire_word(u);
-        st_relaxed_sys_u64(sa.peer_words + word, mine);
-        u = wire_values(mine);   // what the peer decodes
-    } else {
-        st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + vec) + tid, u);
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+        if constexpr (kHasU2) u[q] = add4(u[q], u2[q]);
+        if constexpr (kWords) {
+            const uint64_t mine = wire_word(u[q]);
+            st_relaxed_sys_u64(sa.peer_words + word + vi[q], mine);
+            u[q] = wire_values(mine);   // what the peer decodes
+        } else {
+            st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + vec) + vi[q], u[q]);
+        }
+    }
+    if constexpr (!kWords) {
         __syncthreads();
         if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
     }
@@ -155,12 +172,15 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
 
     // Trigger dependent pre-PDL weight preloads before the P2P wait so the next GEMV overlaps the exchange.
     basalt::kernels::pdl_launch_dependents();
-    float4 peer;
-    bool failed;
+    float4 peer[kVec];
+    bool failed = false;
     if constexpr (kWords) {
-        uint64_t theirs;
-        failed = !take_word(sa.my_words + word, theirs, sa.abort_flag, sa.timeout_flag);
-        peer = wire_values(theirs);
+#pragma unroll
+        for (int q = 0; q < kVec; ++q) {   // a thread whose words did not all come stores nothing
+            uint64_t theirs = 0;
+            if (!failed) failed = !take_word(sa.my_words + word + vi[q], theirs, sa.abort_flag, sa.timeout_flag);
+            peer[q] = wire_values(theirs);
+        }
         if (tid == 0) {   // the last block to have read the epoch advances it, whether or not the words came
             if constexpr (!kMulti) {
                 *sa.my_epoch = ep;
@@ -172,31 +192,38 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         failed = tid == 0 &&
                  !exchange_wait<kMulti, false>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
         if (__syncthreads_or(failed)) return;
-        peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + vec) + tid);
+#pragma unroll
+        for (int q = 0; q < kVec; ++q) peer[q] = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + vec) + vi[q]);
     }
 
     // xv keeps the old values: over P2P they are what a failing row gets back.
-    u = pair_sum(sa.rank, u, peer);
-    float4 ov[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
+    float4 ov[kVec][2];
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        float4 x;
-        x.x = xv[s].x * ret[s] + u.x * wr[s];
-        x.y = xv[s].y * ret[s] + u.y * wr[s];
-        x.z = xv[s].z * ret[s] + u.z * wr[s];
-        x.w = xv[s].w * ret[s] + u.w * wr[s];
-        if (!kWords || !failed) xr[(size_t) s * nv + tid] = x;   // never a value made of a word that did not come
+    for (int q = 0; q < kVec; ++q) {
+        u[q] = pair_sum(sa.rank, u[q], peer[q]);
+        ov[q][0] = ov[q][1] = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            if (j >= a.reads) break;
-            ov[j].x += f[j][s] * x.x;
-            ov[j].y += f[j][s] * x.y;
-            ov[j].z += f[j][s] * x.z;
-            ov[j].w += f[j][s] * x.w;
+        for (int s = 0; s < kStreams; ++s) {
+            float4 x;
+            x.x = xv[q][s].x * ret[s] + u[q].x * wr[s];
+            x.y = xv[q][s].y * ret[s] + u[q].y * wr[s];
+            x.z = xv[q][s].z * ret[s] + u[q].z * wr[s];
+            x.w = xv[q][s].w * ret[s] + u[q].w * wr[s];
+            if (!kWords || !failed) xr[(size_t) s * nv + vi[q]] = x;   // never a value made of a word that did not come
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                if (j >= a.reads) break;
+                ov[q][j].x += f[j][s] * x.x;
+                ov[q][j].y += f[j][s] * x.y;
+                ov[q][j].z += f[j][s] * x.z;
+                ov[q][j].w += f[j][s] * x.w;
+            }
         }
     }
     if (a.reads > 0) {
-        float ss[2] = {sq4_in_order(ov[0]), sq4_in_order(ov[1])};
+        float ss[2] = {sq4_in_order(ov[0][0]), sq4_in_order(ov[0][1])};
+#pragma unroll
+        for (int q = 1; q < kVec; ++q) ss[0] += sq4_in_order(ov[q][0]), ss[1] += sq4_in_order(ov[q][1]);
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
             ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
@@ -208,7 +235,9 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         if (__syncthreads_or(failed)) {   // some word of the row is missing: undo the stores above, then leave
             if (!failed) {
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) xr[(size_t) s * nv + tid] = xv[s];
+                for (int q = 0; q < kVec; ++q)
+#pragma unroll
+                    for (int s = 0; s < kStreams; ++s) xr[(size_t) s * nv + vi[q]] = xv[q][s];
             }
             return;
         }
@@ -229,15 +258,19 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     for (int j = 0; j < 2; ++j) {
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
-        const float4 y = make_float4(ov[j].x * inv[j] * nrm[j].x, ov[j].y * inv[j] * nrm[j].y,
-                                     ov[j].z * inv[j] * nrm[j].z, ov[j].w * inv[j] * nrm[j].w);
-        reinterpret_cast<float4*>(rd.out + (size_t) r * W)[tid] = y;
-        if (rd.out_q) q8_1_put4(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W >> 5), tid);
+#pragma unroll
+        for (int q = 0; q < kVec; ++q) {
+            const float4 y = make_float4(ov[q][j].x * inv[j] * nrm[q][j].x, ov[q][j].y * inv[j] * nrm[q][j].y,
+                                         ov[q][j].z * inv[j] * nrm[q][j].z, ov[q][j].w * inv[j] * nrm[q][j].w);
+            reinterpret_cast<float4*>(rd.out + (size_t) r * W)[vi[q]] = y;
+            if (rd.out_q) q8_1_put4(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W >> 5), vi[q]);
+        }
     }
 }
 
-// Fused MTP FFN all-reduce + residual add + RMSNorm (+ optional Q8_1 quantization): 1 block/row, W/4 threads.
-template <bool kMulti, bool kP2P>
+// Fused MTP FFN all-reduce + residual add + RMSNorm (+ optional Q8_1 quantization): 1 block/row, W / (4 kVec) threads,
+// vector v = tid + q * blockDim.x for q < kVec.
+template <bool kMulti, bool kP2P, int kVec>
 __global__ void __launch_bounds__(1024)
 tp_mtp_ffn_ar_norm_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ res,
                           const float* __restrict__ norm, float eps, int W, float* __restrict__ out,
@@ -248,6 +281,9 @@ tp_mtp_ffn_ar_norm_kernel(const float* __restrict__ a, const float* __restrict__
     __shared__ float tot;
     const int tid = threadIdx.x;
     const int r = blockIdx.x;
+    int vi[kVec];
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) vi[q] = tid + q * (int) blockDim.x;
     if (tid == 0) s_ep = next_epoch<kMulti>(sa.my_epoch);
     __syncthreads();
     const uint64_t ep = s_ep;
@@ -256,24 +292,36 @@ tp_mtp_ffn_ar_norm_kernel(const float* __restrict__ a, const float* __restrict__
     const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride + (size_t) r * W);
 
     const size_t off = (size_t) r * W;
-    const float4 loc = add4(reinterpret_cast<const float4*>(a + off)[tid],
-                            reinterpret_cast<const float4*>(b + off)[tid]);
-    st_wt_v4_f32(peer_v + tid, loc);
+    float4 loc[kVec];
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+        loc[q] = add4(reinterpret_cast<const float4*>(a + off)[vi[q]], reinterpret_cast<const float4*>(b + off)[vi[q]]);
+        st_wt_v4_f32(peer_v + vi[q], loc[q]);
+    }
     __syncthreads();
     uint32_t arrived = 0u;
     if (tid == 0) arrived = exchange_signal<kMulti>(ep, sa.my_epoch, sa.peer_sig, sa.arrive_cnt);
 
     // Preload residual and norm weights while the P2P write & peer signal fly.
-    const float4 rv = reinterpret_cast<const float4*>(res + off)[tid];
-    const float4 nm = reinterpret_cast<const float4*>(norm)[tid];
+    float4 rv[kVec], nm[kVec];
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+        rv[q] = reinterpret_cast<const float4*>(res + off)[vi[q]];
+        nm[q] = reinterpret_cast<const float4*>(norm)[vi[q]];
+    }
 
     basalt::kernels::pdl_launch_dependents();
     const bool failed = tid == 0 &&
         !exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
     if (__syncthreads_or(failed)) return;
 
-    const float4 x = add4(rv, pair_sum(sa.rank, loc, ld_cg_v4_f32(my_v + tid)));
-    float ss = sq4(x);
+    float4 x[kVec];
+    float ss = 0.f;
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+        x[q] = add4(rv[q], pair_sum(sa.rank, loc[q], ld_cg_v4_f32(my_v + vi[q])));
+        ss = q == 0 ? sq4(x[q]) : ss + sq4(x[q]);
+    }
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
     if ((tid & 31) == 0) part[tid >> 5] = ss;
@@ -286,10 +334,18 @@ tp_mtp_ffn_ar_norm_kernel(const float* __restrict__ a, const float* __restrict__
     }
     __syncthreads();
     const float inv = 1.0f / sqrtf(tot / (float) W + eps);
-    const float4 y = make_float4(x.x * inv * nm.x, x.y * inv * nm.y, x.z * inv * nm.z, x.w * inv * nm.w);
-    reinterpret_cast<float4*>(out + off)[tid] = y;
-    if (out_q) q8_1_put4(y, static_cast<Q81*>(out_q) + (size_t) r * (W >> 5), tid);
+#pragma unroll
+    for (int q = 0; q < kVec; ++q) {
+        const float4 y = make_float4(x[q].x * inv * nm[q].x, x[q].y * inv * nm[q].y, x[q].z * inv * nm[q].z,
+                                     x[q].w * inv * nm[q].w);
+        reinterpret_cast<float4*>(out + off)[vi[q]] = y;
+        if (out_q) q8_1_put4(y, static_cast<Q81*>(out_q) + (size_t) r * (W >> 5), vi[q]);
+    }
 }
+
+// The float4 a thread of a row's fused block takes (whole 32-value blocks a warp, at most 1,024 threads), 0 for a width
+// those kernels do not take.
+int fused_row_vecs(int width) { return width % 128 == 0 && width <= 4096 ? 1 : width % 256 == 0 && width <= 8192 ? 2 : 0; }
 
 }  // namespace
 }  // namespace basalt::models::mistral5

@@ -24,8 +24,8 @@ float bf16_round(float f) {
     return r;
 }
 
-void test_ar_stream_step(Ranks& rk) {
-    constexpr int W = 3072, qbytes = (W / 32) * 36, kRuns = 7;
+void test_ar_stream_step(Ranks& rk, int W = 3072) {
+    const int qbytes = (W / 32) * 36, kRuns = 7;
     constexpr size_t kS = m5::kStreams;
     constexpr float max_forget = 0.9f, eps = 1e-5f;
     const bool is_bf16 = rk.sync[0].link == bk::TpLink::P2P;
@@ -110,9 +110,9 @@ void test_ar_stream_step(Ranks& rk) {
                 bool ok = bits && !nan && rk.healthy();
                 if (!is_bf16) ok = ok && exact && acc.md <= 1e-5 && qdiff <= 16 * kRuns;
                 else ok = ok && exact && acc.cos >= 0.99998 && acc.rel < 0.01;
-                expect(ok, "tp_ar_stream_step %s wire=%s rows=%d u2=%d reads=%d (direct + %d graph replays): ranks bit_same=%d "
-                       "exact=%d min cos=%.7f max rel=%.2e max diff=%.2e qdiff=%d",
-                       rk.name(), wname, rows, has_u2, nr, kRuns - 1, bits, (int) exact, acc.cos, acc.rel, acc.md, qdiff);
+                expect(ok, "tp_ar_stream_step %s width=%d wire=%s rows=%d u2=%d reads=%d (direct + %d graph replays): ranks "
+                       "bit_same=%d exact=%d min cos=%.7f max rel=%.2e max diff=%.2e qdiff=%d", rk.name(), W, wname, rows,
+                       has_u2, nr, kRuns - 1, bits, (int) exact, acc.cos, acc.rel, acc.md, qdiff);
             }
 }
 
@@ -356,8 +356,9 @@ void test_mtp_ffn_failed_wait(Ranks& rk) {
         }
 }
 
-void bench_ar_wire(Ranks& rk) {
-    constexpr int W = 3072, kCalls = 200, kMaxRows = 32;
+// `split`: also the all-reduce and stream_step as two launches (the path a row too wide for the fused block takes).
+void bench_ar_wire(Ranks& rk, int W = 3072, bool split = false) {
+    constexpr int kCalls = 200, kMaxRows = 32;
     std::vector<float> host((size_t) kMaxRows * m5::kStreams * W);
     Rng rng{0xbe7c4ull};
     for (float& x : host) x = rng.uni(-1.f, 1.f);
@@ -382,7 +383,27 @@ void bench_ar_wire(Ranks& rk) {
             gr.replay();
             best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
         }
-        std::printf("  rows=%4d  %8.2f us\n", rows, best / kCalls);
+        double best_split = 0;
+        if (split) {
+            Graphs gs(rk, [&](int r, cudaStream_t st) {
+                const m5::StreamRead rd[1] = {{dg[r].p, dn[r].p, dout[r].p, dq[r].p}};
+                for (int c = 0; c < kCalls; ++c) {
+                    bk::tp_allreduce_f32(du[r].p, du[r].p, rows * W, rk.sync[r], st);
+                    m5::stream_step(ds[r].p, du[r].p, nullptr, dg[r].p, dg[r].p, 0.9f, rd, 1, 1e-5f, rows, W, st);
+                }
+            });
+            gs.replay();
+            best_split = 1e30;
+            for (int it = 0; it < 5; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                gs.replay();
+                best_split = std::min(best_split,
+                                      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            }
+        }
+        if (split) std::printf("  rows=%4d  %8.2f us  (all-reduce + stream_step: %8.2f us)\n", rows, best / kCalls,
+                               best_split / kCalls);
+        else std::printf("  rows=%4d  %8.2f us\n", rows, best / kCalls);
     }
     expect(rk.healthy(), "bench tp_ar_stream_step %s: the pair stayed healthy", rk.name());
 }
@@ -644,8 +665,7 @@ void test_div_misc(Ranks& rk, bool p2p, bool once) {
     }
 }
 
-void test_mtp_ffn_ar_norm(Ranks& rk) {
-    const int W = 3072;
+void test_mtp_ffn_ar_norm(Ranks& rk, int W = 3072) {
     const float eps = 1e-5f;
     for (const int rows : {1, 5}) {
         const size_t n = (size_t) rows * W, qb = (size_t) rows * (W / 32) * 36;
@@ -682,22 +702,24 @@ void test_mtp_ffn_ar_norm(Ranks& rk) {
         };
         rk.run(op);
         const auto o0 = dout[0].down(), o1 = dout[1].down();
-        expect(o0 == o1 && rk.healthy(), "tp_mtp_ffn_ar_norm %s rows=%d: ranks bit-identical", rk.name(), rows);
+        expect(o0 == o1 && rk.healthy(), "tp_mtp_ffn_ar_norm %s width=%d rows=%d: ranks bit-identical", rk.name(), W,
+               rows);
         float max_d = 0.f;
         for (size_t i = 0; i < n; ++i) max_d = std::max(max_d, std::fabs(o0[i] - ref[i]));
-        expect(max_d < 1e-5f, "tp_mtp_ffn_ar_norm %s rows=%d: max diff %.2e vs FP64", rk.name(), rows, max_d);
+        expect(max_d < 1e-5f, "tp_mtp_ffn_ar_norm %s width=%d rows=%d: max diff %.2e vs FP64", rk.name(), W, rows,
+               max_d);
         if (want_q) {
             CK(cudaSetDevice(0));
             bk::native_quantize_q8_1(dout[0].p, dq_ref.p, W, rows, rk.st[0]);
             CK(cudaStreamSynchronize(rk.st[0]));
             expect(dq[0].down() == dq_ref.down() && dq[0].down() == dq[1].down(),
-                   "tp_mtp_ffn_ar_norm %s rows=%d: q8_1 bits match native_quantize_q8_1", rk.name(), rows);
+                   "tp_mtp_ffn_ar_norm %s width=%d rows=%d: q8_1 bits match native_quantize_q8_1", rk.name(), W, rows);
         }
         Graphs gr(rk, op);
         for (int rep = 0; rep < 6; ++rep) {
             gr.replay();
             expect(dout[0].down() == o0 && dout[1].down() == o1,
-                   "tp_mtp_ffn_ar_norm %s rows=%d replay %d: exact", rk.name(), rows, rep);
+                   "tp_mtp_ffn_ar_norm %s width=%d rows=%d replay %d: exact", rk.name(), W, rows, rep);
         }
     }
 }

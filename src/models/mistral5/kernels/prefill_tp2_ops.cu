@@ -289,7 +289,8 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
 // ---- stream_step_fp8_halves -----------------------------------------------------------------------------------------
 constexpr int kSplit = 8;
 constexpr int kStepThreads = 128;
-constexpr int kPer = 4;
+constexpr int kPer = 4;       // values a thread for rows of up to kSplit * kStepThreads * kPer = 4,096
+constexpr int kPerWide = 6;   // and for rows of up to 6,144
 
 struct Fp8StepArgs {
     float* streams;
@@ -300,6 +301,8 @@ struct Fp8StepArgs {
     StreamRead read[2];
 };
 
+// PER values a thread at most.
+template <int PER>
 __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(const Fp8StepArgs a) {
     __shared__ float2 part[kSplit][kStepThreads / 32];
     __shared__ float2 slice_sum[kSplit];
@@ -308,7 +311,7 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
     const int sl = threadIdx.x / kStepThreads, tt = threadIdx.x % kStepThreads;
     const int base = sl * n, h = W >> 1, hs = h >> 5;
     float* x = a.streams + (size_t) r * kStreams * W;
-    float v[kStreams][kPer];
+    float v[kStreams][PER];
     float wr[kStreams], ret[kStreams];
     if (a.write) {
 #pragma unroll
@@ -318,7 +321,7 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
         }
     }
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
+    for (int k = 0; k < PER; ++k) {
         const int i = base + tt + k * kStepThreads;
         if (tt + k * kStepThreads >= n) break;
         float u = 0.f;
@@ -346,9 +349,9 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
     for (int j = 0; j < 2; ++j)
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
-    float o[2][kPer], ss[2] = {0.f, 0.f};
+    float o[2][PER], ss[2] = {0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
+    for (int k = 0; k < PER; ++k) {
         const bool in = tt + k * kStepThreads < n;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -381,7 +384,7 @@ __global__ void __launch_bounds__(kSplit * kStepThreads) step_fp8_rows_kernel(co
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
 #pragma unroll
-        for (int k = 0; k < kPer; ++k) {
+        for (int k = 0; k < PER; ++k) {
             if (tt + k * kStepThreads >= n) break;
             const int i = base + tt + k * kStepThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
@@ -507,7 +510,7 @@ void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8
                             const uint8_t* hi_scales, const float* write, const float* retain, float max_forget,
                             const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % (kSplit * 32) != 0 || width > kSplit * kStepThreads * kPer || n_reads < 0 || n_reads > 2 || !write ||
+    if (width % (kSplit * 32) != 0 || width > kSplit * kStepThreads * kPerWide || n_reads < 0 || n_reads > 2 || !write ||
         !lo_codes || !lo_scales || !hi_codes || !hi_scales) {
         basalt::throw_runtime("mistral5 stream_step_fp8_halves: width, reads or update");
     }
@@ -525,8 +528,9 @@ void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8
     Fp8StepArgs a{streams, lo_codes, lo_scales, hi_codes, hi_scales, write, retain, max_forget, eps, width, n_reads,
                   {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    bk::launch_pdl(step_fp8_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kStepThreads), 0, (cudaStream_t) stream,
-                   a);
+    const bool narrow = width <= kSplit * kStepThreads * kPer;
+    bk::launch_pdl(narrow ? step_fp8_rows_kernel<kPer> : step_fp8_rows_kernel<kPerWide>, dim3((unsigned) rows),
+                   dim3(kSplit * kStepThreads), 0, (cudaStream_t) stream, a);
     check("stream_step_fp8_halves");
 }
 
