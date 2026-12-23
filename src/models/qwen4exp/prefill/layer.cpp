@@ -131,7 +131,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 err = "prefill: " + r_su + " is not a resident BF16 tensor of the hc shape";
                 return false;
             }
-            const int64_t step = hc_slice_tokens(D, LR, rbf);
+            const int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr);
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
             for (int64_t r = 0; r < T; r += step) {
                 int64_t nr = std::min<int64_t>(step, T - r);

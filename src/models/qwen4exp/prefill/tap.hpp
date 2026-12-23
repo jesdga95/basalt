@@ -23,4 +23,9 @@ inline bool output_hc_bf16_scratch(const void* xn16, const void* lo16, const voi
     return xn16 != nullptr && lo16 != nullptr && gated != nullptr;
 }
 
+/// BF16 lo16 can overlap routed expert slots. Consume all deferred rows before the first gr_silu write.
+inline int64_t hc_read_step(int64_t rows, int64_t slice, bool bf16, bool deferred) {
+    return bf16 && deferred ? rows : slice;
+}
+
 }  // namespace basalt::prefill::detail
