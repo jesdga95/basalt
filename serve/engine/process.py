@@ -288,6 +288,12 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def _reset_read(self) -> None:
         self._tl.state = None
 
+    def _start_read(self) -> None:
+        """Reset shared progress only once this request owns the prompt read."""
+        self.progress = None
+        self.prefill_tok_s_mean = None
+        self._reset_read()
+
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
