@@ -190,7 +190,7 @@ read it:
   first token, how much of it went to reading the prompt, the tokens from cache, then the decode rate).
 - **Tools:** the tools the request offered, with their parameters.
 - **Request:** the body as it arrived.
-- **Response:** the JSON body the server replied with; a streamed reply has none, its text is under Read.
+- **Response:** the JSON body the server replied with; a streamed reply has one only if it failed, and its text is under Read.
 
 Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
 All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long
