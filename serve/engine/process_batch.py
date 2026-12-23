@@ -501,6 +501,10 @@ class EngineBatch:
                             break
                         return
         finally:
+            # A closed stream can leave _control suspended. Clear before giving up control,
+            # never from a decoding slot while another request could be reading.
+            if phase in ("solo", "admit"):
+                self._end_read()
             # consumer left early or errored: keep engine and server in step
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
