@@ -328,13 +328,13 @@ exl3_rows_kernel(RowsArgs a) {
 // matrix pass (GU or Down) into one grid (n_mat * bands, total_groups). Every block owns one expert `g`, so
 // rate N and PairRow are block-uniform (0% warp divergence); N <= 42 (KIND=1, NW=2) and N >= 44 (KIND=2, NW=4)
 // execute concurrently across different SMs.
-constexpr int kMaxPairV8Buckets = 21;
+constexpr int kMaxPairV8Buckets = 25;
 
 struct PairV8Bucket {
     int32_t off;       // cumulative group start in [0 .. total_groups)
     int32_t end;       // cumulative group end in [0 .. total_groups)
     int32_t idx_off;   // start offset in grp_idx[] (= Exl3RateBucket::off)
-    int32_t n;         // PAIR1 rate N in 24..64 (even)
+    int32_t n;         // PAIR1 rate N in 16..64 (even)
     size_t up_off;     // gate->up byte stride (GU only; 0 for Down)
     uint32_t mult;     // pre-resolved PAIR1 multiplier
     uint32_t mask0;    // pre-resolved PAIR1 mask0
@@ -354,6 +354,7 @@ struct PairV8Args {
     int n_buckets;
     PairV8Bucket buckets[kMaxPairV8Buckets];
 };
+static_assert(sizeof(PairV8Args) <= 4096, "PairV8Args must stay under the CUDA by-value kernel parameter limit");
 
 __device__ __forceinline__ uint32_t bfe16(uint32_t v, uint32_t pos) { return (v >> pos) & 0xffffu; }
 

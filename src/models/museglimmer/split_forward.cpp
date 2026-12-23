@@ -109,7 +109,7 @@ bool Session::split_sync() const {
 }
 
 // The main card sends its layers' rows to the next card.
-void Session::split_main_body(int rows, int64_t full_keys) {
+void Session::split_main_body(int rows, int64_t dma_prefix) {
     Shared& x = *x_;
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
@@ -118,7 +118,7 @@ void Session::split_main_body(int rows, int64_t full_keys) {
         bk::PdlScope pdl(true, true);
         embed_tokens(m_, x.io, rows, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        layers(x, 0, m_.cut().end(0), rows, full_keys, stream_);
+        layers(x, 0, m_.cut().end(0), rows, stream_, false, dma_prefix);
     }
     const SplitShared::Hand& h = sp.into[1];
     bk::copy_from_mapped(h.x, x.x, n, stream_);
@@ -145,7 +145,7 @@ void Session::split_head_body(int rows, int head, float* logits) {
 }
 
 // A later card: the rows of the card before it, its layers, the rows on to the next card or (the last) back to the main one.
-void Session::split_card_body(int card, int rows, int64_t full_keys) {
+void Session::split_card_body(int card, int rows, int64_t dma_prefix) {
     SplitShared& sp = *sh_->split;
     SplitShared::Card& cd = sp.cards[(size_t) card];
     Shared& x = *cd.sh;
@@ -157,7 +157,7 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
     bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
     {
         bk::PdlScope pdl(true, true);
-        layers(x, m_.cut().begin(card), m_.cut().end(card), rows, full_keys, st);
+        layers(x, m_.cut().begin(card), m_.cut().end(card), rows, st, false, dma_prefix);
     }
     if (card + 1 < m_.cut().cards()) {
         const SplitShared::Hand& out = sp.into[(size_t) card + 1];
@@ -170,7 +170,7 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
 
 // Capture the entire window before submitting its first graph. A failed submission leaves
 // only a finite prefix of the chain in flight, with no waits on unsubmitted work.
-bool Session::split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err) {
+bool Session::split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix) {
     SplitShared& sp = *sh_->split;
     const int n = m_.cut().cards();
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !sp.sync()) {
@@ -189,9 +189,14 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
     if (view_) {
-        key = {(uint64_t) full_keys, (uint64_t) rows};
-        for (int i = 0; i < view_->n; ++i)
+        key = {(uint64_t) rows};
+        for (int i = 0; i < view_->n; ++i) {
             key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows, (uint64_t) view_->head[i]});
+            if (m_.kv_host_vmm()) {
+                key.push_back((uint64_t) host_dma_prefix(view_->reqs[i].pos));
+                key.push_back((uint64_t) host_stage_bucket(view_->reqs[i].pos + view_->reqs[i].n_tokens, m_.context()));
+            }
+        }
         gs = sp.batch.find(key);
     } else if (auto it = split_graphs_.find(shape); it != split_graphs_.end()) {
         gs = &it->second;
@@ -202,8 +207,8 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
             const core::OnDevice on(m_.device_of(c));
             const cudaStream_t st = c > 0 ? sp.cards[(size_t) c].stream : stream_;
             if (!fresh[(size_t) c].begin(st, err)) return false;
-            if (c > 0) split_card_body(c, rows, full_keys);
-            else split_main_body(rows, full_keys);
+            if (c > 0) split_card_body(c, rows, dma_prefix);
+            else split_main_body(rows, dma_prefix);
             if (!fresh[(size_t) c].end(st, err)) return false;
         }
         if (head > 0 || std::any_of(sp.tap.begin(), sp.tap.end(), [](const float* p) { return p != nullptr; })) {
