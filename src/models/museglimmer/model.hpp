@@ -218,8 +218,9 @@ inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChu
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.
+/// With a loop adapter whose core this range holds (`lc`), the extra slots' cells follow the layers' in slot order.
 void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap,
-                int l0 = 0, int l1 = -1);
+                int l0 = 0, int l1 = -1, const model::loop::Config& lc = {});
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows);
@@ -231,7 +232,7 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true);
+                                  int l0 = 0, int l1 = -1, bool main = true, const model::loop::Config& lc = {});
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false);

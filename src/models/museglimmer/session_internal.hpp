@@ -24,6 +24,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/loop_hooks.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
@@ -222,7 +223,10 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
                  bool tree = false);
     bool check(std::string& err);
-    KvSegs kv_segs(int l) const;
+    // a visit's LoRA delta on `target` into y's rows (ldy apart) from x (ldx apart, n rows); false (loop_err_ set) on a
+    // kernel failure
+    bool loop_delta(const LoopStep& v, int target, const float* x, int64_t ldx, float* y, int64_t ldy, int rows, cudaStream_t st);
+    KvSegs kv_segs(int slot) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
@@ -264,7 +268,15 @@ private:
     cudaStream_t stream_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
-    std::vector<SegKv> caches_;              // [layer]
+    std::vector<SegKv> caches_;              // [slot]: the layers' own, then the loop adapter's extra core slots (loop_slot)
+    std::vector<LoopStep> steps_;            // the visit list (loop_steps; one visit per layer without an adapter)
+    float* R_anchor_ = nullptr;              // [kBatchRows][n_embd] FP32: R entering core_lb (Visit::save_anchor)
+    float* R_mprev_ = nullptr;               // [kBatchRows][n_embd] FP32: R after core_le - 1 of the previous pass
+    bk::LoopScratch loop_sc_;                // the shared loop kernels' row-driver scratch (with an adapter)
+    float* lora_tmp_ = nullptr;              // [kBatchRows][max rank]: loop_lora_rows' intermediate
+    float* loop_in_ = nullptr;               // [kBatchRows][max(E, n_ff)]: a LoRA input widened to FP32 rows
+    float* loop_gu_ = nullptr;               // [2][kBatchRows][n_ff]: the gate and up product rows of a LoRA visit
+    std::string loop_err_;                   // the loop kernels' last error (check() reports it)
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one

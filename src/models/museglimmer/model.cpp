@@ -45,16 +45,17 @@ KvType kv_type_of(const std::string& kv) {
 uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
 // One conversation's caches and fixed region at `context` positions.
-uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows) {
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, const model::loop::Config& lc) {
     uint64_t n = pool_fixed_bytes(g, drafter, rows);
     for (int l = 0; l < g.n_layers; ++l)
         n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
-    return n;
+    return n + loop_extra_bytes(g, kv, lc, 0, g.n_layers, context);
 }
 
 }  // namespace
 
-void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1) {
+void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1,
+                const model::loop::Config& lc) {
     full.clear();
     ring.clear();
     ring_cap = ring_cells(g);
@@ -63,6 +64,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
         to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
     }
+    loop_extra_cells(g, kv, lc, l0, l1 < 0 ? g.n_layers : l1, full, ring);
 }
 
 namespace {
@@ -86,11 +88,11 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran, int l0, int l1,
-                                  bool main) {
+                                  bool main, const model::loop::Config& lc) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
-    pool_cells(g, kv, full, ring, ring_cap, l0, l1);
+    pool_cells(g, kv, full, ring, ring_cap, l0, l1, lc);
     const auto stride = [](const std::vector<uint64_t>& v) {   // add_cells: each cache at a 16-byte offset
         uint64_t n = 0;
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
@@ -365,6 +367,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     // cache (Session::disk_identity_extra).  The session's extra KV slots come with the layout wiring, not here.
     const auto finish_loop = [&]() -> model::Result {
         if (!loop_ck.cfg.on()) return {};
+        // the decode passes' LoRA deltas add to the NVFP4 products' FP32 rows (design §3) and the forward runs on one card
+        if (pack_.has_stq || pack_.mx8)
+            return fail("the looped adapter's decode LoRAs need the NVFP4 pack (this pack is " + std::string(pack_.has_stq ? "STQ_PAIR1" : "MXFP8") + ")");
+        if (cut_.split()) return fail("a looped adapter needs the whole model on one card: run without --gpu-mode split");
         const int loop_dev = cut_.split() ? loop_device(loop_ck.cfg, cut_.first, cut_.devices, g.n_layers) : -1;
         {
             const core::OnDevice on(loop_dev);
@@ -541,11 +547,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     pool_spares_ = {spare + vision_extra};
     const uint64_t one_conv =
         shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows()) + spare + vision_extra +
-        kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), loop_cfg_);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran, 0, -1, true, loop_cfg_);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
@@ -706,15 +712,25 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
+    model::loop::Config loop_cfg;
+    if (req.loop.given()) {
+        model::loop::Checkpoint ck;
+        std::string e;
+        if (!loop_checkpoint_read(req.loop.adapter, req.loop.passes, g, ck, e)) {
+            p.reason = "museglimmer: " + e;
+            return;
+        }
+        loop_cfg = ck.cfg;
+    }
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, loop_cfg);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, loop_cfg);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {

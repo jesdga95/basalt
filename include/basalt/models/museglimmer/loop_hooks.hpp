@@ -78,6 +78,20 @@ uint64_t loop_extra_bytes(const Geometry& g, KvType kv, const LoopAdapter* a, in
 /// The stage's visits in order, with their KV slots.
 std::vector<LoopStep> loop_steps(const Geometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
 
+/// The decode forward's FP32 product rows a LoRA target's delta adds to (design §3): the stacked qgkv rows, the o rows,
+/// the MLP's gate rows, its up rows, or the down rows.
+enum class LoopProduct : int { qgkv, o, gate, up, down };
+
+/// Where a visit's delta lands: rows [offset, offset + width) of `product`'s FP32 product rows (the product's own row
+/// stride is the caller's).  The slices of one product do not overlap.
+struct LoopSlice {
+    LoopProduct product = LoopProduct::qgkv;
+    int64_t offset = 0, width = 0;
+};
+
+/// The target's slice in the decode forward; false for a target outside [0, kLoopTargets).
+bool loop_decode_slice(const Geometry& g, int target, LoopSlice& out);
+
 /// Reads the checkpoint at `path` with `passes` (0: its num_passes) against the model (host only): before a layer split
 /// is planned, so a cut inside the core is refused.  The reader folds every per-pass gate (workspace entry, mixer,
 /// LoRA B) into the host tables; the model keeps no gate math of its own.

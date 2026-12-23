@@ -193,14 +193,21 @@ exam-style run). More thorough testing only if looping + adapter training works 
             reads `--loop-adapter` before the split, uploads on the core's card, sets `ModelDesc::state_identity`;
             `split_place` refuses a cut inside the core; `finish_flags` checks `--loop-passes` needs `--loop-adapter`
             (task-bf7e263b, PR #5).
-      - [ ] layout wiring: `pool_cells` / `kv_floor_shape` / session caches account for the extra slots.
+      - [x] 3/4 layout wiring + decode forward (design §8 steps 2, 4): `pool_cells` / `kv_floor_shape` / session caches
+            account for the extra slots; `Session::layers` runs `loop_steps`, reads/writes each visit's own KV slot,
+            applies entry/mixer kernels, q/k/v/o/gate/up/down LoRA deltas (gate/up as two FP32 products, one bf16 round),
+            `save_anchor` / `save_mprev`, final-visit drafter taps; T=1 / no adapter keeps the base path
+            (task-5bedd076, PR #6).
 - [ ] Parity + unit tests for the new hooks; `ctest -R loop` still green.
       - [x] `museglimmer_loop_spec_test`, `museglimmer_loop_slots_test` (CPU; §7 numbers: 288 MiB global +
             48.375 MiB window per lane at T=2) pass — `ctest -R museglimmer_loop` 2/2 (task-b914b3c3, PR #3).
       - [x] `museglimmer_loop_ckpt_test` (CPU, 57 checks): reader vs the museglimmer spec, folded entry/mixer/LoRA-B
             gates at slot(pass-1)/slot(T-1-pass), identity vs T and content, upload arena, `loop_device`, refusals —
             `ctest -R museglimmer_loop` 3/3, `ctest -R loop` 8/8 (task-bf7e263b, PR #5).
-      - [ ] `museglimmer_loop_parity_test`, prompt-vs-decode agreement, save/restore round-trip.
+      - [x] `museglimmer_loop_parity_test` (CPU, 54 checks): decode slices, synthetic delta once per target slice vs
+            FP32 reference, T=1 visit list, zero-init T=2 adapter logits hash == unlooped — `ctest -R museglimmer_loop`
+            4/4, `ctest -R loop` 9/9 (task-5bedd076, PR #6).
+      - [ ] prompt-vs-decode agreement, save/restore round-trip.
 
 ### Phase 3 — Evaluate training-free loop (Light, no adapter)
 - [ ] Run 2-pass / 3-pass on the frozen base with a zero-init adapter; measure benchmark deltas, token counts,
@@ -234,6 +241,8 @@ exam-style run). More thorough testing only if looping + adapter training works 
 
 - 2026-12-23: Fork + clone; PR #2534 merged to `loop/shared-core` (`3bf8d15b7`); roadmap created; kanban
   goal + tasks posted. Toolchain gap found: no CUDA 13 toolkit (gate for Rob).
+- 2026-12-23 PR #6 (task-5bedd076): museglimmer loop decode forward on the visit list with per-visit KV slots,
+  entry/mixer, LoRA deltas and the CPU parity test; `ctest -R museglimmer_loop` 4/4, `ctest -R loop` 9/9.
 - 2026-12-23 (later): loop tests 3/5 pass (schedule, checkpoint 71/71, kernels parity); baseline run in the 5090
   window: stock Glimmer NVFP4 KLD 0.04925 / top-1 93.09% (matches docs), Amuse-Glummer KLD 0.5161 / top-1 77.90%; :8011
   restarted 14:46 EST. Dispatch lanes repointed from dead :8892 to the DeepSeek :8000 serve.

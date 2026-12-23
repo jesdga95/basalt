@@ -48,6 +48,11 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
 }
 
 bool Session::check(std::string& err) {
+    if (!loop_err_.empty()) {
+        err = loop_err_;
+        loop_err_.clear();
+        return false;
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("CUDA: ") + cudaGetErrorString(e);
@@ -56,16 +61,31 @@ bool Session::check(std::string& err) {
     return true;
 }
 
-// The caches of layer l for the rows of the call: the batch window's segments, or this session's own.
-KvSegs Session::kv_segs(int l) const {
+// The caches of slot `slot` (a layer's own, or one of the loop adapter's extra core slots) for the rows of the call: the
+// batch window's segments, or this session's own.
+KvSegs Session::kv_segs(int slot) const {
     KvSegs s;
     if (!view_) {
-        s.c[0] = caches_[(size_t) l];
+        s.c[0] = caches_[(size_t) slot];
         return s;
     }
     s.at = view_->w.device_segs();
-    for (int i = 0; i < view_->n; ++i) s.c[i] = static_cast<const Session*>(view_->ss[i])->caches_[(size_t) l];
+    for (int i = 0; i < view_->n; ++i) s.c[i] = static_cast<const Session*>(view_->ss[i])->caches_[(size_t) slot];
     return s;
+}
+
+// A visit's LoRA delta on `target` (loop_hooks.hpp loop_decode_slice names its rows).
+bool Session::loop_delta(const LoopStep& v, int target, const float* x, int64_t ldx, float* y, int64_t ldy, int rows,
+                         cudaStream_t st) {
+    const LoopAdapter* const lp = m_.loop();
+    const bk::LoopLora* const w = lp != nullptr ? lp->lora(v, target) : nullptr;
+    if (w == nullptr) return true;
+    std::string ke;
+    if (!bk::loop_lora_rows(*w, x, ldx, y, ldy, rows, lora_tmp_, st, ke)) {
+        loop_err_ = std::string("museglimmer loop: the ") + kLoopTargetNames[target] + " delta: " + ke;
+        return false;
+    }
+    return true;
 }
 
 // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
@@ -146,14 +166,52 @@ void Session::body(int rows, int head, float* logits, bool tree) {
 constexpr int64_t kWarmKeys = 8192;
 
 void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree) {
-    const int E = g_.n_embd;
+    const int E = g_.n_embd, F = g_.n_ff;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
-    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
+    const LoopAdapter* const lp = m_.loop();
+    // the looped adapter's visit list (one visit per layer, nothing added, without an adapter)
+    for (const LoopStep& v : steps_) {
+        if (v.layer < l0 || v.layer >= l1) continue;
+        const int l = (int) v.layer;
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
+        if (v.kv_slot < 0) {   // (a visit with no slot cannot happen; refuse rather than read cache 0)
+            loop_err_ = "museglimmer loop: layer " + std::to_string(l) + " has no KV slot";
+            return;
+        }
+        // ANCHOR: R entering core_lb on pass 0
+        if (v.save_anchor && cudaMemcpyAsync(R_anchor_, x.x, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            loop_err_ = "museglimmer loop: copying the anchor failed";
+            return;
+        }
+        // the adapter's workspace entry and cross-pass mixer on R (x.x, FP32 rows); R then needs the layer's norm again
+        const bk::LoopEntry* const le = lp != nullptr && v.entry ? lp->entry(v) : nullptr;
+        const bk::LoopMixer* const lm = lp != nullptr && v.mixer >= 0 ? lp->mixer(v) : nullptr;
+        if (le != nullptr || lm != nullptr) {
+            std::string ke;
+            if ((le != nullptr && !bk::loop_entry_rows(*le, R_anchor_, R_mprev_, x.x, rows, 1, E, loop_sc_, st, ke)) ||
+                (lm != nullptr && !bk::loop_mixer_rows(*lm, R_mprev_, x.x, rows, 1, E, loop_sc_, st, ke))) {
+                loop_err_ = "museglimmer loop: layer " + std::to_string(l) + (le != nullptr ? " entry: " : " mixer: ") + ke;
+                return;
+            }
+            wg::norm_pack(x.x, w.attn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+        }
+        // a visit with a LoRA set (pass p >= 1 in the core, a coda set): the deltas add to the products' FP32 rows
+        const bool looped = lp != nullptr && v.lora >= 0;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        if (looped) {   // q, k, v (and the attention gate): the qgkv slices, before attn_prep
+            bk::to_f32(static_cast<const uint16_t*>(x.act), loop_in_, (int64_t) rows * E, st);
+            for (const int t : {kLoopQ, kLoopK, kLoopV, kLoopAttnGate}) {
+                LoopSlice sl;
+                if (!loop_decode_slice(g_, t, sl) || sl.product != LoopProduct::qgkv) {
+                    loop_err_ = "museglimmer loop: no qgkv slice for target " + std::to_string(t);
+                    return;
+                }
+                if (!loop_delta(v, t, loop_in_, E, x.qg + sl.offset, QG, rows, st)) return;
+            }
+        }
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -161,7 +219,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.sh = s;
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
-        p.kv = kv_segs(l);
+        p.kv = kv_segs((int) v.kv_slot);   // the visit's own cache
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
@@ -184,11 +242,45 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         attn_rows(a, qd, rows, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (looped) {   // the o rows, before add_norm_pack (the product's input is the attention's bf16 rows in x.act)
+            bk::to_f32(static_cast<const uint16_t*>(x.act), loop_in_, (int64_t) rows * E, st);
+            LoopSlice sl;
+            if (!loop_decode_slice(g_, kLoopO, sl)) {
+                loop_err_ = "museglimmer loop: no o slice";
+                return;
+            }
+            if (!loop_delta(v, kLoopO, loop_in_, E, x.tmp + sl.offset, E, rows, st)) return;
+        }
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
+        // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down). A LoRA visit
+        // runs gate and up as two FP32 products, adds their deltas, SwiGLU and one bf16 round (design §3).
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
+        } else if (looped) {
+            float* const gate = loop_gu_;
+            float* const up = loop_gu_ + (size_t) kBatchRows * F;
+            product(x, w.gate, gate, F, rows, x.act, st);
+            product(x, w.up, up, F, rows, x.act, st);
+            bk::to_f32(static_cast<const uint16_t*>(x.act), loop_in_, (int64_t) rows * E, st);
+            LoopSlice sg, su;
+            if (!loop_decode_slice(g_, kLoopGate, sg) || !loop_decode_slice(g_, kLoopUp, su)) {
+                loop_err_ = "museglimmer loop: no gate/up slice";
+                return;
+            }
+            if (!loop_delta(v, kLoopGate, loop_in_, E, gate + sg.offset, F, rows, st) ||
+                !loop_delta(v, kLoopUp, loop_in_, E, up + su.offset, F, rows, st))
+                return;
+            bk::swiglu_bf16(gate, up, x.act_h, rows, F, F, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            // the down rows, before ffn_end (the product's input is the SwiGLU's bf16 rows)
+            bk::to_f32(static_cast<const uint16_t*>(x.act_h), loop_in_, (int64_t) rows * F, st);
+            LoopSlice sd;
+            if (!loop_decode_slice(g_, kLoopDown, sd)) {
+                loop_err_ = "museglimmer loop: no down slice";
+                return;
+            }
+            if (!loop_delta(v, kLoopDown, loop_in_, F, x.mlp + sd.offset, E, rows, st)) return;
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
                           x.stq, st);
@@ -217,8 +309,15 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, st);
+        // M: R after the core's last visit of every pass but the last (the entry and the mixers read it)
+        if (v.save_mprev && cudaMemcpyAsync(R_mprev_, x.x, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            loop_err_ = "museglimmer loop: copying M failed";
+            return;
+        }
+        // Visit::materialize: the decode residual is FP32 rows throughout (x.x) and every kernel reads them whole, so
+        // there is nothing to flush (the prompt path's chunk residual is a separate checkpoint, design §4)
         for (int j = 0; j < kTaps; ++j) {
-            if (kTapLayers[j] != l) continue;
+            if (kTapLayers[j] != l || !v.final) continue;   // a tap inside the core is its layer's final visit
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
             else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
         }

@@ -151,7 +151,11 @@ bool Session::init(std::string& err) {
         return false;
     }
     bool ok = true;
-    caches_.assign((size_t) g_.n_layers, SegKv{});
+    const LoopAdapter* const lp = m_.loop();
+    const model::loop::Config lc = lp != nullptr ? lp->config() : model::loop::Config{};
+    const int64_t extra_slots = model::loop::runs(lc, 0, g_.n_layers) ? (int64_t) (lc.passes - 1) * lc.core_len() : 0;
+    steps_ = loop_steps(g_, lp, 0, g_.n_layers);
+    caches_.assign((size_t) (g_.n_layers + extra_slots), SegKv{});
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
@@ -166,7 +170,7 @@ bool Session::init(std::string& err) {
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
         {
             std::vector<uint64_t> full, ring;
-            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card), lc);
             if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
@@ -185,12 +189,41 @@ bool Session::init(std::string& err) {
                 c.cs = c.vcs = full_cs;
             }
         }
+        if (extra_slots > 0) {   // the loop adapter's extra slots, in the order loop_extra_cells appended them: pass, then layer
+            const int64_t l0 = std::max<int64_t>(m_.cut().begin(card), lc.core_lb), l1 = std::min<int64_t>(m_.cut().end(card), lc.core_le);
+            for (int p = 1; p < lc.passes; ++p)
+                for (int64_t l = l0; l < l1; ++l) {
+                    SegKv& c = caches_[(size_t) (g_.n_layers + (int64_t) (p - 1) * lc.core_len() + (l - lc.core_lb))];
+                    if (g_.swa[(size_t) l]) {
+                        c.cap = ring_cap;
+                        c.k = ring_at[ring_next++];
+                        c.v = ring_at[ring_next++];
+                        c.cs = c.vcs = ring_cs;
+                    } else {
+                        c.cap = m_.context();
+                        c.k = full_at[full_next++];
+                        c.v = full_at[full_next++];
+                        c.cs = c.vcs = full_cs;
+                    }
+                }
+        }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
+    if (lp != nullptr) {   // the loop adapter's decode buffers (kBatchRows rows: a batch window's widest)
+        const int E = g_.n_embd, F = g_.n_ff, rank = std::max(lp->max_rank(), 1);
+        const size_t R = (size_t) kBatchRows;
+        R_anchor_ = (float*) alloc(R * E * 4, ok);
+        R_mprev_ = (float*) alloc(R * E * 4, ok);
+        lora_tmp_ = (float*) alloc(R * (size_t) rank * 4, ok);
+        loop_in_ = (float*) alloc(R * (size_t) std::max(E, F) * 4, ok);
+        loop_gu_ = (float*) alloc(2 * R * (size_t) F * 4, ok);
+        float* const sc = (float*) alloc(bk::loop_scratch_floats((int64_t) R, 1, E, rank).total() * 4, ok);
+        if (ok && sc != nullptr) loop_sc_ = bk::loop_scratch_at(sc, (int64_t) R, 1, E, rank);
+    }
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);

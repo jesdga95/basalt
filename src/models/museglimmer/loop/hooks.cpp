@@ -118,6 +118,21 @@ std::vector<LoopStep> loop_steps(const Geometry& g, const LoopAdapter* a, int64_
     return steps;
 }
 
+bool loop_decode_slice(const Geometry& g, int target, LoopSlice& out) {
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, F = g.n_ff;
+    switch (target) {
+        case kLoopQ: out = {LoopProduct::qgkv, 0, qd}; return true;
+        case kLoopK: out = {LoopProduct::qgkv, 2 * qd, kd}; return true;
+        case kLoopV: out = {LoopProduct::qgkv, 2 * qd + kd, kd}; return true;
+        case kLoopAttnGate: out = {LoopProduct::qgkv, qd, qd}; return true;
+        case kLoopO: out = {LoopProduct::o, 0, E}; return true;
+        case kLoopGate: out = {LoopProduct::gate, 0, F}; return true;
+        case kLoopUp: out = {LoopProduct::up, 0, F}; return true;
+        case kLoopDown: out = {LoopProduct::down, 0, E}; return true;
+        default: return false;
+    }
+}
+
 bool loop_checkpoint_read(const std::string& path, int passes, const Geometry& g, model::loop::Checkpoint& ck,
                           std::string& err) {
     return model::loop::read_checkpoint(path, passes, loop_model_spec(g), ck, err);
