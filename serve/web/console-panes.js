@@ -41,7 +41,7 @@ function slotRows(rows, series, all = rows) {
 }
 const seg = parts => `<div class="sbar">${parts.map(p => `<i style="width:${(clamp(p[1], 0, 1) * 100).toFixed(2)}%;background:${p[0]}"></i>`).join("")}</div>`;
 const ep = p => String(p || "-").replace("/v1/", "").replace("chat/completions", "chat");
-const kv = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`;
+const kv = (k, v, cls) => `<div><dt>${k}</dt><dd${cls ? ` class="${cls}"` : ""}>${v}</dd></div>`;
 const kvs = rows => `<dl class="kv sm">${rows.filter(Boolean).map(r => kv(r[0], r[1])).join("")}</dl>`;
 // each section: heading, the headline figure, its graphic right under it, then the rows that detail it. A row whose field the
 // server does not send yet (PENDING) is left out
@@ -135,21 +135,35 @@ function slotsDown(total) {
     + `<section><h4>${esc(BTI18N.t('slots.context'))}</h4><div class="big"><b>-</b></div><div class="vis">${seg([])}</div></section></div></article>`;
   return `<div class="sdown"><div class="scards n${n}">${Array.from({ length: n }, (_, k) => card(k)).join("")}</div></div>`;
 }
+// one row per replica of a pool: its GPU, live state, slots busy and decode rate
+function replicaRows(replicas) {
+  if (!replicas || !replicas.length) return "";
+  return `<div class="reps">${replicas.map(r => {
+    const s = r.slots || {}, hot = r.state === "generating" || r.state === "reading";
+    const total = num(s.total) ? s.total : 0, active = num(s.active) ? s.active : 0;
+    const slots = !total ? "" : active ? BTI18N.t('hero.slotsBusy', { total, active }) : BTI18N.t('hero.slotsIdle', { total });
+    return `<div class="rep"><span class="gp">${esc(BTI18N.t('hardware.thGpu'))} ${esc(r.gpu)}</span>`
+      + `<span class="st${hot ? " hot" : ""}">${esc(BTI18N.stateLabel(r.state))}</span>`
+      + `<span class="sb">${esc(slots)}</span>`
+      + `<span class="rt">${num(r.tok_s) ? `${fmt(r.tok_s, 1)} ${esc(BTI18N.t('slots.tokS'))}` : "-"}</span></div>`;
+  }).join("")}</div>`;
+}
 // with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
-function drawSlots(all, allSeries, reqs, total, pool) {
+function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
+  const reps = replicaRows(replicas), pane = body => html($("#p-slots"), reps ? `<div class="slp">${reps}${body}</div>` : body);
   const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
   const n = slots.length;
-  if (!all.length) return html($("#p-slots"), slotsDown(total));
-  if (!n) return html($("#p-slots"), `<div class="sidle"><b>${esc(BTI18N.t('slots.noSlotsInUse'))}</b><span> ${esc(BTI18N.t('slots.slotsAvailable', { total }))}</span></div>`);
-  if (n > 4) return html($("#p-slots"), slotRows(slots, series));
+  if (!all.length) return pane(slotsDown(total));
+  if (!n) return pane(`<div class="sidle"><b>${esc(BTI18N.t('slots.noSlotsInUse'))}</b><span> ${esc(BTI18N.t('slots.slotsAvailable', { total }))}</span></div>`);
+  if (n > 4) return pane(slotRows(slots, series));
   // the strips' axis covers each card's number too, so an idle strip's axis is not under it
   const shown = slots.map(s => s.is_processing ? s.tok_s : (mine(reqs, s)[0] || {}).decode_tok_s).filter(num);
   const max = nice(Math.max(20, ...shown, ...series.flatMap(a => a.filter(num)))), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
   // one column per section any slot shows
   const draft = slots.some(drafts), hit = slots.some(s => s.hit != null);
   const want = { draft, hit, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
-  html($("#p-slots"), `<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
+  pane(`<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 
 // GPU energy, in the unit that fits the figure: a request is tenths of a Wh (three digits of it is plenty, and in
@@ -244,12 +258,54 @@ function lastList(reqs, best) {
     + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} tok/s</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;
 }
 function cacheList(conv, live) {
-  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv, refused = up && num(conv.refused) && conv.refused > 0;
-  if (!cached(conv, live) && !refused) return "";
-  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${cached(conv, live) ? kv(esc(BTI18N.t('requests.cached')), esc(BTI18N.t('requests.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }))) : ""}`
-    + (num(conv.evictions) && cached(conv, live) ? kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(conv.evictions)) : "")
-    + (refused ? kv(esc(BTI18N.t('requests.parkingRefused')), fmt(conv.refused)) : "")
-    + (num(conv.restored) && cached(conv, live) ? kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) }))) : "") + `</dl>`;
+  const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv;
+  if (!up) return "";
+  // an off tier is said, not hidden: the server seeds the configured sizes (0 = that tier off); an engine too old
+  // to seed reports nothing and its figures stand in for the state
+  const ramOff = conv.cache_mib !== undefined && !(conv.cache_mib > 0 && (conv.cache_slots ?? 4) > 0);
+  const diskOn = conv.disk_files !== undefined;
+  // only a seeded zero budget says the tier is off: an engine too old to report a disk figure leaves the tier unknown,
+  // and an unknown tier has no row (the figures above still stand in for whatever it is)
+  const diskOff = conv.disk_mib !== undefined ? conv.disk_mib <= 0 : false;
+  const ram = num(conv.parked) ? conv.parked : 0;
+  const diskN = diskOn ? conv.disk_files : 0;
+  const refused = num(conv.refused) ? conv.refused : 0;
+  const evicted = num(conv.evictions) ? conv.evictions : 0;
+  const dropped = num(conv.dropped) ? conv.dropped : 0;
+  const retained = num(conv.retained) ? conv.retained : 0;
+  const restored = num(conv.restored) ? conv.restored : 0;      // num() asks "is a number", so the value is what counts
+  // the disk tier's own activity, summed here because the panel's own visibility depends on it: a tier that has
+  // streamed parks and trimmed files but holds none right now has done work, and a quiet RAM tier must not hide it.
+  // num() is a predicate (true/false, not the value), so the sums add the raw metrics: a zero counter sums to zero
+  const io = (conv.disk_read_bytes || 0) + (conv.disk_written_bytes || 0) + (conv.disk_streamed_bytes || 0);
+  const lost = (conv.disk_evicted || 0) + (conv.disk_dropped || 0);
+  const declined = (conv.disk_refused_budget || 0) + (conv.disk_refused_queue || 0) + (conv.disk_refused_volume || 0);
+  const active = ram || diskN || refused || evicted || dropped || retained || io || lost || declined || restored;
+  if (!active && !ramOff && !diskOff) return "";
+  // the GiB is what the tier's budget is charged, and the K/V retained for the next turn is part of it without being
+  // a parked conversation: said on its own row, so an emptied tier does not read as 0 chats holding 0.3 GiB
+  let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.ramTierLine', {
+                        n: ram, gib: gib(conv.bytes), budget: gib((conv.cache_mib || 0) * 1024 * 1024) })));
+  if (!ramOff && retained) rows += kv(esc(BTI18N.t('requests.kvRetained')), esc(BTI18N.t('requests.kvRetainedLine', { gib: gib(retained) })));
+  // both tiers' evictions say the same pair: what left the tier, and what of that was lost rather than handed down
+  if (evicted || dropped) rows += kv(esc(BTI18N.t('requests.ramEvictions')), esc(BTI18N.t('requests.ramEvictionsLine', { evicted: fmt(evicted), dropped: fmt(dropped) })));
+  if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramTierDeclinesTip'))}"><dt>${esc(BTI18N.t('requests.ramTierDeclines'))}</dt><dd>${fmt(refused)}</dd></div>`;
+  // the GiB beside the budget is the figure the tier's cap is enforced against: disk_bytes counts the conversations
+  // queued for the writer too, whose files do not exist yet, so one park in flight read as a tier near its cap while
+  // the trim's own figure sat well under it (#2581). An engine too old to report the counted figure keeps its number.
+  rows += diskOff ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.tierOff')), "off")
+                  : diskOn ? kv(esc(BTI18N.t('requests.diskTier')), esc(BTI18N.t('requests.diskTierLine', {
+                      n: diskN, gib: gib(num(conv.disk_counted) ? conv.disk_counted : conv.disk_bytes), budget: gib(conv.disk_budget) })))
+                           : "";
+  if (diskOn) {
+    // the tier's own counters, already summed above: what moved, what was lost, and what admission turned away
+    if (io) rows += kv(esc(BTI18N.t('requests.diskIo')), esc(BTI18N.t('requests.diskIoLine', { read: gib(conv.disk_read_bytes), written: gib(conv.disk_written_bytes), streamed: gib(conv.disk_streamed_bytes) })));
+    if (lost) rows += kv(esc(BTI18N.t('requests.diskEvictions')), esc(BTI18N.t('requests.diskEvictionsLine', { evicted: fmt(conv.disk_evicted), dropped: fmt(conv.disk_dropped) })));
+    if (declined) rows += kv(esc(BTI18N.t('requests.diskTierDeclines')), esc(BTI18N.t('requests.diskTierDeclinesLine', { budget: fmt(conv.disk_refused_budget), queue: fmt(conv.disk_refused_queue), volume: fmt(conv.disk_refused_volume) })));
+  }
+  if (restored) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
+  return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${rows}</dl>`;
 }
 // the pane's skeleton is built once and the queue and the table below it are patched in place, so a running request
 // updates its own row instead of rebuilding the whole pane every poll. A DOM that does not parse innerHTML (the tests')

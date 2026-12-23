@@ -249,12 +249,10 @@ def _loopback_host(host) -> bool:
     return name == "localhost" or loopback_peer(name) or name in ("0.0.0.0", "::")
 
 
-def remote_reason(client_address, headers) -> str:
-    """"" when a request is provably from this machine, else why not. Only the socket peer can make a request local;
-    headers can only make it remote: a proxy's forwarding headers, a Host that is not a loopback name, any Origin or a
-    Fetch Metadata value other than `none`, which a desktop app's main process sends. No web page counts as local, the
-    server's own neither. Unparsable headers count too: the parser drops whatever follows a malformed line, which can
-    hide a proxy's own."""
+def _elsewhere(client_address, headers) -> str:
+    """"" when a request comes from this machine, page or program, else why not. Only the socket peer can make a request
+    local; headers can only make it remote: a proxy's forwarding headers or a Host that is not a loopback name.
+    Unparsable headers count too: the parser drops whatever follows a malformed line, which can hide a proxy's own."""
     if not peer_of(client_address):
         return "no-peer"
     if not loopback_peer(peer_of(client_address)):
@@ -267,9 +265,42 @@ def remote_reason(client_address, headers) -> str:
     hosts = headers.get_all("Host") or []
     if len(hosts) != 1 or not _loopback_host(hosts[0]):
         return "host"
+    return ""
+
+
+def remote_reason(client_address, headers) -> str:
+    """"" when a request is provably from a program of this machine, else why not: _elsewhere(), any Origin or a Fetch
+    Metadata value other than `none`, which a desktop app's main process sends. No web page counts as local, the
+    server's own neither."""
+    why = _elsewhere(client_address, headers)
+    if why:
+        return why
     if headers.get_all("Origin") or any(v.strip().lower() != "none" for v in headers.get_all("Sec-Fetch-Site") or []):
         return "origin"
     return ""
+
+
+def own_page(headers) -> bool:
+    """Whether a request is a script's of the page this server itself served: its one Origin is http(s) on exactly the
+    address in its one Host header, and a browser that says where the request comes from says the same origin. Neither
+    --cors-origin nor --allowed-host widens it, and a request without an Origin is not a page's."""
+    origins, hosts = headers.get_all("Origin") or [], headers.get_all("Host") or []
+    if len(origins) != 1 or len(hosts) != 1:
+        return False
+    scheme, sep, rest = origins[0].strip().lower().partition("://")
+    return (bool(sep) and scheme in ("http", "https") and bool(rest) and rest == hosts[0].strip().lower()
+            and all(v.strip().lower() == "same-origin" for v in headers.get_all("Sec-Fetch-Site") or []))
+
+
+def may_save(client_address, headers, api_key: str) -> bool:
+    """Whether the console's page may change the config file, once the request has passed the API key check: only the
+    server's own page and, where no key says who is asking, only in a browser on this machine."""
+    return own_page(headers) and (bool(api_key) or not _elsewhere(client_address, headers))
+
+
+def on_this_machine(client_address, headers) -> bool:
+    """Whether a request is from the server's own page in a browser on this machine, key or not."""
+    return own_page(headers) and not _elsewhere(client_address, headers)
 
 
 def origins_of(value, key: str, wildcard: bool) -> list[str]:
