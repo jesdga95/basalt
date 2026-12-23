@@ -489,9 +489,11 @@ int main() {
             add("ffn_gate_up", 2 * 19968, 6656);
             add("ffn_down", 6656, 19968);
         }
-        const uint64_t expected_layer = mx8_bytes(8704, 6656) + mx8_bytes(6656, 4096) + mx8_bytes(2 * 19968, 6656) + mx8_bytes(6656, 19968);
+        using basalt::core::cuda_malloc_bytes;   // a matrix takes whole allocations, a cache starts at a 16-byte offset
+        const uint64_t expected_layer = cuda_malloc_bytes(mx8_bytes(8704, 6656)) + cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
+                                        cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) + cuda_malloc_bytes(mx8_bytes(6656, 19968));
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
-        const uint64_t gcell = (uint64_t) kv_cell_bytes(KvType::I8, 2, 128);
+        const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
