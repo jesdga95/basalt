@@ -133,7 +133,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
   experts of a mixture of experts, read the last layers of a long prompt, or both.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
-- **tensor:** every layer sharded across two cards; both cards compute every token. Qwen4-35B-A3B and Muse Glimmer 1.5 run
+- **tensor:** every layer sharded across two cards; both cards compute every token. Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5 run
   it on exactly two cards ([tensor mode](#tensor-mode)).
 
 | Model | peer | split | tensor |
@@ -188,7 +188,7 @@ Shares stay fixed for the run. What a share divides depends on the mode.
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
 | split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
-| tensor | each card's equal half of each layer's sharded weights (Qwen4-35B-A3B and Muse Glimmer 1.5) | equal halves; an explicit `gpu-share` is refused |
+| tensor | each card's equal half of each layer's sharded weights (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5) | equal halves; an explicit `gpu-share` is refused |
 | peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first. Flash-Next and Qwen4-35B-A3B then deal copies of the main card's coldest experts until the peers' room is gone | the peers' measured host links when the model measured every peer, otherwise their free VRAM |
 | peer, prompt layers | the layers of a long prompt's chunk: the main card reads the first part, each card the next by share | memory bandwidth |
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
