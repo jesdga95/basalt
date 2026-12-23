@@ -1,5 +1,6 @@
 // tests/program/grammar_schema_pattern_test.cpp - grammar_schema_test cases: the Perl shorthand pattern
-// classes (\d \D \w \W \s \S), inside and outside a character class, and the negated-class forms.
+// classes (\d \D \w \W \s \S), inside and outside a character class, the negated-class forms, and the
+// JSON-escape-aware string rules (a pattern matches the JSON encoding of the decoded value).
 #include "grammar_schema_fixture.hpp"
 
 namespace grammar_schema_test {
@@ -16,10 +17,10 @@ void test_pattern_shorthand_classes() {
     auto w = build(R"({"type":"string","pattern":"^\\w+$"})");
     CHECK(w && ok(w, "\"abc_123\"") && !ok(w, "\"abc-123\"") && !ok(w, "\"abc 123\"") && !ok(w, "\"\""));
 
-    // \s: ASCII whitespace (space, tab, LF, VT, FF, CR)
+    // \s: ASCII whitespace (space, tab, LF, VT, FF, CR); the control members match as JSON escapes
     auto s = build(R"({"type":"string","pattern":"^\\s+$"})");
-    CHECK(s && ok(s, "\" \"") && ok(s, std::string("\"") + "\t" + "\"") && ok(s, std::string("\"") + " \t" + "\"") &&
-          !ok(s, "\"a\"") && !ok(s, "\"\""));
+    CHECK(s && ok(s, "\" \"") && ok(s, "\"\\t\"") && ok(s, "\" \\t\\n\"") &&
+          !ok(s, std::string("\"") + "\t" + "\"") && !ok(s, "\"a\"") && !ok(s, "\"\""));
 
     // \S: non-whitespace
     auto S = build(R"({"type":"string","pattern":"^\\S+$"})");
@@ -63,6 +64,26 @@ void test_pattern_shorthand_classes() {
     // two whitespace-separated words
     auto two = build(R"({"type":"string","pattern":"^\\S+\\s+\\S+$"})");
     CHECK(two && ok(two, "\"hello world\"") && !ok(two, "\"prompt\"") && !ok(two, "\"two words extra\""));
+
+    // JSON soundness: a pattern string rule matches the JSON encoding of the decoded value, so it can
+    // never cross the closing quote or admit a raw control byte (invalid JSON).
+    auto items = build(R"({"type":"object","properties":{"items":{"type":"array","items":{"type":"string","pattern":"^\\S(.*\\S)?$"}}},"required":["items"],"additionalProperties":false})");
+    CHECK(items && ok(items, R"({"items":["a","b"]})") && !ok(items, R"({"items":["a ","b"]})") &&
+          !ok(items, R"({"items":["a ","b ","c"]})"));
+    // the quote and backslash are members of \S only as their JSON escapes
+    CHECK(S && ok(S, "\"a\\\"b\"") && ok(S, "\"a\\\\b\"") && !ok(S, "\"a\"b\""));
+    // a raw control byte inside the string is invalid JSON and unreachable; VT matches as \u000b
+    CHECK(s && !ok(s, std::string("\"") + "\n" + "\"") && ok(s, "\"\\u000b\""));
+    // a negated class admits the quote as an escape, never raw
+    auto neg = build(R"({"type":"string","pattern":"^[^a]+$"})");
+    CHECK(neg && ok(neg, "\"\\\"\"") && ok(neg, "\"b\"") && !ok(neg, "\"a\"") && !ok(neg, "\"a\\\"\""));
+    // a literal control point in the pattern matches only its JSON escape form
+    auto lf = build(R"({"type":"string","pattern":"^a\u000Ab$"})");
+    CHECK(lf && ok(lf, "\"a\\nb\"") && !ok(lf, std::string("\"a") + "\n" + "b\""));
+    // dot is one decoded character: an escaped quote counts, a raw quote or a newline cannot appear
+    auto one = build(R"({"type":"string","pattern":"^.$"})");
+    CHECK(one && ok(one, "\"\\\"\"") && ok(one, "\"a\"") && !ok(one, "\"ab\"") && !ok(one, "\"\"") &&
+          !ok(one, "\"\\n\""));
 
     // a word boundary is unsupported: the field degrades to any string rather than fail
     auto wb = build(R"({"type":"string","pattern":"^\\bfoo\\b$"})");

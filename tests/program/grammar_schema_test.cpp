@@ -433,12 +433,12 @@ static void test_control_escapes() {
         CHECK(ok(g, head + R"({"input":"hello world","k":"c"})" + "\n</parameter>\n</function>\n</tool_call>"));
         CHECK(!pre(g, head + R"({"input":"bad|pipe")"));   // the pattern excludes |
     }
-    // a schema pattern naming raw control points directly
+    // a schema pattern naming raw control points directly: the value matches only the JSON escape form
     auto p = build(R"({"type":"string","pattern":"^[A\u0000]+$"})");
     CHECK(p);
     if (p) {
         const std::string nul = std::string(1, '\0');
-        CHECK(ok(p, "\"" + nul + "A\"") && ok(p, "\"A\"") && !pre(p, "\"x\""));
+        CHECK(ok(p, "\"\\u0000A\"") && ok(p, "\"A\"") && !ok(p, "\"" + nul + "A\"") && !pre(p, "\"x\""));
     }
     // Grammar::parse says what a raw NUL is instead of "unexpected end of input"
     err.clear();
@@ -561,7 +561,7 @@ static void test_schema_regressions() {
         CHECK(esc && ok(esc, "\"foo.\"") && ok(esc, "\"foo...\"") && !ok(esc, "\"foo.foo.\"") && !ok(esc, "\"foo\""));
 
         auto qt = build(R"({"type":"string","pattern":"^a\"+$"})");
-        CHECK(qt && ok(qt, "\"a\"\"") && ok(qt, "\"a\"\"\"") && !ok(qt, "\"a\"a\"\""));
+        CHECK(qt && ok(qt, "\"a\\\"\"") && ok(qt, "\"a\\\"\\\"\"") && !ok(qt, "\"a\"\"") && !ok(qt, "\"a\\\"a\""));
 
         auto lp = build(R"({"type":"string","pattern":"^a+?$"})");
         CHECK(lp && ok(lp, "\"a\"") && ok(lp, "\"aaa\"") && !ok(lp, "\"\""));
