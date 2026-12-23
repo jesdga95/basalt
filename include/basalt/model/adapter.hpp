@@ -8,6 +8,7 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
+#include "basalt/core/expert_compute.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -40,6 +41,8 @@ class ConversationSegmentPool;
 struct ConversationKvSource;
 class ConversationKvRead;
 struct Json;
+struct ExpertCatalog;
+class ExpertStore;
 class LoadPlan;
 class ModelFile;
 }
@@ -94,6 +97,7 @@ struct Result {
 
 struct LoadRequest {
     std::vector<std::string> paths;   ///< pack or GGUF shards
+    std::string expert_cluster;       ///< Fixed-ownership worker endpoints and resource snapshot.
     std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)
     int diag_tier_ram = -1;           ///< diagnostic: fixed RAM-tier experts per layer (-1 = sized from free memory)
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
@@ -659,6 +663,13 @@ public:
     virtual std::string validate(const GgufFile& meta) const = 0;
     /// Geometry from the file's metadata.
     virtual ModelDesc describe(const GgufFile& meta) const = 0;
+    /// Metadata-only expert inventory for capacity planning; does not load weights or create a device context.
+    virtual Result expert_catalog(const std::string&, core::ExpertCatalog&) const {
+        return {Status::NotImplemented, "this architecture has no expert inventory"};
+    }
+    virtual std::unique_ptr<core::ExpertWorkerExecutor> expert_executor(const std::string&,const core::ExpertStore&,std::string& err) const {
+        err="this architecture has no worker executor";return nullptr;
+    }
     /// The model a start runs, before its plan; null for a model with its own start (run()).
     virtual std::unique_ptr<LoadedModel> make_model() const { return nullptr; }
     /// The start: the model's plan, the bytes it queued announced as the start's total and placed in one pass, its attach;

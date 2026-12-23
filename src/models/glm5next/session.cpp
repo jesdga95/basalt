@@ -9,6 +9,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/expert_cluster.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
@@ -85,6 +86,17 @@ GlmForward* GlmSession::forward(std::string& err) {
         forward_ = std::move(f);
     }
     return forward_.get();
+}
+
+model::Result GlmSession::admit_cluster() {
+    const int tokens=(int)std::min<uint64_t>(context_,kExpertRows);
+    if(auto fits=check_fits(tokens);!fits.ok()) return fits;
+    std::string err;auto* pass=forward(err);
+    if(!pass || !pass->reserve_window(tokens,err)) return {model::Status::Refused,err};
+    basalt::log::info("basalt glm5next","coordinator admitted context=%llu caches=%llu footprint=%llu window=%d scratch=%llu bytes",
+        (unsigned long long)context_,(unsigned long long)caches_.bytes(),
+        (unsigned long long)pass->held_bytes(),tokens,(unsigned long long)(pass->scratch_units()*4));
+    return {};
 }
 
 namespace {
@@ -262,6 +274,10 @@ int GlmSession::max_window() const {
 }
 
 model::ModelSession::ExpertCounts GlmSession::expert_counts() const {
+    if(auto* cluster=model_.cluster()) {
+        const auto s=cluster->stats();
+        return {0,(int64_t)(s.cpu_rows+s.gpu_rows),(int64_t)s.gpu_rows,0};
+    }
     // The tier counts from the first lookup it served, so these are totals: the serve layer deltas them against what
     // it read when the request started. The drafter's tier is not folded in - the same choice the deepseek41 and
     // hy4flash sessions make - because a draft is one row, and its experts would blur the per-request split.

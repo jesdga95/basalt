@@ -5,6 +5,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for the expert types a pack carries
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/expert_cluster.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/glm5next/model.hpp"
@@ -43,7 +44,16 @@ constexpr int kAdmitMargin = 2;
 const ExpertLayer kNoExperts{};                // a layer the pack's expert layout does not list
 }  // namespace
 
+GlmModel::GlmModel() = default;
+
 GlmModel::~GlmModel() {
+    if(cluster_) {
+        const auto stats=cluster_->stats();
+        basalt::log::info("basalt glm5next","cluster totals: batches=%llu CPU_rows=%llu GPU_rows=%llu dispatch_us=%llu",
+            (unsigned long long)stats.batches,(unsigned long long)stats.cpu_rows,
+            (unsigned long long)stats.gpu_rows,(unsigned long long)stats.wall_us);
+    }
+    cluster_.reset();
     // The tiers write through the pinned expert rows, so they go first.
     tier_.reset();
     draft_tier_.reset();
@@ -80,8 +90,7 @@ bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& 
         return false;
     }
 
-    // dense tensors to the device; the token embedding stays in the file (read per token), the experts land through the
-    // tier path with the session layer
+    // Dense tensors go to the device; embeddings are read on the host and routed experts use the session's backend.
     uint64_t total = 0;
     const int dense_file = plan.file_fd(read_fd_);
     for (const auto& [name, t] : pack_.tensors) {
@@ -284,6 +293,10 @@ void GlmModel::check_draft_weights() const {
 model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                              std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "glm5next: no model path"};
+    if(!req.expert_cluster.empty() && (req.draft || req.spec>=2 || req.gpus.cards.size()>1 ||
+       req.gpus.mode!=program::GpuMode::One || req.route.tail_skip || req.route.prior!=0))
+        return {model::Status::Refused,"glm5next: expert cluster requires one coordinator GPU, --spec 0 and complete routing"};
+    req_=req;
     std::string err;
     if (!load(req.paths.front(), reads, err)) return {model::Status::Error, "glm5next: " + err};
 
@@ -323,6 +336,7 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.n_layers = g.n_model_layers();   // the drafter's block is not a model layer, and its experts are a separate tier
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
+    if (req_.diag_tier_vram == 0) s.min_copy_slots = 0;   // CPU-only reference for worker parity
     s.n_embd = g.n_embd;
     s.n_ff = g.n_ff_exp;
     // positional: the tier reads layers[layer], so a layer the layout does not list still gets its row (and the tier
@@ -364,6 +378,7 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
 }
 
 bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
+    if(!req_.expert_cluster.empty()) return ensure_cluster(err);
     if (tier_ || pack_.experts.empty()) return true;
     // The pass's own buffers - the expert block's activations and scratch, the packed conv taps, and the fp32 copies it
     // makes of the packed weights it multiplies as rows - are allocated outside the tier, after it has planned, and a
@@ -477,10 +492,13 @@ bool GlmModel::ensure_draft_tier(core::LoadPlan& reads, std::string& err) {
     return true;
 }
 
-model::Result GlmModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
+model::Result GlmModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (tier_ && !tier_->attach(err)) return {model::Status::Error, "glm5next: " + err};
     if (draft_tier_ && !draft_tier_->attach(err)) return {model::Status::Error, "glm5next: " + err};
+    if(cluster_) for(auto& session:sessions) {
+        if(auto r=static_cast<GlmSession*>(session.get())->admit_cluster();!r.ok()) return r;
+    }
     return {};
 }
 

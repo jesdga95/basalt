@@ -223,6 +223,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 /// Small pinned expert staging buffers for this card, separated so split loads can allocate every card's staging
 /// before any card's ExpertTier pins host RAM.
 bool KernelOps::ensure_staging(std::string& err) {
+    if (m_.cluster_requested()) return ensure_cluster_staging(err);
     core::OnDevice here(dev_);
     const int rows = m_.batch_rows();
     const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
@@ -283,6 +284,7 @@ bool KernelOps::ensure_staging(std::string& err) {
 
 /// The expert staging and the card's tier, built on first use.
 bool KernelOps::ensure_tier(std::string& err) {
+    if (m_.cluster_requested()) return ensure_cluster_staging(err);
     if (tier_) return true;
     if (!ensure_staging(err)) return false;
     core::OnDevice here(dev_);

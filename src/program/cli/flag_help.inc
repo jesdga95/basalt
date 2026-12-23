@@ -1,4 +1,6 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+"  --expert-cluster FILE  fixed-ownership expert workers and resource snapshot (JSON);\n"
+"                       one coordinator GPU, with --spec 0\n"
 "  --model FILE         the .basalt model file (required): the dense weights, experts, source tensors\n"
 "                       (embedding, PLE table, native projections, head), draft layer and 8-bit\n"
 "                       hyper-connection copies all come from it; the expert profile from\n"

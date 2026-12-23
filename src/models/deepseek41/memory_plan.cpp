@@ -17,6 +17,10 @@ namespace basalt::models::deepseek41 {
 
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
+    if (!req.expert_cluster.empty()) {
+        p.reason = "deepseek41: use plan-experts for distributed placement";
+        return;
+    }
     if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX) {
         p.reason = "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count";
         return;

@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/expert_cluster.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -85,7 +86,13 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     return {};
 }
 
-Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(tiers()); }
+Session::ExpertCounts Session::expert_counts() const {
+    if (const auto* cluster = m_.cluster()) {
+        const auto counts = cluster->stats();
+        return {0, (int64_t)(counts.cpu_rows + counts.gpu_rows), (int64_t)counts.gpu_rows, 0};
+    }
+    return core::tier_counts(tiers());
+}
 
 std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
 
@@ -190,7 +197,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 void Session::kv_trim(int64_t positions) {
-    const int64_t keep = std::max<int64_t>(0, positions);
+    const int64_t keep = m_.cluster_requested() && positions < whole_from_ ? 0 : std::max<int64_t>(0, positions);
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c]->trim_to(keep);

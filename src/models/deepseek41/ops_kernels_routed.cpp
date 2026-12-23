@@ -7,6 +7,7 @@ namespace basalt::models::deepseek41 {
 // over every row that routed to it, the CPU does the same for the rest.
 bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                           std::string& err) {
+    if (m_.cluster_requested()) return cluster_routed(il, T, w, out, shared_out, stream, err);
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;
@@ -345,6 +346,7 @@ void KernelOps::await_ids(cudaStream_t st, int n_ids) {
 // With `shared_out` set, the head has queued the shared expert, and the weighted sum adds its result.
 bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                 std::string& err) {
+    if (m_.cluster_requested()) return cluster_routed(il, 1, w, out, shared_out, stream, err);
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;

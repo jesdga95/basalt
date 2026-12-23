@@ -1,6 +1,7 @@
 // DeepSeek-V4.1-Flash adapter: registers the architecture, validates and describes the file from its
 // `deepseek41.*` metadata, and loads the pack into a DsModel.
 #include "models/deepseek41/adapter.hpp"
+#include "models/deepseek41/expert_cluster.hpp"
 
 #include "basalt/log.hpp"
 #include "basalt/program/options.hpp"
@@ -36,6 +37,18 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+    model::Result expert_catalog(const std::string& path, core::ExpertCatalog& out) const override {
+        Pack pack;
+        std::string err;
+        if (!open_pack(path, pack, err) || !cluster_expert_catalog(pack, out, err))
+            return {model::Status::Error, err};
+        return {};
+    }
+    std::unique_ptr<core::ExpertWorkerExecutor> expert_executor(const std::string& path,
+                                                               const core::ExpertStore& store,
+                                                               std::string& err) const override {
+        return make_expert_worker(path, store, err);
+    }
 
     // the routing order of the experts, and the drafter's ranking of each stage's experts (one for every pack)
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
@@ -77,7 +90,7 @@ public:
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window
     // the compressed caches always back from each card's pool (--kv-pool full|N holds a floor of it)
-    bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    bool pooled_slots(const program::CommonOptions& o) const override { return o.expert_cluster.empty(); }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89

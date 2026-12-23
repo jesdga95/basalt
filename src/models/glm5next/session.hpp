@@ -42,6 +42,7 @@ public:
     /// The forward pass, built on first use. A pack it cannot run (quantized dense weights, a geometry the kernels
     /// refuse) says so here, once, so loading such a pack still works: the refusal is at the request, not the load.
     GlmForward* forward(std::string& err);
+    model::Result admit_cluster();
     /// A window of new tokens, greedy: the last row's logits and its argmax, or one pick per row when the engine asks
     /// for them - which is how it checks the rows of a drafted window.
     model::Result decode_window(const model::DecodeRequest& r) override;

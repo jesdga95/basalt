@@ -30,6 +30,20 @@ extern "C" { extern char** environ; }
 
 namespace basalt::platform {
 
+CpuTimes cpu_times() {
+#if defined(_WIN32)
+    FILETIME idle{},kernel{},user{};
+    if(!GetSystemTimes(&idle,&kernel,&user)) return {};
+    const auto ticks=[](FILETIME t) {return (uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+    return {ticks(kernel)+ticks(user),ticks(idle),true};
+#else
+    std::ifstream in("/proc/stat");std::string label;
+    uint64_t user=0,nice=0,system=0,idle=0,wait=0,irq=0,softirq=0,steal=0;
+    if(!(in>>label>>user>>nice>>system>>idle>>wait>>irq>>softirq>>steal) || label!="cpu") return {};
+    return {user+nice+system+idle+wait+irq+softirq+steal,idle+wait,true};
+#endif
+}
+
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr) {
     if (argv.empty()) return std::nullopt;
 #if defined(_WIN32)

@@ -115,6 +115,7 @@ struct CommonOptions {
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
     std::string gpu, gpu_mode, gpu_share;
+    std::string expert_cluster;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
     /// --plan-reclaim-mib: memory --gpu-plan counts as free on top of the driver's figure, per card (a running server the

@@ -25,6 +25,8 @@
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
 #include "models/glm5next/meta.hpp"
+#include "models/glm5next/expert_catalog.hpp"
+#include "models/glm5next/expert_worker.hpp"
 #include "models/glm5next/model.hpp"
 
 #include <cstdlib>
@@ -42,7 +44,16 @@ public:
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
+    model::Result expert_catalog(const std::string& path, core::ExpertCatalog& out) const override {
+        std::string err;
+        if (!read_expert_catalog(path, out, err)) return {model::Status::Error, err};
+        return {};
+    }
+
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<GlmModel>(); }
+    std::unique_ptr<core::ExpertWorkerExecutor> expert_executor(const std::string& path,const core::ExpertStore& store,std::string& err) const override {
+        return make_expert_worker(path,store,err);
+    }
 
 
     // One sequence: the KDA state and the conv window are per sequence and the model has no batch window, so it takes

@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include "models/glm5next/pack.hpp"
+#include "basalt/core/expert_execution.hpp"
 
 namespace basalt::prefill::mmq {
 class Context;
@@ -94,6 +95,7 @@ public:
     /// prefill plan's bound is checked against these by the forward test, which is what keeps the two honest.
     uint64_t scratch_units() const { return scratch_units_; }
     int window_cap() const { return cap_; }
+    bool reserve_window(int tokens,std::string& err) { return tokens<=cap_ || grow(tokens,err); }
     /// The prompt path, null when this build or pack has none.
     PromptMoe* prompt_moe() const { return prompt_; }
     /// Frees a window wider than a decode window's, once the stream has finished with it; the next run sizes its own.
@@ -101,6 +103,7 @@ public:
 
 private:
     struct Scratch;
+    bool cluster_mlp(int layer,const float* normed,int tokens,float clamp_shared,std::string& err);
 
     bool grow(int max_tokens, std::string& err);
     void free_scratch();
@@ -265,6 +268,7 @@ private:
     void* h_join_ = nullptr;           ///< the word, in memory the card spins on
     void* d_join_ = nullptr;           ///< the same word, mapped for the card
     uint32_t join_seq_ = 0;            ///< the value the next block's sum queues behind
+    core::ExpertCompletion expert_completion_;
 };
 
 }  // namespace basalt::models::glm5next

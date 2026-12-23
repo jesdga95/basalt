@@ -129,7 +129,7 @@ public:
             Card& cd = cd_[c];
             cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
             if (!cd.ffn) return false;
-            if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
+            if (!m_.cluster_wide_prefill() && !op_[c]->expert_tier(err)) return false;
             cd.batch_open = op_[c]->open_batch(cap_, err);
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
@@ -403,16 +403,7 @@ public:
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
     int skip_layer() const {
-        if (!m_.tiers().prompt_skip) return -1;
-        int yl = -1;
-        for (int il = 0; il < g_.n_layers && yl < 0; ++il)
-            if (g_.compress_ratio[(size_t) il] == 1) yl = il;
-        if (yl <= 0) return -1;
-        for (int il = yl; il < g_.n_layers; ++il)
-            if (g_.compress_ratio[(size_t) il] != 1) return -1;
-        for (int l : m_.pack().engram.layers)
-            if (l >= yl) return -1;
-        return yl;
+        return m_.tiers().prompt_skip ? prefillp::prompt_skip_layer(g_.compress_ratio, m_.pack().engram.layers) : -1;
     }
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
@@ -704,7 +695,11 @@ private:
             EngramReads* r;
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
+        const bool measure_engram = m_.cluster_wide_prefill() && !en.layers.empty() && !embd;
+        const auto engram_before = measure_engram ? m_.engram_reader().snapshot() : ngram::ReaderStats{};
+        double engram_submit_ms = 0;
         if (!en.layers.empty() && !embd) {
+            const auto submit_at = std::chrono::steady_clock::now();
             const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
             if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
@@ -715,6 +710,7 @@ private:
                 issue_reads(cur, ahead_, tokens, T, pos0, hist);
             }
             if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+            engram_submit_ms = ms_since(submit_at, std::chrono::steady_clock::now());
         }
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
@@ -726,7 +722,7 @@ private:
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
-            if (cd_[0].ffn && n0 > 0)
+            if (cd_[0].ffn && n0 > 0 && !m_.cluster_wide_prefill())
                 cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
                 cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
@@ -856,13 +852,15 @@ private:
                 } else {
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
-                if (cd.ffn) {
+                if (cd.ffn && !m_.cluster_wide_prefill()) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
                     if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
-                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
+                    if (cd.ffn) {
+                        if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    } else if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
                 }
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
@@ -896,6 +894,17 @@ private:
             timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
         }
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
+        if (measure_engram) {
+            const auto after = m_.engram_reader().snapshot();
+            basalt::log::info("basalt deepseek41",
+                "Engram chunk %lld %d: submit %.3f ms, collect %.3f ms, gpu wait %.3f ms, "
+                "rows %llu, hits %llu, reads %llu, bytes %llu",
+                (long long)pos0, T, engram_submit_ms, (after.wait_us - engram_before.wait_us) / 1000.0,
+                timing.wait, (unsigned long long)(after.requests - engram_before.requests),
+                (unsigned long long)(after.cache_hits - engram_before.cache_hits),
+                (unsigned long long)(after.reads - engram_before.reads),
+                (unsigned long long)(after.bytes - engram_before.bytes));
+        }
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
             for (int il = 0; il < n_run; ++il) {
@@ -969,9 +978,7 @@ private:
     std::string err_;
     std::string dump_dir_;
 };
-
 }  // namespace
-
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
     LayerOps* op[2] = { &ops, &ops };
     void* st[2] = { stream, stream };

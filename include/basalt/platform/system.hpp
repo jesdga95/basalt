@@ -14,6 +14,9 @@ namespace basalt::platform {
 
 /// This process's id.
 int64_t process_id();
+/// Machine-wide CPU time counters in a common tick unit; invalid when unavailable.
+struct CpuTimes { uint64_t total=0,idle=0; bool valid=false; };
+CpuTimes cpu_times();
 
 /// The kind of system the program runs on, for a benchmark row: "Linux", "Windows", or "WSL2" for Linux inside the
 /// Windows subsystem.

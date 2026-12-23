@@ -216,23 +216,35 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
 // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
 bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
-                        const std::function<bool()>& stop, std::string& err) {
+                        const std::function<bool()>& stop, std::string& err, int64_t prompt_end) {
     const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? kMaxWindow : 1;
+    const int skip_layer = prompt_end >= 0 ? prefillp::prompt_skip_layer(g_.compress_ratio, m_.pack().engram.layers) : -1;
+    const int64_t cut = skip_layer >= 0 ? prefillp::far_below(prompt_end, g_.n_layers, skip_layer, kWindow) : 0;
+    int skipped = 0;
     for (int i = 0; i < n;) {
         const int w = std::min(wmax, n - i);
-        if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
+        const bool short_window = skip_layer >= 0 && pos + i + w <= cut;
+        if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err, short_window ? skip_layer : -1)) return false;
+        if (short_window) {
+            whole_from_ = std::max(whole_from_, prefillp::whole_from(prompt_end, kWindow));
+            skipped += w;
+        }
         i += w;
         if (progress) progress(i);
         if (stop && stop()) break;
     }
+    if (skipped)
+        basalt::log::info("basalt deepseek41", "cluster prompt skip: %d rows from %lld through compressor %d, part end %lld",
+                          skipped, (long long) pos, skip_layer, (long long) prompt_end);
     return true;
 }
 
-bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
+bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err,
+                   int stop_after_compressor) {
     err_.clear();
-    bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
+    const bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out, stop_after_compressor);
     if (ok && drafter_) {
         feat_pos0_ = pos;
         feat_n_ = T;
@@ -273,7 +285,8 @@ void Session::sync_rewind(int64_t pos) {
 }
 
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
-bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out,
+                        int stop_after_compressor) {
     const size_t n = (size_t) g_.n_embd;
     struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
         Session& s;
@@ -281,7 +294,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     } end_on_first{*this};
     set_card(0);
     void* st = stream_;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
+    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_) ||
+        (want_out && pos > 0 && m_.cluster_requested() && !prefillp::may_save(pos, whole_from_)))
+        return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
@@ -308,7 +323,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     {
         std::string se;
         for (int c = 0; c < nc_; ++c)
-            if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+            if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se, stop_after_compressor)) return fail(se);
     }
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
@@ -390,12 +405,17 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         // later Engram layers' reads launch behind the first Engram layer's head so they never contend with it on the SSD queue
         if (!graphs) {
             if (!enqueue_head(il, pos, token, st, false)) return false;
+            if (il == stop_after_compressor) break;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
             if (!run_head(il, pos, token, tail_pending, T)) return false;
+            if (il == stop_after_compressor) {
+                tail_pending = false;
+                break;
+            }
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;

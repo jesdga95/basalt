@@ -27,6 +27,7 @@
 #include <vector>
 
 namespace basalt::core {
+class ExpertCluster;
 class ExpertTier;
 struct ExpertTierSpec;
 }
@@ -72,6 +73,7 @@ uint64_t dspark_feature_bytes(const Pack& pack);
 
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
+    DsModel();
     ~DsModel() override;
     /// The dense tensors (every one but the token embedding, read per token from the file), the context, the sessions and
     /// then the expert tier, sized from what they leave; every read queued in `reads`.
@@ -97,6 +99,9 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    bool cluster_wide_prefill() const { return cluster_wide_prefill_; }
+    bool cluster_requested() const { return !tiers_.expert_cluster.empty(); }
+    core::ExpertCluster* cluster() const { return cluster_.get(); }
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
@@ -146,7 +151,7 @@ public:
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
-    int batch_rows() const { return deepseek41::window_rows(sessions()); }
+    int batch_rows() const { return cluster_requested() ? kMaxT : deepseek41::window_rows(sessions()); }
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
@@ -227,6 +232,7 @@ private:
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;
+    bool cluster_wide_prefill_ = false;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
     int device_ = 0, cut_ = 0, second_ = -1;  ///< the split: card 1's first layer and its CUDA device (-1: no split)
@@ -240,6 +246,9 @@ private:
     std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
     model::LoadRequest tiers_;
+    bool open_prompt_host(std::string& err) const;
+    model::Result connect_cluster();
+    std::unique_ptr<core::ExpertCluster> cluster_;
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<SharedTier, 2> shared_tier_;
@@ -254,6 +263,7 @@ private:
     int64_t ctx_ = 0;
     uint64_t context_room_ = 0;
     static int64_t ctxp_default();
+    std::vector<uint8_t> resident_embeddings_;
     int embd_fd_ = -1;
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads

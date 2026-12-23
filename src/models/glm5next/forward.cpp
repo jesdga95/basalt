@@ -16,6 +16,7 @@
 #include "basalt/artifact/dequant.hpp"        // the host dequantizers for an embedding row the pack stores packed
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
@@ -157,11 +158,12 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             return;
         }
     }
+    if (!ck(prepare_expert_sum(), "expert sum kernel", err)) return;
     // The routed experts' device buffers, one block of tokens' worth: the rows the card's own experts write, the q8_1
     // activations they read, the grouped kernels' scratch, and the two plans (the experts the tier homes, then the ones
     // its link is still copying in). A block is the tier's window, not the prompt chunk's, so these do not grow with
     // the window: they are not part of what grow() allocates and prefillp::window_units bounds.
-    if (model_.tier()) {
+    if (model_.tier() || model_.cluster()) {
         if (!ck(cudaMalloc(&x_q8_, kernels::native_q8_1_bytes(E, kExpertRows)), "expert activations", err) ||
             !ck(cudaMalloc(&ex_scr_, kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp)),
                 "expert scratch", err) ||
@@ -180,7 +182,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             return;
         // A prompt chunk's experts batched per expert, when the MMQ products cover every layer's formats; otherwise a
         // chunk runs through the blocks a decode window does.
-        if (prompt_moe_usable(model_.pack())) {
+        if (!model_.cluster() && prompt_moe_usable(model_.pack())) {
             prompt_ = new PromptMoe(model_, session_.stream());
             if (!prompt_->init(err)) return;
             held_bytes_ += prompt_moe_fixed_bytes(model_.pack());
@@ -552,6 +554,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
                             cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
         return false;
 
+    core::progress_at("glm5next embedding",0,pos);
     if (!embed(tokens, n_tokens, s->normed, err)) return false;
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
     // streams are [T][4][E], so each stream i is one strided copy of the [T][E] embedding.
@@ -571,6 +574,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     float* x = s->streams[0];
     float* other = s->streams[1];
     for (int il = 0, nl = geo_.n_model_layers(); il < nl; ++il) {
+        core::progress_at("glm5next attention",il,pos);
         // --- the attention sublayer: its own mixes first, then the collapse those mixes feed, then the expansion
         // back. Each sublayer collapses with its own hyper-connection's `pre` (the reference's attn_hc / ffn_hc), and
         // the same mix set also carries the post/comb that expand that sublayer's own branch output.
@@ -599,8 +603,10 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         kernels::hc_mixes(other, ffn, fsc, fbs, n_tokens, hca, s->hc_ws, s->coef_f, session_.stream());
         kernels::hc_pre_rms_norm(other, s->coef_f, kHcCoef, fw, n_tokens, E, geo_.rms_eps, s->cur, s->normed,
                                  session_.stream());
+        core::progress_at("glm5next MLP",il,pos);
         if (!mlp(il, s->normed, n_tokens, err)) return false;
         kernels::hc_post(s->ffn_out, other, s->coef_f, kHcCoef, n_tokens, E, x, session_.stream());
+        core::progress_tick();
         // The block ends where it began: `x` holds the streams its FFN left, and the next block reads `x`. The two
         // hc_posts alternate inside the block - attention reads `x` and writes `other`, the FFN reads `other` and
         // writes `x` - so swapping buffers here would drop this block's FFN out of the residual stream.

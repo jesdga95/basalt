@@ -5,6 +5,7 @@
 #include "basalt/artifact/dequant.hpp"        // the host dequantizers for an embedding row the pack stores packed
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/local_expert_execution.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
@@ -42,17 +43,6 @@
 
 namespace basalt::models::glm5next {
 
-// A second-card share armed for a block that never reached its plan still has to be released: its kernels wait on the
-// card for the plan word, and the next `arm` waits for that share to leave the stream. Releasing a share that was
-// raised costs nothing (core::PeerExperts::raise returns at once when nothing is armed).
-struct PeerArm {
-    core::PeerExperts* peer = nullptr;
-    ~PeerArm() {
-        std::string e;
-        if (peer) peer->raise(0, nullptr, nullptr, e);
-    }
-};
-
 /// The MLP of one layer: the dense lead layers' SwiGLU, the rest the router over the resident experts plus the shared
 /// ones added on top. The result lands in `ffn_out`.
 bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
@@ -77,7 +67,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // The drafter's block has a tier of its own because its experts are a section of their own, in formats of their
     // own: that tier covers one layer, so it knows its block as layer 0.
     const int tlayer = layer == mtp_layer() ? 0 : layer;
-    if (!tier || (layer != mtp_layer() && !model_.has_experts(layer))) {
+    if ((!tier && !model_.cluster()) || (layer != mtp_layer() && !model_.has_experts(layer))) {
         err = "glm5next forward: layer " + std::to_string(layer) +
               " routes to experts and the model opened no expert tier for them";
         return false;
@@ -98,6 +88,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // that is its model's gate.
     ra.gate = kernels::RouterGate::Sigmoid;
     kernels::router(normed, gate, bias, T, ra, s->rlogits, s->rids, s->rweights, session_.stream());
+    if(model_.cluster()) return cluster_mlp(layer,normed,T,clamp_shexp,err);
     // A prompt chunk: the experts batched per expert on the cards (prompt_moe.hpp), the ids read on the host on a
     // non-blocking stream while the shared expert runs on the main stream; the weights stay on the card for the sum.
     if (prompt_ && T > kExpertRows && layer != mtp_layer()) {
@@ -131,46 +122,34 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     core::PeerExperts* peer = tier->peer_for(tlayer);
     kernels::NativeExpertLayout playout = L;   // the peer's grouped kernels take the SwiGLU clamp inside the layout
     playout.swiglu_limit = clamp_exp;
-    PeerArm armed;
     // The window in blocks of the tier's size. Everything a block needs is decided by one lookup of its distinct
     // picks, so the pool, the card's link and the card itself all start on this block's experts at once.
     for (int t0 = 0; t0 < T; t0 += kExpertRows) {
         const int nt = std::min(kExpertRows, T - t0);
+        core::ExpertBatch<core::ExpertTier::kMaxWindow, kMaxExpertsPerToken> batch;
+        core::ExpertTier::Lookup lk;
+        core::LocalExpertExecution local(*tier, peer, session_.stream(), tlayer, h_x_ + (size_t) t0 * E,
+                                         lk, batch.uses.data(), model_.host_rows());
+        core::ExpertExecution execution(expert_completion_, local);
+        if (!execution.ticket()) { err = "glm5next: expert execution is still active"; return false; }
         // The peer's share goes out before anything else: its kernels wait on the card for the plan, so it computes
         // while this block's lookups and the card's launches go out. Its activations are the block's rows, which the
         // pool reads from the pageable copy, so they are copied to the pinned block the peer's card maps.
         if (peer) {
             std::memcpy(model_.host_act(), h_x_ + (size_t) t0 * E, (size_t) nt * E * sizeof(float));
-            if (!peer->arm(playout, model_.host_act(), nt, K, core::policy::peer_groups(nt), err)) return false;
-            armed.peer = peer;
+            if (!local.arm_peer(playout, model_.host_act(), nt, K, core::policy::peer_groups(nt), err)) return execution.fail(err);
         }
         // what this layer's head left the bus of the promotions queued before it
         tier->pump(tlayer, 2 + nt);
         // one q8_1 activation per token of the block, for every expert the card computes
         kernels::native_quantize_q8_1(normed + (size_t) t0 * E, x_q8_, E, nt, session_.stream());
         // the block's distinct picks, and which of its rows each one covers
-        int32_t uniq[kMaxSumRows];
-        int uidx[kMaxSumRows];   // [t * K + k] -> index into uniq
-        core::ExpertTier::Use use[kMaxSumRows];
-        int nu = 0;
-        for (int t = 0; t < nt; ++t)
-            for (int k = 0; k < K; ++k) {
-                const int32_t e = h_ids_[(size_t) (t0 + t) * K + k];
-                int u = 0;
-                while (u < nu && uniq[u] != e) ++u;
-                if (u == nu) {
-                    uniq[nu] = e;
-                    use[nu] = core::ExpertTier::Use{};
-                    ++nu;
-                }
-                uidx[t * K + k] = u;
-                core::ExpertTier::Use& us = use[u];
-                us.tok[us.nt] = t;
-                us.row[us.nt] = t * K + k;   // the same row index in the pool's block, the card's, and the sum's
-                ++us.nt;
-            }
-        core::ExpertTier::Lookup lk;
-        if (!tier->lookup(tlayer, uniq, nu, lk, err)) return false;
+        if (!batch.group(h_ids_ + (size_t) t0 * K, nt, K, geo_.n_expert, err)) return execution.fail(err);
+        const int32_t* uniq = batch.experts.data();
+        const int* uidx = batch.row_expert.data();
+        const core::ExpertTier::Use* use = batch.uses.data();
+        const int nu = batch.n_unique;
+        if (!local.lookup(uniq, nu, err)) return execution.fail(err);
         const int n_fetched = tier->fetch(tlayer, lk, use);   // the pinned misses the card's link copies in
         // The peer's plan, raised before its rows are needed and before the pool starts: entry t * K + k of the block,
         // 0 not its expert, 2 one of the experts it holds, 3 one the tier is copying into its scratch slots. A pick
@@ -181,7 +160,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
                 const int i = uidx[r];
                 kind[r] = !lk.peer[i] ? 0 : lk.fetched[i] ? 3 : 2;
             }
-            if (!peer->raise(tlayer, h_ids_ + (size_t) t0 * K, kind, err)) return false;
+            if (!peer->raise(tlayer, h_ids_ + (size_t) t0 * K, kind, err)) return execution.fail(err);
         }
         bool cpu = false, reading = false;
         for (int i = 0; i < nu; ++i) {
@@ -189,7 +168,8 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             reading = reading || lk.reading[i];
         }
         // The pool's share goes first: it takes the longest, and its workers run while the card's share launches.
-        if (cpu) tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows());
+        local.reading(reading);
+        if (cpu) local.start_cpu();
         // Where every row of the block will come from: the card's own experts, the pool's pinned rows (mapped, so one
         // launch reads both), or nothing at all for a pick the router dropped.
         RowPtrs rp{};
@@ -234,39 +214,22 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             if (ngf) gpu_share(fetched, ngf, nef, plan_dev_[1]);
         }
         // The experts the peer is fetching into its own scratch slots go behind their copies, on its card.
-        if (peer && !peer->run_fetched(err)) return false;
+        if (peer && !peer->run_fetched(err)) return execution.fail(err);
         // The shared expert goes out here, ahead of the sum's wait: the card multiplies it while the pool and the second
         // card finish their rows, and it is added after the routed sum, as before.
-        if (t0 == 0 && !shared_rows(layer, normed, T, clamp_shexp, err)) return false;
+        if (t0 == 0 && !shared_rows(layer, normed, T, clamp_shexp, err)) return execution.fail(err);
         // The sum reads the pool's and the peer's rows too, so it goes out now, behind a word this thread raises once
         // those landed: the card starts it the moment the last row arrives, not when this thread gets back from
-        // waiting for the writers. JoinWord raises the word on every way out of the block, so the stream never waits
-        // for good. The wait is ">=", not equality: this thread may queue the next block's wait, and raise its word,
+        // waiting for the writers. The execution scope joins writers and raises the word on every way out. The wait
+        // is ">=", not equality: this thread may queue the next block's wait, and raise its word,
         // while the card is still working through this one, so a word that has moved on has to pass the block behind it.
-        core::JoinWord jw;
         if (cpu || reading || peer) {
-            jw.word = (uint32_t*) h_join_;
-            jw.value = ++join_seq_;
-            jw.armed = true;
-            kernels::wait_flag_ge((const uint32_t*) d_join_, jw.value, session_.stream());
+            local.join_word((uint32_t*) h_join_, ++join_seq_);
+            kernels::wait_flag_ge((const uint32_t*) d_join_, join_seq_, session_.stream());
         }
         weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, E, s->ffn_out + (size_t) t0 * E,
                            session_.stream());
-        // The pool's rows have landed by the time the sum runs, and a place still being read from the pack joins the
-        // pool's share once its read does.
-        if (cpu) tier->finish_cpu();
-        if (reading) {
-            if (!tier->await_reads(err)) return false;
-            tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows(),
-                                   /*reading=*/true);
-            tier->finish_cpu();
-        }
-        // The peer's rows are in the same pinned rows by now: the host waits for the peer the way it waits for the
-        // pool, with both cards still working while it does.
-        bool peer_ok = true;
-        if (peer) peer_ok = peer->finish(nullptr, err);
-        jw.raise();
-        if (!peer_ok) return false;
+        if (!execution.finish(err)) return false;
         if (cpu || reading) tier->promote(tlayer, lk);
         tier->mark_gap(session_.stream());   // the promotions' copies start behind the sum
     }

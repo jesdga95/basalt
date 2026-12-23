@@ -138,6 +138,19 @@ modes it runs.
   0.2805 against 0.2794); the same text with the tier frozen.
 - **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 and `-DPEER_AMPERE=ON` for sm_86 / sm_80 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
 
+## Distributed serving
+
+For fixed expert workers across machines, use `--expert-cluster FILE --gpu 0 --spec 0` with a pack that uses a
+uniform native expert format within each layer, such as UD-IQ1_M. The [expert coordinator guide](../architecture/expert-coordinator.md)
+describes the worker endpoints and resource snapshot. The coordinator runs attention and routing, holds the KV
+caches and reads Engram from storage. The workers hold the routed experts, and the coordinator keeps token
+embeddings in RAM after worker admission.
+
+With batched prefill the coordinator distributes prompt rows across workers and can admit
+two decode sessions. With a vision projector, image encoding runs
+on the coordinator GPU. Leave room for the encoder and image workspaces in the coordinator card's expert budget.
+Use `basalt plan-experts` to check the new placement before starting the workers.
+
 ## Long prompts
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.

@@ -13,7 +13,6 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/router.hpp"
-#include "basalt/platform/file.hpp"  // pread_all, for one embedding row
 #include "basalt/prefill/moe_mmq.hpp"  // the wide-window product against a packed weight
 
 #include "models/glm5next/kernels/cell_expand.hpp"
@@ -415,10 +414,7 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
         }
         float* dst = host.data() + (size_t) t * E;
         void* raw = te->type == kF32 ? (void*) dst : (void*) buf.data();
-        if (!platform::pread_all(model_.read_fd(), raw, row, te->offset + (uint64_t) v * row)) {
-            err = "glm5next forward: cannot read the embedding of token " + std::to_string(v);
-            return false;
-        }
+        if (!model_.read_embedding_row(v,row,raw,err)) return false;
         const uint8_t* p = buf.data();
         if (te->type == kQ8_0)
             for (int b = 0; b < E / 32; ++b) dequantize_q8_0(p + b * 34, dst + b * 32);

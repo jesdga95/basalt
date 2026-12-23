@@ -688,6 +688,25 @@ void page_cache_policy() {
     check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards margin overflow");
 }
 
+void cancellation(const TestFile& f) {
+    std::atomic<bool> cancel{true};
+    Loader loader;
+    LoadPlan plan;
+    std::vector<uint8_t> first(4096,0xEE),second(4096,0xEE);
+    LoadItem read; read.file=plan.file(f.path); read.bytes=first.size(); read.host=first.data(); plan.add(read);
+    LoadItem copy; copy.from=first.data(); copy.bytes=first.size(); copy.host=second.data(); plan.add(copy);
+    std::string err;
+    check(!loader.run(plan,err,&cancel) && first[0]==0xEE && second[0]==0xEE,"pre-cancelled loader makes no writes");
+    cancel.store(false);
+    plan.after_reads([&](std::string&){cancel.store(true); return true;});
+    check(!loader.run(plan,err,&cancel) && !std::memcmp(first.data(),f.bytes.data(),first.size()) && second[0]==0xEE,
+          "cancel between reads and copies prevents the next round");
+    cancel.store(false);
+    LoadPlan retry;
+    read.file=retry.file(f.path); retry.add(read);
+    check(loader.run(retry,err,&cancel),"cancelled loader can run a fresh plan after draining");
+}
+
 }  // namespace loader_test
 
 using namespace loader_test;
@@ -712,6 +731,7 @@ int main() {
     steps(f);
     descriptor(f);
     page_cache_policy();
+    cancellation(f);
     device(f);
     pinned_fallback(f);
     preallocated_staging(f);

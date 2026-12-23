@@ -90,7 +90,8 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
             eff_ram_reserve = platform::effective_ram_reserve(hm, eff_ram_reserve, true);
     }
     const uint64_t vram_floor = core::current_device_unified_memory() ? std::max(asked_free, eff_ram_reserve) : asked_free;
-    return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
+    const int copies = spec.min_copy_slots >= 0 ? spec.min_copy_slots : std::max(spec.top_k, 1);
+    return reserve.copies + vram_floor + (uint64_t) copies * one_each;
 }
 
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
@@ -467,11 +468,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     modules_ = reserve.modules;
     per_layer_ = homes_.main > 0 ? homes_.main : copies;
-    if (homes_.main == 0 && per_layer_ < s_.top_k) {
-        // A card cap below one token's pick count is not tight memory, it is a configuration that cannot run: with
-        // nothing resident on the card, every picked expert lands in a card copy, so `top_k` copies per layer are the
-        // floor whatever the machine has.
-        if (cap_per_layer_ >= 0 && cap_per_layer_ < s_.top_k)
+    const int min_copies = s_.min_copy_slots >= 0 ? s_.min_copy_slots : s_.top_k;
+    const bool lacks_floor = min_copies == 0 &&
+        free_b + floor_credit(reserve.copies) < reserve.copies + vram_floor;
+    if (homes_.main == 0 && (per_layer_ < min_copies || lacks_floor)) {
+        // Models that stage every routed expert on the card need their copy floor. A model that reads host rows
+        // directly still leaves its caches and workspaces free beside any copies it can hold.
+        if (cap_per_layer_ >= 0 && cap_per_layer_ < min_copies)
             err = s_.name + ": asks for " + std::to_string(cap_per_layer_) + " expert(s) per layer on the card, but a"
                   " token routes to " + std::to_string(s_.top_k) + " and each needs a card copy of its own, so the"
                   " floor is " + std::to_string(s_.top_k) + " (--expert-cache or --diag-tier-vram)";

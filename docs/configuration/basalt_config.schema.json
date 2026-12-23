@@ -115,6 +115,7 @@
   },
   "engineFlags": {
    "properties": {
+    "expert-cluster": {"type": ["string", "number"], "description": "Distributed expert workers for GLM and DeepSeek with one coordinator GPU. DeepSeek requires uniform native expert formats per layer. Use `--spec 0` with wide prefill and two DeepSeek sessions."},
     "expert-profile": {"type": ["string", "number"], "description": "Which experts start in VRAM."},
     "tokens": {"type": ["string", "number"], "description": "The prompt as token ids."},
     "tokens-file": {"type": ["string", "number"], "description": "The prompt as token ids."},
@@ -240,7 +241,7 @@
     "diag-gpu-trace": {"type": ["string", "number"]},
     "diag-logits": {"type": ["string", "number"], "description": "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."},
     "diag-main-card-bits": {"type": "boolean", "description": "Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed."},
-    "diag-rows": {"type": ["string", "number"], "description": "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."},
+    "diag-rows": {"type": ["string", "number"], "description": "Hy4-flash and ERNIE-5.5-Flash read prompts in windows of N rows. DeepSeek expert clusters accept 8 or 1024. Use 1024 for batched GPU prefill and cluster vision."},
     "diag-serial-prompt": {"type": "boolean", "description": "Run the prompt one token a step through the decode path."},
     "diag-teacher": {"type": "boolean", "description": "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."},
     "diag-tensor-link": {"enum": ["host", "p2p"], "description": "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."},
