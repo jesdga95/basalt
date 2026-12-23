@@ -58,8 +58,10 @@ struct ResidencyState {
     }
 };
 
-inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows) {
-    return ((uint64_t) keys << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+/// `vhead`: the head runs in its two stages (mx_vhead), 2 to the depth of a min_p list. `head` and `rows` are at most 64, so bits
+/// 15 and 7 are free for it.
+inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, int vhead = 0) {
+    return ((uint64_t) keys << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) (vhead > 0) << 15) | ((uint64_t) (vhead > 1) << 7) | ((uint64_t) head << 8) | (uint64_t) rows;
 }
 
 inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 17); }

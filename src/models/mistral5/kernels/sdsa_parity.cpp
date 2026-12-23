@@ -1,6 +1,4 @@
-// src/models/mistral5/kernels/sdsa_parity.cpp - full-envelope parity and batched microbenches for Mistral 5 sparse MQA
-// attention (chunked decode, whole-row prompt, fused Q8_1 merge, row_kv tables), decode indexer scores, and 3-pass
-// radix top-k.
+// Mistral 5 sparse MQA, decode indexer and top-k parity tests and microbenchmarks.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
@@ -387,10 +385,8 @@ void test_idx_scores_wide(cudaStream_t st, bool bench) {
 void test_idx_topk_parity(cudaStream_t st) {
     struct Case {
         const char* label;
-        int rows;
-        int top_k;
-        int64_t max_keys;
-        int64_t n_keys;
+        int rows, top_k;
+        int64_t max_keys, n_keys;
         int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero
         int align_off;
         bool null_scratch;
@@ -405,6 +401,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"huge_boundary_tie_2stage", 1, 2048, 65536, 65536, 2, 0, false}, {"neg_and_signed_zero", 2, 2048, 8192, 6000, 3, 0, false},
         {"random_150000_r1", 1, 2048, 150000, 150000, 0, 0, false}, {"random_300000_r4", 4, 2048, 300000, 300000, 0, 0, false},
         {"random_500000_r1", 1, 2048, 500000, 500000, 0, 0, false}, {"random_500000_r4", 4, 2048, 500000, 500000, 0, 0, false},
+        {"random_524289_r1", 1, 2048, 524289, 524289, 0, 0, false}, {"boundary_tie_524289_r4", 4, 2048, 524289, 524289, 2, 0, false},
         {"boundary_tie_500000_r1", 1, 2048, 500000, 500000, 2, 0, false}, {"boundary_tie_300000_r4", 4, 2048, 300000, 300000, 2, 0, false},
         {"all_zeros_500000_r1", 1, 2048, 500000, 500000, 1, 0, false}, {"signed_zero_500000_r1", 1, 2048, 500000, 499001, 3, 0, false},
         {"tail_one_key_65537_r1", 1, 2048, 65537, 65537, 0, 0, false}, {"tail_one_key_ties_65537_r1", 1, 2048, 65537, 65537, 2, 0, false},
@@ -512,14 +509,18 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
     }
 }
 
-// The select over deep score rows (the chunk and merge launches together), scores as a score call leaves them.
+// The select over deep score rows (all of its launches together), scores as a score call leaves them.
 void bench_idx_topk_depth(cudaStream_t st) {
     constexpr int kTop = 2048, kMaxRows = 4; constexpr int64_t kMaxDepth = 500000;
-    float* d_sc = dev(rnd((size_t) kMaxRows * kMaxDepth, -10.f, 10.f, 801));
+    std::vector<float> tailed((size_t) kMaxRows * kMaxDepth);
+    std::mt19937 rng(802); std::lognormal_distribution<float> skew(0.0f, 0.7f);
+    for (float& x : tailed) x = skew(rng);
+    float* d_all[2] = {dev(rnd((size_t) kMaxRows * kMaxDepth, -10.f, 10.f, 801)), dev(tailed)};
     int32_t* d_sel = zeros<int32_t>((size_t) kMaxRows * kTop);
     void* d_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kMaxRows, kTop, kMaxDepth), 256));
     cudaEvent_t ev0 = nullptr, ev1 = nullptr; ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
-    for (int64_t depth : {150000, 300000, 500000}) for (int rows : {1, 4}) {
+    for (int kind : {0, 1}) for (int64_t depth : {40000, 80000, 150000, 240000, 300000, 500000}) for (int rows : {1, 2, 4}) {
+        float* d_sc = d_all[kind];
         int32_t* d_pos = dev(std::vector<int32_t>((size_t) rows, (int32_t) (depth - 1)));
         std::vector<float> t_us;
         for (int i = 0; i < 33; ++i) {
@@ -529,11 +530,11 @@ void bench_idx_topk_depth(cudaStream_t st) {
             if (i >= 3) t_us.push_back(ms * 1000.f);
         }
         std::sort(t_us.begin(), t_us.end());
-        std::printf("BENCH idx_topk depth=%-6lld rows=%d  %8.2f us median of 30\n", (long long) depth, rows, t_us[t_us.size() / 2]);
+        std::printf("BENCH idx_topk %s depth=%-6lld rows=%d  %8.2f us median of 30\n", kind ? "tailed " : "uniform", (long long) depth, rows, t_us[t_us.size() / 2]);
         cudaFree(d_pos);
     }
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
+    for (void* p : {(void*) d_all[0], (void*) d_all[1], (void*) d_sel, d_scr}) cudaFree(p);
 }
 
 void test_attend_and_q8_parity(cudaStream_t st) {

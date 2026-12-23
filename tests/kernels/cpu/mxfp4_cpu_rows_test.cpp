@@ -556,7 +556,7 @@ int check_sparse_down(int H, int FF) {
                 moved && round ? "byte-exact" : "FAIL");
     if (!cpu::cpu_avx2_ok()) return bad_sp;
     for (bool wide : {false, true}) {
-        if (wide && !cpu::cpu_avx512_ok()) continue;
+        if (wide && !cpu::cpu_avx512_novbmi_ok()) continue;
         rng.seed(4051 + H);   // the same h on both ISAs
         const auto sparse = wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
         const auto dense = wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows;
@@ -680,7 +680,7 @@ int check_sparse_down(int H, int FF) {
 // sparse (column-major) on FP32 h.
 void bench_sparse_down(int H, int FF, int threads) {
     if (!cpu::cpu_avx2_ok()) return;
-    const bool wide = cpu::cpu_avx512_ok();
+    const bool wide = cpu::cpu_avx512_novbmi_ok();
     constexpr int n_exp = 128, T = 6;
     const size_t dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
     const size_t dn_bytes = dn_row * H;
@@ -836,7 +836,7 @@ void run_bench() {
                     bench_one("NEON", gate, Mode::Neon, nt, 1);
                     if (threads > 1) bench_one("NEON", gate, Mode::Neon, nt, threads);
                 } else {
-                    const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_ok();
+                    const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_novbmi_ok();
                     bench_one("AVX2-base", gate, Mode::Avx2Base, nt, 1);
                     if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, 1);
                     if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, 1);
@@ -873,7 +873,7 @@ int main(int argc, char** argv) {
         }
         modes = {Mode::Avx2Base, Mode::Avx2Disp};
         if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni);
-        if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
+        if (cpu::cpu_avx512_novbmi_ok()) modes.push_back(Mode::Avx512);
     }
 
     int bad = 0;
@@ -909,7 +909,7 @@ int main(int argc, char** argv) {
     if constexpr (basalt::platform::kArm64) {
         cpu::mxfp4_neon_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
         cpu::mxfp4_neon_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
-    } else if (cpu::cpu_avx512_ok()) {
+    } else if (cpu::cpu_avx512_novbmi_ok()) {
         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     }

@@ -131,7 +131,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             PromptRefill::final_pass(rows, pos0 + rows - request->pos, request->n_tokens, request->total_tokens,
                                      request->more, request->rows_after, request->next_n, chunk_from());
         prompt_->start(stream_, single_text ? rows : 0, last);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, pos0 + rows, cuts(0));
+        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, cuts(0));
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
@@ -147,7 +147,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 select(s);
                 prompt_->hold(s + 1 < S);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, at(s) + n_of(s), cuts(s));
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s), cuts(s));
             }
         }
         prompt_->hold(false);

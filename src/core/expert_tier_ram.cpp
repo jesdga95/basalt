@@ -351,7 +351,7 @@ bool ExpertTier::attach(std::string& err) {
 // prompt staging share one layout with no per-transfer unpermute.
 void ExpertTier::init_sparse_down() {
     namespace kc = kernels::cpu;
-    if (!s_.sparse_down || !(kc::cpu_avx512_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
+    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
     if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;

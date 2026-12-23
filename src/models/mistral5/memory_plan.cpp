@@ -396,6 +396,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = d.bytes;
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
+    if (c.free > c.weights + kContextBytes)   // the start reads the free memory with its context made
+        c.weights += vhead_bytes(g, experts, sz, want, req, c.free - c.weights - kContextBytes, c.reserve);
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {

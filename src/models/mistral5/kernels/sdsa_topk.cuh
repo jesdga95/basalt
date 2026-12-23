@@ -13,7 +13,7 @@ namespace {
 constexpr int kTopThreads = 1024;
 constexpr int kTopHistBins = 2048;       // 11 bits (passes 0 & 1); 1024 bins (10 bits) for pass 2
 constexpr int kTopChunkKeys = 8192;      // 8192 floats = 8 floats/thread (single global read, register-cached)
-constexpr int kTopChunkMinKeys = 32768;  // split into 2 stages once max_keys >= 32768
+constexpr int kTopChunkMinKeys = 32768;  // a row is split into chunks once max_keys >= 32768
 constexpr int kTopMaxChunks = 64;
 
 __device__ __forceinline__ uint32_t order_key(float f) {
@@ -171,15 +171,14 @@ __device__ __forceinline__ void emit_4x_ordered(TopRadixShared& sm, const uint32
     __syncthreads();
 }
 
-// Single-read register-cached 11+11+10 bit top-k for n <= 8192 (8 floats/thread).
-template <class Out>
-__device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint32_t take,
-                                           Out out) {
-    if (take == 0u) return;
+// The up to 8192 keys of s[0..n) in registers: thread t takes elements 4 t .. 4 t + 3 (rk0, vm0) and those 4096 further on (rk1,
+// vm1), each mask with a bit for an element that exists.
+__device__ __forceinline__ void load_reg8k(const float* __restrict__ s, int n, uint32_t (&rk0)[4], uint8_t& vm0, uint32_t (&rk1)[4],
+                                           uint8_t& vm1) {
     const int tid = (int) threadIdx.x;
-    const int lane = tid & 31;
-    uint32_t rk0[4] = {0u, 0u, 0u, 0u}, rk1[4] = {0u, 0u, 0u, 0u};
-    uint8_t vm0 = 0u, vm1 = 0u;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) rk0[q] = rk1[q] = 0u;
+    vm0 = vm1 = 0u;
     const bool aligned16 = (((uintptr_t) s) & 15u) == 0u;
     const int base0 = tid << 2;
     const int base1 = (tid + kTopThreads) << 2;
@@ -211,6 +210,15 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
             if (base1 + q < n) { rk1[q] = order_key(s[base1 + q]); vm1 |= (uint8_t) (1u << q); }
         }
     }
+}
+
+// The 11+11+10 bit top-k over keys in registers (load_reg8k's layout, `n` <= 8192 of them); out(rank, element, key) in element order.
+template <class Out>
+__device__ __forceinline__ void top_select_regs(TopRadixShared& sm, const uint32_t (&rk0)[4], uint8_t vm0, const uint32_t (&rk1)[4],
+                                                uint8_t vm1, int n, uint32_t take, Out out) {
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int base0 = tid << 2, base1 = (tid + kTopThreads) << 2;
 
     sm.hist[tid] = 0u;
     sm.hist[tid + kTopThreads] = 0u;
@@ -275,6 +283,17 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
     int ties_taken = 0, out_base = 0;
     emit_4x_ordered(sm, rk0, vm0, base0, pre, mask, want, ties_taken, out_base, out);
     if (n > 4096) emit_4x_ordered(sm, rk1, vm1, base1, pre, mask, want, ties_taken, out_base, out);
+}
+
+// Single-read register-cached 11+11+10 bit top-k for n <= 8192 (8 floats/thread).
+template <class Out>
+__device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint32_t take,
+                                           Out out) {
+    if (take == 0u) return;
+    uint32_t rk0[4], rk1[4];
+    uint8_t vm0, vm1;
+    load_reg8k(s, n, rk0, vm0, rk1, vm1);
+    top_select_regs(sm, rk0, vm0, rk1, vm1, n, take, out);
 }
 
 // General 3-pass (11+11+10 bit) coalesced float4 top-k over arbitrary n scores s[0..n).
@@ -548,40 +567,12 @@ __device__ bool top_select_f32_two_sweep(TopRadixShared& sm, uint8_t* dyn, const
     return true;
 }
 
-// Fast 3-pass (11+11+10 bit) top-k over contiguous packed uint64_t candidates ((order_key << 32) | orig_pos).
-// When chunk >= top_k, all valid entries are strictly contiguous in [0, total_valid).
-template <class Out>
-__device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __restrict__ cr, int64_t total_valid,
-                                      uint32_t take, Out out) {
+// The same three passes over elements 0..total_valid that load4(element / 4, element, keys, valid) reads four at a time.
+template <class Load4, class Out>
+__device__ void top_select_loaded_stage(TopRadixShared& sm, int64_t total_valid, uint32_t take, Load4 load4, Out out) {
     if (take == 0u) return;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
-    const ulonglong2* __restrict__ cr2 = reinterpret_cast<const ulonglong2*>(cr);
-    const bool aligned16 = (((uintptr_t) cr) & 15u) == 0u;
-    const int64_t n4 = total_valid >> 2;
-
-    auto load4 = [&](int64_t i4, int64_t bidx, uint32_t (&ks)[4], uint8_t& vm) {
-        if (aligned16 && i4 < n4) {
-            const ulonglong2 a = cr2[2 * i4];
-            const ulonglong2 b = cr2[2 * i4 + 1];
-            ks[0] = (uint32_t) (a.x >> 32);
-            ks[1] = (uint32_t) (a.y >> 32);
-            ks[2] = (uint32_t) (b.x >> 32);
-            ks[3] = (uint32_t) (b.y >> 32);
-            vm = 0xFu;
-        } else {
-            vm = 0u;
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                if (bidx + q < total_valid) {
-                    ks[q] = (uint32_t) (cr[bidx + q] >> 32);
-                    vm |= (uint8_t) (1u << q);
-                } else {
-                    ks[q] = 0u;
-                }
-            }
-        }
-    };
 
     auto scan_hist = [&](uint32_t cur_mask, uint32_t cur_pre, int shift, uint32_t bmask) {
         for (int64_t c0 = 0; c0 < total_valid; c0 += 4 * kTopThreads) {
@@ -638,6 +629,41 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
         load4(i4, bidx, ks, vm);
         emit_4x_ordered(sm, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
     }
+}
+
+// Fast 3-pass (11+11+10 bit) top-k over contiguous packed uint64_t candidates ((order_key << 32) | orig_pos).
+// When chunk >= top_k, all valid entries are strictly contiguous in [0, total_valid).
+template <class Out>
+__device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __restrict__ cr, int64_t total_valid,
+                                      uint32_t take, Out out) {
+    const ulonglong2* __restrict__ cr2 = reinterpret_cast<const ulonglong2*>(cr);
+    const bool aligned16 = (((uintptr_t) cr) & 15u) == 0u;
+    const int64_t n4 = total_valid >> 2;
+
+    auto load4 = [&](int64_t i4, int64_t bidx, uint32_t (&ks)[4], uint8_t& vm) {
+        if (aligned16 && i4 < n4) {
+            const ulonglong2 a = cr2[2 * i4];
+            const ulonglong2 b = cr2[2 * i4 + 1];
+            ks[0] = (uint32_t) (a.x >> 32);
+            ks[1] = (uint32_t) (a.y >> 32);
+            ks[2] = (uint32_t) (b.x >> 32);
+            ks[3] = (uint32_t) (b.y >> 32);
+            vm = 0xFu;
+        } else {
+            vm = 0u;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (bidx + q < total_valid) {
+                    ks[q] = (uint32_t) (cr[bidx + q] >> 32);
+                    vm |= (uint8_t) (1u << q);
+                } else {
+                    ks[q] = 0u;
+                }
+            }
+        }
+    };
+
+    top_select_loaded_stage(sm, total_valid, take, load4, out);
 }
 
 // Merge one source-ordered list of (float order key, position) pairs.

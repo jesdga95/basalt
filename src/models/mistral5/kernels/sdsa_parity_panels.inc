@@ -390,8 +390,10 @@ void test_idx_panel_select(cudaStream_t st, bool bench) {
         // The retry mask follows five candidate lists and counts per query.
         const size_t mask_at = rows * 5 * (k * sizeof(uint64_t) + sizeof(int));
         const auto retry = host(reinterpret_cast<uint32_t*>(scratch + mask_at), 1)[0];
-        if (edge) expect((retry & 7u) == 3u, "short and overflowing rows retry, tied row fits");
-        else expect(retry != UINT32_MAX, "screening completes without a full fallback");
+        if (edge) {
+            for (int r = 0; r < rows; ++r)
+                expect(((retry >> r) & 1u) == (r % 3 != 2), "short and overflowing rows retry, tied rows fit");
+        } else expect(retry != UINT32_MAX, "screening completes without a full fallback");
         for (int r : {0, 1, 2, 31}) {
             std::vector<float> ref(pos[r] + 1);
             for (int i = 0; i <= pos[r]; ++i) {

@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -47,7 +48,7 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
@@ -59,16 +60,16 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true);
+            body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows);
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 window_cold_ = false;
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true);
+                body(w_, rows, head, keys, true, -1, vhead);
             } else {
                 // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
                 bool stale_bucket = false;
@@ -79,7 +80,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, vhead);
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
                 }
@@ -92,7 +93,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     evict_graphs();
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, vhead);
                     ok = true;
                 }
             }
@@ -117,6 +118,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = "the unscored window failed";
         return false;
     }
+    head_exact_ = head == 0 || !vhead;
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
@@ -547,10 +549,11 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
-// state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
+// state goes directly to the tap for a single window, otherwise to w.hn. The head scores the last `head` rows. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int64_t prompt_end, SnapshotRows cuts) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
+                   int64_t prompt_end, SnapshotRows cuts) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -659,15 +662,36 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
         return;
     }
-    step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
+    float* hn = window && segs_.empty() ? tap_ : w.hn;
+    step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (head == 0) return;
+    const float* x = hn + (size_t) (rows - head) * E;
+    if (!vhead) {
+        mx8(w, m_.head(), x, head, logits_);
+        return;
+    }
+    bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
+    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
+                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+}
+
+bool Session::ensure_exact_logits(std::string& err) {
+    if (m_.tp2()) return ensure_full_logits_tp2(err);
+    if (head_exact_ || head_rows_ <= 0) return true;
+    if (win_rows_ < head_rows_) {
+        err = "the window's states are gone";
+        return false;
+    }
+    mx8(w_, m_.head(), tap_ + (size_t) (win_rows_ - head_rows_) * g_.n_embd, head_rows_, logits_);
+    head_exact_ = check(err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    if (!head_exact_ && err.empty()) err = "the head failed";
+    return head_exact_;
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err, bool* compact) {
