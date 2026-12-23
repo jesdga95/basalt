@@ -273,7 +273,6 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         ready[r] = reinterpret_cast<uint32_t*>(gen_dev[r] + tile);
         dl.err_flag = reinterpret_cast<uint32_t*>(db);
         dl.tile_rows = tile;
-        dl.wire = TpWire::Packed;
     }
     if (!p2p && !time_links(err)) return false;
     basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d and CUDA%d link over %s", devs[0], devs[1],

@@ -236,14 +236,11 @@ struct alignas(128) TpFlag {
     uint64_t val;
 };
 
-/// How a row of partial sums crosses: FP32, BF16, or packed (kernels/tp_rows.hpp: int8 codes and a BF16 scale per 32 values).
-enum class TpWire : int { Fp32, Bf16, Packed };
-
 /// One card's end of the exchange. `rx` and `peer_flags` are this card's inbox, `tx` and `my_flags` the other card's: in the
 /// receiving card's VRAM with peer access, else in mapped page-locked memory.
 struct TpLink {
-    float* tx = nullptr;                ///< [2][tile_rows][width], FP32 at most (this rank writes)
-    const float* rx = nullptr;          ///< [2][tile_rows][width], FP32 at most (the peer writes)
+    float* tx = nullptr;                ///< [2][tile_rows][width]: a row's packed partial sums at its start (this rank writes)
+    const float* rx = nullptr;          ///< [2][tile_rows][width], as tx (the peer writes)
     float* bcast_x = nullptr;           ///< [2][tile_rows][width] FP32 (rank 0 -> rank 1)
     uint16_t* bcast_act = nullptr;      ///< [2][tile_rows][width] BF16 (rank 0 -> rank 1)
     TpFlag* my_flags = nullptr;         ///< [2][tile_rows] flags (this rank writes): a row's, then its early values' (TpEarly)
@@ -251,12 +248,11 @@ struct TpLink {
     uint64_t* gen = nullptr;            ///< [tile_rows] device-local monotonic generation counters
     uint32_t* err_flag = nullptr;       ///< mapped page-locked timeout flag
     int tile_rows = 0;                  ///< row slots in an inbox
-    TpWire wire = TpWire::Fp32;         ///< the partial sums' format
 };
 
 /// A partial whose product may still run (wgemm::Call::ready, values 128 t .. of every row being its rows): the exchange starts
 /// beside it. The first `values` of a row, a multiple of 256, come well before the rest (wgemm::early_rows) and cross on their
-/// own meanwhile; both cards pass the same number. Packed rows only.
+/// own meanwhile; both cards pass the same number.
 struct TpEarly {
     const uint32_t* ready = nullptr;
     uint32_t seq = 0;
@@ -271,10 +267,10 @@ void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& l
 /// them must send something before the next one leaves (an inbox holds two generations).
 void tp_partial_send(const float* y, int rows, int width, const TpLink& link, void* stream);
 void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* stream);
+/// Both ways at once, packed (kernels/tp_rows.hpp: int8 codes and a BF16 scale per 32 values), with the norm and the residual add:
+/// add_norm_pack and ffn_end over the two cards' partials, the same bits on both.
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
                                 void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
-void tp_allreduce_add_norm(float* x, const float* y_local, const float* w, float eps, int rows, int width, const TpLink& link,
-                           void* stream);
 /// x += rms_norm(y0 + y1, eps) * w: y0 card 0's packed partial
 /// rows (kernels/tp_rows.hpp), y1 card 1's, both in this card's VRAM. The same bits on both.
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream);
