@@ -106,9 +106,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
-  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
-  saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
-  question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
+  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
+  server saves the prefix through the newline before a final line of 4 to 64 tokens containing `?`. The prefix must
+  span at least 384 tokens from the user marker and the newline must end a token. After restoring a system prompt of
+  at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
+  1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
