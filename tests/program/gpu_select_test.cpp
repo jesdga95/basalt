@@ -366,6 +366,29 @@ int main() {
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
         CHECK(visible_gpus(known).empty() && known);
     }
+    // Offload flags: --vision-gpu names an nvidia-smi card; the extra card is appended after the model's cards and the
+    // flag becomes its CUDA ordinal.
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32),
+                                        card(1, "RTX 5080", 12, kOursMinor, 960, 16),
+                                        card(2, "RTX 4070", 12, kOursMinor, 504, 12),
+                                        card(3, "RTX 4060", 12, kOursMinor, 272, 8)};
+        std::vector<int> applied, ord;
+        CHECK_STR(place_offload_cards(v, {0}, {{1, "--vision-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0, 1}) && ord == std::vector<int>({1}));
+        // Main card is not appended again: the flag resolves to CUDA device 0.
+        CHECK_STR(place_offload_cards(v, {0}, {{0, "--vision-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0}) && ord == std::vector<int>({0}));
+        // A card already chosen as the model's second card keeps its chosen ordinal.
+        CHECK_STR(place_offload_cards(v, {0, 2}, {{2, "--vision-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({0, 2}) && ord == std::vector<int>({1}));
+        // A different main card: nvidia-smi 2 is ordinal 0, the appended card is ordinal 1.
+        CHECK_STR(place_offload_cards(v, {2}, {{3, "--vision-gpu"}}, applied, ord), "");
+        CHECK(applied == std::vector<int>({2, 3}) && ord == std::vector<int>({1}));
+        // A hidden or nonexistent card is refused with the flag's name.
+        CHECK_STR(place_offload_cards(v, {0}, {{7, "--vision-gpu"}}, applied, ord),
+                  "--vision-gpu 7: GPU 7 not visible in this process");
+    }
     CHECK_STR(gpu_identity(3), "0,1,2");
     if (g_fail) { std::printf("gpu_select_test: %d failures\n", g_fail); return 1; }
     std::printf("gpu_select_test: ok\n");

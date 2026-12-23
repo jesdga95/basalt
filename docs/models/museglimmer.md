@@ -142,7 +142,11 @@ grammars keep the regular window.
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
 model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
-card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
+card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. With
+`--vision-gpu N` (one card, no split) the encoder instead runs on card N: its weights, streams, cuBLAS handle, picture
+region and first MLP's BF16 cache stay resident in that card's VRAM, it checks its own room before opening the region,
+and encodes run on a worker beside the decode slots; the main card keeps no room for the encoder. cuBLAS picks
+device-specific algorithms, so rows from another card are equivalent to the main card's, not bitwise. Pictures
 are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).

@@ -144,6 +144,64 @@ int main(int argc, char** argv) {
     group_case(enc, g, 224, 112);   // wider than tall
     group_case(enc, g, 112, 336);   // taller than wide
     enc.release();
+    // The encoder on another card (--vision-gpu): same picture, the same rows bit for bit.
+    if (devices > 1) {
+        const Rgb pic = pattern(224, 112);
+        std::vector<float> main_rows;
+        {
+            ImageEncoder e;
+            if (!e.stage(g, fd, find, err)) return std::fprintf(stderr, "stage main: %s\n", err.c_str()), 1;
+            if (!e.run(pic, nullptr, 1, main_rows, err)) return std::fprintf(stderr, "run main: %s\n", err.c_str()), 1;
+            e.release();
+        }
+        if (cudaSetDevice(1) != cudaSuccess) {
+            cudaGetLastError();
+        } else {
+            size_t free_b = 0, total_b = 0;
+            const bool room = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (2ull << 30);
+            cudaSetDevice(0);
+            if (!room) {
+                std::printf("skip: GPU 1 has less than 2 GiB free for the encoder's region\n");
+            } else {
+                auto encode_on = [&](int dev, std::vector<float>& rows, bool resident = false) -> bool {
+                    ImageEncoder e;
+                    if (!e.stage(g, fd, find, err, dev, resident)) return false;
+                    if (resident != e.weights_on_device()) return false;
+                    if (!e.run(pic, nullptr, 1, rows, err)) return false;
+                    e.release();
+                    return true;
+                };
+                auto compare = [&](const char* what, const std::vector<float>& a, const std::vector<float>& b, double& cos_out) {
+                    double max_d = 0, dot = 0, n1 = 0, n2 = 0;
+                    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+                        max_d = std::max(max_d, (double) std::fabs(a[i] - b[i]));
+                        dot += (double) a[i] * b[i];
+                        n1 += (double) a[i] * a[i];
+                        n2 += (double) b[i] * b[i];
+                    }
+                    const double cos = n1 > 0 && n2 > 0 ? dot / (std::sqrt(n1 * n2)) : 0;
+                    cos_out = cos;
+                    std::printf("  %s: max diff %.6g, cosine %.9f\n", what, max_d, cos);
+                    return a.size() == b.size() && cos > 0.95;
+                };
+                std::vector<float> main2, off_rows, off2, res_rows, res2;
+                double cos = 0;
+                bool ok = encode_on(0, main2) && encode_on(1, off_rows) && encode_on(1, off2) &&
+                          encode_on(1, res_rows, true) && encode_on(1, res2, true);
+                if (!ok) {
+                    check(false, std::string("encoding on GPU 0/1: ") + err);
+                } else {
+                    const bool same0 = main_rows == main2, same1 = off_rows == off2, same_res = res_rows == res2;
+                    check(same0, "the encoder on GPU 0 is deterministic across fresh instances");
+                    check(same1, "the encoder on GPU 1 is deterministic across fresh instances");
+                    const bool close = compare("encoder GPU 1 vs GPU 0", off_rows, main_rows, cos);
+                    check(close, "the encoder staged on GPU 1 gives rows equivalent to the main card's (cosine > 0.95)");
+                    check(same_res && res_rows == off_rows,
+                          "the encoder with its weights resident in GPU 1 VRAM matches the host-staged GPU 1 rows bit for bit");
+                }
+            }
+        }
+    }
     basalt::platform::close_fd(fd);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

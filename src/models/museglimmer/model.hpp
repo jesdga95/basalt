@@ -101,6 +101,8 @@ public:
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
     int device() const { return device_; }
+    /// [vision] The CUDA device the in-engine image encoder runs on (the main card unless --vision-gpu names another).
+    int vision_device() const { return vision_device_ != -1 ? vision_device_ : device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
@@ -168,6 +170,7 @@ private:
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
+    int vision_device_ = -1;
     int64_t ctx_ = kDefaultContext;
     std::weak_ptr<void> shared_;
     int64_t kv_floor_ = 0;

@@ -916,12 +916,23 @@ def engine_args(cfg: dict) -> list[str]:
     return list(cfg["args"])
 
 
+def vision_gpu_card(cfg: dict) -> int | None:
+    """The nvidia-smi card of the engine's --vision-gpu flag (the in-engine encoder's card); None when unset."""
+    from serve.engine.flags import flag_int
+    value = flag_int(list(cfg.get("args") or []), "--vision-gpu")
+    return value if value is not None and value >= 0 else None
+
+
 def child_env(cfg: dict) -> dict:
-    """The engine environment: only the --gpu cards are visible."""
+    """The engine environment: the --gpu cards are visible, plus the named --vision-gpu card when one is set."""
     env = dict(os.environ)
-    if gpu_list(cfg):                              # number cards as nvidia-smi does
+    cards = gpu_list(cfg)
+    if cards:                                      # number cards as nvidia-smi does
+        extra = vision_gpu_card(cfg)
+        if extra is not None and extra not in cards:
+            cards = [*cards, extra]
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in cards)
     if cfg.get("ram_table_share"):
         env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
