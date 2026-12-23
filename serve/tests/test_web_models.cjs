@@ -117,18 +117,18 @@ async function main() {
     assert.equal(els.sum.textContent, "4 supported \u00b7 2 downloaded \u00b7 2 configured");
     assert.equal(els.foot.textContent, "The server loads the packs its config names");
     assert.equal((html.match(/<details class="mcard"/g) || []).length, 4, "each card is a details that folds");
-    assert.ok(html.includes('data-model="Alpha-Model" open'), "cards open by default");
+    assert.ok(!html.includes(' open>'), "cards start folded");
 
-    // the header's fold survives the redraws the poll makes, and unfolds again
+    // an opened card stays open across the redraws the poll makes, and folds again
     const toggle = (els.grid.listeners.toggle || [])[0];
     assert.ok(toggle, "the grid listens for the folds");
-    toggle({ target: { open: false, classList: { contains: c => c === "mcard" }, getAttribute: () => "Beta-27B" } });
+    toggle({ target: { open: true, classList: { contains: c => c === "mcard" }, getAttribute: () => "Alpha-Model" } });
     els.btn.click(); await tick();
-    assert.ok(els.grid.innerHTML.includes('data-model="Beta-27B">'), "a folded card redraws folded");
-    assert.ok(els.grid.innerHTML.includes('data-model="Alpha-Model" open'), "the others stay open");
-    toggle({ target: { open: true, classList: { contains: c => c === "mcard" }, getAttribute: () => "Beta-27B" } });
+    assert.ok(els.grid.innerHTML.includes('data-model="Alpha-Model" open'), "an opened card redraws open");
+    assert.ok(els.grid.innerHTML.includes('data-model="Beta-27B">'), "the others stay folded");
+    toggle({ target: { open: false, classList: { contains: c => c === "mcard" }, getAttribute: () => "Alpha-Model" } });
     els.btn.click(); await tick();
-    assert.ok(els.grid.innerHTML.includes('data-model="Beta-27B" open'), "unfolding is kept too");
+    assert.ok(els.grid.innerHTML.includes('data-model="Alpha-Model">'), "folding again is kept too");
   
     // the top bar stream marks the pack whose runtime name is loaded
     view.start(); await tick();
