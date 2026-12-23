@@ -72,8 +72,11 @@ float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return _
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
 
+int64_t page_cells = k::qsa_real_shapes().page_size;
+
 k::QsaShapes shapes() {
     k::QsaShapes s = k::qsa_real_shapes();
+    s.page_size = page_cells;
     s.n_head = NH;   // Qwen4-35B-A3B: eight query heads a KV head
     return s;
 }
@@ -568,6 +571,13 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (argc == 2 && std::string(argv[1]) == "--smoke") {
+        if (!check("partial tile", 384, 17, false, Expect::Any, 8)) return 1;
+        if (!check("nvfp4 partial tile", 384, 17, false, Expect::Any, 8, true)) return 1;
+        page_cells = 1;
+        if (!check("nvfp4 single-cell pages", 385, 17, false, Expect::Any, 8, true)) return 1;
+        return check("single-cell pages", 385, 17, false, Expect::Any, 8) ? 0 : 1;
+    }
     std::string dump;
     std::vector<int64_t> layers;
     bool do_bench = false, bands = false;
@@ -610,6 +620,12 @@ int main(int argc, char** argv) {
             const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
             if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;
         }
+        for (int cells : {1, 8}) {
+            page_cells = cells;
+            if (!check(cells == 1 ? "single-cell pages" : "eight-cell pages", 2111, 128, true, Expect::Any, 8)) ++fails;
+            if (!check(cells == 1 ? "nvfp4 single-cell pages" : "nvfp4 eight-cell pages", 2111, 128, true, Expect::Any, 8, true)) ++fails;
+        }
+        page_cells = k::qsa_real_shapes().page_size;
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);
     std::printf("FAILURES: %d\n", fails);
