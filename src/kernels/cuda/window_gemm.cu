@@ -302,7 +302,7 @@ Plan plan_nvfp4(const Call& c) {
     constexpr int kLine = 128, kMaxSlices = 64;
     const bool pair = c.epi == Epilogue::SwiGLU;
     Plan p;
-    p.k = pair ? &detail::nvfp4_swiglu_wide(2) : &detail::nvfp4_wide(2);
+    p.k = pair ? &detail::nvfp4_swiglu_wide(2, 0, c.K) : &detail::nvfp4_wide(2);
     int lines = 0;
     for (int i = 0; i < (pair ? 1 : c.n); ++i) lines += (int) ((c.m[i].rows + kLine - 1) / kLine);
     p.nchunks = (int) (c.K / p.k->ch);
@@ -536,7 +536,9 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window's blocks take the plan's slices (the same sums) at any width, their tiles the kernel's rows
     const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    const Kernel& k = !wide ? kernel_for(c, nt)
+                      : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K)
+                                                  : detail::nvfp4_wide(nt);
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {

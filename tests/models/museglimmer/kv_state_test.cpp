@@ -224,6 +224,23 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards) {
     }
     const std::vector<int32_t> last = greedy(s, prompt[0], end, 4);
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode" + at_kv);
+    // Capture a one-row window at the start of the context, then replay it after the ring wraps.
+    // Dropping the slot's backing clears its graphs, so the second read has a fresh window at the same position.
+    const auto tail = [&] {
+        need(s.prefill_chunk(p), "prefill for graph replay");
+        std::vector<float> logits((size_t) started.model->desc().n_vocab);
+        model::DecodeRequest r;
+        r.tokens = &prompt.back(), r.n_tokens = 1, r.pos = kPrompt - 1, r.logits = logits.data();
+        need(s.decode_window(r), "graph replay");
+        return logits;
+    };
+    s.kv_trim(0);
+    greedy(s, prompt[0], 0, 3);
+    const auto replay = tail();
+    s.kv_trim(0);
+    const auto fresh = tail();
+    check(std::memcmp(replay.data(), fresh.data(), fresh.size() * sizeof(float)) == 0,
+          "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
 }
 
 }  // namespace
