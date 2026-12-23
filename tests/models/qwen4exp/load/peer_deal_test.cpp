@@ -122,9 +122,40 @@ void coverage_tracks_loans_and_duplicate_slots() {
     CHECK(!peer_coverage(main, {}, 0));
 }
 
+void settle_before_switching_peer_graphs() {
+    using basalt::core::verify_detail::refresh_peer_tail;
+    constexpr size_t n = 40 * 256;
+    std::vector<int32_t> main(n, -1), peer(n, -1);
+    for (size_t i = 0; i < n; ++i) (i % 2 ? peer : main)[i] = (int32_t) (i / 2);
+    bool off = false;
+    std::vector<bool> settled;
+    auto refresh = [&](bool succeed) {
+        return refresh_peer_tail(main.data(), peer, n, off, [&] {
+            settled.push_back(off);
+            return succeed;
+        });
+    };
+    CHECK(refresh(true) && !off && settled.empty());
+    for (size_t i : {size_t(0), n / 2, n - 1}) {
+        auto& slots = i % 2 ? peer : main;
+        const int32_t saved = slots[i];
+        slots[i] = -1;   // KV borrows one occupied slot
+        CHECK(!refresh(false) && !off);
+        CHECK(refresh(true) && off);
+        CHECK(refresh(true) && off);
+        slots[i] = saved;
+        CHECK(!refresh(false) && off);
+        CHECK(refresh(true) && !off);
+        CHECK(refresh(true) && !off);
+        CHECK(settled == std::vector<bool>({false, false, true, true}));
+        settled.clear();
+    }
+}
+
 }  // namespace
 
 int main() {
+    settle_before_switching_peer_graphs();
     coverage_tracks_loans_and_duplicate_slots();
     own_lead_and_copies_follow_coldest_first();
     no_copies_when_exclusive();

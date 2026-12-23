@@ -18,12 +18,12 @@ using namespace verify_detail;
 bool Verifier::refresh_ar(std::string& err) {
     if (tp_sync_ != nullptr) return true;
     if (peer_only_tail_) {
-        const bool off = !peer_coverage(hits_.h_res, peer_->residency(), (size_t) g_->n_layers * g_->n_expert);
-        if (off == ar_off_) return true;
-        if (!settle_commit(err)) return false;
-        ar_off_ = off;
-        basalt::log::info("basalt verify", "Q5_K down: %s", off ? "a GPU copy is missing, plan on the host"
-                                                               : "both cards cover every expert, plan on the device");
+        const bool was_off = ar_off_;
+        if (!refresh_peer_tail(hits_.h_res, peer_->residency(), (size_t) g_->n_layers * g_->n_expert, ar_off_,
+                               [&] { return settle_commit(err); })) return false;
+        if (was_off == ar_off_) return true;
+        basalt::log::info("basalt verify", "peer coverage: %s",
+                          ar_off_ ? "a GPU copy is missing, plan on the host" : "both cards cover every expert, plan on the device");
         return true;
     }
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return true;
