@@ -38,7 +38,8 @@ bool TpPromptPath::init(std::string& err) {
             return false;
         }
         for (cudaEvent_t* e :
-             {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done})
+             {&p.copied[0], &p.copied[1], &p.done[0], &p.done[1], &p.staged, &p.mtp_staged, &p.fork_ev, &p.moe_done,
+              &p.idx_read, &p.idx_sent})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
                 er = "cannot create tensor-mode prompt events";
                 return false;
@@ -55,6 +56,8 @@ bool TpPromptPath::init(std::string& err) {
 
     bool ok0 = false, ok1 = false;
     std::string e0, e1;
+    tp_->rk[0].idx_met = &tp_->idx_met[0];
+    tp_->rk[1].idx_met = &tp_->idx_met[1];
     m_.tp_worker().run_pair([&] { ok0 = init_rank(tp_->rk[0], e0); }, [&] { ok1 = init_rank(tp_->rk[1], e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
@@ -80,7 +83,8 @@ void TpPromptPath::destroy() {
         if (p.moe_st) cudaStreamSynchronize(p.moe_st);
         free_rank_pf(p);
         for (cudaEvent_t e :
-             {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done})
+             {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done, p.idx_read,
+              p.idx_sent})
             if (e) cudaEventDestroy(e);
         if (p.blas) cublasDestroy((cublasHandle_t) p.blas);
         if (p.copy) cudaStreamDestroy(p.copy);

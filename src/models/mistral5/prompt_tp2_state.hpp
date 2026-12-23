@@ -14,6 +14,7 @@ struct TpPrompt {
     bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
     bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
     bool hold[2] = {false, false};
+    std::atomic<uint64_t> idx_met[2] = {};   // each rank's count of reached indexer rendezvous (sp_idx_share)
 };
 
 }  // namespace basalt::models::mistral5

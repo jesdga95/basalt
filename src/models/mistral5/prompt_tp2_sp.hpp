@@ -16,6 +16,7 @@
 #include <cmath>
 #include <functional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::mistral5::tp_pf {
@@ -115,6 +116,30 @@ inline void sp_finish_deferred(SpCtx& c, bool record_used) {
 }
 
 inline void sp_flush_pending(SpCtx& c) { sp_finish_deferred(c, true); }
+
+/// The pair's host rendezvous for the indexer's split (both ranks run the same groups): false when the pair aborted.
+inline bool sp_idx_meet(SpCtx& c) {
+    const uint64_t n = ++c.p.idx_meets;
+    c.p.idx_met->store(n, std::memory_order_release);
+    while (c.peer.idx_met->load(std::memory_order_acquire) < n) {
+        if (c.sync.h_abort && *reinterpret_cast<volatile uint32_t*>(c.sync.h_abort) != 0) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+/// This rank's rows [lo, hi) of a group, selected into w.sel, into the same rows of the peer's w.sel once the peer's
+/// attention of the group before has read them; then the stream waits for the peer's half.
+inline void sp_idx_share(SpCtx& c, int lo, int hi, int top_k) {
+    if (!sp_idx_meet(c)) return;   // the peer has queued its last idx_read record, and this rank its half
+    cudaStreamWaitEvent(c.st, c.peer.idx_read, 0);
+    const size_t off = (size_t) lo * top_k;
+    cudaMemcpyAsync(c.peer.w.sel + off, c.p.w.sel + off, (size_t) (hi - lo) * top_k * sizeof(int32_t), cudaMemcpyDefault,
+                    c.st);
+    cudaEventRecord(c.p.idx_sent, c.st);
+    if (!sp_idx_meet(c)) return;
+    cudaStreamWaitEvent(c.st, c.peer.idx_sent, 0);
+}
 
 inline bool sp_own_row(const SpCtx& c, int r0) {
     return r0 >= c.plan.row0(c.rank) && r0 < c.plan.row0(c.rank) + c.plan.own_rows(c.rank);
@@ -477,13 +502,19 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
         for (int g0 = 0; g0 < nr; g0 += attn_pass) {
             const int gn = std::min(attn_pass, nr - g0);
-            for (int o = 0; o < gn; o += pass) {
-                const int nn = std::min(pass, gn - o);
+            // Eight heads over enough keys: each rank selects half the group's rows and sends them to the other.
+            const bool share = H == 8 && gn >= 64 && c.pos_end - nr + g0 + 1 >= kIdxShareMinKeys;
+            const int half = std::min(gn, (gn / 2 + 31) / 32 * 32);
+            const int lo = share && c.rank == 1 ? half : 0, hi = share && c.rank == 0 ? half : gn;
+            for (int o = lo; o < hi; o += pass) {
+                const int nn = std::min(pass, hi - o);
                 select_idx_subrange(g, w, sc, q_panels, k_panels, pos, g0 + o, nn, H, c.pos_end, nr, c.kb,
                                     w.sel + (size_t) o * g.top_k, st);
             }
+            if (share) sp_idx_share(c, lo, hi, g.top_k);
             sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
                              w.att + (size_t) g0 * qd, st);
+            cudaEventRecord(p.idx_read, st);
         }
         auto sdsa_out = [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); };
         const bool deferred_sdsa_moe = has_moe && !qkv_in_routed;
