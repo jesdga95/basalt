@@ -35,6 +35,8 @@ Matrix make_mxfp4_matrix(int rows, int cols, uint32_t seed, bool with_sentinels)
 }
 
 void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool bench) {
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "mxfp4 stream");
     const Matrix m = make_mxfp4_matrix(rows, cols, seed, true);
     std::mt19937 rng(seed + 100);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -46,8 +48,8 @@ void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool ben
     const size_t xq_b = basalt::kernels::native_q8_1_bytes(cols, max_cols);
     uint8_t* dxq = nullptr;
     ck(cudaMalloc(&dxq, xq_b), "mxfp4 xq malloc");
-    native_quantize_q8_1(dx, dxq, cols, max_cols, nullptr);
-    ck(cudaDeviceSynchronize(), "mxfp4 quant sync");
+    native_quantize_q8_1(dx, dxq, cols, max_cols, st);
+    ck(cudaStreamSynchronize(st), "mxfp4 quant sync");
     const std::vector<uint8_t> hxq = host(dxq, xq_b);
 
     // Decode exact Q8_1 activations on host for FP64 reference.
@@ -64,8 +66,8 @@ void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool ben
 
     float* dy = nullptr;
     ck(cudaMalloc(&dy, (size_t) max_cols * (size_t) rows * sizeof(float)), "mxfp4 y malloc");
-    basalt::kernels::native_mxfp4_mmvq(dw, dxq, dy, cols, rows, max_cols, nullptr);
-    ck(cudaDeviceSynchronize(), "mxfp4 mmvq sync");
+    basalt::kernels::native_mxfp4_mmvq(dw, dxq, dy, cols, rows, max_cols, st);
+    ck(cudaStreamSynchronize(st), "mxfp4 mmvq sync");
     const std::vector<float> hy = host(dy, (size_t) max_cols * (size_t) rows);
 
     double max_abs = 0.0, max_rel = 0.0;
@@ -92,8 +94,8 @@ void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool ben
     ck(cudaMalloc(&dy1, (size_t) rows * sizeof(float)), "mxfp4 y1 malloc");
     bool exact_width = true;
     for (int c : {0, max_cols / 2, max_cols - 1}) {
-        basalt::kernels::native_mxfp4_mmvq(dw, dxq + (size_t) c * (size_t) nb * 36, dy1, cols, rows, 1, nullptr);
-        ck(cudaDeviceSynchronize(), "mxfp4 mmvq 1col sync");
+        basalt::kernels::native_mxfp4_mmvq(dw, dxq + (size_t) c * (size_t) nb * 36, dy1, cols, rows, 1, st);
+        ck(cudaStreamSynchronize(st), "mxfp4 mmvq 1col sync");
         const std::vector<float> h1 = host(dy1, (size_t) rows);
         if (std::memcmp(h1.data(), hy.data() + (size_t) c * (size_t) rows, (size_t) rows * sizeof(float)) != 0)
             exact_width = false;
@@ -108,7 +110,7 @@ void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool ben
         uint8_t *dq_fused = nullptr, *dq_ref = nullptr;
         ck(cudaMalloc(&dq_fused, qout_b), "mxfp4 q_fused");
         ck(cudaMalloc(&dq_ref, qout_b), "mxfp4 q_ref");
-        basalt::kernels::native_mxfp4_mmvq_relu2_q8_1(dw, dxq, dq_fused, cols, rows, tc, cap, nullptr);
+        basalt::kernels::native_mxfp4_mmvq_relu2_q8_1(dw, dxq, dq_fused, cols, rows, tc, cap, st);
         std::vector<float> h_relu2((size_t) tc * (size_t) rows);
         for (size_t i = 0; i < h_relu2.size(); ++i) {
             const float u = hy[i];
@@ -116,8 +118,8 @@ void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool ben
             h_relu2[i] = r * r;
         }
         float* d_r2 = dev(h_relu2);
-        native_quantize_q8_1(d_r2, dq_ref, rows, tc, nullptr);
-        ck(cudaDeviceSynchronize(), "mxfp4 relu2 sync");
+        native_quantize_q8_1(d_r2, dq_ref, rows, tc, st);
+        ck(cudaStreamSynchronize(st), "mxfp4 relu2 sync");
         const auto hf = host(dq_fused, qout_b), hr = host(dq_ref, qout_b);
         double max_q_diff = 0.0;
         const int rnb = rows / 32;
@@ -146,11 +148,11 @@ void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool ben
         ck(cudaEventCreate(&ev0), "ev0");
         ck(cudaEventCreate(&ev1), "ev1");
         for (int T : {1, 8}) {
-            for (int i = 0; i < 20; ++i) basalt::kernels::native_mxfp4_mmvq(dw, dxq, dy, cols, rows, T, nullptr);
-            ck(cudaDeviceSynchronize(), "warm");
-            ck(cudaEventRecord(ev0, nullptr), "ev0");
-            for (int i = 0; i < 200; ++i) basalt::kernels::native_mxfp4_mmvq(dw, dxq, dy, cols, rows, T, nullptr);
-            ck(cudaEventRecord(ev1, nullptr), "ev1");
+            for (int i = 0; i < 20; ++i) basalt::kernels::native_mxfp4_mmvq(dw, dxq, dy, cols, rows, T, st);
+            ck(cudaStreamSynchronize(st), "warm");
+            ck(cudaEventRecord(ev0, st), "ev0");
+            for (int i = 0; i < 200; ++i) basalt::kernels::native_mxfp4_mmvq(dw, dxq, dy, cols, rows, T, st);
+            ck(cudaEventRecord(ev1, st), "ev1");
             ck(cudaEventSynchronize(ev1), "sync");
             float ms = 0.f;
             ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
@@ -168,11 +170,14 @@ void mxfp4_parity_case(int rows, int cols, int max_cols, uint32_t seed, bool ben
     cudaFree(dxq);
     cudaFree(dy);
     cudaFree(dy1);
+    ck(cudaStreamDestroy(st), "mxfp4 stream destroy");
 }
 
 // Verify prefill::mxfp8 W4A8 maps UE8M0 0xFF sentinel blocks to exact 0.0f (matching native_mxfp4_mmvq).
 void mxfp4_prefill_sentinel_case() {
     namespace mx = basalt::prefill::mxfp8;
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "w4 stream");
     constexpr int rows = 128, cols = 256, act_rows = 32;
     Matrix m = make_mxfp4_matrix(rows, cols, 777, false);
     // Force EVERY block in row 0..31 to UE8M0 0xFF sentinel with non-zero nibbles!
@@ -189,11 +194,11 @@ void mxfp4_prefill_sentinel_case() {
     float* dx = dev(x);
     void* dact = nullptr;
     ck(cudaMalloc(&dact, mx::act_bytes(act_rows, cols)), "w4 act");
-    mx::quantize_tokens(dx, act_rows, cols, cols, dact, nullptr);
+    mx::quantize_tokens(dx, act_rows, cols, cols, dact, st);
     const std::vector<int32_t> hb = {0, act_rows};
     int32_t *db = dev(hb), *dblk = nullptr;
     ck(cudaMalloc(&dblk, 8), "w4 blk");
-    mx::plan_blocks_w4(db, 1, dblk, nullptr);
+    mx::plan_blocks_w4(db, 1, dblk, st);
     float* dy = nullptr;
     ck(cudaMalloc(&dy, (size_t) act_rows * rows * sizeof(float)), "w4 y");
     mx::Product p;
@@ -209,8 +214,8 @@ void mxfp4_prefill_sentinel_case() {
     p.w_mxfp4 = true;
     p.dst = dy;
     p.ld_dst = rows;
-    mx::run(p, nullptr);
-    ck(cudaDeviceSynchronize(), "w4 sentinel sync");
+    mx::run(p, st);
+    ck(cudaStreamSynchronize(st), "w4 sentinel sync");
     const std::vector<float> hy = host(dy, (size_t) act_rows * rows);
     double max_sentinel = 0.0;
     for (int t = 0; t < act_rows; ++t)
@@ -225,4 +230,5 @@ void mxfp4_prefill_sentinel_case() {
     cudaFree(db);
     cudaFree(dblk);
     cudaFree(dy);
+    ck(cudaStreamDestroy(st), "w4 stream destroy");
 }
