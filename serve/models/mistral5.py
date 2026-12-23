@@ -227,6 +227,7 @@ class Mistral5Parser:
         self.name_done = False
         self.call_retry_prompt: str | None = None
         self._args: list[str] = []
+        self._pending: tuple[str, list[str]] | None = None
         self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
         self._esc = False
         self.lead = True                  # nothing of the answer written yet: leading newlines are format
@@ -241,9 +242,28 @@ class Mistral5Parser:
             self.lead = False
         out.append(Event(kind, _unmark(text)))
 
+    def pending_tool_call(self, limit: int) -> dict | None:
+        """The monitor can read the tail while the parser buffers the call. Only _end_call validates it."""
+        pending = self._pending
+        if pending is None:
+            return None
+        name, pieces = pending
+        if not pieces:
+            return None
+        # Pieces are only appended. Read one extra character to detect truncation without joining the whole call.
+        tail, left = [], limit + 1
+        for piece in reversed(pieces):
+            tail.append(piece[-left:])
+            left -= len(tail[-1])
+            if not left:
+                break
+        text = _unmark("".join(reversed(tail)))
+        return {"name": name, "arguments": text[-limit:], "truncated": len(text) > limit, "unvalidated": True}
+
     def _end_call(self, out: list, cut: bool = False) -> None:
         """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
         is dropped."""
+        self._pending = None
         marked = "".join(self._args).strip()
         raw = _unmark(marked)
         try:
@@ -325,6 +345,8 @@ class Mistral5Parser:
             if at < 0:
                 return False
             self.call = ToolCall(_unmark(buf[:at].strip()), {})
+            # Publish the name and its own append-only argument list together, even across consecutive calls.
+            self._pending = (self.call.name, self._args)
             self.name_done = True
             self.buf = buf[at + len(self._separator):]
             return True
