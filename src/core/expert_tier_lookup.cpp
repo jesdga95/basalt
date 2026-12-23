@@ -479,6 +479,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 
 bool ExpertTier::await_reads(std::string& err) {
     if (reads_.wait(err)) return true;
+    if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
     if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
     for (size_t i = 0; i < blobs_.size(); ++i) {
