@@ -7,6 +7,7 @@ by default, NVFP4 with --head nvfp4).
     python3 tools/convert/test_checkpoint_qwen35.py
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_qwen35.py'"""
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -311,6 +312,29 @@ class Qwen35Test(unittest.TestCase):
             self.assertEqual(len(self.p.raw(n)), t["bytes"], n)
             self.assertEqual(t["offset"] % Q.TENSOR_ALIGN, 0, n)
             self.assertEqual(t["type_id"], Q.TYPE_ID[t["type"]], n)
+
+    # ---- a drafter beside the shards
+    def test_drafter_in_a_side_file(self):
+        shard, side = "model-00001-of-00001.safetensors", "model-mtp.safetensors"
+        self.assertEqual([s["path"] for s in self.p.meta["sources"]], [shard])
+        drafter = [k for k in self.fx.tens if k.startswith("mtp.")]
+        for moved in (drafter, [k for k in drafter if not k.startswith("mtp.layers.")]):
+            with self.subTest(moved=len(moved)), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                shutil.copytree(self.out.parent / "ck", t / "ck")
+                write_safetensors(t / "ck" / shard, {k: v for k, v in self.fx.tens.items() if k not in moved})
+                write_safetensors(t / "ck" / side, {k: self.fx.tens[k] for k in moved})
+                r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--out",
+                                    str(t / "x.basalt"), "--workers", "2"], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                p = Pack(t / "x.basalt", t)
+                self.assertEqual(p.meta["tensors"].keys(), self.p.meta["tensors"].keys())
+                for n, info in self.p.meta["tensors"].items():
+                    got = p.meta["tensors"][n]
+                    self.assertEqual((got["type"], got["shape"]), (info["type"], info["shape"]), n)
+                    self.assertEqual(p.raw(n), self.p.raw(n), n)
+                self.assertEqual([(s["path"], s["size"]) for s in p.meta["sources"]],
+                                 [(f, (t / "ck" / f).stat().st_size) for f in (shard, side)])
 
     # ---- NVFP4
     def test_nvfp4_moved_bit_for_bit(self):

@@ -116,8 +116,9 @@ class Plan:
     DENSE = True                        # a dense FFN: the checkpoint has no experts
 
     def keys(self, ck: C.Checkpoint):
-        """The checkpoint tensors this plan maps, in order."""
-        return ck.order
+        """The checkpoint tensors this plan maps, in order: the shards', then the drafter's in a file beside them."""
+        order = set(ck.order)
+        return ck.order + [k for k in ck.t if k.startswith("mtp.") and k not in order]
 
     def make_kv(self, name: str | None) -> dict:
         return model_kv(self.ck, name)
@@ -879,8 +880,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
             meta = {
                 "format": "basalt", "version": 2, "name": name, "arch": plan.ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
-                "sources": [{"path": p.name, "size": p.stat().st_size,
-                             "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck.shards],
+                "sources": [source_entry(p) for p in ck.files],
                 "gguf_kv": kv,
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
