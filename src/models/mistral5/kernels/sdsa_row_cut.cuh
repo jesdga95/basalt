@@ -82,7 +82,7 @@ struct CutPickShared {
 };
 
 // The top `take` of `lists` candidate lists, list l with sh.count[l0 + l] entries at cand + l * top_k: out(rank, place) for the
-// entry cand[place], places ascending. The lists of a crowded row are full or nearly so, so their empty places cost little.
+// entry cand[place], places ascending. Empty places are skipped without a read.
 template <class Out>
 __device__ void cut_select_lists(CutPickShared& sh, const uint64_t* cand, int l0, int lists, uint32_t top_k, uint32_t take, Out out) {
     const int tid = (int) threadIdx.x;
