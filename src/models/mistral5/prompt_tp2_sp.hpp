@@ -16,8 +16,8 @@
 
 #include <cmath>
 #include <functional>
+#include <chrono>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 namespace basalt::models::mistral5::tp_pf {
@@ -120,17 +120,9 @@ inline void sp_finish_deferred(SpCtx& c, bool record_used) {
 
 inline void sp_flush_pending(SpCtx& c) { sp_finish_deferred(c, true); }
 
-/// The pair's host rendezvous for the indexer's split (both ranks run the same groups): false when the pair aborted.
-inline bool sp_idx_meet(SpCtx& c) {
-    const uint64_t n = ++c.p.idx_meets;
-    c.p.idx_met->store(n, std::memory_order_release);
-    while (c.peer.idx_met->load(std::memory_order_acquire) < n) {
-        if (c.sync.h_abort && *reinterpret_cast<volatile uint32_t*>(c.sync.h_abort) != 0) return false;
-        std::this_thread::yield();
-    }
-    return true;
-}
-
+/// A rendezvous a peer does not reach within this long ends the prompt through the pair's abort: a phase mismatch or a
+/// rank stuck elsewhere, never a normal wait (one group's selection takes milliseconds).
+constexpr std::chrono::milliseconds kIdxMeetLimit{30000};
 // The indexer exchange stops: the pair's abort wakes a peer waiting at a rendezvous, the block returns before its attention.
 inline bool sp_idx_fail(SpCtx& c, const std::string& why) {
     c.failed = true;
@@ -139,11 +131,22 @@ inline bool sp_idx_fail(SpCtx& c, const std::string& why) {
     return false;
 }
 
+/// The pair's host rendezvous for the indexer's split (idx_pair_meet); false (c.failed) on an abort or a timeout.
+inline bool sp_idx_meet(SpCtx& c) {
+    switch (idx_pair_meet(*c.p.idx_met, *c.peer.idx_met, c.p.idx_meets,
+                          reinterpret_cast<const volatile uint32_t*>(c.sync.h_abort), kIdxMeetLimit)) {
+        case IdxMeet::Ok: return true;
+        case IdxMeet::Aborted: return sp_idx_fail(c, "the pair aborted");
+        case IdxMeet::TimedOut: return sp_idx_fail(c, "the other rank did not reach the rendezvous");
+    }
+    return false;
+}
+
 /// This rank's rows [lo, hi) of a group, selected into w.sel, into the same rows of the peer's w.sel once the peer's
 /// attention of the group before has read them; then the stream waits for the peer's half. False (c.failed) when the pair
 /// aborted or a call failed: the group's attention must not run.
 inline bool sp_idx_share(SpCtx& c, int lo, int hi, int top_k) {
-    if (!sp_idx_meet(c)) return sp_idx_fail(c, "the pair aborted");   // the peer queued its last idx_read, this rank its half
+    if (!sp_idx_meet(c)) return false;   // the peer has queued its last idx_read record, and this rank its half
     const size_t off = (size_t) lo * top_k;
     cudaError_t ce = cudaStreamWaitEvent(c.st, c.peer.idx_read, 0);
     if (ce == cudaSuccess)
@@ -151,7 +154,7 @@ inline bool sp_idx_share(SpCtx& c, int lo, int hi, int top_k) {
                              cudaMemcpyDefault, c.st);
     if (ce == cudaSuccess) ce = cudaEventRecord(c.p.idx_sent, c.st);
     if (ce != cudaSuccess) return sp_idx_fail(c, cudaGetErrorString(ce));
-    if (!sp_idx_meet(c)) return sp_idx_fail(c, "the pair aborted");
+    if (!sp_idx_meet(c)) return false;
     if ((ce = cudaStreamWaitEvent(c.st, c.peer.idx_sent, 0)) != cudaSuccess) return sp_idx_fail(c, cudaGetErrorString(ce));
     return true;
 }
