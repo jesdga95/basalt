@@ -98,6 +98,7 @@ Flow Request::decode_loop(B& b) {
         if (ppl != nullptr && !ppl_forced)
             for (int i = 0; i < T; ++i) window[(size_t) i] = ppl->token(p + i);
         int TB = 0;
+        basalt::core::progress_at("decode window at position", p);   // a stall here is not the prompt's
         const Clock::time_point kv0 = Clock::now();
         const int room_verdict = b.before_window(T, p);   // 0 go on, 1 the reply ends here (kv_stop), 2 failed
         const double kv_ms = std::chrono::duration<double, std::milli>(Clock::now() - kv0).count();
