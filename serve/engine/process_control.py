@@ -88,8 +88,8 @@ class ProgressDeadline:
     not that the request is moving.  PP and PL carry the prompt's absolute position
     (`generate/adapter.cpp`: `base + n`), so neither can legitimately move backwards within a
     request: a repeated, lower or alternating position is not progress.  Only progress moves
-    the deadline; `batch_progress`, the moment another slot's window ended, remains progress
-    while this request waits.
+    the deadline; `batch_progress`, the moment another slot's window ended or a prompt read moved
+    past its high-water position, remains progress while this request waits.
     """
 
     def __init__(self, silence_s, prompt_len: int = 0, now=None) -> None:
@@ -188,7 +188,8 @@ def slot_progress(line: str) -> bool:
     """Whether a batch slot line is genuine shared progress: a token-bearing BT window or a BDONE completion.
 
     BP carries the logprobs for a BT that follows, and an empty BT carries no tokens: neither proves a slot moved, so
-    neither refreshes the shared `batch_progress` a waiting request uses as progress.
+    neither refreshes the shared `batch_progress` a waiting request uses as progress.  The prompt read's own PP and PL
+    lines refresh it too, from the control reader, which knows their high-water positions (`_read_moved`).
     """
     if line.startswith("BT "):
         return len(line.split()) >= 3
@@ -554,6 +555,8 @@ class EngineControl:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    if self.progress is not None:
+                        self._end_read()
                     clock.token()
                     on_token(logprob_token(int(line[2:]), lp))
                     lp = None
@@ -566,7 +569,8 @@ class EngineControl:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self._note_read(f)
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                        clock.pp(f[1], self.prefill_tok_s_mean or 0.0)
+                        if clock.pp(f[1], self.prefill_tok_s_mean or 0.0):
+                            self._read_moved()
                     if not stopped and cancel.is_set():
                         # stop during the prompt read, not after the first token
                         self._send("STOP")
@@ -576,7 +580,8 @@ class EngineControl:
                     self._note_live(line)
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        clock.live(f[1], f[2])
+                        if clock.live(f[1], f[2]):
+                            self._read_moved()
                     if not stopped and cancel.is_set():
                         self._send("STOP")
                         stopped = True
@@ -587,16 +592,19 @@ class EngineControl:
                     if len(f) > 1 and f[1].isdigit():
                         clock.resume(f[1])
                 elif line.startswith("DONE"):
+                    self._end_read()
                     self._parse_done(line)
                     self._last_done = line
                 elif line.startswith("BWAIT "):             # no KV room for the admission now: nothing ran
+                    self._end_read()
                     self._ctl_result = ("wait",)
                     return
                 elif line.startswith("BADM "):
                     f = line.split()
                     # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
                     # first window makes it); 0: done
-                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
+                    self._end_read()
+                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"))
                     return
                 elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
                     f = line.split()
@@ -611,6 +619,17 @@ class EngineControl:
         finally:
             detach_cancel()
             detach_stop()
+
+    def _read_moved(self) -> None:
+        """The prompt read went past its high-water position: shared progress for the running slots.
+
+        A slot that waits behind a read gets no window of its own until the read ends: one preempted for the read's
+        KV room resumes only after it, and a model that reads between rounds (prefill_beside_rows) runs none while a
+        chunk reads. A read longer than the silence allowance would otherwise expire that slot's deadline and end an
+        engine that is still reading (#3462). Only a position past the read's high-water mark counts, as for the
+        read's own deadline.
+        """
+        self.batch_progress = time.monotonic()
 
     def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""

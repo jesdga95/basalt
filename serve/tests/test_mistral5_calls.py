@@ -5,7 +5,9 @@ import json
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
+from serve.api import logprobs
 from serve.engine.mock import MockEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
@@ -43,8 +45,8 @@ class Base(unittest.TestCase):
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
 
-    def post(self, body, stream=False):
-        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({"model": "m5", "max_tokens": 200, **body}).encode(),
+    def post(self, body, stream=False, path="/v1/chat/completions"):
+        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "m5", "max_tokens": 200, **body}).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=20) as r:
             raw = r.read().decode()
@@ -74,6 +76,82 @@ class Base(unittest.TestCase):
 class Replies(Base):
     MSG = [{"role": "user", "content": "weather in Paris and the time?"}]
 
+    @mock.patch("serve.service.KEEPALIVE_S", 0)
+    def test_buffered_calls_keep_both_streams_alive_without_revealing_the_call(self):
+        good = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}'
+        fn = TOOLS[0]["function"]
+        for path, tools in (("/v1/chat/completions", TOOLS),
+                            ("/v1/messages", [{"name": fn["name"], "input_schema": fn["parameters"]}])):
+            for case, script, cap in (("valid", good, 200), ("malformed", good[:-2], 200), ("capped", good, 22)):
+                with self.subTest(path=path, case=case):
+                    self.serve(script)
+                    run = self.engine.generate
+                    self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                            for t in run(*a, **k))
+                    body = {"messages": self.MSG, "tools": tools, "max_tokens": cap, "stream": True, "logprobs": True}
+                    raw = self.post(body, stream=True, path=path)
+                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                    if path == "/v1/messages":
+                        self.assertIn('event: ping\ndata: {"type": "ping"}', raw)
+                        beats = [i for i, e in enumerate(events) if e == {"type": "ping"}]
+                        calls = [i for i, e in enumerate(events) if e.get("content_block", {}).get("type") == "tool_use"]
+                        if case != "valid":
+                            self.assertNotIn("input_json_delta", raw)
+                    else:
+                        choices = [e["choices"][0] for e in events]
+                        beats = [i for i, c in enumerate(choices) if c["delta"] == {} and c["finish_reason"] is None]
+                        calls = [i for i, c in enumerate(choices) if c["delta"].get("tool_calls")]
+                    self.assertTrue(beats)
+                    self.assertEqual(bool(calls), case == "valid")
+                    if calls:
+                        self.assertLess(beats[0], calls[0])
+                    for i in beats:
+                        self.assertNotIn("logprobs", json.dumps(events[i]))
+                        self.assertNotIn("get_weather", json.dumps(events[i]))
+                        self.assertNotIn("Paris", json.dumps(events[i]))
+
+    def test_malformed_arguments_are_only_text_even_in_a_stream(self):
+        # Reject non-finite numbers even inside arrays or shadowed by a duplicate key.
+        for raw in ('{"wait": "20}', '{"}', '{" }', '["Paris"]', '',
+                    '{"x":NaN,"x":0}', '{"x":Infinity}', '{"x":-Infinity}', '{"x":[1e999]}'):
+            with self.subTest(raw=raw):
+                text = '[TOOL_CALLS]get_weather[ARGS]' + raw
+                self.serve(text)
+                body = {"messages": self.MSG, "tools": TOOLS}
+                choice = self.post(body)["choices"][0]
+                self.assertEqual(choice["message"]["content"], text)
+                self.assertFalse(choice["message"].get("tool_calls"))
+                self.assertEqual(self.streamed(body), ("", text, [], "stop"))
+
+    def test_finite_exponent_and_quoted_nan_still_stream(self):
+        raw = '{"value":-1.25e2,"city":"NaN"}'
+        self.serve("[TOOL_CALLS]get_weather[ARGS]" + raw)
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                         ("", "", [("get_weather", raw)], "tool_calls"))
+
+    def test_valid_call_after_invalid_arguments_still_streams(self):
+        bad = '[TOOL_CALLS]get_weather[ARGS]{"city":'
+        self.serve(bad + '[TOOL_CALLS]time[ARGS]{}')
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                         ("", bad, [("time", "{}")], "tool_calls"))
+
+    def test_malformed_arguments_stay_text_in_messages_and_responses(self):
+        text = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris}'
+        self.serve(text)
+        fn = TOOLS[0]["function"]
+        messages = {"messages": self.MSG, "tools": [{"name": fn["name"], "input_schema": fn["parameters"]}]}
+        responses = {"input": "weather?", "tools": [{"type": "function", **fn}]}
+        for path, body, forbidden in (("/v1/messages", messages, "tool_use"),
+                                      ("/v1/responses", responses, "function_call")):
+            with self.subTest(path=path):
+                reply = self.post(body, path=path)
+                self.assertNotIn(forbidden, json.dumps(reply))
+                blocks = reply["content"] if path == "/v1/messages" else reply["output"][-1]["content"]
+                self.assertEqual(blocks[0]["text"], text)
+                sse = self.post({**body, "stream": True}, stream=True, path=path)
+                self.assertNotIn(forbidden, sse)
+                self.assertIn("[TOOL_CALLS]get_weather[ARGS]", sse)
+
     def test_reasoning_and_answer_split(self):
         self.serve(ANSWER)
         m = self.post({"messages": self.MSG})["choices"][0]
@@ -99,6 +177,41 @@ class Replies(Base):
         self.assertEqual(len({c["id"] for c in calls}), 2)
         streamed = self.streamed({"messages": self.MSG, "tools": TOOLS})[2]
         self.assertEqual([(n, json.loads(a)) for n, a in streamed], [("get_weather", {"city": "Paris"}), ("time", {})])
+
+    def test_a_call_cut_at_max_tokens_is_no_answer_text(self):
+        reply = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris, the capital of France"}'
+        for cap in (12, 17, 30):            # inside the name, right after [ARGS], inside the arguments
+            with self.subTest(cap=cap):
+                self.serve(reply)
+                c = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})["choices"][0]
+                self.assertEqual(c["finish_reason"], "length")
+                self.assertFalse(c["message"].get("content"))
+                self.assertFalse(c["message"].get("tool_calls"))
+                self.serve(reply)
+                _, content, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
+                self.assertEqual((content, calls, finish), ("", [], "length"))
+
+    def test_a_dropped_call_leaves_no_logprobs(self):
+        reply = '[THINK]ok[/THINK]Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        for cap in (18, 30, 200):
+            with self.subTest(cap=cap):
+                self.serve(reply)
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
+                c = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap, "logprobs": True})["choices"][0]
+                self.assertEqual("".join(e["token"] for e in c["logprobs"]["content"]), "Looking.")
+                self.assertEqual((c["message"]["content"], bool(c["message"].get("tool_calls"))), ("Looking.", cap == 200))
+
+    def test_a_call_cut_before_its_arguments_is_not_announced(self):
+        reply = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        self.serve(reply)
+        self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": 17})[2], [])
+        body = {"model": "m5", "messages": self.MSG, "max_tokens": 17, "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "tools": [{"name": t["function"]["name"], "input_schema": t["function"]["parameters"]} for t in TOOLS]}
+        self.serve(reply)
+        with urllib.request.urlopen(urllib.request.Request(self.base + "/v1/messages", data=json.dumps(body).encode(),
+                                                           headers={"Content-Type": "application/json"}), timeout=20) as r:
+            self.assertNotIn("tool_use", r.read().decode())
 
     def test_tool_results_in_a_follow_up_turn(self):
         self.serve(ONE, "[THINK]Done.[/THINK]Sunny in Paris.")
@@ -138,6 +251,19 @@ class Replies(Base):
         self.serve(ANSWER)
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
         self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
+
+    def test_a_call_with_no_tools_offered_is_text_where_it_is_written(self):
+        call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        thinking, answer = "plan" + call, "Look:\n" + call + "\n" + call + "\nDone."
+        for offer in ({}, {"tools": []}, {"tools": TOOLS, "tool_choice": "none"}):
+            with self.subTest(offer=offer):
+                self.serve(f"[THINK]{thinking}[/THINK]{answer}")
+                body = {"messages": self.MSG, **offer}
+                c = self.post(body)["choices"][0]
+                self.assertEqual((c["message"]["reasoning_content"], c["message"]["content"], c["finish_reason"]),
+                                 (thinking, answer, "stop"))
+                self.assertFalse(c["message"].get("tool_calls"))
+                self.assertEqual(self.streamed(body), (thinking, answer, [], "stop"))
 
 
 class Effort(Base):

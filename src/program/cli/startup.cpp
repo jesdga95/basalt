@@ -4,6 +4,7 @@
 #include "help.hpp"
 #include "serve.hpp"
 
+#include "basalt_git.h"
 #include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
@@ -110,7 +111,9 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        std::printf("v%s\n", BASALT_VERSION);
+        // the release and the commit it was built from (none outside a git checkout); the server reads both from here
+        if (std::strcmp(BASALT_BENCH_GIT, "unknown") == 0) std::printf("v%s\n", BASALT_VERSION);
+        else std::printf("v%s (%s%s)\n", BASALT_VERSION, BASALT_BENCH_GIT, BASALT_BENCH_DIRTY ? "-dirty" : "");
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
@@ -192,7 +195,7 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         return 2;
     }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
-    if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
+    if (o.serve) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(basalt::platform::ram_reserve()));
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
     return std::nullopt;

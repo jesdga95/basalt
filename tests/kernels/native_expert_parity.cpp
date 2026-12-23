@@ -9,6 +9,9 @@
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
 //     build/native_expert_parity --gemma4                     Gemma 4's NVFP4 and MXFP8 GELU experts, CPU and GPU
 //     build/native_expert_parity --gateless                   a gateless squared-ReLU MXFP4 expert, CPU and GPU
+//     build/native_expert_parity --gu                         the gateless MXFP4 gate/up microbench, fused off and on
+//     build/native_expert_parity --gateless --down-sparse     also the column-major sparse W_down microbench (alone:
+//                                                             --down-sparse)
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
@@ -49,6 +52,15 @@ int main(int argc, char** argv) {
         failures += check_gemma4(gpu());
     } else if (mode == "--gateless") {
         failures += check_gateless(gpu());
+        failures += check_down_colmajor(gpu());
+        for (int i = 2; i < argc; ++i)
+            if (std::string(argv[i]) == "--down-sparse") failures += bench_down_sparse(gpu());
+    } else if (mode == "--down-sparse") {
+        failures += bench_down_sparse(gpu());
+    } else if (mode == "--gu") {
+        failures += bench_gu(gpu());
+    } else if (mode == "--lead-peer") {
+        failures += check_lead_peer(gpu());
     } else if (mode == "--mxfp4") {
         const int gu = argc > 2 ? type_of(argv[2]) : type_of("iq2_XXS");
         if (gu < 0) { std::printf("%s: not a gate type name\n", argc > 2 ? argv[2] : "?"); return 2; }

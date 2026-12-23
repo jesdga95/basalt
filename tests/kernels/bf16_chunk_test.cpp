@@ -10,6 +10,7 @@
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -135,10 +136,11 @@ bool report(const char* what, bool same) {
 // One column in each of three value heads. Run the token recurrence in double, with the same BF16 conv inputs.
 bool gdn_reference(const std::vector<uint16_t>& qkv, const std::vector<float>& hist, const std::vector<float>& cw,
                    const std::vector<float>& gate, const std::vector<float>& beta, const std::vector<float>& initial,
-                   const std::vector<uint8_t>& output) {
-    constexpr int S = 128, HK = 16, HV = 48, V = HV * S, C = 2 * HK * S + V;
+                   const std::vector<uint8_t>& output, int HV) {
+    constexpr int S = 128, HK = 16;
+    const int V = HV * S, C = 2 * HK * S + V;
     double abs_max = 0, rel_max = 0, err = 0, norm = 0;
-    for (int h : {0, 23, 47}) {
+    for (int h : {0, HV / 2 - 1, HV - 1}) {
         const int col = h * S + (h * 31) % S;
         double state[S];
         for (int j = 0; j < S; ++j) state[j] = initial[j * V + col];
@@ -182,7 +184,7 @@ bool gdn_reference(const std::vector<uint16_t>& qkv, const std::vector<float>& h
         }
     }
     const double rms = std::sqrt(err / norm);
-    std::printf("GDN vs double: max abs %.6g, max relative %.6g, relative RMS %.6g\n", abs_max, rel_max, rms);
+    std::printf("GDN (%d heads) vs double: max abs %.6g, max relative %.6g, relative RMS %.6g\n", HV, abs_max, rel_max, rms);
     return rms < 1e-2;
 }
 }  // namespace
@@ -270,8 +272,9 @@ int main() {
         const auto y1h = host(y1, (size_t) T * R * 4), y2h = host(y2, (size_t) T * R * 2);
         ok &= report("fp4 product_bf16", all_finite_f32(y1h) && all_finite_bf16(y2h) && round_rows(y1h) == y2h);
     }
-    {   // GDN: the gating projection, the conv and the recurrence on BF16 rows
-        const int64_t HV = 48, S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
+    // GDN: the gating projection, the conv and the recurrence on BF16 rows
+    for (const int HV : {48, 32}) {
+        const int64_t S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
         if (!k::gdn_prompt_supported((int) S, 16, (int) HV, 4)) return 77;
         std::vector<uint16_t> wab;
         std::vector<float> wabf;
@@ -308,14 +311,14 @@ int main() {
         float *s1 = dev(st0), *s2 = dev(st0), *dg = dev(gate), *db = dev(beta), *gm = dev(std::vector<float>(S, 1.0f));
         float *h1 = dev(hist), *h2 = dev(hist);
         float* y = dev_n<float>((size_t) T * VD);
-        void* work = dev_n<uint8_t>(k::gdn_work_bytes(T));
+        void* work = dev_n<uint8_t>(k::gdn_work_bytes(T, HV));
         void *e1 = dev_n<uint8_t>(fp8::act_bytes(T, VD)), *e2 = dev_n<uint8_t>(fp8::act_bytes(T, VD));
         const float* q1 = dev(qf);
         const uint16_t* q2 = dev(qb);
         k::gdn_recurrence(s1, h1, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, nullptr,
-                          (uint8_t*) e1, fp8::act_scales(e1, T, VD));
+                          (uint8_t*) e1, fp8::act_scales(e1, T, VD), HV);
         k::gdn_recurrence_bf16(s2, h2, q2, dcw, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, (uint8_t*) e2,
-                               fp8::act_scales(e2, T, VD));
+                               fp8::act_scales(e2, T, VD), nullptr, nullptr, HV);
         const auto s1h = host(s1, st0.size() * 4), h1h = host(h1, C * 12);
         ok &= report("gdn_recurrence_bf16 history", all_finite_f32(h1h) && h1h == host(h2, C * 12));
         ok &= close("gdn_recurrence_bf16 (E4M3 out) state", s1h, host(s2, st0.size() * 4), 2e-2f) && all_finite_f32(s1h);
@@ -325,12 +328,32 @@ int main() {
         float* yn1 = dev_n<float>((size_t) T * VD);
         uint16_t* yn2 = dev_n<uint16_t>((size_t) T * VD);
         float* ymax = dev_n<float>(T);
-        k::gdn_recurrence(s3, h3, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, yn1);
+        k::gdn_recurrence(s3, h3, q1, dcw, dg, db, dev(zf), gm, 1e-6f, work, y, nullptr, T, nullptr, k::GdnGate::Silu, yn1,
+                          nullptr, nullptr, HV);
         k::gdn_recurrence_bf16(s4, h4, q2, dcw, dg, db, dev(zb), gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu, nullptr, nullptr,
-                               yn2, ymax);
+                               yn2, ymax, HV);
         const auto yn1h = host(yn1, (size_t) T * VD * 4), yn2h = host(yn2, (size_t) T * VD * 2);
         ok &= report("gdn_recurrence_bf16 (BF16 out) row amax as stored",
                      all_finite_f32(yn1h) && all_finite_bf16(yn2h) && row_amax(yn2h, T, VD) == host(ymax, T * 4));
+        // The native product receives the rounded BF16 rows as saturated FP16, with no rowmax.
+        // Compare the whole chunk and its prefix with a conversion of the original norm's output.
+        const uint16_t* z2 = dev(zb);
+        auto* yh = dev_n<uint16_t>((size_t) T * VD);
+        std::vector<uint16_t> expected((size_t) T * VD);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            uint16_t b;
+            std::memcpy(&b, yn2h.data() + 2 * i, 2);
+            const double v = from_bf(b);
+            const __half h = __double2half(std::min(65504., std::max(-65504., v)));
+            std::memcpy(&expected[i], &h, 2);
+        }
+        for (int64_t rows : {T, T - 7}) {
+            k::gdn_recurrence_bf16(dev(st0), dev(hist), q2, dcw, dg, db, z2, gm, 1e-6f, work, y, rows, nullptr,
+                                   k::GdnGate::Silu, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, yh);
+            const auto got = host(yh, (size_t) rows * VD * 2);
+            ok &= report("gdn_recurrence_bf16 (BF16 rounded to FP16)",
+                         std::memcmp(got.data(), expected.data(), got.size()) == 0);
+        }
         std::vector<uint8_t> yn2w(yn1h.size());
         for (size_t i = 0; i < yn2h.size() / 2; ++i) {
             uint16_t bb;
@@ -343,22 +366,25 @@ int main() {
         // Cross several ring wraps, then resume on a chunk boundary with fresh barrier phases.
         constexpr int cut = 5 * 16;
         float *ss = dev(st0), *hs = dev(hist);
-        uint16_t* zs = dev(zb);
+        // A norm output allows the recurrence to reuse its raw rows between slices. Request only raw rows here.
+        k::gdn_recurrence_bf16(ss, hs, q2, dcw, dg, db, z2, gm, 1e-6f, work, y, T, nullptr, k::GdnGate::Silu,
+                               nullptr, nullptr, nullptr, nullptr, HV);
         const auto full = host(y, T * VD * 2);
-        ok &= gdn_reference(qb, hist, cw, gate, beta, st0, full);
+        ok &= gdn_reference(qb, hist, cw, gate, beta, st0, full, HV);
+        ck(cudaMemcpy(ss, st0.data(), st0.size() * sizeof(float), cudaMemcpyHostToDevice), "reset state");
+        ck(cudaMemcpy(hs, hist.data(), hist.size() * sizeof(float), cudaMemcpyHostToDevice), "reset history");
         ck(cudaMemset(y, 0, T * VD * 2), "clear split output");
         for (int start : {0, cut}) {
             const int count = start ? (int) T - cut : cut;
-            k::gdn_recurrence_bf16(ss, hs, q2 + start * C, dcw, dg + start * HV, db + start * HV, zs + start * VD,
+            k::gdn_recurrence_bf16(ss, hs, q2 + start * C, dcw, dg + start * HV, db + start * HV, z2 + start * VD,
                                    gm, 1e-6f, work, (uint16_t*) y + start * VD, count, nullptr, k::GdnGate::Silu,
-                                   nullptr, nullptr);
+                                   nullptr, nullptr, nullptr, nullptr, HV);
         }
         ok &= report("gdn_recurrence_bf16 split rows, state and history",
                      host(y, T * VD * 2) == full && host(ss, st0.size() * 4) == host(s4, st0.size() * 4) &&
                          host(hs, C * 12) == host(h4, C * 12));
         cudaFree(ss);
         cudaFree(hs);
-        cudaFree(zs);
     }
     {   // attention: q/k norm + rope into the int8 cache from BF16 q_full / k / v, and the gate to E4M3
         const int NH = 24, NKV = 4, HD = 256;

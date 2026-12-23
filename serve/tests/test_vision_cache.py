@@ -7,18 +7,39 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve.engine import vision
+from serve.engine import media_file, vision
+from serve.engine.media_file import MEDIA_HEAD, MEDIA_MAGIC, Media, ReadMedia, VideoRows
 from serve.engine.vision import EngineVision, Vision
 
 SVE = b"sve"
 BUDGET = 64 * len(SVE)
 
 
+def heads(file) -> list:
+    """A request's file, per picture or video: (its identity, its bytes, or None and (parts, rows) of one sent by name)."""
+    data, out, at = Path(file).read_bytes(), [], 0
+    while at < len(data):
+        magic, parts, rows, _, identity = MEDIA_HEAD.unpack_from(data, at)
+        assert magic == MEDIA_MAGIC, data[at:]
+        at += MEDIA_HEAD.size
+        out.append((identity, None if rows else data[at:at + len(SVE)], (parts, rows) if rows else None))
+        at += 0 if rows else len(SVE)
+    return out
+
+
+def carried(file) -> list:
+    """The bytes a request's file holds per picture or video; None for one sent by name."""
+    return [blob for _, blob, _ in heads(file)]
+
+
 class Eng:
     def encode_images(self, jobs):
-        for _, out in jobs:
-            out.write_bytes(SVE)
+        for img, out in jobs:
+            out.write_bytes(self.rows(img.read_bytes()))
         return ["OK 7 2 2 5"] * len(jobs)
+
+    def rows(self, image: bytes) -> bytes:
+        return SVE
 
 
 class RecordingEng(Eng):
@@ -35,7 +56,7 @@ class RecordingEng(Eng):
 def sidecar():
     v = Vision.__new__(Vision)
     v._init_workdir("basalt-vision")
-    v.lock, v.cache, v.cache_bytes, v.pinned, v.videos = threading.Lock(), {}, 0, {}, {}
+    v.lock, v.cache, v.cache_bytes, v.pinned, v.videos, v.seen = threading.Lock(), {}, 0, {}, {}, ReadMedia()
 
     def enc(img, out):
         out.write_bytes(SVE)
@@ -53,19 +74,20 @@ def dynamic():
 def handed(v) -> list:
     """The bytes the encoder is handed from here on, one entry an image, in order."""
     seen = []
+    encodes_as(v, lambda image: seen.append(image) or SVE)
+    return seen
+
+
+def encodes_as(v, rows) -> None:
+    """From here on an image's bytes are encoded as `rows` of them."""
     if isinstance(v, EngineVision):
-        class Reading(Eng):
-            def encode_images(self, jobs):
-                seen.extend(img.read_bytes() for img, _ in jobs)
-                return super().encode_images(jobs)
-        v.engine = Reading()
+        v.engine = Eng()
+        v.engine.rows = rows
     else:
         def enc(img, out):
-            seen.append(img.read_bytes())
-            out.write_bytes(SVE)
+            out.write_bytes(rows(img.read_bytes()))
             return "OK 7 2 2 5"
         v._enc = enc
-    return seen
 
 
 def key(name):
@@ -79,7 +101,7 @@ def blobs(names):
 PATHS = {"sidecar": sidecar, "dynamic": dynamic}
 
 
-class VisionCache(unittest.TestCase):
+class BothPaths(unittest.TestCase):
     def setUp(self):
         p = mock.patch.object(vision, "VISION_CACHE_BYTES", BUDGET)
         p.start()
@@ -94,6 +116,8 @@ class VisionCache(unittest.TestCase):
                 finally:
                     shutil.rmtree(v.dir, ignore_errors=True)
 
+
+class VisionCache(BothPaths):
     def test_missing_workdir_is_replaced_before_the_next_encode(self):
         for name, make in PATHS.items():
             with self.subTest(path=name):
@@ -105,7 +129,7 @@ class VisionCache(unittest.TestCase):
                 self.assertEqual(tokens, [7])
                 self.assertNotEqual(v.dir, missing)
                 self.assertFalse(missing.exists())
-                self.assertEqual(Path(path).read_bytes(), SVE)
+                self.assertEqual(carried(path), [SVE])
 
     def test_closed_encoder_does_not_replace_its_workdir(self):
         v = dynamic()
@@ -118,7 +142,7 @@ class VisionCache(unittest.TestCase):
 
     def readable(self, v, names):
         combined, counts = v.encode(blobs(names))
-        return combined.read_bytes() == SVE * len(names) and counts == [7] * len(names)
+        return carried(combined) == [SVE] * len(names) and counts == [7] * len(names)
 
     def test_a_scratch_file_the_encoder_still_holds_does_not_fail_the_request(self):
         # Windows refuses the unlink while the encoder has the image open (WinError 32): the file is scratch, so the
@@ -184,11 +208,25 @@ class VisionCache(unittest.TestCase):
                 try:
                     with mock.patch.object(Path, "unlink", held):
                         combined, rows = v.encode_media([("video", b"clip", {})])
-                    self.assertEqual(combined.read_bytes(), SVE)
+                    self.assertEqual(carried(combined), [SVE])
                     self.assertTrue(seen[-1][0].endswith(".vid") and seen[-1][1].endswith(".part"), seen)
                     self.assertFalse(list(v.dir.glob("*.part")))
                 finally:
                     shutil.rmtree(v.dir, ignore_errors=True)
+
+    def test_video_reuse_obeys_encoder_budget(self):
+        for v in self.each_path():
+            def encode(video, out, words):
+                out.write_bytes(SVE)
+                return "OK 3 3 2 12 0.3,1.5,2.4"
+            v._encv = mock.Mock(side_effect=encode)
+            v.cache_limit = len(SVE)
+            for budget, calls in ((len(SVE), 1), (0, 1), (0, 2)):
+                v.cache_limit = budget
+                path, _ = v.encode_media([("video", b"clip", {})])
+                self.assertEqual(carried(path), [SVE])
+                self.assertEqual(v._encv.call_count, calls)
+                self.assertLessEqual(v.cache_bytes, budget)
 
     def test_a_request_with_more_images_than_fit(self):
         for v in self.each_path():
@@ -241,8 +279,8 @@ class VisionCache(unittest.TestCase):
             holding, b_done = threading.Event(), threading.Event()
             encode_pinned = v._encode_pinned
 
-            def pausing(sources, pins):
-                encoded = encode_pinned(sources, pins)
+            def pausing(sources, pins, need=frozenset()):
+                encoded = encode_pinned(sources, pins, need)
                 if sources[0] == b"a0":                 # request A's images
                     holding.set()
                     b_done.wait(30)
@@ -378,7 +416,7 @@ class VisionCache(unittest.TestCase):
                 return blob
             v._read_verified = swapping
             combined, counts = v.encode(blobs(["a"]))
-            self.assertEqual(combined.read_bytes(), SVE)            # the verified bytes, not the swapped-in evil
+            self.assertEqual(carried(combined), [SVE])              # the verified bytes, not the swapped-in evil
             self.assertEqual(counts, [7])
 
     def test_a_tampered_cached_sve_is_detected_on_the_raw_hash_fast_path(self):
@@ -395,7 +433,7 @@ class VisionCache(unittest.TestCase):
                 self.assertEqual(list(v.cache), [nkey])
                 (v.dir / f"{nkey}.sve").write_bytes(b"evil")        # tamper the cached answer on disk
                 combined, counts = v.encode(v.read(["img"], allowed=True))   # the raw source takes the fast path
-                self.assertEqual(combined.read_bytes(), SVE)       # verified / re-encoded, never the tampered evil
+                self.assertEqual(carried(combined), [SVE])         # verified / re-encoded, never the tampered evil
                 self.assertEqual(counts, [7])
 
     def test_a_lost_cached_answer_is_encoded_again_from_the_normalized_image(self):
@@ -427,7 +465,7 @@ class VisionCache(unittest.TestCase):
                         lose(v, v.dir / f"{key('norm:img')}.sve")
                         combined, counts = v.encode(v.read(["img"], allowed=True))
                     self.assertEqual((seen[0], seen[-1], b"img" in seen), (b"norm:img", b"norm:img", False))
-                    self.assertEqual((combined.read_bytes(), counts), (SVE, [7]))
+                    self.assertEqual((carried(combined), counts), ([SVE], [7]))
 
     def test_an_answer_read_at_the_hit_holds_while_another_image_is_normalized(self):
         # `--vision dynamic` normalizes outside its lock. The answer read at the hit is pinned from then on, and so is
@@ -456,7 +494,7 @@ class VisionCache(unittest.TestCase):
             combined, counts = v.encode(images)
         self.assertEqual(kept, [(True, True)])
         self.assertEqual(seen, [b"norm:b"])
-        self.assertEqual((combined.read_bytes(), counts), (SVE * 3, [7, 7, 7]))
+        self.assertEqual((carried(combined), counts), ([SVE] * 3, [7, 7, 7]))
         self.assertEqual(v.pinned, {})
 
     def test_evict_survives_permission_error_on_locked_sve(self):
@@ -513,6 +551,147 @@ class VisionCache(unittest.TestCase):
             self.assertLessEqual(len(v.raw_keys), 256)
         finally:
             shutil.rmtree(v.dir, ignore_errors=True)
+
+
+class ReadBefore(BothPaths):
+    """Media the engine has read go by name: their rows are neither encoded, nor read from the cache, nor written again."""
+
+    def test_only_a_new_picture_carries_its_rows(self):
+        for v in self.each_path():
+            first, _ = v.encode(blobs(["a", "b"]))
+            self.assertEqual(carried(first), [SVE, SVE])
+            first.read()
+            seen = handed(v)
+            with mock.patch.object(v, "_read_verified", wraps=v._read_verified) as reads:
+                second, counts = v.encode(blobs(["a", "b", "c"]))
+            self.assertEqual([k for k, in (c.args for c in reads.call_args_list)], [key("c")])
+            self.assertEqual((seen, counts), ([b"c"], [7, 7, 7]))
+            self.assertEqual([h[1:] for h in heads(second)], [(None, (1, 7)), (None, (1, 7)), (SVE, None)])
+
+    def test_a_picture_is_named_by_the_rows_the_engine_read(self):
+        def name(rows):
+            return int(hashlib.sha256(rows).hexdigest()[:16], 16)
+        for v in self.each_path():
+            encodes_as(v, lambda image: image * 3)
+            first, _ = v.encode(blobs(["a", "b"]))
+            names = [h[0] for h in heads(first)]
+            self.assertEqual(names, [name(b"aaa"), name(b"bbb")])
+            first.read()
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 0), v.lock:
+                v._evict()
+            encodes_as(v, lambda image: image.upper() * 3)      # encoded again it may come out a little different
+            again, _ = v.encode(blobs(["a", "b", "c"]))
+            self.assertEqual([h[0] for h in heads(again)], [*names, name(b"CCC")])
+            self.assertTrue(again.supply("media rows needed 1"))
+            self.assertEqual([(h[0], h[1]) for h in heads(again)], [(names[0], None), (names[1], b"BBB"), (name(b"CCC"), b"CCC")])
+
+    def test_one_picture_in_two_places(self):
+        for v in self.each_path():
+            encodes_as(v, lambda image: image * 3)
+            v.encode(blobs(["a"]))[0].read()
+            request, _ = v.encode(blobs(["a", "b", "a"]))
+            self.assertEqual(carried(request), [None, b"bbb", None])
+            self.assertTrue(request.supply("media rows needed 2"))
+            self.assertEqual(carried(request), [None, b"bbb", b"aaa"])
+            first, _, last = (h[0] for h in heads(request))
+            self.assertEqual((first, v.pinned), (last, {}))
+
+    def test_a_request_the_engine_never_read_names_nothing(self):
+        for v in self.each_path():
+            v.encode(blobs(["a"]))
+            again, _ = v.encode(blobs(["a"]))
+            self.assertEqual(carried(again), [SVE])
+
+    def test_rows_the_cache_has_dropped_are_not_encoded_again(self):
+        for v in self.each_path():
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 2 * len(SVE)):
+                history = []
+                for turn in range(8):
+                    history.append(f"shot{turn}")
+                    seen = handed(v)
+                    request, counts = v.encode(blobs(history))
+                    request.read()
+                    self.assertEqual((seen, counts), ([history[-1].encode()], [7] * len(history)))
+                self.assertLessEqual(len(v.cache), 2)
+
+    def test_the_rows_the_engine_asks_for_are_supplied(self):
+        for v in self.each_path():
+            v.encode(blobs(["a", "b", "c"]))[0].read()
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 0), v.lock:
+                v._evict()
+            request, _ = v.encode(blobs(["a", "b", "c", "d"]))
+            named, seen = request.path, handed(v)
+            self.assertEqual(carried(request), [None, None, None, SVE])
+            self.assertTrue(request.supply("media rows needed 1,2"))
+            self.assertEqual(carried(request), [None, SVE, SVE, SVE])
+            self.assertEqual(seen, [b"b", b"c"])
+            self.assertFalse(named.exists())
+            self.assertFalse(request.supply("media rows needed 2"))          # it has them: no second try
+            self.assertFalse(request.supply("the prompt and its images do not match"))
+            self.assertEqual(v.pinned, {})
+
+    def test_a_picture_that_came_normalized_is_known_by_its_raw_bytes(self):
+        for v in self.each_path():
+            v.raw_keys, calls = {}, []
+
+            def normalize(raw):
+                calls.append(raw)
+                return b"norm:" + raw
+            v.normalize = normalize
+            with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                v.encode(v.read(["img"], allowed=True))[0].read()
+                with mock.patch.object(vision, "VISION_CACHE_BYTES", 0), v.lock:
+                    v._evict()
+                request, counts = v.encode(v.read(["img"], allowed=True))
+                self.assertEqual((carried(request), counts, calls), ([None], [7], [b"img"]))
+                seen = handed(v)
+                v.raw_keys = {str(i): str(i) for i in range(256)}  # other pictures have pushed it out
+                self.assertTrue(request.supply("media rows needed 0"))
+                self.assertEqual((carried(request), seen), ([SVE], [b"norm:img"]))
+                self.assertLessEqual(len(v.raw_keys), 256)
+
+    def test_a_video_is_named_whole(self):
+        for v in self.each_path():
+            def encv(video, out, words):
+                out.write_bytes(SVE)
+                return "OK 3 3 2 12 0.3,1.5,2.4"
+            v._encv = mock.Mock(side_effect=encv)
+            jobs = [("video", b"clip", {}), ("image", b"a", None)]
+            first, rows = v.encode_media(jobs)
+            first.read()
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 0), v.lock:
+                v._evict()
+            again, same = v.encode_media(jobs)
+            self.assertEqual((v._encv.call_count, same), (1, rows))
+            self.assertEqual(rows[0], VideoRows(3, 6, [0.3, 1.5, 2.4]))
+            self.assertEqual([h[1:] for h in heads(again)], [(None, (3, 6)), (None, (1, 7))])
+            self.assertTrue(again.supply("media rows needed 0"))
+            self.assertEqual((carried(again), v._encv.call_count), ([SVE, None], 2))
+
+    def test_another_engine_has_read_nothing(self):
+        v = dynamic()
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.encode(blobs(["a"]))[0].read()
+        v.attach(Eng())
+        self.assertEqual(carried(v.encode(blobs(["a"]))[0]), [SVE])
+
+    def test_a_request_notes_its_media_while_another_encodes(self):
+        # an encode holds the vision lock until the engine's running request gives the engine up, and that request notes
+        # its media at its first token: the note must not wait for the lock
+        for v in self.each_path():
+            request, _ = v.encode(blobs(["a"]))
+            with v.lock:
+                noted = threading.Thread(target=request.read, daemon=True)
+                noted.start()
+                noted.join(5)
+                self.assertFalse(noted.is_alive())
+
+    def test_the_names_kept_are_bounded(self):
+        with mock.patch.object(media_file, "MEDIA_READ_MAX", 3):
+            read = ReadMedia()
+            for n in range(5):
+                read.note([Media(str(n), "", 7, None), Media("0", "", 7, None)])
+            self.assertEqual(list(read.media), ["3", "4", "0"])
 
 
 if __name__ == "__main__":

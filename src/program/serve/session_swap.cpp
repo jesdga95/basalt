@@ -1,5 +1,6 @@
 // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
 // batch window, and the image encoder's commands.
+#include "preempt_policy.hpp"
 #include "session_runtime.hpp"
 
 #include <cctype>
@@ -33,21 +34,21 @@ bool SessionRuntime::swap_out(int b) {
     return true;
 }
 
-// A request longer than every running slot's conversation that the pool cannot back takes its room from the newest running
-// slots (preempted: they resume, oldest first, once the pool backs them); a shorter one waits for a slot's end.
-// `refused` is the pool's refusal of the request: returned as it is when no slot is preempted, so the request ends
-// with the pool's own reason.
+// A request that no single running slot's end can make room for (its pool's free room plus that slot's backing) takes
+// its room from the newest running slots (preempted: they resume, oldest first, once the pool backs them); a request
+// whose room a running slot's end will cover waits for that end. Models without a pool-fit check fall back to comparing
+// against the longest running conversation. `refused` is the pool's refusal of the request: returned as it is when no
+// slot is preempted, so the request ends with the pool's own reason.
 basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
-    std::vector<int> order;
-    int64_t longest = 0;
+    std::vector<RunningSlotCandidate> running;
     for (int i = 0; i < (int) bs.size(); ++i)
         if (i != b && bs[(size_t) i].active && !bs[(size_t) i].swapped) {
-            order.push_back(i);
-            longest = std::max(longest, bs[(size_t) i].p);
+            running.push_back({i, bs[(size_t) i].p, (int64_t) bs[(size_t) i].t0.time_since_epoch().count(),
+                               sessions_[(size_t) b]->kv_fits_after(positions, *sessions_[(size_t) i])});
         }
     basalt::model::Result r = std::move(refused);
-    if (order.empty() || positions <= longest) return r;
-    std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return bs[(size_t) x].t0 > bs[(size_t) y].t0; });
+    const std::vector<int> order = preempt_order(positions, running);
+    if (order.empty()) return r;
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
@@ -62,7 +63,28 @@ bool SessionRuntime::swap_in(int b) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
-    if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
+    if (const basalt::model::Result backed = pool_back(b, want, true, /*force_yield=*/true); backed.status == basalt::model::Status::Refused) {
+        // the pool could not back it: say why (once a second a slot) so a stall can be told from a spin
+        const double now = busy_now();
+        double& said = bs[(size_t) b].resume_said;
+        if (now - said >= 1.0) {
+            said = now;
+            // who holds the pool at this moment: every active slot's state and backing
+            std::string owners;
+            for (int i = 0; i < (int) bs.size(); ++i) {
+                const BSlot& o2 = bs[(size_t) i];
+                const std::string line = sessions_[(size_t) i]->kv_pool_line();
+                if (!o2.active && line.find("backs 0 MiB") != std::string::npos) continue;
+                owners += " | slot " + std::to_string(i) + (o2.active ? "" : " idle") + (o2.swapped ? " swapped" : "") +
+                          (o2.partial ? " partial" : "") + (o2.cached ? " cached" : "") +
+                          (park_refused(i) ? " park-refused" : "") + " idle=" + std::to_string((int)(busy_now() - o2.idle_busy)) +
+                          "s p=" + std::to_string(o2.p) + " " + line;
+            }
+            basalt::log::warn("basalt serve", "KV pool: slot %d cannot resume at %lld positions (%s)%s", b, (long long) sl.p,
+                              backed.message.c_str(), owners.c_str());
+        }
+        return false;
+    }
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);
@@ -108,8 +130,15 @@ void SessionRuntime::sched_note() {
 
 // Every active slot's next window backed from the KV pool, the longest running first. Preempted slots resume first, oldest
 // first, as the pool has room. A slot the pool cannot back preempts the newest running slot (its cells to RAM) and asks
-// again; when nothing newer is left to preempt it sits out the round. When none can run, the newest such request ends
-// (finish `room`): its conversation stays cached, so the next round's room comes from it.
+// again; when nothing newer is left to preempt it sits out the round. When none can run, including when every active
+// slot is swapped and none could resume, the newest such request ends (finish `room`): its conversation stays cached,
+// so the next round's room comes from it. When every active slot is swapped and none resumes, a bounded grace first
+// lets a pending release (a PFREE of a partial read, a slot ending) or a re-admission free room before `room` ends
+// requests. While no slot can run beside a disk write, a bounded heartbeat says which slots wait for room.
+namespace {
+constexpr auto kSwappedRoomGrace = std::chrono::milliseconds(2000);
+}
+
 bool SessionRuntime::next_batch_window() {
     struct InWindow {
         bool& on;
@@ -128,11 +157,11 @@ bool SessionRuntime::next_batch_window() {
             end_slot(b, "cancel");
             continue;
         }
-        if (!swap_in(b)) break;
+        if (!swap_in(b)) continue;   // a younger (smaller) one may still fit: do not wait behind it
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
-    int ready = 0, newest = -1;
+    int ready = 0, newest = -1, newest_swapped = -1;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -142,6 +171,7 @@ bool SessionRuntime::next_batch_window() {
         if (!sl.active) continue;
         if (sl.swapped) {
             pool_ready_[(size_t) b] = 0;
+            newest_swapped = b;
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
@@ -180,12 +210,47 @@ bool SessionRuntime::next_batch_window() {
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
     }
-    if (ready == 0 && newest >= 0 && disk.writing_here()) return true;   // beside a write: its end may make room
+    // Every active slot is swapped and none could resume: no running slot can give room back, so this is the same
+    // none-can-run escape as a running slot the pool cannot back (the newest such request ends with `room`), after a
+    // bounded grace so a pending PFREE/release can free a partial or idle holder first.
+    const bool all_swapped_blocked = ready == 0 && newest < 0 && newest_swapped >= 0;
+    if (all_swapped_blocked) newest = newest_swapped;
+    if (ready == 0 && newest >= 0 && disk.writing_here()) {   // beside a write: its end may make room
+        const Clock::time_point now = Clock::now();
+        if (room_beat_.time_since_epoch().count() == 0 || now - room_beat_ >= std::chrono::seconds(10)) {
+            room_beat_ = now;
+            for (const int b : order)
+                if (bs[(size_t) b].active && !pool_ready_[(size_t) b]) {
+                    basalt::log::info("basalt serve", "KV pool: slot %d still waits at %lld positions for room (write in progress)",
+                                      b, (long long) bs[(size_t) b].p);
+                    std::printf("WAIT %d %lld\n", b, (long long) bs[(size_t) b].p);
+                }
+            std::fflush(stdout);
+        }
+        return true;
+    }
+    if (all_swapped_blocked) {
+        const Clock::time_point now = Clock::now();
+        if (swapped_room_since_.time_since_epoch().count() == 0) {
+            swapped_room_since_ = now;
+            basalt::log::info("basalt serve", "KV pool: every active slot is swapped; waiting up to %lld ms for a release before ending slot %d's request",
+                              (long long) kSwappedRoomGrace.count(), newest_swapped);
+        }
+        if (now - swapped_room_since_ < kSwappedRoomGrace) {
+            sched_note();
+            return true;
+        }
+    } else {
+        swapped_room_since_ = Clock::time_point{};
+    }
     if (ready == 0 && newest >= 0) {
-        basalt::log::warn("basalt serve", "KV pool: every running slot waits for room; slot %d's request ends at %lld positions",
+        basalt::log::warn("basalt serve", "KV pool: every active slot waits for room; slot %d's request ends at %lld positions",
                           newest, (long long) bs[(size_t) newest].p);
         end_slot(newest, "room");
         pool_ready_[(size_t) newest] = 1;
+        // The last active slot left: the next batch must start its own grace, not inherit the expired one. While other
+        // slots remain blocked in this batch the timer stays expired so they end newest-first without another wait.
+        if (!batch_running()) swapped_room_since_ = Clock::time_point{};
         std::fflush(stdout);
         sched_note();
         return true;
@@ -195,7 +260,8 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
-// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
+// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
+// <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
@@ -330,8 +396,9 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
                 handle = media_cache.put(std::move(block));
             }
+            const std::string fit = grid.w > 0 && grid.h > 0 ? " fit=" + std::to_string(grid.w) + "x" + std::to_string(grid.h) : "";
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)) + (handle.empty() ? "" : " media=" + handle));
+                              std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
         }
     }
     session().images_done();
