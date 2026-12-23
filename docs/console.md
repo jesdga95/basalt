@@ -7,13 +7,15 @@ page. With `--web-port`, the console and the Requests page answer on the page's 
 
 ## The top bar
 
-From the left: the model control, the two pages (Console and Requests, with a count of the requests running), Chat, Share
-and the `...` menu.
+From the left: the version, the two pages (Console and Requests, with a count of the requests running), the model control, then
+the icons: Chat, Share, the cogwheel and the `...` menu.
 
-- **The model control** names the model and its state; its menu lists every configured model with a power icon (load or
+- **The model control** names the model, with its state as the colour of its outline; its menu lists every configured model with a power icon (load or
   unload) and a sleep icon ([start-up](running.md#start-up)). Each row has a facts line, the context, the cards and an icon
   for image or video input, with the KV type and slots in its tooltip; click the name to copy it. Unload and Sleep are off, with
   the reason, while the model has a request running or queued. With several loaded, the control counts them.
+- **The cogwheel** opens the [config editor](#the-config-editor). A yellow arrow beside it says that the config file sets something
+  the server did not start with; it goes with the next restart, or when the file is changed back.
 - **`...`:** the server's address, with a copy button, and the language, one of the console's languages. The choice
   changes every label, the chat's included, and nothing the model reads.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
@@ -81,10 +83,11 @@ waits at the foot of the drawer with a tip; click him for the next one.
 
 Ask for a change ("use both cards", "give Mistral more context") and the answer ends with a card, one per
 block: the settings that change, old and new, and Apply. Its tooltip names the model, or the `engine` or `server` block, it
-is for, and Salty says it in his answer. Nothing is written until you press Apply.
+is for, and Salty says it in his answer. Apply opens the change in the [config editor](#the-config-editor), marked in its place in
+the file, and nothing is written until you press Save there.
 
-- **What Apply does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
-  start makes. If the file changed since the card was drawn, the card shows the values against the new file and waits for another press.
+- **What Save does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
+  start makes. If the file changed since the card was drawn, the card and the editor show the change against the new file and wait for another press.
 - **When it takes effect:** at the server's next start. The file is read at start only; unloading, loading, sleeping or waking a
   model keeps the settings the server started with. A flag on the command line wins over the file, and the card says so.
 - **Going back:** the file from before is kept beside it as `basalt_config.prev.json` (the config's name with `.prev.json`), with the
@@ -96,14 +99,38 @@ is for, and Salty says it in his answer. Nothing is written until you press Appl
 - **What Salty can't change:** who may use the server (API keys, hosts, CORS, image access), programs, files that get written
   over, and debug or diagnostic flags: the flags marked `by_hand` in `data/flags.toml`. He tells you where to set those
   yourself. An API key's value is hidden from him too.
-- **Who can apply a change:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. Without one, only
-  a browser on the server's own machine: from another device, through a reverse proxy or from a container's host, the card
-  shows the lines to paste instead. A proxy on the same machine that hides itself (no forwarding header, the Host rewritten)
-  looks local to a client that forges its Origin: give a server behind a proxy an API key.
+- **Who can apply a change:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. **Without one,
+  everybody on the same private network can change these settings**, from a browser that opens the server by its address or a
+  name it answers to. From a public address or through a reverse proxy the card shows the lines to paste instead. A proxy, a
+  port forward or a container network that hides the real client makes a visitor from the internet look like one of the
+  network: give a server that is reachable from outside an API key.
 - **No config file, or one the server cannot write:** the card shows what to add to the command line or the file.
 
 The page calls `POST /api/salty/propose` (`target`, `changes` or `remove`; writes nothing) and `POST /api/salty/save` (the same and the
 `revision` the proposal named; 409 when the file is another one by now).
+
+## The config editor
+
+The cogwheel in the top bar opens the server's `--config` file as text, over the console. A change is marked where it is made: the
+new line with a `+`, the old one dim above it. Save writes the file, and the line beside it says how
+things stand. The X, Escape or a click outside closes the editor, after a question when there is an unsaved edit.
+
+- **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. Key names
+  complete as you type them. Save is off while something is wrong.
+- **Salty's changes:** Apply on his card opens the file with his lines marked, beside the chat where the window has room for both.
+  Save writes them. Closing leaves the file as it is and the card in the chat. With an unsaved edit in the editor his change is
+  put on that, and Save writes both.
+- **The file changed meanwhile:** an unsaved edit is put on the new file. Where both changed the same lines, you pick which to
+  keep. A save never writes over a file you have not seen.
+- **Saving:** the file from before is kept as `basalt_config.prev.json`, by the same rule as [above](#changing-the-config), and the
+  server uses the new one at its next start.
+- **Who can edit:** whoever can apply Salty's changes. What Salty can't change, the flags marked `by_hand` in
+  `data/flags.toml`, changes only in a browser on the server's own machine: who may use the server, programs, files that get
+  written over, debug and diagnostic flags. A browser that may not edit sees the settings without the comments. A value that
+  may be a secret shows as dots, and a save keeps it.
+- **On a phone** the editor shows the file and applies Salty's changes; typing needs a wider screen.
+
+The page calls `POST /api/config/read`, `check`, `merge` and `save`, all only from the server's own page.
 
 ## Benchmark
 

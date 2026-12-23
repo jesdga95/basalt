@@ -97,6 +97,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `health-loading` | server | `200` or `503` | `200` | The answer of `GET /health` while a model loads (the start-up load, a swap, a wake): `200` answers 200 with `"loaded": false` and the load's percent; `503` answers 503 with the same fields plus `progress` (0..1) and `message`, for a proxy in front that takes any 200 as ready. |
 | `debug` | server | switch | off | One log line per request, and the raw model text. |
 | `request-lines` | server | switch | off | Echo the per-request summary on stdout. |
+| `log-colors` | server | auto, on, or off | `auto` | ANSI colors in the server console log: `auto` colors a terminal unless `TERM=dumb` or `NO_COLOR` is set, `on` always colors, and `off` turns colors off. Overrides `BASALT_LOG_COLORS`. |
 | `gbnf-grammar` | server | `on`, `off` | off | `on`: a request on any generation API may hold its text to its own `grammar` (GBNF) or `grammar_schema` (a JSON schema); off: such a request gets a 400. The grammar of tools and response formats is `grammar`'s either way. [sampling](sampling.md#the-optional-samplers-and-raw-grammars) |
 | `more-samplers` | server | `on`, `off` | off | `on`: a request may set `tfs`, `typical`, `top_a`, `xtc_*`, `dynatemp_*` and `smoothing_*` (they need `top_k` 1 to 64); off: such a request gets a 400. [sampling](sampling.md#the-optional-samplers-and-raw-grammars) |
 | `session-headers` | server | comma-separated header names | none | HTTP headers read first for a request's session id, before the built-in list (`x-opencode-session-id`, `x-session-id`, `x-claude-code-session-id` and others); the request body's `session_id` comes last. The id picks the slot that keeps the conversation. |
@@ -247,7 +248,8 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | entry or engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked. |
+| `conversation-cache-mib` | entry or engine | MiB | 0 (off) | RAM budget for parked conversations, including those from idle slots. |
+| `conversation-cache-page-lock` | entry or engine | `"on"` or `"off"` | on | Page-lock the parked conversation RAM tier. With `"off"` the tier still works and the OS can swap its pages out. |
 | `conversation-cache-prefault-mib` | entry or engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
 | `conversation-cache-slots` | entry or engine | integer | 4 | Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget. |
 | `conversation-cache-min-free-mib` | entry or engine | MiB | 2560 | Physical RAM kept free when parking. |
@@ -261,6 +263,8 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `conversation-cache-dir` | entry or engine | directory | model cache folder | Another folder for the disk tier. |
 
 When `conversation-cache-mib` is enabled, every parked conversation counts toward that RAM budget, including idle slots' own. Idle-slot parks keep their own count limit (up to the larger of `max-running` and `conversation-cache-slots`). Retained K/V is dropped before evicting any park for space, with ordinary parks evicted before idle-slot parks. An image larger than the available RAM budget cannot enter the cache; the disk tier may take it instead. With the RAM tier disabled, idle-slot parks still use the physical RAM admission floor. The `conversation` object of `/metrics` counts both kinds of park in `parked` and `bytes`.
+
+In `/metrics`, `conversation.bytes` also includes the retained pageable reuse buffer. In the park log, "of the tier page-locked" reports the current total locked for the whole tier. Linux `Mlocked` and `VmLck` counters measure OS-locked memory and exclude CUDA-registered host buffers such as expert storage.
 
 ## Vision
 

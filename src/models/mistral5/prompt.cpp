@@ -742,11 +742,13 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
         issue(0, rows);
         first_pending_ = false;
     }
-    bk::f32_to_bf16_bulk(x, route_act_, n, st);
-    gemm_xb(lat_down, g.n_latent, E, route_act_, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, route_act_, rows, rlog, g.n_expert, false, st);
-    bf16_lo(x, route_act_, n, st);
-    gemm_xb(router, g.n_expert, E, route_act_, rows, rlog, g.n_expert, true, st);
+    // The routed output is an unused FP32 row per token until the experts
+    // have been combined. Both BF16 terms fit there in either work layout.
+    auto* hi = reinterpret_cast<uint16_t*>(w_->routed);
+    bf16_split(x, hi, n, st);
+    gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, hi, rows, rlog, g.n_expert, false, st);
+    gemm_xb(router, g.n_expert, E, hi + n, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 

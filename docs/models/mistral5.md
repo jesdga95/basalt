@@ -136,7 +136,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
+  to answer text. This includes a JSON string that swallows a second call header made of the actual
+  `[TOOL_CALLS]` and `[ARGS]` control tokens. Quoting the same characters as ordinary text is fine.
+  The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
   and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
@@ -216,20 +218,20 @@ Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
 
 | Cards | Drafter | Conversation | Structured output | Prose |
 | --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 204 | 203 | 203 |
-| 5090 | MTP (`--spec 4`, the default) | 283 | 447 | 268 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 215 | 207 | 215 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 302 | 435 | 302 |
+| 5090 | off (`--spec 0`) | 269 | 269 | 271 |
+| 5090 | MTP (`--spec 4`, the default) | 401 | 1,770 | 372 |
+| 5090 + 5060 Ti | off (`--spec 0`) | 255 | 255 | 252 |
+| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 366 | 1,222 | 367 |
 
-Prompt read, tok/s (the same tool and flags, `-p 16384` and `-p 65536`):
+Prompt read, tok/s (the same tool and flags, the default drafter, `-p 16384` and `-p 65536`):
 
 | Cards | 16K tokens | 64K tokens |
 | --- | ---: | ---: |
-| 5090 | 11,620 | 11,956 |
-| 5090 + 5060 Ti | 11,588 | 11,991 |
+| 5090 | 14,565 | 15,986 |
+| 5090 + 5060 Ti | 13,730 | 15,894 |
 
-The second card raises decode; the prompt read is the same within the run-to-run spread, and the drafted conversation rows move
-about 5% between two runs.
+The 5090 alone is the faster choice on this PC, whose RAM holds every expert: the smaller second card slows decode and the 16K
+read. Drafted conversation rows move by about 5% between two runs.
 
-The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
-16K prompt at 3,899 tok/s.
+The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
+16K prompt at 5,627 tok/s.
