@@ -313,10 +313,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     if (tensor) {
+        if (!req.adapters.empty()) {
+            p.why = kNoAdapters;
+            return;
+        }
         plan_tensor(ask, read.pack, p);
         return;
     }
-    const Geometry& g = read.pack.geo;
+    Geometry g = read.pack.geo;
+    adapter::Cost adapters;
+    if (std::string why; !req.adapters.empty()) {
+        if (!adapter::cost(adapter_places(g), req.adapters, adapters, why)) {
+            p.why = "--adapter: " + why;
+            return;
+        }
+        g.adapter_rank = std::max(1, adapters.rank);
+    }
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
     const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
@@ -393,7 +405,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.host.pinned += ImageEncoder::staged_bytes(g);
         }
     }
-    c.weights = d.bytes;
+    c.weights = d.bytes + adapters.dense;
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
     if (c.free > c.weights + kContextBytes)   // the start reads the free memory with its context made

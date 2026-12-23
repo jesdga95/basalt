@@ -20,9 +20,9 @@ void Verifier::WindowRecorder::steer(int64_t l, bool write) {
     const int place = adapter_place(l, Proj::Stream);
     if (!touched_place(place)) return;
     if (write) kernels::gr_write_rows(Rt(0), v_.bo_, v_.inj2_, T, gs, cs);
-    const kernels::adapter::Dest streams{g.adapters->slots(place, v_.device_), Rt(0), N, (int) N};
-    kernels::adapter::window(Rt(0), basalt::adapter::Num::F32, N, (int) N, &streams, 1, basalt::adapter::Num::F32, (int) (T * HC),
-                             {v_.ad_, (int) HC, g.adapters->stride()}, {v_.ad_z_[kAdMain], g.adapters->rank(place)}, cs);
+    const basalt::adapter::Step streams{place, Rt(0), N};
+    basalt::adapter::window(*g.adapters, v_.device_, {&streams, 1}, Rt(0), basalt::adapter::Num::F32, basalt::adapter::Num::F32, (int) (T * HC),
+                            v_.ad_, v_.ad_z_[kAdMain], cs, (int) HC);
 }
 
 void Verifier::WindowRecorder::adapt_embedding() {

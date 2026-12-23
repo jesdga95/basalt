@@ -15,9 +15,10 @@ struct Step {
 };
 
 /// The rows of a decode window behind the projections of one input `x` [rows][in]: each row by the adapter `adapter[row]` (device,
-/// -1: none). Launches only for the places some adapter in the bank touches. `z`: scratch_floats(places, rows, max_rank()).
+/// -1: none). Launches only for the places some adapter in the bank touches. `z`: scratch_floats(places, rows, max_rank()). `div`:
+/// consecutive rows of one entry of `adapter` (a residual stream's: a token's streams).
 void window(const Bank& bank, int device, std::span<const Step> steps, const void* x, Num x_num, Num y_num, int rows,
-            const int32_t* adapter, float* z, void* stream);
+            const int32_t* adapter, float* z, void* stream, int div = 1);
 /// The rows of a prompt chunk, all of one adapter (kBase: nothing happens), and only for the places it touches itself.
 void chunk(const Bank& bank, int device, int adapter, std::span<const Step> steps, const void* x, Num x_num, Num y_num,
            int64_t rows, float* z, void* stream);

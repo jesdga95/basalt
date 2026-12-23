@@ -8,7 +8,7 @@ namespace basalt::adapter {
 namespace ka = kernels::adapter;
 
 void window(const Bank& bank, int device, std::span<const Step> steps, const void* x, Num x_num, Num y_num, int rows,
-            const int32_t* adapter, float* z, void* stream) {
+            const int32_t* adapter, float* z, void* stream, int div) {
     ka::Dest dests[ka::kMaxDests];
     int n = 0, rank = 0, in = 0;
     if (steps.size() > (size_t) ka::kMaxDests) throw std::invalid_argument("adapter: too many places for one input");
@@ -19,7 +19,7 @@ void window(const Bank& bank, int device, std::span<const Step> steps, const voi
         dests[n++] = {bank.slots(s.place, device), s.y, s.ld, p.out};
         rank = std::max(rank, bank.rank(s.place));
     }
-    if (n > 0) ka::window(x, x_num, in, in, dests, n, y_num, rows, {adapter, 1, bank.stride()}, {z, rank}, stream);
+    if (n > 0) ka::window(x, x_num, in, in, dests, n, y_num, rows, {adapter, div, bank.stride()}, {z, rank}, stream);
 }
 
 void chunk(const Bank& bank, int device, int adapter, std::span<const Step> steps, const void* x, Num x_num, Num y_num,

@@ -4,6 +4,7 @@
 // core::ExpertTier (one card, peer) or TpExpertStore (tensor) places them.
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
@@ -90,6 +91,9 @@ struct MtpWeights {
     MoeWeights moe;
 };
 
+/// The refusal of --adapter with --gpu-mode tensor, whose pair holds the projections in halves.
+inline constexpr const char* kNoAdapters = "--adapter: this model's --gpu-mode tensor takes no adapter";
+
 struct Sizing;
 class TierExperts;
 class PromptPath;
@@ -108,6 +112,8 @@ public:
     model::PeerHooks* peer() const override;
 
     const Pack& pack() const { return pack_; }
+    /// The adapters served beside the weights; null: none.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }
     /// A card's share of the geometry: geo() on one card or peer; in --gpu-mode tensor the DeltaProduct heads, the attention
     /// heads and the MLP width halved.
@@ -247,6 +253,7 @@ private:
     bool upload_ksplit_tp2(std::string& err);
 
     Pack pack_;
+    adapter::Bank bank_;
     Geometry local_geo_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
