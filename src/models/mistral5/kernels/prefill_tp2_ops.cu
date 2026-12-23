@@ -107,7 +107,7 @@ __device__ __forceinline__ void cp_async_mbar_noinc(uint64_t* b) {
 template <int N, int BlkWarps, int LanesRow>
 __global__ void __launch_bounds__((BlkWarps + 1) * 32, 1)
 gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
-                           const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
+                           const float* state, float* state_out, int rows, int heads,
                            float* __restrict__ out) {
     constexpr int RowsWarp = 32 / LanesRow;
     constexpr int BlkRows = BlkWarps * RowsWarp;

@@ -38,9 +38,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
-            for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
+            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
                 const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
                 for (int s = 0; s < homes_.peer; ++s) {
+                    if (split_.on() && split_.card[(size_t) s] != c) continue;   // another card's slot
                     const int64_t sz = (peer_compact_ && has_per_expert(l))
                                            ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
                                            : (int64_t) s_.layers[(size_t) l].blob_bytes;
@@ -100,10 +101,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
                 case core::policy::Place::Peer: {
                     const int32_t slot = (int32_t) ((int64_t) l * homes_.peer + n_peer);   // global
-                    const int32_t local = core::policy::local_slot(blocks_, homes_.peer, l, n_peer++);
-                    peer_for(l)->admit(l, e, local);
+                    const int32_t local = peer_local_of(l, n_peer);
+                    peers_[(size_t) peer_card_of(l, n_peer)]->admit(l, e, local);
+                    ++n_peer;
                     peer_owner_[(size_t) slot] = e;
-                    device_home[idx] = local;   // the load sink finds the card from the layer
+                    device_home[idx] = local;   // the load sink finds the card from the expert (home_card)
                     if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
                         held.push_back(e);
                         --dup_left;
@@ -193,8 +195,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     it.dev = const_cast<uint8_t*>(slot_ptr(home));
                     it.device = main_device;
                 } else {
-                    it.dev = peer_for(l)->slot_ptr(home);
-                    it.device = peer_for(l)->device();
+                    core::PeerExperts* pc = peers_[(size_t) home_card(l, e)].get();
+                    it.dev = pc->slot_ptr(home);
+                    it.device = pc->device();
                 }
                 plan.add(it);
             }
@@ -284,7 +287,7 @@ bool ExpertTier::attach(std::string& err) {
 // prompt staging share one layout with no per-transfer unpermute.
 void ExpertTier::init_sparse_down() {
     namespace kc = kernels::cpu;
-    if (!s_.sparse_down || !(kc::cpu_avx512_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
+    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
     if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
@@ -392,7 +395,7 @@ void ExpertTier::close_fetch_scratch() {
 }
 
 bool ExpertTier::held(int layer, int e) const {
-    return res_[(size_t) layer * n_expert_ + e] >= 0 || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e) != nullptr);
+    return res_[(size_t) layer * n_expert_ + e] >= 0 || peer_blob(layer, e) != nullptr;
 }
 
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.

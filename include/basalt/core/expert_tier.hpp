@@ -85,6 +85,10 @@ struct ExpertTierSpec {
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
+    /// With two or more second cards, each holds a share of every layer's second-card homes (core::policy::PeerSplit)
+    /// instead of a block of layers, so every layer's second-card work runs on all of them. Needs one blob size per
+    /// layer; a model with per-expert sizes keeps the blocks.
+    bool peer_split = false;
     std::vector<int> peer_reserves_mib;
     int peer_reserve_for(size_t peer) const {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
@@ -314,6 +318,9 @@ public:
                     const uint64_t* before);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
+    /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
+    bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                         float* rows, std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
@@ -385,6 +392,11 @@ public:
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// Index into `peers()` for `layer`, or -1 without peers.
     int peer_card_index(int layer) const { return peers_.empty() ? -1 : layer_card_[(size_t) layer]; }
+    /// The second card holding (layer, e) now (an index into peers()), or -1 when none does. With split homes it differs
+    /// by expert within a layer; peer_card_index(layer) is then only the layer's prompt-share card.
+    int home_card(int layer, int e) const;
+    /// The split of every layer's second-card homes over the cards (empty without one: blocks of layers).
+    const core::policy::PeerSplit& peer_split() const { return split_; }
     /// Measured PCIe/SM rates for `layer`'s peer card, or null when no peer owns `layer`.
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
@@ -401,6 +413,7 @@ public:
     const std::vector<int32_t>& residency_table() const { return res_; }
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     bool tier_failed() const { return tier_failed_; }
+    bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -488,6 +501,7 @@ private:
         const uint8_t* from;
         uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
+        int card = 0;           ///< the second card the slot is on
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -711,6 +725,11 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
+    FileReads::ReadState read_states_[kMaxK] = {};
+    int read_index_[kMaxK] = {};                 ///< lookup entry -> blob in the current batch (duplicate picks share a blob)
+    int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
+    int read_layer_ = 0;
+    std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
@@ -723,6 +742,14 @@ private:
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);
     }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
+    core::policy::PeerSplit split_;               ///< split homes: every card holds a share of every layer (else empty)
+    /// The device address of (layer, e) on the second card holding it, or null.
+    const uint8_t* peer_blob(int layer, int e) const;
+    /// Peer rank n of `layer`: the card holding it and its slot in that card's own numbering.
+    int peer_card_of(int layer, int n) const { return split_.on() ? split_.card[(size_t) n] : layer_card_[(size_t) layer]; }
+    int32_t peer_local_of(int layer, int n) const {
+        return split_.on() ? split_.local(layer, n) : core::policy::local_slot(blocks_, homes_.peer, layer, n);
+    }
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]

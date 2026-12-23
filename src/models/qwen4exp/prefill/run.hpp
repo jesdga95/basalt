@@ -98,11 +98,13 @@ struct Prefill::Run::Chunk {
                        const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
     int finish();
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
-    void copy_ahead(int64_t L);
+    bool copy_ahead(int64_t L);
+    bool stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error);
+    bool wait_copy(int sl, cudaStream_t stream);
+    bool wait_copy(int sl) { return wait_copy(sl, m.cs); }
+    bool record_used(int sl, cudaStream_t stream);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
-    void wait_issued(size_t k) {
-        while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
-    }
+    bool wait_issued(size_t k) { return copies.wait(k, err); }
     void give_back(size_t upto) {
         // flush the compute stream so release events reach the copy engine before the issuer reuses those slots
         (void) cudaStreamQuery(m.cs);
@@ -159,7 +161,8 @@ struct Prefill::Run::Chunk {
     // the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
     // behind a host copy of an unpinned blob (that wait would leave the GPU idle).  The same copies in the same order into the same slots, and a slot is refilled only once
     // the compute stream has recorded that it is done with it: the same results.
-    std::atomic<size_t> a_issued{0}, a_consumed{0};
+    CopyProgress copies;
+    std::atomic<size_t> a_consumed{0};
     std::atomic<bool> a_stop{false};
     double iss_ms = 0;
     int64_t iss_streamed = 0, iss_dma = 0;

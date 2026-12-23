@@ -69,16 +69,19 @@ struct Homes {
 /// card (0 without one); `ram_slots`: the room in RAM above the floor right now; `ram_cap`: the places per layer the
 /// machine has for the tier whatever else is running (its total RAM less the engine's own buffers and the floor, not
 /// limited to one layer's experts), or -1 when the tier's size was given and `ram_slots` is all there is.
-/// The main card keeps its homes unless `ram_cap` takes what the second card does not and as many places again as the
-/// main card would have homed: copies-only decodes slower than homes, so it is picked only where RAM leaves no doubt.
-/// The choice reads `ram_cap` alone, so page-cache state and other readings of free memory never move it; `ram_slots`
-/// only sizes the tier. What RAM cannot take stays in the file, so a shortfall of N places puts N experts there.
+/// The main card keeps its homes unless copies-only fits twice over: `ram_cap` takes what the second card does not and as
+/// many places again as the main card would have homed (copies-only decodes slower than homes, so it is picked only where
+/// RAM leaves no doubt), and `ram_slots` takes everything the tier would then hold (`left`). `ram_cap` alone cannot decide
+/// it: it counts the whole machine, so on a desktop whose other programs hold RAM it says roomy while the RAM free now
+/// is short, and the missing places would go to the SSD where homes, which leave their experts off the RAM tier, keep
+/// every expert in RAM. The page cache never moves the choice: the free RAM read counts clean cache as free.
+/// What RAM cannot take stays in the file, so a shortfall of N places puts N experts there.
 inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_slots, int ram_cap) {
     Homes h;
     h.peer = peer_slots < n_expert ? peer_slots : n_expert;
     const int left = n_expert - h.peer;
     const int homed = main_slots < left ? main_slots : left;
-    const bool roomy = ram_cap < 0 ? ram_slots >= left : ram_cap >= left + homed;
+    const bool roomy = ram_slots >= left && (ram_cap < 0 || ram_cap >= left + homed);
     if (!roomy) h.main = homed;
     const int rest = left - h.main;
     h.ram = ram_slots < rest ? ram_slots : rest;
@@ -293,6 +296,71 @@ inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const
 /// (layer, n) is layer * homes_peer + n.
 inline int32_t local_slot(const PeerBlocks& b, int homes_peer, int layer, int n) {
     return (int32_t) ((layer - b.lo[(size_t) owner_of(b, layer)]) * homes_peer + n);
+}
+
+/// Split homes: every second card holds a share of every layer's second-card homes, instead of a block of layers. The
+/// layer's peer rank n (0 <= n < total) goes to card `card[n]` as that card's `at[n]`-th slot of the layer, the same in every
+/// layer; card c numbers its own slots from 0, layer by layer, `per[c]` to a layer.
+struct PeerSplit {
+    std::vector<int> per;        ///< [card] its slots in each layer
+    std::vector<uint8_t> card;   ///< [n] the card holding peer rank n of a layer
+    std::vector<int> at;         ///< [n] which of that card's slots in the layer it takes
+    bool on() const { return !card.empty(); }
+    int total() const { return (int) card.size(); }
+    int32_t local(int layer, int n) const { return (int32_t) ((int64_t) layer * per[card[(size_t) n]] + at[(size_t) n]); }
+};
+
+/// What each card holds of every layer when the block deal gave card c `homes` slots in each layer of its block
+/// (`block_unit[c]`: the bytes of one slot in each of those layers) and `all_unit` is the bytes of one slot in every layer:
+/// the most slots a layer that fit in those bytes, so no card holds more than the block deal gave it.
+inline std::vector<int> split_counts(int homes, const std::vector<uint64_t>& block_unit, uint64_t all_unit) {
+    std::vector<int> per(block_unit.size(), 0);
+    if (homes <= 0 || all_unit == 0) return per;
+    for (size_t c = 0; c < per.size(); ++c) per[c] = (int) std::min<uint64_t>((uint64_t) homes, (uint64_t) homes * block_unit[c] / all_unit);
+    return per;
+}
+
+/// The hottest peer ranks go round the cards by smooth weighted round robin: each rank to the card with the most credit
+/// among those with slots left, so a card's share of the hot ranks follows its weight and each card ends with exactly
+/// `per[c]`. `weight[c]` <= 0 or a missing weight counts as `per[c]` (the cards' slot shares). Deterministic: the same
+/// counts and weights give the same split, ties to the lower card.
+inline PeerSplit split_homes(const std::vector<int>& per, const std::vector<double>& weight = {}) {
+    PeerSplit s;
+    s.per = per;
+    const size_t n = per.size();
+    int total = 0;
+    for (int p : per) total += p;
+    std::vector<double> w(n), credit(n, 0.0);
+    for (size_t c = 0; c < n; ++c) w[c] = c < weight.size() && weight[c] > 0 ? weight[c] : (double) per[c];
+    std::vector<int> used(n, 0);
+    for (int r = 0; r < total; ++r) {
+        double live = 0;
+        for (size_t c = 0; c < n; ++c)
+            if (used[c] < per[c]) {
+                credit[c] += w[c];
+                live += w[c];
+            }
+        size_t best = n;
+        for (size_t c = 0; c < n; ++c)
+            if (used[c] < per[c] && (best == n || credit[c] > credit[best])) best = c;
+        credit[best] -= live;
+        s.card.push_back((uint8_t) best);
+        s.at.push_back(used[best]++);
+    }
+    return s;
+}
+
+/// The split of only the first `homes` peer ranks of a layer, when the plan keeps fewer second-card homes than were dealt;
+/// each card keeps the slots of those ranks (the empty split when none).
+inline PeerSplit split_trim(const PeerSplit& s, int homes) {
+    PeerSplit t;
+    t.per.assign(s.per.size(), 0);
+    for (int n = 0; n < homes && n < s.total(); ++n) {
+        t.card.push_back(s.card[(size_t) n]);
+        t.at.push_back(s.at[(size_t) n]);
+        ++t.per[s.card[(size_t) n]];
+    }
+    return t;
 }
 
 /// Exact uniform peer homes per layer when each peer slot is sized to its assigned expert's 256-byte-aligned blob
