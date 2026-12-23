@@ -75,6 +75,7 @@ uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
 std::string read_draft_ids(const Geometry&, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
+std::string tensor_unsupported(const Pack&) { return {}; }
 }  // namespace basalt::models::mistral5
 
 int main() {
