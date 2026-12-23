@@ -135,7 +135,9 @@ def half_sum_scaled(h: np.ndarray) -> np.ndarray:
 
 def pair_decode(cw: np.ndarray, n: int) -> np.ndarray:
     """The two fp16 bits of every PAIR1 codeword of rate n, uint16 [..., 2] (w0, w1)."""
-    mult, rot, mask0, mask1 = PAIR_ROWS[(n - PAIR_N_LO) // 2]
+    if n % 2 != 0 or n < 16 or n > PAIR_N_HI:
+        raise StqError(f"unsupported PAIR1 rate n={n}")
+    mult, rot, mask0, mask1 = PAIR_ROWS[0] if n < PAIR_N_LO else PAIR_ROWS[(n - PAIR_N_LO) // 2]
     product = (np.ascontiguousarray(cw, dtype=np.uint32) * np.uint32(mult)).astype(np.uint32)
     rotl = ((product << np.uint32(rot)) | (product >> np.uint32(32 - rot))).astype(np.uint32)
     return np.stack([half_sum_scaled(product & np.uint32(mask0)), half_sum_scaled(rotl & np.uint32(mask1))], axis=-1)

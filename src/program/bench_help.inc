@@ -1,7 +1,7 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 #define BASALT_BENCH_HELP_RUN \
-    "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n" \
-    "                     under a matching JSON-array schema and passes --grammar on unless overridden); they\n" \
+    "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs conv.ids\n" \
+    "                     with a multi-field JSON-object schema and --grammar on unless overridden); they\n" \
     "                     always run in that order, because draft state carries across requests: one fixture\n" \
     "                     alone does not match a full run\n" \
     "  -p LIST            prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)\n" \
