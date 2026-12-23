@@ -212,8 +212,90 @@ int main() {
         const PeerSplit tiny = split_homes_by_speed({4, 36}, {1.0, 0.5});
         check_shape(tiny, {4, 36});
         for (int n = 0; n < 4; ++n) CHECK(tiny.card[(size_t) n] == 0);
-        // three cards, one slower: counts still exact
-        check_shape(split_homes_by_speed({30, 20, 50}, {1.0, 0.5, 0.75}), {30, 20, 50});
+        // three cards, one slower: counts still exact, never worse than split_homes
+        auto pole_n = [&](const PeerSplit& s, const std::vector<int>& room, const std::vector<double>& sp) {
+            double p = 0.0;
+            for (size_t c = 0; c < room.size(); ++c)
+                if (room[c] > 0) p = std::max(p, load(s, c) / sp[c]);
+            return p;
+        };
+        const std::vector<int> three_per = {30, 20, 50};
+        const std::vector<double> three_sp = {1.0, 0.5, 0.75};
+        const PeerSplit three = split_homes_by_speed(three_per, three_sp);
+        check_shape(three, three_per);
+        CHECK(pole_n(three, three_per, three_sp) <= pole_n(split_homes(three_per), three_per, three_sp) + 1e-12);
+        // three asymmetric cards with unequal speeds (fast card large, mid card small, slow card mid)
+        const std::vector<int> asym_per = {120, 30, 80};
+        const std::vector<double> asym_sp = peer_speeds({441.0, 520.0, 602.0});
+        const PeerSplit asym = split_homes_by_speed(asym_per, asym_sp);
+        check_shape(asym, asym_per);
+        CHECK(pole_n(asym, asym_per, asym_sp) <= pole_n(split_homes(asym_per), asym_per, asym_sp) + 1e-12);
+        // live capacities and swapped capacities with measured speeds {441, 602}
+        const std::vector<double> pair_sp = peer_speeds({441.0, 602.0});
+        for (const std::vector<int>& live_per : {std::vector<int>{168, 259}, std::vector<int>{154, 252}}) {
+            const PeerSplit ls = split_homes_by_speed(live_per, pair_sp);
+            check_shape(ls, live_per);
+            for (int n = 0; n < live_per[0]; ++n) CHECK(ls.card[(size_t) n] == 0);
+            for (int n = live_per[0]; n < ls.total(); ++n) CHECK(ls.card[(size_t) n] == 1);
+            CHECK(pole(ls, pair_sp[0], pair_sp[1]) < pole(split_homes(live_per), pair_sp[0], pair_sp[1]));
+        }
+        // swapped {259, 168}: fast card has more slots than its speed share, so mandatory cold tail must be accounted for
+        {
+            const std::vector<int> swap_per = {259, 168};
+            const PeerSplit sw = split_homes_by_speed(swap_per, pair_sp);
+            const PeerSplit sw_base = split_homes(swap_per);
+            check_shape(sw, swap_per);
+            const double p_sw = pole(sw, pair_sp[0], pair_sp[1]);
+            const double p_base = pole(sw_base, pair_sp[0], pair_sp[1]);
+            double total_w = 0.0;
+            for (int n = 0; n < sw.total(); ++n) total_w += 1.0 / (double) (n + kPeerPickHead);
+            const double lb = total_w / (pair_sp[0] + pair_sp[1]);
+            CHECK(p_sw < p_base);
+            CHECK(p_sw < 0.844097);
+            CHECK(p_sw <= lb * 1.0001);
+            std::printf("swapped {259,168}: split_homes %.9f, by_speed %.9f, lb %.9f\n", p_base, p_sw, lb);
+        }
+        // swapped {252, 154}
+        {
+            const std::vector<int> swap154 = {252, 154};
+            const PeerSplit sw = split_homes_by_speed(swap154, pair_sp);
+            const PeerSplit sw_base = split_homes(swap154);
+            check_shape(sw, swap154);
+            double total_w = 0.0;
+            for (int n = 0; n < sw.total(); ++n) total_w += 1.0 / (double) (n + kPeerPickHead);
+            const double lb = total_w / (pair_sp[0] + pair_sp[1]);
+            CHECK(pole(sw, pair_sp[0], pair_sp[1]) < pole(sw_base, pair_sp[0], pair_sp[1]));
+            CHECK(pole(sw, pair_sp[0], pair_sp[1]) <= lb * 1.0001);
+        }
+        // exhaustive n=2, total=427 with {441, 602} speeds: never worse than split_homes for any split p0 in 1..426
+        for (int p0 = 1; p0 < 427; ++p0) {
+            const std::vector<int> room = {p0, 427 - p0};
+            const PeerSplit s = split_homes_by_speed(room, pair_sp);
+            const PeerSplit b = split_homes(room);
+            check_shape(s, room);
+            CHECK(pole(s, pair_sp[0], pair_sp[1]) <= pole(b, pair_sp[0], pair_sp[1]) + 1e-12);
+        }
+        // zero-capacity card is ignored and receives no ranks
+        {
+            const std::vector<int> zper = {0, 259, 168};
+            const std::vector<double> zsp = {1.0, pair_sp[0], pair_sp[1]};
+            const PeerSplit zs = split_homes_by_speed(zper, zsp);
+            const PeerSplit zb = split_homes(zper);
+            const PeerSplit two = split_homes_by_speed({259, 168}, pair_sp);
+            check_shape(zs, zper);
+            for (int n = 0; n < zs.total(); ++n) {
+                CHECK(zs.card[(size_t) n] != 0);
+                CHECK(zs.card[(size_t) n] == two.card[(size_t) n] + 1);
+                CHECK(zs.at[(size_t) n] == two.at[(size_t) n]);
+            }
+            CHECK(pole_n(zs, zper, zsp) < pole_n(zb, zper, zsp));
+        }
+        // equal speeds with three cards (including a zero-capacity card) return exactly split_homes
+        for (const std::vector<int>& room : {three_per, std::vector<int>{0, 259, 168}}) {
+            const PeerSplit eq = split_homes_by_speed(room, {1.0, 1.0, 1.0});
+            const PeerSplit old = split_homes(room);
+            CHECK(eq.card == old.card && eq.at == old.at && eq.per == old.per);
+        }
         // deterministic, and a trimmed deal is a prefix of it
         const PeerSplit again = split_homes_by_speed(per, {1.0, 0.5});
         CHECK(again.card == fast0.card && again.at == fast0.at);

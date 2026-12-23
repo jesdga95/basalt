@@ -398,54 +398,156 @@ inline bool peer_speeds_equal(const std::vector<double>& speed) {
     return true;
 }
 
-/// Split homes dealt by the cards' speed: the fastest card takes the hottest ranks until it has its speed share of the
-/// work of all the ranks or its slots are full, the next fastest the hottest ranks left, and so on. A card that stopped at its
-/// share short of its slots takes the coldest ranks at the end. A slow card with most of the room thereby holds the cold
-/// ranks, and a fast card with little room the hot ones: the card that ends up the longest pole is the one with more to do
-/// than it has speed for, and the deal gives it the least work the slots allow. Each card ends with exactly `per[c]` slots,
-/// numbered in rank order as split_homes does. `speed` as peer_speeds returns it; without one (an empty or a mismatched
-/// vector, or any speed not positive) the deal is split_homes's by slot share, and so it is when all the speeds are equal.
-/// Deterministic: ties go to the lower card.
+/// Split homes dealt by the cards' speed to minimize the modeled longest pole `max_c (load[c] / speed[c])` on the
+/// `1 / (rank + kPeerPickHead)` curve while giving each card exactly `per[c]` slots (numbered in rank order as
+/// split_homes does):
+/// 1. Water-filling peel: repeatedly peel any card whose hottest remaining `per[c]` ranks still fall at or below its
+///    speed share `left * speed[c] / speed_left` (it gets those hottest ranks), or whose coldest `per[c]` ranks already
+///    meet or exceed that share (it gets those coldest ranks). When no remaining card is bound, the fastest remaining
+///    card takes `k` hottest ranks and reserves `per[c] - k` coldest ranks so its unfilled mandatory tail is counted
+///    upfront, choosing `k` to minimize the two-way pole with the remaining cards.
+/// 2. Minimax 2-opt polish: repeatedly swap a hotter rank on the slowest card with a colder rank on another card when
+///    that strictly lowers their combined peak.
+/// 3. Floor guard: compare the result's modeled peak against `split_homes(per)` and return `split_homes(per)` if its
+///    peak is lower or equal.
+/// `speed` as peer_speeds returns it; without one (an empty or mismatched vector, any negative slot count, or any speed
+/// not positive and finite) the deal is split_homes(per), and so it is when all speeds are equal.
+/// Deterministic: ties go to the lower card and lower rank.
 inline PeerSplit split_homes_by_speed(const std::vector<int>& per, const std::vector<double>& speed) {
     const size_t n = per.size();
+    bool known = speed.size() == n && n > 0;
     int total = 0;
-    for (int p : per) total += p;
-    bool known = speed.size() == n && n > 0 && total > 0;
-    for (size_t c = 0; known && c < n; ++c) known = speed[c] > 0.0 && std::isfinite(speed[c]);
-    if (!known || peer_speeds_equal(speed)) return split_homes(per);
-    std::vector<double> work((size_t) total);
-    double left = 0.0, speed_left = 0.0;
-    for (int r = 0; r < total; ++r) left += work[(size_t) r] = 1.0 / (double) (r + kPeerPickHead);
-    for (double s : speed) speed_left += s;
-    std::vector<size_t> order(n);
-    for (size_t c = 0; c < n; ++c) order[c] = c;
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return speed[a] > speed[b]; });
-    std::vector<int> card((size_t) total, -1), used(n, 0);
-    std::vector<double> load(n, 0.0);
-    int next = 0;   // the hottest rank not dealt yet
-    for (size_t i = 0; i < n; ++i) {
-        const size_t c = order[i];
-        const bool last = i + 1 == n;
-        const double want = last ? left : left * speed[c] / speed_left;
-        double got = 0.0;
-        while (next < total && used[c] < per[c] && (last || got < want)) {
-            card[(size_t) next] = (int) c;
-            got += work[(size_t) next++];
-            ++used[c];
+    for (size_t c = 0; known && c < n; ++c) {
+        if (per[c] < 0) {
+            known = false;
+            break;
         }
-        load[c] = got;
-        left -= got;
-        speed_left -= speed[c];
+        total += per[c];
+        known = speed[c] > 0.0 && std::isfinite(speed[c]);
     }
-    for (; next < total; ++next) {   // the ranks left after the cards that stopped short: to the card that would finish first
-        size_t best = n;
+    if (!known || total <= 0 || peer_speeds_equal(speed)) return split_homes(per);
+    std::vector<double> work((size_t) total), pref((size_t) total + 1, 0.0);
+    for (int r = 0; r < total; ++r) {
+        work[(size_t) r] = 1.0 / (double) (r + kPeerPickHead);
+        pref[(size_t) r + 1] = pref[(size_t) r] + work[(size_t) r];
+    }
+    std::vector<int> card((size_t) total, -1);
+    std::vector<bool> done(n, false);
+    int lo = 0, hi = total;
+    double left = pref[(size_t) total], speed_left = 0.0;
+    size_t active = 0;
+    for (size_t c = 0; c < n; ++c) {
+        if (per[c] == 0) {
+            done[c] = true;
+            continue;
+        }
+        speed_left += speed[c];
+        ++active;
+    }
+    for (size_t rem_n = active; rem_n > 0; --rem_n) {
+        size_t pick = n;
+        bool take_hot = false;
+        double best_gap = -1.0;
+        for (size_t c = 0; c < n; ++c) {
+            if (done[c]) continue;
+            const double target = left * speed[c] / speed_left;
+            const double hot_max = pref[(size_t) (lo + per[c])] - pref[(size_t) lo];
+            const double cold_min = pref[(size_t) hi] - pref[(size_t) (hi - per[c])];
+            if (rem_n == 1 || hot_max <= target) {
+                const double g = rem_n == 1 ? 1e300 : (target - hot_max) / speed[c];
+                if (g > best_gap) {
+                    best_gap = g;
+                    pick = c;
+                    take_hot = true;
+                }
+            } else if (cold_min >= target) {
+                const double g = (cold_min - target) / speed[c];
+                if (g > best_gap) {
+                    best_gap = g;
+                    pick = c;
+                    take_hot = false;
+                }
+            }
+        }
+        int k = 0;
+        if (pick < n) {
+            k = take_hot ? per[pick] : 0;
+        } else {
+            for (size_t c = 0; c < n; ++c)
+                if (!done[c] && (pick == n || speed[c] > speed[pick])) pick = c;
+            const int cap = per[pick];
+            const double want = left * speed[pick] / speed_left;
+            const double rem_s = speed_left - speed[pick];
+            auto tot_of = [&](int kk) {
+                return (pref[(size_t) (lo + kk)] - pref[(size_t) lo]) + (pref[(size_t) hi] - pref[(size_t) (hi - (cap - kk))]);
+            };
+            while (k < cap && tot_of(k) < want) ++k;
+            if (k > 0) {
+                const double t_lo = tot_of(k - 1), t_hi = tot_of(k);
+                const double rem_lo = std::max(0.0, left - t_lo), rem_hi = std::max(0.0, left - t_hi);
+                const double pole_lo = rem_s > 0.0 ? std::max(t_lo / speed[pick], rem_lo / rem_s) : t_lo / speed[pick];
+                const double pole_hi = rem_s > 0.0 ? std::max(t_hi / speed[pick], rem_hi / rem_s) : t_hi / speed[pick];
+                if (pole_lo <= pole_hi) --k;
+            }
+        }
+        const int cold = per[pick] - k;
+        for (int j = 0; j < k; ++j) card[(size_t) (lo + j)] = (int) pick;
+        for (int j = 0; j < cold; ++j) card[(size_t) (hi - 1 - j)] = (int) pick;
+        const double got = (pref[(size_t) (lo + k)] - pref[(size_t) lo]) + (pref[(size_t) hi] - pref[(size_t) (hi - cold)]);
+        lo += k;
+        hi -= cold;
+        left = std::max(0.0, left - got);
+        speed_left -= speed[pick];
+        done[pick] = true;
+    }
+    std::vector<double> load(n, 0.0);
+    for (int r = 0; r < total; ++r) load[(size_t) card[(size_t) r]] += work[(size_t) r];
+    for (int it = 0; it < total * 2; ++it) {
+        size_t hi_c = n;
+        double pole = -1.0;
+        for (size_t c = 0; c < n; ++c) {
+            if (per[c] <= 0) continue;
+            const double p = load[c] / speed[c];
+            if (p > pole) {
+                pole = p;
+                hi_c = c;
+            }
+        }
+        double best_new = pole * (1.0 - 1e-12);
+        int ba = -1, bb = -1;
+        for (int a = 0; a < total; ++a) {
+            if ((size_t) card[(size_t) a] != hi_c) continue;
+            for (int b = 0; b < total; ++b) {
+                const size_t lo_c = (size_t) card[(size_t) b];
+                if (lo_c == hi_c) continue;
+                const double d = work[(size_t) a] - work[(size_t) b];
+                if (d <= 0.0) continue;
+                const double m = std::max((load[hi_c] - d) / speed[hi_c], (load[lo_c] + d) / speed[lo_c]);
+                if (m < best_new) {
+                    best_new = m;
+                    ba = a;
+                    bb = b;
+                }
+            }
+        }
+        if (ba < 0) break;
+        const size_t lo_c = (size_t) card[(size_t) bb];
+        const double d = work[(size_t) ba] - work[(size_t) bb];
+        card[(size_t) ba] = (int) lo_c;
+        card[(size_t) bb] = (int) hi_c;
+        load[hi_c] -= d;
+        load[lo_c] += d;
+    }
+    const PeerSplit base = split_homes(per);
+    auto pole_of = [&](const auto& assign) {
+        std::vector<double> l(n, 0.0);
+        for (int r = 0; r < total; ++r) l[(size_t) assign[(size_t) r]] += work[(size_t) r];
+        double p = 0.0;
         for (size_t c = 0; c < n; ++c)
-            if (used[c] < per[c] && (best == n || (load[c] + work[(size_t) next]) / speed[c] < (load[best] + work[(size_t) next]) / speed[best]))
-                best = c;
-        card[(size_t) next] = (int) best;
-        load[best] += work[(size_t) next];
-        ++used[best];
-    }
+            if (per[c] > 0) p = std::max(p, l[c] / speed[c]);
+        return p;
+    };
+    if (pole_of(base.card) <= pole_of(card)) return base;
     PeerSplit s;
     s.per = per;
     std::vector<int> at(n, 0);
