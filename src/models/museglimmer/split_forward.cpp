@@ -109,7 +109,7 @@ bool Session::split_sync() const {
 }
 
 // The main card sends its layers' rows to the next card.
-void Session::split_main_body(int rows) {
+void Session::split_main_body(int rows, bool tree) {
     Shared& x = *x_;
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
@@ -118,7 +118,7 @@ void Session::split_main_body(int rows) {
         bk::PdlScope pdl(true, true);
         embed_tokens(m_, x.io, rows, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        layers(x, 0, m_.cut().end(0), rows, stream_);
+        layers(x, 0, m_.cut().end(0), rows, stream_, tree);
     }
     const SplitShared::Hand& h = sp.into[1];
     bk::copy_from_mapped(h.x, x.x, n, stream_);
@@ -145,7 +145,7 @@ void Session::split_head_body(int rows, int head, float* logits) {
 }
 
 // A later card: the rows of the card before it, its layers, the rows on to the next card or (the last) back to the main one.
-void Session::split_card_body(int card, int rows) {
+void Session::split_card_body(int card, int rows, bool tree) {
     SplitShared& sp = *sh_->split;
     SplitShared::Card& cd = sp.cards[(size_t) card];
     Shared& x = *cd.sh;
@@ -157,7 +157,7 @@ void Session::split_card_body(int card, int rows) {
     bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
     {
         bk::PdlScope pdl(true, true);
-        layers(x, m_.cut().begin(card), m_.cut().end(card), rows, st);
+        layers(x, m_.cut().begin(card), m_.cut().end(card), rows, st, tree);
     }
     if (card + 1 < m_.cut().cards()) {
         const SplitShared::Hand& out = sp.into[(size_t) card + 1];
@@ -170,7 +170,7 @@ void Session::split_card_body(int card, int rows) {
 
 // Capture the entire window before submitting its first graph. A failed submission leaves
 // only a finite prefix of the chain in flight, with no waits on unsubmitted work.
-bool Session::split_window(int rows, int head, float* logits, uint64_t shape, std::string& err) {
+bool Session::split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree) {
     SplitShared& sp = *sh_->split;
     const int n = m_.cut().cards();
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !sp.sync()) {
@@ -184,6 +184,13 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
         if (e != cudaSuccess) {
             err = std::string("split input copy: ") + cudaGetErrorString(e);
             return false;
+        }
+        if (tree) {
+            const auto te = cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
+            if (te != cudaSuccess) {
+                err = std::string("split tree copy: ") + cudaGetErrorString(te);
+                return false;
+            }
         }
     }
     std::vector<core::CapturedGraph>* gs = nullptr;
@@ -202,8 +209,8 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
             const core::OnDevice on(m_.device_of(c));
             const cudaStream_t st = c > 0 ? sp.cards[(size_t) c].stream : stream_;
             if (!fresh[(size_t) c].begin(st, err)) return false;
-            if (c > 0) split_card_body(c, rows);
-            else split_main_body(rows);
+            if (c > 0) split_card_body(c, rows, tree);
+            else split_main_body(rows, tree);
             if (!fresh[(size_t) c].end(st, err)) return false;
         }
         if (head > 0 || std::any_of(sp.tap.begin(), sp.tap.end(), [](const float* p) { return p != nullptr; })) {

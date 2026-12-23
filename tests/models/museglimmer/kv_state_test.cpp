@@ -184,6 +184,58 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == "rings cut") == !split,
           "the disk tier's words name how the cards hold the rings: \"" + layout + "\"" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
+    if (split && drafter) {
+        // Verify split tree verification produces identical greedy tokens and compacted KV state past the ring wrap.
+        check(s.draft_on_admission(), "split solo session enables draft_on_admission" + at_kv);
+        check(restore(s, state, at), "restore before split tree verify" + at_kv);
+        std::vector<int32_t> tree_out;
+        int32_t cur = lead.back();
+        int64_t pos = at;
+        int tree_steps = 0, iters = 0;
+        while ((int) tree_out.size() < 24 && iters < 32) {
+            ++iters;
+            int32_t t_ids[32] = {};
+            float t_conf[32] = {};
+            int tn = 0;
+            need(s.draft_begin(cur, pos, 15), "split tree draft_begin");
+            need(s.draft_end(t_ids, t_conf, 15, tn, {}), "split tree draft_end");
+            std::vector<int32_t> win(1 + (size_t) tn);
+            win[0] = cur;
+            for (int i = 0; i < tn; ++i) win[1 + (size_t) i] = t_ids[i];
+            std::vector<int32_t> row_tok(win.size(), -1);
+            int accepted = -1;
+            int32_t next_tok = -1;
+            model::DecodeRequest dr;
+            dr.tokens = win.data();
+            dr.n_tokens = (int) win.size();
+            dr.pos = pos;
+            dr.row_tokens = row_tok.data();
+            dr.tree_accepted = &accepted;
+            dr.next_token = &next_tok;
+            need(s.decode_window(dr), "split tree decode_window");
+            if (accepted >= 0) ++tree_steps;
+            int emit = accepted >= 0 ? accepted + 1 : 1;
+            if (accepted < 0) {
+                for (int i = 0; i + 1 < dr.n_tokens && row_tok[(size_t) i] == win[1 + (size_t) i]; ++i) ++emit;
+            }
+            for (int i = 0; i < emit; ++i) tree_out.push_back(row_tok[(size_t) i]);
+            cur = row_tok[(size_t) (emit - 1)];
+            pos += emit;
+        }
+        const std::vector<uint8_t> tree_rings = save(s, pos);
+        std::vector<core::ConversationKv> tree_cells;
+        need(s.save_cells(tree_cells, pos), "save split tree global cells");
+        check(restore(s, state, at), "restore before plain match" + at_kv);
+        const std::vector<int32_t> plain_exact = greedy(s, lead.back(), at, (int) tree_out.size());
+        const std::vector<uint8_t> plain_rings = save(s, pos);
+        std::vector<core::ConversationKv> plain_cells;
+        need(s.save_cells(plain_cells, pos), "save plain global cells");
+        const bool cells_ok = tree_cells.size() == plain_cells.size() &&
+            std::equal(tree_cells.begin(), tree_cells.end(), plain_cells.begin(),
+                       [](const auto& a, const auto& b) { return a.k == b.k && a.v == b.v; });
+        check(tree_out == plain_exact && tree_steps > 0, "split tree verification matches plain greedy tokens" + at_kv);
+        check(tree_rings == plain_rings && cells_ok, "split tree verification leaves identical compacted KV state" + at_kv);
+    }
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
     check(greedy(s, lead.back(), at, 24) == first, "the same greedy tokens after restoring the wrapped rings" + at_kv);
@@ -232,6 +284,76 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     const auto fresh = tail();
     check(std::memcmp(replay.data(), fresh.data(), fresh.size() * sizeof(float)) == 0,
           "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
+    if (split && drafter) {
+        // Natural-text prompt exercises non-contiguous accepted tree branches so per-card tree_compact is proven non-vacuously.
+        const int32_t nat[5] = {954, 7963, 323, 11698, 373};
+        auto seed_nat = [&] {
+            s.kv_trim(0);
+            need(s.kv_back(512), "kv_back natural split tree");
+            model::PrefillRequest np;
+            np.tokens = nat;
+            np.n_tokens = 4;
+            np.total_tokens = 4;
+            need(s.prefill_chunk(np), "prefill natural split tree");
+        };
+        seed_nat();
+        std::vector<int32_t> nat_out;
+        int32_t cur = nat[4];
+        int64_t pos = 4;
+        int nat_tree = 0, noncontig = 0, iters = 0;
+        while (((int) nat_out.size() < 24 || noncontig == 0) && iters < 48 && pos + 32 < 512) {
+            ++iters;
+            int32_t t_ids[32] = {};
+            float t_conf[32] = {};
+            int tn = 0;
+            need(s.draft_begin(cur, pos, 15), "natural split tree draft_begin");
+            need(s.draft_end(t_ids, t_conf, 15, tn, {}), "natural split tree draft_end");
+            std::vector<int32_t> win(1 + (size_t) tn);
+            win[0] = cur;
+            for (int i = 0; i < tn; ++i) win[1 + (size_t) i] = t_ids[i];
+            std::vector<int32_t> row_tok(win.size(), -1);
+            int accepted = -1;
+            int32_t next_tok = -1;
+            model::DecodeRequest dr;
+            dr.tokens = win.data();
+            dr.n_tokens = (int) win.size();
+            dr.pos = pos;
+            dr.row_tokens = row_tok.data();
+            dr.tree_accepted = &accepted;
+            dr.next_token = &next_tok;
+            need(s.decode_window(dr), "natural split tree decode_window");
+            if (accepted >= 0) {
+                ++nat_tree;
+                bool nc = false;
+                for (int i = 0; i < accepted; ++i)
+                    if (row_tok[(size_t) i] != win[1 + (size_t) i]) nc = true;
+                if (nc) ++noncontig;
+            }
+            int emit = accepted >= 0 ? accepted + 1 : 1;
+            if (accepted < 0) {
+                for (int i = 0; i + 1 < dr.n_tokens && row_tok[(size_t) i] == win[1 + (size_t) i]; ++i) ++emit;
+            }
+            for (int i = 0; i < emit; ++i) nat_out.push_back(row_tok[(size_t) i]);
+            cur = row_tok[(size_t) (emit - 1)];
+            pos += emit;
+        }
+        const std::vector<uint8_t> nat_rings = save(s, pos);
+        std::vector<core::ConversationKv> nat_cells;
+        need(s.save_cells(nat_cells, pos), "save natural split tree global cells");
+        seed_nat();
+        const std::vector<int32_t> nat_plain = greedy(s, nat[4], 4, (int) nat_out.size());
+        const std::vector<uint8_t> nat_plain_rings = save(s, pos);
+        std::vector<core::ConversationKv> nat_plain_cells;
+        need(s.save_cells(nat_plain_cells, pos), "save natural plain global cells");
+        const bool nat_cells_ok = nat_cells.size() == nat_plain_cells.size() &&
+            std::equal(nat_cells.begin(), nat_cells.end(), nat_plain_cells.begin(),
+                       [](const auto& a, const auto& b) { return a.k == b.k && a.v == b.v; });
+        check(nat_out == nat_plain && nat_tree > 0 && noncontig > 0,
+              "split tree non-contiguous compaction matches plain greedy (" + std::to_string(noncontig) +
+                  " non-contiguous steps)" + at_kv);
+        check(nat_rings == nat_plain_rings && nat_cells_ok,
+              "split tree non-contiguous compaction leaves identical KV state" + at_kv);
+    }
 }
 
 }  // namespace

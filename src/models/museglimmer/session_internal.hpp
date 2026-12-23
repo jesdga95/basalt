@@ -156,7 +156,7 @@ public:
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
-    bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
+    bool draft_on_admission() const override { return alone() && ds_; }
     bool skip_draft_for_series(int rows) const override {
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
     }
@@ -247,9 +247,9 @@ private:
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err);
-    void split_card_body(int card, int rows);
-    void split_main_body(int rows);
+    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false);
+    void split_card_body(int card, int rows, bool tree = false);
+    void split_main_body(int rows, bool tree = false);
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
