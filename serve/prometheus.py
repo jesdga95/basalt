@@ -345,10 +345,11 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
 
         lookups = p.get("expert_lookups")
         if isinstance(lookups, dict):
-            for tier in ("vram", "peer", "ram", "ssd"):
+            for tier in ("vram", "peer", "bus", "ram", "ssd"):
                 if lookups.get(tier) is not None:
                     b.add("basalt_expert_lookups_total", "counter",
-                          "Total routed expert lookups served by tier since the engine started.",
+                          "Total routed expert lookups served by tier since the engine started: vram (main card), "
+                          "peer (a second card's resident experts), bus (copied over a bus into a card), ram, ssd.",
                           ml + [("tier", tier)], int(lookups[tier]))
 
         accept_pos = p.get("accept_pos")

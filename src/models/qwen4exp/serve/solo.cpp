@@ -43,7 +43,10 @@ bool Engine::solo_enter(int b, int64_t pos) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
         const int sets = ver.solo_set_count();
-        bool fresh = sets < kSoloSets;
+        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
+        // in warm_session so a width change during decode never has to update it.
+        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && sets > 0;
+        bool fresh = !reuse && sets < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
@@ -137,7 +140,8 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
-    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
+    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e, r.n_tokens))) return {Status::Error, e};
+    if (r.pos > 0 && !privatize_slot(b, r.pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
         make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
         if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);

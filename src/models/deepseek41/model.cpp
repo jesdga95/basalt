@@ -178,8 +178,15 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return false;
+        } else {
+            const auto cache_rows = (uint32_t) tiers_.ple_row_cache;
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+            if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget) {
+                err = "not enough RAM for --ple-row-cache";
+                return false;
+            }
+            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
         }
     }
     return true;
@@ -742,6 +749,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         return {model::Status::Refused, "deepseek41: experimental wide cluster prefill requires speculation disabled"};
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
+    if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)
+        return {model::Status::Error, "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
     if (req.vision && pack_.vision.empty())

@@ -116,6 +116,7 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool room_admitted_{true};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -158,11 +159,13 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn.
+    /// Whether the read stops at `to` to save a conversation checkpoint.
     bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at || stride_checkpoint(to);
+        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+               stride_checkpoint(to);
     }
     /// The read's stops inside its long text parts (stride_stops), ascending.
     std::vector<int64_t> stride_at{};
@@ -185,6 +188,8 @@ protected:
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
+    /// Shifts model-specific media placement entries after respell_prompt() resizes the text before the first image.
+    virtual void shift_media(int64_t) {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();

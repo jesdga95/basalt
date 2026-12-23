@@ -85,7 +85,7 @@ inline const Tables512& tables512(int k2) {
     static const All all;
     return all.t[k2];
 }
-// the PAIR1 tables, one per even rate n in 24 .. 64
+// the PAIR1 tables, one per even rate n in 16 .. 64
 inline const Tables512& pair_tables512(int n) {
     struct All {
         Tables512 t[65];

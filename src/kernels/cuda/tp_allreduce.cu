@@ -3,6 +3,7 @@
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_sync.cuh"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
@@ -342,17 +343,17 @@ bool sliced_begin_f32_impl(const float* in_local, float* out, float* my_recv_ag,
 }  // namespace
 
 bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, std::string& err) {
-    int c01 = 0, c10 = 0;
-    if (cudaDeviceCanAccessPeer(&c01, dev0, dev1) != cudaSuccess) c01 = 0;
-    if (cudaDeviceCanAccessPeer(&c10, dev1, dev0) != cudaSuccess) c10 = 0;
-    (void) cudaGetLastError();
-    const bool p2p = c01 && c10;
     if (force == "host") {
         link = TpLink::Host;
-    } else if (force == "p2p") {
+        return true;
+    }
+    const bool c01 = basalt::core::can_access_peer(dev0, dev1);
+    const bool c10 = basalt::core::can_access_peer(dev1, dev0);
+    const bool p2p = c01 && c10;
+    if (force == "p2p") {
         if (!p2p) {
-            err = "--diag-tensor-link p2p: CUDA reports no peer access both ways between GPU " + std::to_string(dev0) +
-                  " and GPU " + std::to_string(dev1) + " (" + std::to_string(c01) + "/" + std::to_string(c10) + ")";
+            err = "--diag-tensor-link p2p: no verified peer access both ways between GPU " + std::to_string(dev0) +
+                  " and GPU " + std::to_string(dev1) + " (" + std::to_string((int) c01) + "/" + std::to_string((int) c10) + ")";
             return false;
         }
         link = TpLink::P2P;
@@ -415,13 +416,12 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     for (int r = 0; r < 2 && ok; ++r) {
         const basalt::core::OnDevice on(devs[r]);
         if (!host && dev0 != dev1) {
-            const cudaError_t pe = cudaDeviceEnablePeerAccess(devs[1 - r], 0);
-            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                err = std::string("tp_sync_alloc: cudaDeviceEnablePeerAccess failed: ") + cudaGetErrorString(pe);
+            if (!basalt::core::enable_peer_access_pair(devs[r], devs[1 - r])) {
+                err = "tp_sync_alloc: verified peer access unavailable between GPU " + std::to_string(devs[r]) +
+                      " and GPU " + std::to_string(devs[1 - r]);
                 ok = false;
                 break;
             }
-            (void) cudaGetLastError();
         }
         auto dp = [&](void* hp) -> void* {
             void* d = nullptr;

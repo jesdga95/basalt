@@ -200,7 +200,7 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         return 2;
     }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
-    if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
+    if (o.serve) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(basalt::platform::ram_reserve()));
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
     return std::nullopt;

@@ -1,7 +1,7 @@
 """The engine's console lines, sent once the server asks with STATS (src/program/serve/console_stats.hpp), and what
 /slots and /metrics show of them.
 
-    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,...
+    XSLOT <slot> <windows> <tokens> <hits> <lookups> <offloaded> <files> <accepted>/<offered>,... <peer>
         the counts of the slot's current or last request run, from its start
     XMAP <kind> <total> <homes> <routed>,...
         the map's cells (576, or one per pair when fewer): one home digit per cell (0 VRAM, 1 peer card, 2 RAM,
@@ -29,7 +29,7 @@ STALE_S = 2.5           # no line for this long: no window runs (a prompt read, 
 RATE_MAP_S = 1.0        # the expert map's lookups a second are over about this many seconds of XMAP lines
 DECAY = 0.85            # a sampled expert's recent lookups fade by this much a second
 
-COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files")
+COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files", "peer")
 
 GAP_COUNTS = ("window_gpu", "cpu_offload", "kv", "emit", "idle", "command", "other")
 
@@ -40,7 +40,7 @@ def parse_xslot(line: str) -> tuple[int, dict] | None:
     if len(f) < 9 or f[0] != "XSLOT":
         return None
     try:
-        counts = dict(zip(COUNTS, (int(x) for x in f[2:8])))
+        counts = dict(zip(COUNTS, (int(x) for x in f[2:8])), peer=int(f[9]) if len(f) > 9 else 0)
         accept = [] if f[8] == "-" else [tuple(int(v) for v in p.split("/")) for p in f[8].split(",")]
         return int(f[1]), {**counts, "accept": accept}
     except ValueError:
@@ -119,7 +119,7 @@ class ConsoleLines:
         self.per_s: dict[int, collections.deque] = {}       # slot -> (second, d tokens, d windows)
         self.map: dict | None = None
         self.gap: tuple[dict, float] | None = None       # the latest XGAP and the time it was received
-        self._expert_totals = {"vram": 0, "peer": 0, "ram": 0, "ssd": 0}
+        self._expert_totals = {"vram": 0, "peer": 0, "bus": 0, "ram": 0, "ssd": 0}
         self._has_expert_lookups = False
         self._accept_pos: list[list[int]] = []           # [accepted, offered] per 0-based draft position
 
@@ -163,7 +163,9 @@ class ConsoleLines:
                 miss = max(0, d["lookups"] - d["hits"])
                 ssd = min(d["files"], miss)
                 self._expert_totals["vram"] += d["hits"]
-                self._expert_totals["peer"] += d["offloaded"]
+                peer = min(d["peer"], d["offloaded"])
+                self._expert_totals["peer"] += peer
+                self._expert_totals["bus"] += d["offloaded"] - peer
                 self._expert_totals["ssd"] += ssd
                 self._expert_totals["ram"] += max(0, miss - ssd)
             acc = c.get("accept") or ()
@@ -230,17 +232,20 @@ class ConsoleLines:
         if routed <= 0:
             return None                         # a dense model, or no window yet
         cpu = c["lookups"] - c["hits"]
-        out = {"vram": round(c["hits"] / routed, 3), "peer": round(c["offloaded"] / routed, 3),
-               "cpu": round(cpu / routed, 3), "lookups_s": None, "peer_s": None, "ram_s": None}
+        peer = min(c["peer"], c["offloaded"])          # the second card's own; the rest of `offloaded` crossed a bus
+        out = {"vram": round(c["hits"] / routed, 3), "peer": round(peer / routed, 3),
+               "bus": round((c["offloaded"] - peer) / routed, 3), "cpu": round(cpu / routed, 3),
+               "lookups_s": None, "peer_s": None, "bus_s": None, "ram_s": None}
         recent = [(t, d) for t, d in deltas if now - t <= RATE_SPAN_S]
         if deltas and now - deltas[-1][0] > STALE_S:
-            out.update(lookups_s=0, peer_s=0, ram_s=0)          # the slot's windows stopped
+            out.update(lookups_s=0, peer_s=0, bus_s=0, ram_s=0)          # the slot's windows stopped
         elif len(recent) >= 2:
             span = recent[-1][0] - recent[0][0]
             if span > 0:
-                d = {k: sum(x[1][k] for x in recent[1:]) for k in ("hits", "lookups", "offloaded")}
-                out.update(lookups_s=round((d["lookups"] + d["offloaded"]) / span),
-                           peer_s=round(d["offloaded"] / span), ram_s=round((d["lookups"] - d["hits"]) / span))
+                d = {k: sum(x[1][k] for x in recent[1:]) for k in ("hits", "lookups", "offloaded", "peer")}
+                peer_d = min(d["peer"], d["offloaded"])
+                out.update(lookups_s=round((d["lookups"] + d["offloaded"]) / span), peer_s=round(peer_d / span),
+                           bus_s=round((d["offloaded"] - peer_d) / span), ram_s=round((d["lookups"] - d["hits"]) / span))
         return out
 
     def expert_map(self) -> dict | None:

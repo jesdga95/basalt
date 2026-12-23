@@ -4,6 +4,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 #include "models/mistral5/session_internal.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
@@ -166,12 +167,47 @@ void Session::kv_trim(int64_t positions) {
         kv_trim_tp2(positions);
         return;
     }
+    if (m_.vram_loan()) {
+        if (positions <= 0) stale_ = false;
+        return;   // keep the backing promised to this slot for the duration of the loan
+    }
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+}
+
+bool Session::evict_graphs(int64_t keep_keys) {
+    const core::OnDevice on(m_.device());
+    bool removed = false;
+    if (keep_keys < 0) {
+        removed = !graphs_.empty() || !ds_.graphs.empty();
+        graphs_.clear();
+        ds_.graphs.clear();
+        nocapture_.clear();
+    } else {
+        for (auto it = graphs_.begin(); it != graphs_.end();) {
+            if (single_window_graph_keys(it->first) != keep_keys) {
+                it = graphs_.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();) {
+            if (draft_graph_keys(it->first) != keep_keys) {
+                it = ds_.graphs.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removed) nocapture_.clear();
+    }
+    if (removed) (void) cudaDeviceGraphMemTrim(m_.device());
+    return removed;
 }
 
 void Session::kv_room_take() {

@@ -141,6 +141,22 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts,
 }
 
 namespace {
+cudaError_t register_ram(void* base, size_t bytes, unsigned flags, const uint8_t** device, const char*& operation) {
+    operation = "cudaHostRegister";
+    if (device) *device = nullptr;
+    const cudaError_t e = cudaHostRegister(base, bytes, flags);
+    if (e != cudaSuccess || !device) return e;
+    operation = "cudaHostGetDevicePointer";
+    void* alias = nullptr;
+    const cudaError_t mapped = cudaHostGetDevicePointer(&alias, base, 0);
+    if (mapped == cudaSuccess && alias) {
+        *device = (const uint8_t*) alias;
+        return cudaSuccess;
+    }
+    (void) cudaHostUnregister(base);
+    return mapped == cudaSuccess ? cudaErrorInvalidValue : mapped;
+}
+
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
                         bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
     RamPin p;
@@ -156,21 +172,13 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto register_range = [&](uint64_t off, uint64_t n, const uint8_t*& alias) {
         void* at = (uint8_t*) base + off;
-        const char* operation = "cudaHostRegister";
-        cudaError_t e = cudaHostRegister(at, (size_t) n, flags);
-        if (e == cudaSuccess && device) {
-            operation = "cudaHostGetDevicePointer";
-            void* d = nullptr;
-            e = cudaHostGetDevicePointer(&d, at, 0);
-            if (e == cudaSuccess && d == nullptr) e = cudaErrorInvalidValue;
-            if (e == cudaSuccess) alias = (const uint8_t*) d;
-            else (void) cudaHostUnregister(at);
-        }
+        const char* operation;
+        const cudaError_t e = register_ram(at, (size_t) n, flags, device ? &alias : nullptr, operation);
         if (e == cudaSuccess) return true;
-        p.refused = cudaGetErrorString(e);
+        p.refused = std::string(operation) + ": " + cudaGetErrorString(e);
         if (off != 0 || n != bytes)
             basalt::log::warn("RAM registration", "%s at %llu MiB for %llu MiB: %d (%s)", operation,
-                (unsigned long long) (off >> 20), (unsigned long long) (n >> 20), (int) e, p.refused.c_str());
+                (unsigned long long) (off >> 20), (unsigned long long) (n >> 20), (int) e, cudaGetErrorString(e));
         (void) cudaGetLastError();
         return false;
     };
@@ -217,6 +225,7 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
     if (platform::kBoundHostRegistration || bounds.size() >= 2)
         return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
     RamPin p;
+    if (device) *device = nullptr;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto lock_rest = [&](uint64_t from) {
         const platform::LockResult lr = platform::lock_resident((uint8_t*) base + from, lock_bytes - from);
@@ -229,21 +238,13 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
         lock_rest(0);
         return p;
     }
-    const cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
+    const char* operation;
+    const cudaError_t e = register_ram(base, (size_t) register_bytes, flags, device, operation);
     if (e == cudaSuccess) {
-        if (device == nullptr) {
-            p.registered_bytes = register_bytes;
-            return p;
-        }
-        void* alias = nullptr;
-        if (cudaHostGetDevicePointer(&alias, base, 0) == cudaSuccess && alias != nullptr) {
-            *device = (const uint8_t*) alias;
-            p.registered_bytes = register_bytes;
-            return p;
-        }
-        (void) cudaHostUnregister(base);
+        p.registered_bytes = register_bytes;
+        return p;
     }
-    p.refused = cudaGetErrorString(e);
+    p.refused = std::string(operation) + ": " + cudaGetErrorString(e);
     // read here: an error left set would be reported by the next unrelated call that checks
     (void) cudaGetLastError();
     lock_rest(0);

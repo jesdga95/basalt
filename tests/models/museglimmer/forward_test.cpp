@@ -62,7 +62,9 @@ int main(int argc, char** argv) {
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
         one.spec = mg::kRows, synthetic.has_stq = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
-        synthetic.has_stq = false;
+        synthetic.has_stq = false, synthetic.mx8 = true;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
+        synthetic.mx8 = false;
         const uint64_t pp_off = mg::PromptPath::bytes(g, false);
         const uint64_t pp_on = mg::PromptPath::bytes(g, true);
         const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
@@ -85,11 +87,11 @@ int main(int argc, char** argv) {
               "packs without a drafter match regardless of the drafter flag");
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
-    bool is_stq = false;
+    bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the frozen tokens' NVFP4
     {
         mg::Pack pk;
         std::string perr;
-        if (mg::open_pack(pack, pk, perr)) is_stq = pk.has_stq;
+        if (mg::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.mx8;
     }
     model::LoadRequest req;
     req.paths = {pack};
@@ -130,8 +132,8 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 3; ++i) {
         int32_t n2 = -1;
         window(&tok, 1, 5 + i, n2, nullptr);
-        if (!is_stq) check(n2 == want[i], "token " + std::to_string(i + 2) + " is " + std::to_string(want[i]));
-        else check(n2 >= 0 && n2 < nv, "STQ token " + std::to_string(i + 2) + " is valid (" + std::to_string(n2) + ")");
+        if (!own_rounding) check(n2 == want[i], "token " + std::to_string(i + 2) + " is " + std::to_string(want[i]));
+        else check(n2 >= 0 && n2 < nv, "STQ or 8-bit token " + std::to_string(i + 2) + " is valid (" + std::to_string(n2) + ")");
         tok = n2;
     }
     int32_t n3 = -1;

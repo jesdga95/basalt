@@ -645,7 +645,13 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
-    const uint64_t miss = bytes + free_floor_ - free_b;
+    return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers);
+}
+
+bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int staged_layers) {
+    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid() || miss > INT64_MAX)
+        return false;
+    if (!miss) return true;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
     const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     int64_t keep_b = mapped;
@@ -686,6 +692,22 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
                       (double) (beside + (uint64_t) (mapped - now)) / 1073741824.0, (long long) slots(), (long long) had);
     return true;
+}
+
+bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
+    if (tier_failed_ || lent_bytes_ || !partial_lend() || boundary < mapped_base()) {
+        err = s_.name + ": invalid expert cache boundary";
+        return false;
+    }
+    if (boundary == mapped_base()) return true;
+    settle();
+    std::string why;
+    const bool full = cache_.grow(boundary, why);
+    count_live();
+    if (!full) basalt::log::warn(s_.area.c_str(), "partial expert cache restore: %s", why.c_str());
+    if (restore(false)) return true;
+    err = s_.name + ": failed to refill the expert cache";
+    return false;
 }
 
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
@@ -935,34 +957,6 @@ void ExpertTier::grow() {
     grow_start();
     grow_finish();
 }
-
-bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
-    if (!await_reads(err)) return false;
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
-    const size_t base = (size_t) layer * n_expert_;
-    blobs_.clear();
-    for (int i = 0; i < k; ++i) {
-        reading[i] = false;
-        const int e = ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_blob(layer, e))) {
-            for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
-            continue;
-        }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-        ram_idx_[base + e] = ram_idx_[base + v];
-        ram_idx_[base + v] = -1;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
-        reading[i] = true;
-    }
-    if (blobs_.empty()) return true;
-    read_ += (int64_t) blobs_.size();
-    reads_.start(blobs_);
-    return true;
-}
-
-bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;

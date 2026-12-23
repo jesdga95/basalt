@@ -62,7 +62,8 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
-# Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
+# per-slot logit_bias in solo and shared windows (configure with -DBASALT_SLOT_BIAS_MODEL=/path/to/model.basalt
+# and optional -DBASALT_SLOT_BIAS_ARGS=...)
 if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME slot_logit_bias_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/slot_logit_bias_test.py

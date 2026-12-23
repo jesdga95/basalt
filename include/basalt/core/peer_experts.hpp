@@ -89,6 +89,8 @@ public:
     /// counts on the card.  `raise` writes the plan, entry t * k + j computing ids[t * k + j] of `layer` over row t
     /// where kind says so (kind null: nothing to do), then the word.  An armed share is raised before the card is
     /// waited for (finish, close).
+    /// Sets the target peer expert share used to size armed grouped-kernel grid width (0 keeps legacy `2 * T + 1`).
+    void set_group_share(double share) { group_share_ = share; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
@@ -320,6 +322,7 @@ private:
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
     bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,
               std::string& err);
+    double group_share_ = 0.0;                        ///< target peer share from ExpertTier for armed grid_groups sizing
 };
 
 }  // namespace basalt::core
