@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include <vector>
 
 using basalt::program::conv_cache::eviction_victim;
@@ -121,6 +122,48 @@ int run_prompt_parts_test() {
         check(media_prefix_boundary(imgs, 0, 60) == -1, "one image retains only the existing after-media checkpoint");
         imgs.clear();
         check(media_prefix_boundary(imgs, 0, 60) == -1, "text requests add no checkpoint");
+    }
+    {
+        using basalt::program::serve::document_question;
+        const auto bytes = [](int32_t token) -> std::string_view {
+            switch (token) {
+                case 10: return ".\r\n";
+                case 11: return "now?";
+                case 12: return "\nWhat";
+                case 13: return {};
+                default: return "word";
+            }
+        };
+        std::vector<int32_t> ids(402, kText);
+        ids[13] = kTurn;
+        ids[396] = 10;
+        ids[400] = 11;
+        const auto cut = [&] { return document_question(ids, (int64_t) ids.size() - 1, kTurn, bytes); };
+        check(cut() == 397, "save through the newline after 384 tokens including the unique user marker");
+        check(document_question(ids, 400, kTurn, bytes) < 0 && document_question(ids, 401, -1, bytes) < 0,
+              "a partial turn or disabled marker adds no document checkpoint");
+        ids[13] = kText;
+        check(cut() < 0, "missing user marker");
+        ids[14] = kTurn;
+        check(cut() < 0, "a long system header cannot count towards the document");
+        ids[13] = kTurn;
+        check(cut() < 0, "more than one user turn");
+        ids[14] = kText;
+        ids[396] = 12;
+        check(cut() < 0, "a newline inside a token cannot split the question from the document");
+        ids[396] = 10;
+        ids[397] = 13;
+        check(cut() < 0, "a special token or missing tokenizer bytes interrupts the question");
+        ids[397] = 10;
+        check(cut() < 0, "a three-token final line is too short");
+        ids[397] = ids[400] = kText;
+        ids[395] = 11;
+        check(cut() < 0, "a question mark in the document does not qualify the last line");
+        ids[400] = 11;
+        ids.insert(ids.begin() + 399, 60, kText);
+        check(cut() == 397, "a 64-token question fits");
+        ids.insert(ids.begin() + 399, kText);
+        check(cut() < 0, "a 65-token question stays with the document");
     }
     {
         using basalt::program::serve::repeated_document_boundary;
