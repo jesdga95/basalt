@@ -116,7 +116,7 @@ class Replies(Base):
     def test_pending_tool_call_only_in_live_monitor_detail(self):
         header = "[TOOL_CALLS]get_weather[ARGS]"
         start = '{"city":"Paris'
-        prefix = start + "x" * 2100 + "Rome"
+        prefix = start.ljust(2048, "x") + "["  # A literal bracket crosses the preview limit.
         raw = prefix + ' and Dublin"}'
         cut = len(Tok().encode(header + prefix + " and", parse_special=True))
 
