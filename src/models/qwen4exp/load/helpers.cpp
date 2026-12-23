@@ -4,13 +4,6 @@
 
 namespace basalt::models::qwen4exp::generate {
 
-// A byte count in GiB with one decimal, rounded down (a safe limit must not round up past itself).
-std::string gib_text(uint64_t bytes) {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%.1f", std::floor((double) bytes / 1073741824.0 * 10.0) / 10.0);
-    return buf;
-}
-
 // A start-ending failure: one `basalt error:` line, which the server shows as the reason.  Returns the exit code.
 int fatal_start_error(const std::string& text) {
     basalt::log::error("basalt", "%s", text.c_str());
