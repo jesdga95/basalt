@@ -139,8 +139,9 @@ void ext_parity_cases() {
     ck(cudaStreamDestroy(s), "ext stream destroy");
 }
 
-// The paired product against the unpaired one, L2 cold, at T = 1..5 columns whose values are zero with probability
-// `zero_pct` each (the squared ReLU's zeros): bitwise the same output, fewer weight bytes read where pairs are zero.
+// The paired product against the unpaired one, L2 cold, at T = 1..5, 8, 16 and 32 columns whose values are zero with
+// probability `zero_pct` each (the squared ReLU's zeros): bitwise the same output, fewer weight bytes read where pairs
+// are zero.
 void paired_bench(int M, int K) {
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "paired bench stream");
@@ -149,22 +150,22 @@ void paired_bench(int M, int K) {
     float* dy = nullptr;
     const size_t scr_b = m.bytes.size() + 4;
     ck(cudaMalloc(&scr, scr_b), "paired bench scr");
-    ck(cudaMalloc(&dq, (size_t) (K / 32) * 36 * 5), "paired bench q");
-    ck(cudaMalloc(&dy, (size_t) M * 5 * 4), "paired bench y");
+    ck(cudaMalloc(&dq, (size_t) (K / 32) * 36 * 32), "paired bench q");
+    ck(cudaMalloc(&dy, (size_t) M * 32 * 4), "paired bench y");
     bool packed = false;
     check(basalt::kernels::native_mxfp8_pairs(dw_p, K, M, scr, scr_b, packed) && packed, "paired bench: pack");
     for (int zero_pct : {0, 50, 80}) {
         std::mt19937 rng(61 + zero_pct);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
-        std::vector<float> x((size_t) K * 5);
+        std::vector<float> x((size_t) K * 32);
         for (float& v : x) v = u(rng) * 100.0f < (float) zero_pct ? 0.0f : 4.0f * u(rng);
         float* dx = dev(x);
-        native_quantize_q8_1(dx, dq, K, 5, s);
+        native_quantize_q8_1(dx, dq, K, 32, s);
         ck(cudaStreamSynchronize(s), "paired bench quantize");
-        for (int T = 1; T <= 5; ++T) {
+        for (int T : {1, 2, 3, 4, 5, 8, 16, 32}) {
             const double a = cold_us([&] { basalt::kernels::native_mxfp8_mmvq(dw, dq, dy, K, M, T, s); }, s);
             const double b = cold_us([&] { basalt::kernels::native_mxfp8_paired_mmvq(dw_p, dq, dy, K, M, T, s); }, s);
-            std::printf("  bench PAIRED [%5d x %5d] zero %2d%% T=%d  unpaired %7.1f us (%6.1f GB/s)  paired %7.1f us (%.2fx)\n",
+            std::printf("  bench PAIRED [%5d x %5d] zero %2d%% T=%2d  unpaired %7.1f us (%6.1f GB/s)  paired %7.1f us (%.2fx)\n",
                         M, K, zero_pct, T, a, (double) m.bytes.size() / (a * 1e3), b, a / b);
         }
         cudaFree(dx);
