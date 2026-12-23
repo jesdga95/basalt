@@ -584,21 +584,23 @@ void launch_xs(int rb, const float* x, int64_t ldx, const uint16_t* w, float* y,
     else throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
 }
 
-// bf16_f32_mmvf_xs_kernel for n_in 384, 768 or 3072 and a window of up to 32 tokens (false: another shape, or x/w not
-// aligned for its pair loads). Tile width NT and rows a block R: one token a row a block; few rows (<= sm_count):
-// two-token tiles of four rows, more blocks for the same x; then wider tiles as the rows grow, and nine tokens as one
-// tile where a second tile would read the weights again.
+// bf16_f32_mmvf_xs_kernel for n_in 384, 768, 1536 or 3072 and a window of up to 32 tokens, or n_in 5632 and up to 6
+// (false: another shape, or x/w not aligned for its pair loads). Tile width NT and rows a block R: one token a row a
+// block; few rows (<= sm_count): two-token tiles of four rows, more blocks for the same x; then wider tiles as the rows
+// grow, and nine tokens as one tile where a second tile would read the weights again. A 5632-wide row keeps 11 pairs
+// a thread, so its tiles stay at four tokens and a wider window reads its weights once in the plain kernel.
 bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int n0, const uint16_t* w1,
              float* y1, int64_t ldy1, int n1, int64_t n_in, int n_tok, cudaStream_t st) {
-    if ((n_in != 384 && n_in != 768 && n_in != 3072) || n_tok < 1 || n_tok > 32 || (ldx & 1) != 0 || !x || !w0 || !y0 ||
+    if ((n_in != 384 && n_in != 768 && n_in != 1536 && n_in != 3072 && n_in != 5632) || n_tok < 1 ||
+        n_tok > (n_in == 5632 ? 6 : 32) || (ldx & 1) != 0 || !x || !w0 || !y0 ||
         !w1 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
         return false;
     using Fn = void (*)(const float*, int64_t, const uint16_t*, float*, int64_t, int, const uint16_t*, float*, int64_t,
                         int, int, int);
     Fn fn = nullptr;
-    int nt = 1, r = 1;
-#define XS(BS, PPT, NT_, R_) (fn = bf16_f32_mmvf_xs_kernel<BS, PPT, NT_, R_>, nt = NT_, r = R_)
+    int nt = 1, r = 1, bs = 192;
+#define XS(BS, PPT, NT_, R_) (fn = bf16_f32_mmvf_xs_kernel<BS, PPT, NT_, R_>, nt = NT_, r = R_, bs = BS)
     if (n_in == 384) {
         if (n_tok == 1) XS(192, 1, 1, 8);
         else if (n_tok == 2) XS(192, 1, 2, 8);
@@ -611,6 +613,16 @@ bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t
         else if (n_tok <= 4) XS(192, 2, 4, 4);
         else if (n_tok == 9) XS(192, 2, 9, 3);
         else XS(192, 2, 8, 4);
+    } else if (n_in == 1536) {
+        if (n_tok == 1) XS(256, 3, 1, 8);
+        else if (n_tok == 2) XS(256, 3, 2, 8);
+        else if (n_tok <= 4) XS(256, 3, 4, 4);
+        else if (n_tok == 9) XS(256, 3, 9, 3);
+        else XS(256, 3, 8, 4);
+    } else if (n_in == 5632) {
+        if (n_tok == 1) XS(256, 11, 1, 1);
+        else if (n_tok == 2) XS(256, 11, 2, 2);
+        else XS(256, 11, 4, 2);
     } else {
         const int n_out = n0 + n1, sms = sm_count();
         if (n_tok == 1) XS(256, 6, 1, 1);
@@ -626,7 +638,7 @@ bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t
     }
 #undef XS
     const int b0 = (n0 + r - 1) / r, b1 = (n1 + r - 1) / r;
-    launch_pdl(fn, dim3((unsigned) (b0 + b1), (unsigned) ((n_tok + nt - 1) / nt)), dim3(n_in == 3072 ? 256 : 192), 0, st,
+    launch_pdl(fn, dim3((unsigned) (b0 + b1), (unsigned) ((n_tok + nt - 1) / nt)), dim3(bs), 0, st,
                x, ldx, w0, y0, ldy0, n0, n1 > 0 ? w1 : w0, n1 > 0 ? y1 : y0, n1 > 0 ? ldy1 : ldy0, n1, b0, n_tok);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf xs launch: ") + cudaGetErrorString(e));
