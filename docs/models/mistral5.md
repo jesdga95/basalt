@@ -182,9 +182,11 @@ the DeltaProduct heads and half the sparse attention's query heads on each (the 
 MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
 draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
-computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
-reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+computes the ones neither card holds. A prompt borrows part of the cards' expert room; afterwards the experts its own tokens
+chose most fill that room and replace residents it chose clearly less, unless the placement is frozen. Both cards read every
+token; the sums cross over P2P, or pinned host memory when CUDA reports no peer access (`--diag-tensor-link host|p2p` picks
+one). It runs one slot (`--max-running 1`), no batch windows, no `--vision` and no `--kv-pool`; with the drafter it needs
+the subset draft vocabulary (not `--draft-vocab none`).
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory

@@ -33,6 +33,9 @@ void stream_step_sp_pf(float* streams, const float* update, const float* update2
                        const uint8_t* peer_scales, const float* write, const float* retain, float max_forget,
                        const PfStreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
+/// Adds a chunk's pairs of each expert, from the bounds [n_expert + 1] kernels::moe_sort left, to counts [n_expert].
+void add_expert_counts(const int32_t* bounds, int n_expert, int32_t* counts, void* stream);
+
 /// 16-byte-aligned packed row size for SP SDSA indexer gather (128B idx_k codes + 4B scale + 12B pad + 16B qw[4] +
 /// 512B qf_e4m3[4][128] = 672 B/row, ~3.9x smaller than raw FP32 w.kw + sp_iq and bit-exact to idx_prepare).
 constexpr int64_t kSpIdxPackBytes = 672;

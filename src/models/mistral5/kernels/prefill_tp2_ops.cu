@@ -877,7 +877,22 @@ __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, co
     if (lane == 0) qw[(size_t) r * heads + h] = reinterpret_cast<const float*>(src + 144)[h];
 }
 
+constexpr int kCountThreads = 256;
+
+__global__ void __launch_bounds__(kCountThreads) add_expert_counts_kernel(const int32_t* __restrict__ bounds, int n_expert,
+                                                                          int32_t* __restrict__ counts) {
+    const int e = (int) (blockIdx.x * kCountThreads + threadIdx.x);
+    if (e < n_expert) counts[e] += bounds[e + 1] - bounds[e];
+}
+
 }  // namespace
+
+void add_expert_counts(const int32_t* bounds, int n_expert, int32_t* counts, void* stream) {
+    if (n_expert <= 0) return;
+    add_expert_counts_kernel<<<(unsigned) ((n_expert + kCountThreads - 1) / kCountThreads), kCountThreads, 0,
+                               (cudaStream_t) stream>>>(bounds, n_expert, counts);
+    check("add_expert_counts");
+}
 
 void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
                       float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream) {

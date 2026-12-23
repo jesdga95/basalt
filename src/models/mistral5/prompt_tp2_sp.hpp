@@ -371,6 +371,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             cudaEventRecord(p.done[l & 1], es);
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
         }
+        add_expert_counts(p.eb.bounds, NE, p.picks + (size_t) l * NE, es);
     };
     const int half_lt = LT / 2;
     auto finish_lat = [&] {

@@ -985,7 +985,7 @@ int main() {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { std::printf("SKIP mistral5_prefill_tp2_ops_test: no CUDA device\n"); return 77; }
     test_gdp_scan_prompt_tp2(); test_tp_sliced_fp8_halves(); test_gdp_conv_prep_gram_prompt();
     test_gdp_gate_norm_mxfp8(); test_gdp_scan_tc_tp2(); test_pf_turbo_and_moe_sort(); test_stream_step_sp_pf(); test_sp_exchange();
-    test_sp_multipass(); test_idx_prepare_pack_unpack(); test_sp_deferred();
+    test_sp_multipass(); test_idx_prepare_pack_unpack(); test_sp_deferred(); test_add_expert_counts();
     std::printf("mistral5_prefill_tp2_ops_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : (ndev < 2 ? 77 : 0);
 }

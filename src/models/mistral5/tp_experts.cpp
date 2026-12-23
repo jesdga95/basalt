@@ -311,8 +311,9 @@ void TpExpertStore::lend_all(TpWorker& worker) {
     ++p.gen;
 }
 
-bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
+bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore, const int32_t* picks) {
     Impl& p = *impl_;
+    if (p.cfg.diag_tier_frozen) picks = nullptr;
     p.settle(worker);
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
@@ -354,13 +355,13 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
             for (int l = 0; l < p.NL && !has_empty; ++l)
                 if (p.empty_slot(r, l) >= 0) has_empty = true;
     }
-    if (gained[0] + gained[1] == 0 && !has_empty) {
+    if (gained[0] + gained[1] == 0 && !has_empty && !(restore && picks)) {
         if (!restore) { p.evicted[0].clear(); p.evicted[1].clear(); }
         return true;
     }
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
-    if (restore) return p.refill(worker, err);
+    if (restore) return p.refill(worker, err, picks);
     p.evicted[0].clear();
     p.evicted[1].clear();
     return true;

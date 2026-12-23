@@ -14,6 +14,8 @@
 //   Test 10: sp_post's MXFP8 latent planes: each slice quantized on its own and copied to its place in the full [nr]
 //           planes (codes at r0 * LT, scales at scale_off(nr) + r0 * LT/32) byte-equal to quantizing all nr rows at
 //           once (run from test_sp_multipass).
+//   Test 11: add_expert_counts over chunks sorted by moe_sort == a CPU count of each expert's pairs, exactly, at any chunk
+//           split of the same rows, with a peer's pairs (negative ids) left out and the next layer's counts untouched.
 
 namespace sp_test {
 
@@ -735,4 +737,57 @@ void test_sp_deferred() {
     bk::tp_sync_free(sync);
     test_sp_deferred_for(640);
     test_sp_deferred_for(12288);
+}
+
+void test_add_expert_counts() {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    constexpr int K = 10;
+    Rng rng{0xc0a57ull};
+    for (const int NE : {512, 300}) {
+        const int R = 4096, P = R * K;
+        std::vector<int32_t> ids((size_t) P), want((size_t) NE + 1, 0);
+        for (int32_t& e : ids) {
+            e = rng.next() % 3 == 0 ? -1 : (int32_t) std::min(rng.next() % (uint64_t) NE, rng.next() % (uint64_t) NE);
+            if (e >= 0) ++want[(size_t) e];
+        }
+        want[(size_t) NE] = 7;   // past the layer's counts
+        DBuf<int32_t> d_ids(0, P), bounds(0, NE + 1), tok(0, P), dst(0, P);
+        DBuf<uint8_t> scr(0, bk::moe_sort_scratch(P, NE));
+        d_ids.up(ids);
+        for (const int step : {R, 1337, 1}) {
+            DBuf<int32_t> counts(0, NE + 1);
+            std::vector<int32_t> zero((size_t) NE + 1, 0);
+            zero[(size_t) NE] = 7;
+            counts.up(zero);
+            const int rows = step == 1 ? 64 : R;
+            std::vector<int32_t> ref = want;
+            if (rows < R) {
+                std::fill(ref.begin(), ref.begin() + NE, 0);
+                for (int i = 0; i < rows * K; ++i)
+                    if (ids[(size_t) i] >= 0) ++ref[(size_t) ids[(size_t) i]];
+            }
+            for (int r = 0; r < rows; r += step) {
+                bk::moe_sort(d_ids.p + (size_t) r * K, std::min(step, rows - r), K, NE, scr.p, bounds.p, tok.p, dst.p, nullptr, st);
+                m5::add_expert_counts(bounds.p, NE, counts.p, st);
+            }
+            CK(cudaStreamSynchronize(st));
+            expect(counts.down() == ref, "add_expert_counts NE=%d rows=%d in chunks of %d: equal to the CPU count", NE, rows, step);
+        }
+        DBuf<int32_t> counts(0, NE);
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        CK(cudaEventRecord(e0, st));
+        for (int i = 0; i < 200; ++i) m5::add_expert_counts(bounds.p, NE, counts.p, st);
+        CK(cudaEventRecord(e1, st));
+        CK(cudaEventSynchronize(e1));
+        float ms = 0.f;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        CK(cudaEventDestroy(e0));
+        CK(cudaEventDestroy(e1));
+        std::printf("BENCH add_expert_counts (NE=%d): %.2f us\n", NE, ms / 200 * 1000.f);
+    }
+    CK(cudaStreamDestroy(st));
 }

@@ -5,6 +5,7 @@
 #include "models/mistral5/tp_experts.hpp"
 
 #include "models/mistral5/tp_experts_sparse.hpp"
+#include "models/mistral5/tp_refill.hpp"
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/expert_cache.hpp"
@@ -624,8 +625,34 @@ struct TpExpertStore::Impl {
         return -1;
     }
 
-    bool refill(TpWorker& worker, std::string& err) {
+    // Layer l's slots by a prompt's choices, which then count as its rows' lookups; false when the prompt never reached it.
+    bool refill_layer(int l, const int32_t* picks, std::vector<int32_t> (&filled)[2]) {
+        const int64_t rows = refill_rows(picks, NE, k);
+        if (rows <= 0) return false;
+        const size_t base = (size_t) l * NE;
+        RefillLayer in{NE, owner.data() + base, picks, looks.data() + base, rank.empty() ? nullptr : rank.data() + base};
+        for (int r = 0; r < 2; ++r)
+            for (const int32_t s : lslots[r][(size_t) l]) in.empty[r] += live(r, s) && slot_exp[r][(size_t) s] < 0;
+        for (const RefillMove& m : plan_refill(in, rows, kAdmitMargin, kVictimHalfLife, snake)) {
+            const int32_t s = m.victim < 0 ? empty_slot(m.card, l) : slot[base + m.victim];
+            if (m.victim >= 0) evict(l, m.victim);
+            assign(l, m.expert, m.card, s);
+            filled[m.card].push_back(s);
+        }
+        for (int e = 0; e < NE; ++e) looks[base + e] = refill_looks(looks[base + e], picks[e], rows, kVictimHalfLife);
+        return true;
+    }
+
+    bool refill(TpWorker& worker, std::string& err, const int32_t* picks = nullptr) {
         std::vector<int32_t> filled[2];
+        if (picks) {
+            uint64_t settled = 0;
+            for (int l = 0; l < NM; ++l)
+                if (refill_layer(l, picks + (size_t) l * NE, filled)) settled |= 1ull << l;
+            // in those layers what is still in RAM has lost its place; the others' experts go back where they were
+            for (auto& ev : evicted)
+                std::erase_if(ev, [&](const std::pair<int, int>& x) { return ((settled >> x.first) & 1ull) != 0; });
+        }
         auto put = [&](int r, int l, int e) {
             const int32_t s = empty_slot(r, l);
             if (s < 0) return false;

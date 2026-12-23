@@ -140,7 +140,10 @@ public:
     /// `allow_mtp` lets prefill borrow the idle MTP arena first; KV growth keeps MTP resident.
     bool lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp = false);
     void lend_all(TpWorker& worker);
-    bool reclaim(TpWorker& worker, std::string& err, bool restore = false);
+    /// `restore` refills the room taken back. With `picks` [n_moe][n_expert], a finished prompt's choices and both cards
+    /// idle, the refill goes by them and may replace residents the prompt wanted less (tp_refill.hpp); a frozen tier
+    /// ignores them.
+    bool reclaim(TpWorker& worker, std::string& err, bool restore = false, const int32_t* picks = nullptr);
     void shrink(TpWorker& worker);
     void grow(TpWorker& worker);
 
