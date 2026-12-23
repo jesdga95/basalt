@@ -235,11 +235,12 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
 // copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool staged, int next) {
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool staged, int next,
+                           bool want_draft, bool next_want_draft) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
     if (!staged) {
-        if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
+        if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), want_draft);
         else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
     }
     const PromptPath* prev = &sh_->prompt;
@@ -269,7 +270,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
             const core::OnDevice primary(before.dev);
             split_check(cudaStreamWaitEvent(stream_, cd.done, 0), "cudaStreamWaitEvent");
         }
-        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
+        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, want_draft);
         prev = &p;
         prev_st = cd.stream;
     }
@@ -279,11 +280,11 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         split_check(cudaEventRecord(last.done, prev_st), "cudaEventRecord");
     }
     if (next) {
-        if (m_.has_drafter()) sh_->prompt.rotate_taps();
-        sh_->prompt.chunk(tokens + n, next, pos0 + n, caches_, stream_, false, m_.cut().end(0));
+        if (m_.has_drafter() && want_draft) sh_->prompt.rotate_taps();
+        sh_->prompt.chunk(tokens + n, next, pos0 + n, caches_, stream_, false, m_.cut().end(0), next_want_draft);
     }
     split_check(cudaStreamWaitEvent(stream_, last.done, 0), "cudaStreamWaitEvent");
-    if (next && m_.has_drafter()) sh_->prompt.finish_taps(last.sh->prompt, last.dev, n, stream_);
+    if (next && m_.has_drafter() && want_draft) sh_->prompt.finish_taps(last.sh->prompt, last.dev, n, stream_);
 }
 
 }  // namespace basalt::models::museglimmer

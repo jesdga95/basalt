@@ -25,7 +25,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
+    bool staged_draft = false;
     int windows = 0;
+    const int64_t end_pos = r.pos + r.n_tokens;
+    // Skip drafter taps and ring commits on chunks outside the drafter's live tail; draft_reset keeps the ring cleanly
+    // empty if r.stop cancels before the live tail is reached.
+    const auto needs_draft = [&](int64_t pos, int len) {
+        return ds_ != nullptr && pos + len > end_pos - ds_->cells;
+    };
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
@@ -35,11 +42,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
+            const bool want_cur = staged ? staged_draft : needs_draft(at, n);
+            const bool want_next = next > 0 && needs_draft(at + n, next);
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next, want_cur, want_next);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, want_cur);
                 staged = next > 0;
-                if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                staged_draft = want_next;
+                if (ds_) {
+                    if (want_cur) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                    else draft_reset(at + n);
+                }
             } catch (const std::exception& e) {
                 if (pipeline) {
                     cudaStreamSynchronize(ps);
