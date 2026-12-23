@@ -172,9 +172,8 @@ class ServiceThink:
                 allowed = not (isinstance(info, dict) and "context" in info and not info.get("logit_bias"))
             if allowed:
                 ban_ids = self.tok.encode(self.dialect.reasoning_ban, parse_special=True)
-                if ban_ids:
-                    bias = dict(sampling.get(BIAS_KEY) or {})
-                    for token_id in ban_ids:
-                        bias[token_id] = -100.0
-                    sampling = {**sampling, BIAS_KEY: bias}
+                if len(ban_ids) == 1:
+                    bias = dict((sampling or {}).get(BIAS_KEY) or {})
+                    bias[ban_ids[0]] = -100.0
+                    sampling = {**(sampling or {}), BIAS_KEY: bias}
         return sampling

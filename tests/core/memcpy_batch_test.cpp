@@ -1,6 +1,6 @@
 // tests/core/memcpy_batch_test.cpp - core::memcpy_batch_async lands the same bytes as one copy a source: from a card's memory,
-// from a second card's memory and from page-locked host memory, with scattered sources, odd sizes and a staging area that
-// keeps the bytes between the copies it was not given.
+// from a second card's memory and from page-locked host memory (the driver's own, and memory registered with it), with scattered
+// sources, odd sizes and a staging area that keeps the bytes between the copies it was not given.
 #include "basalt/core/memcpy_batch.hpp"
 
 #include <cuda_runtime.h>
@@ -33,11 +33,16 @@ uint8_t byte_at(int i, size_t off) { return (uint8_t) ((off * 2654435761u) >> 13
 
 // Copies kPicks scattered slots of `src` (an address valid on `stream`'s card) into two staging areas, one as a batch and one
 // by one, and compares both with the host's picture of the bytes. The areas are on that card, or in page-locked host memory
-// when `to_host` (a card's experts out to the bounce).
-void run(const char* what, const uint8_t* src, cudaStream_t stream, bool to_host = false) {
+// when `to_host` (a card's experts out to the bounce), or in host memory registered with the driver when `registered`.
+void run(const char* what, const uint8_t* src, cudaStream_t stream, bool to_host = false, bool registered = false) {
     const int before = g_fail;
     uint8_t *a = nullptr, *b = nullptr;
-    if (to_host) {
+    std::vector<uint8_t> own;
+    if (registered) {
+        own.assign(2 * kPicks * kSlot, 0xCD);
+        a = own.data(), b = a + kPicks * kSlot;
+        CHECK(cudaHostRegister(a, own.size(), cudaHostRegisterPortable) == cudaSuccess);
+    } else if (to_host) {
         CHECK(cudaHostAlloc((void**) &a, kPicks * kSlot, cudaHostAllocDefault) == cudaSuccess &&
               cudaHostAlloc((void**) &b, kPicks * kSlot, cudaHostAllocDefault) == cudaSuccess);
         std::memset(a, 0xCD, kPicks * kSlot);
@@ -79,7 +84,9 @@ void run(const char* what, const uint8_t* src, cudaStream_t stream, bool to_host
     CHECK(right);
     std::printf("memcpy_batch_test: %s: %d copies, %s, %s\n", what, kPicks, batched ? "one batched call" : "one by one (no batch)",
                 g_fail == before ? "bytes equal" : "FAILED");
-    if (to_host) {
+    if (registered) {
+        cudaHostUnregister(a);
+    } else if (to_host) {
         cudaFreeHost(a);
         cudaFreeHost(b);
     } else {
@@ -166,6 +173,11 @@ int main(int argc, char** argv) {
     CHECK(cudaHostAlloc((void**) &pinned, bytes, cudaHostAllocDefault) == cudaSuccess);
     std::memcpy(pinned, image.data(), bytes);
     run("page-locked host memory", pinned, st);
+    // host memory registered with the driver, as the expert tier's is, in and out
+    CHECK(cudaHostRegister(image.data(), bytes, cudaHostRegisterPortable) == cudaSuccess);
+    run("registered host memory", image.data(), st);
+    cudaHostUnregister(image.data());
+    run("same card out to registered host memory", dev0, st, true, true);
     // a second card's memory out to page-locked host memory on that card's own stream, as the prompt path's bounce does (the cards
     // need not reach each other)
     if (n_dev >= 2) {
