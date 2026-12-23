@@ -116,6 +116,96 @@ void test_ar_stream_step(Ranks& rk) {
             }
 }
 
+// Chains of steps of mixed row counts, with signal exchanges between them on the same pair and the ranks skewed both ways,
+// from one graph replayed `replays` times: the streams, which keep every update whole, equal the single-GPU chain bit for bit
+// on both ranks. Then updates of NaNs with every bit set, which must arrive like any other value.
+void test_ar_step_chain(Ranks& rk, int replays, const char* when) {
+    constexpr int W = 3072, kCalls = 50, kMaxRows = 32, kRows[] = {1, 1, 5, 1, 32, 9, 1, 8, 2};
+    constexpr size_t kPad = 4u << 20, nu = (size_t) kMaxRows * W, ns = nu * m5::kStreams;
+    const bool is_bf16 = rk.sync[0].link == bk::TpLink::P2P;
+    Rng rng{0x50a4ull};
+    std::vector<float> s0(ns), u[2] = {std::vector<float>(nu + kCalls), std::vector<float>(nu + kCalls)}, sum(nu);
+    for (float& x : s0) x = rng.uni(-1.f, 1.f);
+    for (auto& v : u)
+        for (float& x : v) x = rng.uni(-1.f, 1.f);
+    // call c reads its update from 4 * (c % 12) floats on, so a value left from another turn of the slot is a wrong one
+    const auto at = [](int c) { return (size_t) 4 * (c % 12); };
+    const std::vector<float> wr = {0.3f, -0.2f, 0.9f}, keep((size_t) m5::kStreams, 40.f), norm(W, 1.f);
+    DBuf<float> ds[2] = {{0, ns}, {1, ns}}, du[2] = {{0, nu + kCalls}, {1, nu + kCalls}}, dw[2] = {{0, wr.size()}, {1, wr.size()}},
+                dk[2] = {{0, keep.size()}, {1, keep.size()}}, dn[2] = {{0, norm.size()}, {1, norm.size()}},
+                dout[2] = {{0, nu}, {1, nu}}, dsig[2] = {{0, 64}, {1, 64}};
+    DBuf<uint8_t> pad[2] = {{0, kPad}, {1, kPad}};
+    for (int r = 0; r < 2; ++r) du[r].up(u[r]), dw[r].up(wr), dk[r].up(keep), dn[r].up(norm);
+
+    DBuf<float> rs(0, ns), ru(0, nu), rout(0, nu);
+    rs.up(s0);
+    for (int c = 0; c < kCalls; ++c) {
+        for (size_t i = 0; i < nu; ++i) {
+            const float a = u[0][at(c) + i], b = u[1][at(c) + i];
+            sum[i] = is_bf16 ? bf16_round(a) + bf16_round(b) : a + b;
+        }
+        ru.up(sum);
+        const m5::StreamRead rd[1] = {{dk[0].p, dn[0].p, rout.p, nullptr}};
+        m5::stream_step(rs.p, ru.p, nullptr, dw[0].p, dk[0].p, 0.9f, rd, 1, 1e-5f, kRows[c % std::size(kRows)], W, rk.st[0]);
+        CK(cudaStreamSynchronize(rk.st[0]));
+    }
+    const std::vector<float> want = rs.down();
+
+    int bad = 0;
+    {
+        Graphs gr(rk, [&](int r, cudaStream_t st) {
+            for (int c = 0; c < kCalls; ++c) {
+                if (c % 5 == 0 && r == (c / 5) % 2) CK(cudaMemsetAsync(pad[r].p, c, kPad, st));
+                if (c % 7 == 3) bk::tp_allreduce_f32(du[r].p, dsig[r].p, 64, rk.sync[r], st);
+                const m5::StreamRead rd[1] = {{dk[r].p, dn[r].p, dout[r].p, nullptr}};
+                m5::tp_ar_stream_step(ds[r].p, du[r].p + at(c), nullptr, dw[r].p, dk[r].p, 0.9f, rd, 1, 1e-5f,
+                                      kRows[c % std::size(kRows)], W, rk.sync[r], st);
+            }
+        });
+        for (int i = 0; i < replays; ++i) {
+            ds[0].up(s0), ds[1].up(s0);
+            gr.replay();
+            rk.sync_all();
+            bad += !same_bits(ds[0].down(), want) + !same_bits(ds[1].down(), want);
+        }
+    }
+    expect(bad == 0 && rk.healthy(), "tp_ar_stream_step %s chain%s: %d exchanges, %d of %d streams differ from the single-GPU chain",
+           rk.name(), when, replays * kCalls, bad, 2 * replays);
+
+    std::vector<float> ones(nu + kCalls);
+    std::memset(ones.data(), 0xff, ones.size() * sizeof(float));
+    for (int r = 0; r < 2; ++r) du[r].up(ones), ds[r].up(s0);
+    for (int rows : {1, 1, 1, 1, 1, 3})
+        rk.run([&](int r, cudaStream_t st) {
+            const m5::StreamRead rd[1] = {{dk[r].p, dn[r].p, dout[r].p, nullptr}};
+            m5::tp_ar_stream_step(ds[r].p, du[r].p, nullptr, dw[r].p, dk[r].p, 0.9f, rd, 1, 1e-5f, rows, W, rk.sync[r], st);
+        });
+    rk.sync_all();
+    bool nan = true;
+    for (int r = 0; r < 2; ++r) {
+        const auto o = dout[r].down();
+        for (size_t i = 0; i < (size_t) 3 * W; ++i) nan = nan && std::isnan(o[i]);
+    }
+    expect(nan && rk.healthy(), "tp_ar_stream_step %s%s: all-ones NaN updates arrive as NaNs", rk.name(), when);
+}
+
+// A step only rank 0 launched: aborted, recovered, and the pair is as good as new.
+void test_ar_step_recovery(Ranks& rk) {
+    constexpr int W = 3072;
+    DBuf<float> s(0, (size_t) W * m5::kStreams), u(0, W), g(0, m5::kStreams), n(0, W), o(0, W);
+    const m5::StreamRead rd[1] = {{g.p, n.p, o.p, nullptr}};
+    for (int i = 0; i < 2; ++i)
+        m5::tp_ar_stream_step(s.p, u.p, nullptr, g.p, g.p, 0.9f, rd, 1, 1e-5f, 1, W, rk.sync[0], rk.st[0]);
+    (void) cudaStreamQuery(rk.st[0]);
+    bk::tp_sync_abort(rk.sync[0]);
+    CK(cudaStreamSynchronize(rk.st[0]));
+    std::string err;
+    const bool reported = !rk.healthy(), recovered = bk::tp_sync_recover(rk.sync, 5000, err);
+    expect(reported && recovered && rk.healthy(), "tp_ar_stream_step %s: a lone rank gives up on abort and the pair recovers %s",
+           rk.name(), err.c_str());
+    test_ar_step_chain(rk, 4, " after the recovery");
+}
+
 void bench_ar_wire(Ranks& rk) {
     constexpr int W = 3072, kCalls = 200, kMaxRows = 32;
     std::vector<float> host((size_t) kMaxRows * m5::kStreams * W);

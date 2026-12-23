@@ -1,9 +1,10 @@
 // src/models/mistral5/kernels/tp_ops.cu - Mistral 5 TP=2 CUDA kernels (basalt/models/mistral5/kernels.hpp, the "2-GPU
 // tensor parallelism" section): the vocab-sharded head's row gather, the masked MoE latent partial, and the fused
-// exchange kernels that fold a partial into the pair's deterministic FP32 all-reduce (the decode stream step may send
-// its partial as BF16 or MXFP8, tp_ar_wire.cuh: both ranks still sum the same decoded values, rank 0's first).
+// exchange kernels that fold a partial into the pair's deterministic FP32 all-reduce (over P2P the decode stream step
+// sends its partial as BF16 words that are their own arrival flags, tp_ar_wire.cuh: both ranks still sum the same decoded
+// values, rank 0's first).
 //
-// The fused kernels follow src/kernels/cuda/tp_allreduce.cu's protocol exactly: posted PUSH writes into the peer's
+// The other fused kernels follow src/kernels/cuda/tp_allreduce.cu's protocol exactly: posted PUSH writes into the peer's
 // 4-slot ring at `slot = ep & 3`, a system-scope release of the epoch into the peer's signal, an acquire spin on our
 // own, then `rank 0 + rank 1` in that order on both ranks (IEEE addition commutes, so both ranks hold the same bits).
 // Every kernel launched through launch_pdl calls pdl_wait() before its first global load (tools/check_pdl_order.py).
@@ -213,11 +214,13 @@ struct SyncArgs {
     uint64_t* local_ready;
     const uint32_t* abort_flag;
     uint32_t* timeout_flag;
+    uint64_t* my_words;
+    uint64_t* peer_words;
 };
 
 SyncArgs sync_args(const TpSync& s) {
     return SyncArgs{s.my_recv_f32, s.peer_recv_f32, s.max_f32_elems, s.rank, s.my_epoch, s.my_sig, s.peer_sig,
-                    s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout};
+                    s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout, s.my_words, s.peer_words};
 }
 
 // ---- gather_rows_tp2 ------------------------------------------------------------------------------------------------
@@ -791,21 +794,19 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 }
 
 namespace {
-// The decode stream step's launch: a block a row; BF16 wire over P2P, FP32 wire over host memory.
+// The decode stream step's launch: a block a row; BF16 words over P2P, FP32 wire over host memory.
 void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, cudaStream_t cs) {
-    const bool multi = rows > 1, u2 = a.update2 != nullptr;
     const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2));
-    auto go = [&](auto wc) {
-        constexpr int w = decltype(wc)::value;
-        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
-        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
-        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
-        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
-        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
-        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
+    auto go = [&](auto words) {
+        constexpr bool w = decltype(words)::value;
+        const bool multi = rows > 1, u2 = a.update2 != nullptr;
+        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, false>, g, b, 0, cs, a, sa);
+        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true>, g, b, 0, cs, a, sa);
+        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false>, g, b, 0, cs, a, sa);
+        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true>, g, b, 0, cs, a, sa);
     };
-    if (p2p) go(std::integral_constant<int, kWireBF16>{});
-    else go(std::integral_constant<int, kWireF32>{});
+    if (p2p) go(std::true_type{});
+    else go(std::false_type{});
 }
 }  // namespace
 
@@ -832,9 +833,11 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, stream);
         return;
     }
+    const bool p2p = sync.link == TpLink::P2P;
+    if (p2p && sync.my_words == nullptr) throw std::runtime_error("mistral5 tp_ar_stream_step: the pair has no word inbox");
     TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    launch_ar_step(a, sync_args(sync), rows, sync.link == TpLink::P2P, cs);
+    launch_ar_step(a, sync_args(sync), rows, p2p, cs);
     check("tp_ar_stream_step");
 }
 

@@ -95,6 +95,40 @@ __device__ __forceinline__ uint64_t ld_cg_u64(const uint64_t* ptr) {
     return val;
 }
 
+// A 64-bit word that is its own arrival flag: the peer writes it once a turn, the reader spins on the word itself (one
+// strong 64-bit access never tears) and empties it for the slot's next turn. The peer reaches that turn only after this
+// rank's later exchanges, whose kernels start once this one's writes are done.
+constexpr uint64_t kWordEmpty = ~0ull;
+
+__device__ __forceinline__ void st_relaxed_sys_u64(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ uint64_t ld_relaxed_sys_u64(const uint64_t* ptr) {
+    uint64_t val;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ uint64_t take_word(uint64_t* ptr, const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    uint64_t v = ld_relaxed_sys_u64(ptr);
+    if (v == kWordEmpty) {
+        const uint64_t t0 = global_ns();
+        uint32_t spins = 0;
+        while ((v = ld_relaxed_sys_u64(ptr)) == kWordEmpty) {
+            if ((++spins & 4095u) == 0u) {
+                if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
+                    (global_ns() - t0) > kTimeoutNs) {
+                    give_up(abort_flag, timeout_flag);
+                    break;
+                }
+            }
+        }
+    }
+    st_relaxed_sys_u64(ptr, kWordEmpty);   // strong like the peer's store: a plain one would race with it
+    return v;
+}
+
 // Strict total order matching sampler.cu: larger finite value wins, lower token id wins ties, -inf/NaN -> 0.
 __device__ __forceinline__ uint64_t tp_head_order_key(float v, int32_t id) {
     if (isnan(v) || v == -INFINITY) return 0ull;
