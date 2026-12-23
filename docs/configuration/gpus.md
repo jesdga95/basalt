@@ -342,8 +342,10 @@ MLP width, and half of its KV cache; the norms and input scales are repeated. Th
 image encoder stay on the main card. All four `--kv` values (`fp16`, `int8`, `fp8` and `nvfp4`) are supported. The sharded
 projections need the heads, KV heads and MLP width to be even, and `n_embd`, the local query width (`(n_head / 2) * hd`) and
 the local feed-forward width (`(n_ff / 2)`) to be multiples of 256. STQ-Trellis and 8-bit (MXFP8) packs run on one card or with
-`--gpu-mode split` only, not tensor. The two cards' partial sums meet with a different rounding, so the output is not bitwise
-against one card.
+`--gpu-mode split` only, not tensor. With CUDA peer access both ways the cards write their partial sums straight into each
+other's VRAM, else through mapped page-locked memory; decode partial sums cross as BF16 and prompt sums as int8 rows with a
+BF16 scale per 32 values. The two cards' partial sums meet with a different rounding, so the output is not bitwise against
+one card.
 
 ## Two 16 GB cards
 

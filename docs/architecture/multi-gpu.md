@@ -182,10 +182,11 @@ pinned host memory; the first card holds half of every expert and runs the draft
 It splits each layer's attention heads, KV heads and MLP width in half (each must be even), repeats the norms and input scales
 on both cards, and gives each card its half of every layer's KV cache. Every sharded projection must be NVFP4 on its tile
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
-multiples of 256 for the prompt products; other shapes are refused. Decode windows capture one graph per card and exchange
-partial sums through mapped page-locked memory; prompt chunks run both cards concurrently over sharded W4A4 projections with
-bf16 partial sums. The embedding, head, final norm and drafter stay on the main card; the image encoder runs there. Its output
-is not bitwise against one card.
+multiples of 256 for the prompt products; other shapes are refused. Decode windows capture one graph per card (a tree draft's
+verification over both halves) and exchange partial sums as BF16; prompt chunks run two at a time over sharded W4A4
+projections and exchange partial sums as int8 rows with a BF16 scale per 32 values. With CUDA peer access both ways each
+card writes into the other card's VRAM; otherwise both inboxes are in mapped page-locked memory. The embedding, head, final
+norm and drafter stay on the main card; the image encoder runs there. Its output is not bitwise against one card.
 
 ## Which model runs what
 

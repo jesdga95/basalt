@@ -17,7 +17,7 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
 - **Against the BF16 model** over quality suite v2 (`--kv int8`, decode), split: mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)); an 8-bit pack of the BF16 model scores 0.0084 and 97.19% ([8-bit packs](#8-bit-packs)).
 - **Tensor on two cards is not bitwise against one card and is opt-in:** over quality suite v2 (`--kv int8`, `--spec 0`), it
-  costs mean KLD +0.000101 +- 0.000085 and top-1 -0.0127% +- 0.0211% against split ([below](#tensor-parallel)).
+  costs mean KLD +0.000060 +- 0.000079 and top-1 -0.0028% +- 0.0226% against split ([below](#tensor-parallel)).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
 
@@ -71,19 +71,20 @@ Eight prompts as above, against A16:
 
 ## Tensor parallel
 
-Tensor on two cards is not bitwise against one card: decode sums the two cards' FP32 partials through the mapped page-locked
-slab, prompt chunks round each card's partials to BF16 before the sum, and each card's half-width attention output takes its
-own per-token scale. The tensor path is opt-in, not the default.
+Tensor on two cards is not bitwise against one card: decode windows' partial sums cross as BF16 and prompt chunks' as int8
+rows with a BF16 scale per 32 values (each summed in FP32), and each card's half-width attention output takes its own
+per-token scale. With CUDA peer access both ways the cards write those partials straight into each other's VRAM, through
+mapped page-locked memory otherwise. The tensor path is opt-in, not the default.
 
 On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 0`, decode):
 
 | | mean KLD | top-1 | PPL ratio |
 | --- | ---: | ---: | ---: |
 | split | 0.049224 +- 0.001199 | 93.0982% +- 0.1626% | 1.070625 +- 0.001895 |
-| tensor | 0.049325 +- 0.001198 | 93.0855% +- 0.1635% | 1.071217 +- 0.001893 |
+| tensor | 0.049284 +- 0.001203 | 93.0954% +- 0.1624% | 1.070774 +- 0.001910 |
 
-Paired tensor minus split: KLD +0.000101 +- 0.000085, about 0.2% of the split KLD; top-1 -0.0127% +- 0.0211%
-(-0.000127 +- 0.000211 as fractions). That is the measured cost of the opt-in tensor path; it is not lossless against split.
+Paired tensor minus split: KLD +0.000060 +- 0.000079, about 0.1% of the split KLD; top-1 -0.0028% +- 0.0226%
+(-0.000028 +- 0.000226 as fractions). That is the measured cost of the opt-in tensor path; it is not lossless against split.
 
 ## Quality suite
 
