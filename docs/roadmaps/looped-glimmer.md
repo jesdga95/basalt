@@ -135,8 +135,9 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
       scalar main API in `serve/solo.cpp` and `tests/core/expert_dispatch_test.cpp` while the loop side had
       made it per-layer `std::vector<float>`. Resolved as the per-layer vector (loop side), both `verify_types.hpp`
       and `loop_hooks.hpp` included, `slots_arena_bytes(..., qsa_extra = 0)`, `gdn_commit_finish(..., max(solo_max_t, T), "gdn_commit_finish@window_graph")`;
-      `serve/solo.cpp` series weight and `expert_dispatch_test.cpp` weight checks adapted to the vector.
-      **5-test result (workspace clone build of `0490be54a`, `ctest -R 'loop|dec_commit_parity'`):**
+      `serve/solo.cpp` series weight and `expert_dispatch_test.cpp` weight checks adapted to the vector;
+      follow-up `d911b4e96` makes the solo series weight save and restore the loop's per-layer weights.
+      **5-test result (workspace clone build of `0490be54a`..`d911b4e96`, `ctest -R 'loop|dec_commit_parity'`):**
       `loop_schedule_test` PASS, `loop_checkpoint_test` PASS (71/71), `qwen4exp_loop_session_test` PASS,
       `loop_kernels_parity` SKIPPED (`no CUDA device` — exit 77), `dec_commit_parity_loop` FAILED to start
       (`no CUDA-capable device is detected`; the GPU test could not run because this dsh sandbox exposes no
