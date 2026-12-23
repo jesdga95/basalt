@@ -5,7 +5,7 @@
 // is also a cache of it: a lookup reads the file experts it routes to into the places of the layer's least recently used
 // pinned ones (FileReads), and the CPU computes them from there. The main card's other slots (shared
 // core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU, and a home that
-// loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
+// loses its slot, on either card, goes to a free RAM place, and the expert taking the slot leaves its own place free. The GPUs compute the experts they
 // hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
 // computed are copied into the main card's LRU on a side stream so the next token finds them there.
 #pragma once
@@ -586,8 +586,23 @@ private:
     uint64_t blob_bytes_at(int layer, int e) const;
     uint64_t blob_rel_off_at(int layer, int e) const;
     uint64_t blob_off_at(int layer, int e) const;
-    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
-    uint8_t* ram_ptr(int layer, int e) const;
+    /// RAM place `place` of `layer`, and the place of pinned expert `e`.
+    uint8_t* place_ptr(int layer, int place) const;
+    uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e]); }
+    /// Whether `layer`'s RAM places have the exact sizes of their experts, so only an expert of the same size takes one.
+    bool exact_places(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
+    /// Whether experts move in and out of the RAM tier, a home leaving a card or a read from the file: a layer whose places
+    /// take any expert then has a free one.
+    bool ram_moves() const { return homes_.ram > 0 && (homes_.file > 0 || homes_.main > 0 || homes_.peer > 0); }
+    /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
+    uint64_t held_bytes(int layer) const;
+    uint64_t ram_span(int layer) const;
+    /// A free RAM place of `layer` for a home of `bytes` leaving a card, or -1; take_place reserves it.
+    int32_t free_place(int layer, uint64_t bytes) const;
+    int32_t take_place(int layer, uint64_t bytes);
+    /// The expert sizes of `layer` found among both the start's main card homes and its RAM experts: with a free
+    /// exact-size place of each, those homes can move.
+    std::vector<uint64_t> swap_sizes(int layer) const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -605,7 +620,8 @@ private:
                   bool later = false);
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
-    /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
+    /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify, and
+    /// beside exact-size RAM places only homes of `need_bytes`: each swap then frees a place of the size it took.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
@@ -750,10 +766,11 @@ private:
 
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
-    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
-    std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
-    std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
-    std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
+    /// [layer] where each RAM place starts, and the end: a v8 layer with nothing in the file, and every layer of a
+    /// lead-copies tier, has places of its experts' exact sizes. Empty: places of the layer's blob_bytes, which take any expert.
+    std::vector<std::vector<uint64_t>> place_off_;
+    bool home_swaps_ = false;               ///< a v8 tier with nothing in the file has the RAM for a free place of each swap size
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
@@ -761,7 +778,7 @@ private:
     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
-    std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
+    std::vector<std::vector<int32_t>> free_places_;   ///< [layer] RAM places free for a home leaving a card
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section

@@ -73,6 +73,9 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
+On one card the experts it holds follow use, each giving way to one of its own size, when RAM takes the rest and one free place
+of each size per layer. With less RAM only the copies in the VRAM the prompt workspaces leave free follow use. The start picks one and logs it (`the main card's homes follow use`, or a warning that they `stay fixed` with the RAM it lacks); no flag.
+
 ## Memory
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
