@@ -24,6 +24,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
+    if (!privatize_slot(b, r.pos, e)) return kv_short ? 2 : 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
@@ -225,7 +226,9 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     basalt::model::ModelSession* ms = &self;
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
-    const int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    if (W > basalt::kernels::kSegMaxT && !solo())
+        W = solo_enter(self.slot(), a) ? ver.solo_max_t() : basalt::kernels::kSegMaxT;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }

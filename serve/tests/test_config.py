@@ -120,6 +120,14 @@ def built_flag_mismatch(listed: set[str]) -> tuple[set[str], set[str]] | None:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_vision_cache_budget(self):
+        self.assertEqual(parse([])[0].vision_cache_mib, 1024)
+        self.assertEqual(parse(["--vision-cache-mib", "0"])[0].vision_cache_mib, 0)
+        with self.assertRaises(SystemExit):
+            parse(["--vision-cache-mib", "-1"])
+        settings = {"models": [{"model": "m.basalt", "vision-cache-mib": 4096}]}
+        self.assertEqual(model_settings(build_parser(), ["--config", conf(settings)])[0][0].vision_cache_mib, 4096)
+
     def test_bench_takes_only_engine_settings_and_gpu_selection(self):
         path = conf({"server": {"port": 9000, "open": True},
                      "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
@@ -828,12 +836,14 @@ class EveryOption(unittest.TestCase):
 
 class ApiKey(unittest.TestCase):
     def test_the_config_cannot_hold_a_key(self):
+        hint = r"api-key can't be set in a config file; pass --api-key or --api-key-file on the command line"
         for obj in ({"server": {"api-key": "k"}}, {"server": {"--api_key": "k"}}, {"server": {"API-KEY": "k"}},
-                    {"engine": {"api-key": "k"}}):
-            with self.assertRaisesRegex(ValueError, "api-key can't be set in a config file"):
+                    {"server": {"api-key-file": "k.txt"}}, {"engine": {"api-key": "k"}}):
+            with self.assertRaisesRegex(ValueError, hint):
                 load_config_file(conf({**obj, "models": [{"model": "m"}]}), build_parser())
-        with self.assertRaisesRegex(ValueError, "api-key can't be set in a config file"):
-            load_config_file(conf({"models": [{"model": "m", "api-key": "k"}]}), build_parser())
+        for key in ("api-key", "api-key-file"):
+            with self.assertRaisesRegex(ValueError, hint):
+                load_config_file(conf({"models": [{"model": "m", key: "k"}]}), build_parser())
 
     def test_a_network_host_from_the_config_starts_without_a_key(self):
         cfg = {"server": {"host": "0.0.0.0"}}
@@ -873,12 +883,10 @@ class Startup(unittest.TestCase):
         code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key", "")
         self.assertEqual(code, 2)
         self.assertIn("--api-key is empty", err)
-        code, err = self.run_server({"models": [entry], "server": {"api-key": "k"}})
-        self.assertEqual(code, 2)
-        self.assertIn("api-key can't be set in a config file", err)
-        code, err = self.run_server({"models": [entry], "server": {"api-key-file": "k.txt"}})
-        self.assertEqual(code, 2)
-        self.assertIn("api-key can't be set in a config file", err)
+        for key, value in (("api-key", "k"), ("api-key-file", "k.txt")):
+            code, err = self.run_server({"models": [entry], "server": {key: value}})
+            self.assertEqual(code, 2)
+            self.assertIn("api-key can't be set in a config file; pass --api-key or --api-key-file on the command line", err)
         key_file = Path(TMP.name) / "key.txt"
         key_file.write_text("s3cret\n", encoding="utf-8")
         code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key", "k", "--api-key-file", str(key_file))

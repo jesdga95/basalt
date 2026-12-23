@@ -49,7 +49,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Experts:** 512 a layer, sigmoid router, top 10. The experts work in a latent of 768 values: the input projected down,
   each chosen expert's up rows, a capped squared ReLU, its down rows, the weighted sum normed and projected back up,
   beside a shared expert.
-- **Head:** the final norm and an untied output head.
+- **Head:** the final norm and an untied output head. A one-request decode window that needs only a greedy pick, a list of
+  at most 64 tokens, or a `min_p` of 0.001 or more with no `top_k` and no `top_p`, scores every row from a 2-bit copy (240 MiB
+  on the card), then exactly the rows that can be picked, with a margin ([precision](../precision/mistral5.md)).
+  Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
+  the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
   layer of its own, the same head; it chains up to three drafts.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
@@ -60,10 +64,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
-  streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
+  (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
+  more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
+  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
+  again at that width.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
+  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -97,15 +105,37 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+  For text-only loads with one GPU and one running slot, if even two layers of staging cannot fit after loading the weights,
+  the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
+  The context budget and VRAM floor still apply. With `--vision dynamic`, the planner keeps the staging reserve
+  because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
+- **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
+  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
+  saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
+  question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
+  prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card, automatic expert
-  copies can use the space for cells beyond the default context until the conversation needs it. The engine checks
-  that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card
+  or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
+  needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
+  full amount.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
+
+### Lending VRAM
+
+With one running slot and a segmented, unfrozen expert cache, the server advertises `vram.elastic` in
+`GET /v1/status`. Send `{"reserve_mib": 5376}` to [`POST /v1/vram`](../running.md#lending-vram-post-v1vram)
+to ask for 5376 MiB of free space on the main card. Wait for the resize to apply before starting the other
+workload. Send `{"reserve_mib": null}` after it finishes to return to the startup reserve.
+
+Raising the reserve above the startup value first backs the slot's full context. A large context leaves fewer
+expert copies to lend and can make the request too large. While the reserve is raised, prompt staging borrows
+from the remaining copies one layer at a time. Long prompts can slow down or fall back to decode windows.
+The reserve is a free-memory target at resize time. Other processes can use that memory.
 
 ## Chat format
 
@@ -120,9 +150,12 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   model always reasons first; `none` asks for `low`.
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
-  call for the model; `none` leaves the tools out of the prompt. In a stream, each call is sent when the next call
+  call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
+  thinking or answer as text. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
+  to answer text. This includes a JSON string that swallows a second call header made of the actual
+  `[TOOL_CALLS]` and `[ARGS]` control tokens. Quoting the same characters as ordinary text is fine.
+  The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
   and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
@@ -154,11 +187,22 @@ rate that falls with the length.
 
 ## Two cards
 
-`--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
-use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
+`--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
+one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
+bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
+
+`--gpu 0,1 --gpu-mode tensor` splits every layer between two cards ([tensor mode](../configuration/gpus.md#tensor-mode)): half
+the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
+MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
+draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
+the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
+computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
+reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
+no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+`mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
 (`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
@@ -167,15 +211,23 @@ one peer and the default `--peer-reserve-mib`, the start leaves the peer enough 
 tier, or as much of it as the host budget allows (the log line `peer headroom for prompt copies: N MiB extra`). On two 16 GB
 cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-reserve-mib` is used as given.
 
+With ample RAM the main card holds copies only, made from RAM. Beside a peer, RAM also holds the hottest experts the peer homes, as many a
+layer as the main card has copy slots and the free RAM at the start has room for, so every copy slot fills and the main card serves more
+lookups itself. That takes more RAM (the start line "RAM expert tier" gives it); a start with less free RAM holds fewer, and says so.
+
 ## Flags
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
-  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
+  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
+  three identify a unique next numeric token. The model verifies every token and keeps only the matching
+  prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
+  have peer access, else host memory).
 
 ## Speed
 
@@ -185,20 +237,20 @@ Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
 
 | Cards | Drafter | Conversation | Structured output | Prose |
 | --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 204 | 203 | 203 |
-| 5090 | MTP (`--spec 4`, the default) | 283 | 447 | 268 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 215 | 207 | 215 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 302 | 435 | 302 |
+| 5090 | off (`--spec 0`) | 269 | 269 | 271 |
+| 5090 | MTP (`--spec 4`, the default) | 401 | 1,770 | 372 |
+| 5090 + 5060 Ti | off (`--spec 0`) | 255 | 255 | 252 |
+| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 366 | 1,222 | 367 |
 
-Prompt read, tok/s (the same tool and flags, `-p 16384` and `-p 65536`):
+Prompt read, tok/s (the same tool and flags, the default drafter, `-p 16384` and `-p 65536`):
 
 | Cards | 16K tokens | 64K tokens |
 | --- | ---: | ---: |
-| 5090 | 11,620 | 11,956 |
-| 5090 + 5060 Ti | 11,588 | 11,991 |
+| 5090 | 14,565 | 15,986 |
+| 5090 + 5060 Ti | 13,730 | 15,894 |
 
-The second card raises decode; the prompt read is the same within the run-to-run spread, and the drafted conversation rows move
-about 5% between two runs.
+The 5090 alone is the faster choice on this PC, whose RAM holds every expert: the smaller second card slows decode and the 16K
+read. Drafted conversation rows move by about 5% between two runs.
 
-The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
-16K prompt at 3,899 tok/s.
+The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
+16K prompt at 5,627 tok/s.

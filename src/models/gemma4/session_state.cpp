@@ -162,6 +162,13 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pooled_.empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    return pooled_.fits_after(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), other->pooled_);
+}
+
 std::vector<Session::CardKv> Session::kv_by_card() const {
     if (!pooled_.empty()) return {{m_.device(), pooled_.backing()}};
     uint64_t n = 0;
@@ -178,7 +185,7 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
 // the tier's lookups when experts are off the card; else every lookup is a hit
 Session::ExpertCounts Session::expert_counts() const {
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 

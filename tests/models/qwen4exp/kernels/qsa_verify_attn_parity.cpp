@@ -132,6 +132,7 @@ int main(int argc, char** argv) {
     const std::vector<Win> wins = {
         {"solo, prefix", {1}, 1500, false},          {"solo, prefix", {7}, 1700, false},
         {"solo, across the width", {6}, 2046, false}, {"solo, sparse", {5}, 4100, false},
+        {"solo, prefix", {8}, 1700, false},          {"solo, sparse", {9}, 4100, false},
         {"segments, prefix", {1, 4, 2, 3, 1, 4, 4, 1}, 1800, true},
         {"segments, mixed", {4, 1, 3, 2, 4, 4, 1, 2, 3, 4}, 2040, true},
         {"segments, sparse", {2, 4, 1, 3, 4, 2}, 5000, true},
