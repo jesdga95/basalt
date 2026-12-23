@@ -701,7 +701,8 @@ int main(int argc, char** argv) {
         test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, false, 8);
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench);
         test_idx_selection(st, do_bench);
-        test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
+        test_attend_and_q8_parity(st); test_attend_and_q8_parity(st, 2 * kSdsaHeadTile); test_attend_head_tiles(st);
+        test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
