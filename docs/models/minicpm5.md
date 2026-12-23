@@ -64,11 +64,49 @@ curl -sS http://127.0.0.1:18957/v1/chat/completions \
 
 Set `enable_thinking` to `true` and allow more output tokens for reasoning. The server uses the chat template in the pack. Tool calls use the template’s XML format. Streamed replies emit each call once its arguments are complete. For nullable strings, bare `null` denotes JSON null and `<![CDATA[null]]>` denotes the string `"null"`. String arguments preserve literal `]]>` by splitting the value across adjacent CDATA sections. Vision is unsupported.
 
-## Benchmark fixtures
+## Speed
 
 `basalt-bench` selects `data/bench/minicpm5` automatically. Omit `--fixtures` to use the standard prompts.
 Each prompt includes one BOS token and the assistant header with thinking disabled. The 40,000-character prefill
 document encodes to 15,459 tokens at the default prefill depth.
+
+### Decode and host memory
+
+One RTX 5060 (8 GB, 145 W) and a Xeon E5-2690 v4, Linux, CUDA 13.1, revision `19552b69c4`, with the combined
+NVFP4 pack above. Each row gives the mean of four cold engine starts with `basalt-bench -t conv,prose --spec 8`,
+INT8 KV and automatic expert placement. The engine used five CPU workers. Neither context needed experts on disk.
+
+| Allocated context | GPU / RAM experts per layer at load | Peak RSS | Fixture | tok/s | ms/window | passes/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 32,768 | 87 / 73 | 4.28 GiB | Conversation | 100.7 | 20.18 | 49.58 |
+| 32,768 | 87 / 73 | 4.28 GiB | Prose | 102.1 | 18.02 | 55.55 |
+| 131,072 | 51 / 109 | 5.88 GiB | Conversation | 73.1 | 24.60 | 40.72 |
+| 131,072 | 51 / 109 | 5.88 GiB | Prose | 78.0 | 20.86 | 47.95 |
+
+The short prompts leave most of the allocated context empty. Peak RSS is the largest process resident set across
+the four runs of both fixtures at that context. The host allowed swap and the engine reported zero swapped bytes
+in every sample. These measurements do not establish a minimum system RAM requirement.
+
+### KV formats at fixed placement
+
+On the same RTX 5060 at 145 W, each series used four cold starts in FP16, INT8, INT8, FP16 order on the same build.
+The engine held 64 experts per layer on the GPU and 96 in RAM with six CPU workers. Freezing placement prevents
+promotions of frequently used experts, so these rates apply only to the fixed split.
+
+```sh
+basalt-bench --model MiniCPM5-15B-A2.5B-NVFP4-DSpark.basalt -t conv,prose -p 16384 --spec 0 -- \
+    --max-context 32768 --kv fp16 --diag-tier-vram 64 --diag-tier-ram 160 --diag-tier-frozen --pool-workers 6
+```
+
+Rates in tok/s, in run order. The prompt read measured 15,488 tokens including the chat template, with no reuse.
+
+| Drafter | Conversation | Prose | Prompt read |
+| --- | --- | --- | --- |
+| Off (`--spec 0`) | 44.7, 44.6, 45.2, 46.4 | 45.4, 45.4, 45.5, 46.1 | 139, 136, 136, 140 |
+| DSpark (`--spec 8`) | 49.7, 51.3, 52.2, 48.1 | 49.3, 46.7, 49.1, 49.2 | 140, 136, 137, 139 |
+
+Draft length varied even within one KV format. On the two FP16 conversation runs with DSpark, the engine
+averaged 1.89 and 1.47 tokens per pass. See [KV precision](../precision/minicpm5.md) for the quality comparison.
 
 ## Parity
 
