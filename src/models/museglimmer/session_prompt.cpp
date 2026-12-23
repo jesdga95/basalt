@@ -42,8 +42,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
-            const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
-            body(n, 0, keys, logits_);
+            stage(r.tokens + t0, n, at, nullptr);
+            body(n, 0, logits_);
             draft_commit(x_->draft.dacc, n, at, stream_);
             x_ = sh_.get();
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};

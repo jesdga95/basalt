@@ -103,7 +103,9 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         float* scratch;
         ck(cudaMalloc(&dp, n * sizeof(int32_t)));
         ck(cudaMemcpy(dp, pos.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice));
-        ck(cudaMalloc(&scratch, mg::attn_scratch_floats(n, H, HD) * sizeof(float)));
+        const size_t bytes = mg::attn_scratch_floats(n, H, HD) * sizeof(float);
+        ck(cudaMalloc(&scratch, bytes));
+        ck(cudaMemset(scratch, 0xFF, bytes));
         mg::Attn d;
         d.q = a.q, d.pos = dp, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh;
         d.kv.c[0] = a.kv, d.kv_type = type, d.max_keys = keys;
@@ -111,6 +113,19 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         mg::attn_decode(d, n, nullptr);
         std::vector<uint16_t> bits(count);
         ck(cudaMemcpy(bits.data(), dout, count * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        if (!window) {
+            // A captured graph covers the full context even on its shortest call. Unused chunks stay untouched.
+            std::vector<uint8_t> partial(bytes), replay(bytes);
+            ck(cudaMemcpy(partial.data(), scratch, bytes, cudaMemcpyDeviceToHost));
+            d.max_keys = std::max<int64_t>(keys, 524288);
+            ck(cudaMemset(scratch, 0xFF, bytes));
+            ck(cudaMemset(dout, 0xFF, count * sizeof(uint16_t)));
+            mg::attn_decode(d, n, nullptr);
+            ck(cudaMemcpy(replay.data(), scratch, bytes, cudaMemcpyDeviceToHost));
+            std::vector<uint16_t> wide(count);
+            ck(cudaMemcpy(wide.data(), dout, count * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            check(partial == replay && bits == wide, "global decode partials and output match at full grid size");
+        }
         std::transform(bits.begin(), bits.end(), dst, basalt::kernels::f32_from_bf16);
         ck(cudaFree(scratch));
         ck(cudaFree(dp));
@@ -186,6 +201,7 @@ int main() {
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
+    run("int8 decode, across 4096 keys", 0, 4160, 4089, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
