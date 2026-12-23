@@ -3,6 +3,7 @@
 // large MoE (4096 x 2048, six experts a token). Half the experts sit in the second card's memory, half in pinned host
 // memory. Checks every row, the rows' independence from how the share cuts its launches, and prints the products' rates
 // on each card. Exit 77 without two GPUs.
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
@@ -20,6 +21,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace basalt::core::detail {
+void reject_peer_pair_for_test(int a, int b);
+}  // namespace basalt::core::detail
 
 namespace {
 namespace mmq = basalt::prefill::mmq;
@@ -602,6 +607,72 @@ int main() {
                             "hi max rel %.3g, lo max rel %.3g\n",
                             cap_after_lo, (int) red_hi.active, (int) red_lo.active, fmax_rel, lmax_rel);
                 if (!red_hi.active || !red_lo.active || cap_after_lo < 8 || fmax_rel > 2e-3 || lmax_rel > 2e-3) ++fail;
+            }
+
+            // A peer pair rejected by card_link's integrity probe must not be re-enabled by PeerShare::open() and must
+            // complete both raw and reduced runs accurately on the mapped-host fallback.
+            {
+                int driver_can = 0;
+                (void) cudaDeviceCanAccessPeer(&driver_can, 0, 1);
+                (void) cudaGetLastError();
+                basalt::core::detail::reject_peer_pair_for_test(0, 1);
+                const bool query_rejected = !basalt::core::can_access_peer(0, 1) && !basalt::core::can_access_peer(1, 0);
+                basalt::prefill::PeerShare rej;
+                if (!rej.open(0, 1, d, err)) throw std::runtime_error(err);
+                const bool p2p_off = !rej.p2p_active();
+                bool stayed_disabled = true;
+                if (driver_can) {
+                    const basalt::core::OnDevice od(0);
+                    // A buggy open() that re-enables peer access makes this return cudaErrorPeerAccessAlreadyEnabled.
+                    const cudaError_t en_err = cudaDeviceEnablePeerAccess(1, 0);
+                    stayed_disabled = (en_err == cudaSuccess);
+                    if (en_err == cudaSuccess) {
+                        ck(cudaDeviceDisablePeerAccess(1), "re-disable peer access");
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+
+                // Non-reduced mapped-host fallback (dxq -> hxq -> d_act)
+                cudaMemsetAsync(ddst, 0, (size_t) T * K * N * 4, st);
+                if (!rej.run(L, dx, T, ex, ddst, st, err)) throw std::runtime_error(err);
+                if (!rej.join(st, err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "rejected fallback raw");
+                std::vector<float> block_rej((size_t) T * K * N), got_rej((size_t) T * K * N);
+                cudaMemcpy(block_rej.data(), ddst, block_rej.size() * 4, cudaMemcpyDeviceToHost);
+                size_t rr = 0;
+                for (int e = 0; e < E; ++e)
+                    for (int32_t p : rt.pairs[(size_t) e])
+                        std::memcpy(got_rej.data() + (size_t) p * N, block_rej.data() + N * rr++, (size_t) N * 4);
+                const Err er_raw = compare(got_rej, first, rt);
+
+                // Reduced mapped-host fallback (w_main -> hw -> w_dev and dxq -> hxq -> d_act)
+                cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+                basalt::prefill::PeerShare::Reduce red_rej{dw, (int64_t) T * K, dacc, false};
+                if (!rej.run(Lz, dx, T, ex, ddst, st, err, &red_rej)) throw std::runtime_error(err);
+                if (!rej.join(st, err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "rejected fallback reduced");
+                rej.release_reduce();
+                std::vector<float> got_rej_acc((size_t) T * N);
+                cudaMemcpy(got_rej_acc.data(), dacc, got_rej_acc.size() * 4, cudaMemcpyDeviceToHost);
+                double rej_red_rel = 0;
+                for (int t = 0; t < T; ++t) {
+                    double nrm = 0;
+                    for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+                    for (int c = 0; c < N; ++c) {
+                        const double df =
+                            std::fabs((double) got_rej_acc[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]);
+                        rej_red_rel = std::max(rej_red_rel, df / std::max(nrm, 1e-30));
+                    }
+                }
+                std::printf("peer share rejected-pair fallback (driver_can=%d, query_rej=%d, p2p=%d, stayed_disabled=%d, active=%d): "
+                            "raw %lld/%lld bitwise (max rel %.3g), red max rel %.3g\n",
+                            driver_can, (int) query_rejected, (int) rej.p2p_active(), (int) stayed_disabled,
+                            (int) red_rej.active, (long long) er_raw.same, (long long) er_raw.n, er_raw.max_rel,
+                            rej_red_rel);
+                if (!query_rejected || !p2p_off || !stayed_disabled || !red_rej.active || er_raw.max_rel > 1e-2 ||
+                    rej_red_rel > 1e-5)
+                    ++fail;
             }
             cudaFree(dw);
             cudaFree(dacc);

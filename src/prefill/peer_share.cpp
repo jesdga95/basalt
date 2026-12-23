@@ -17,6 +17,7 @@
 // reached it).
 #include "peer_share_internal.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::prefill {
@@ -42,32 +43,6 @@ std::vector<std::pair<size_t, size_t>> cut_groups(const std::vector<PeerShare::E
         }
     }
     return g;
-}
-
-bool enable_p2p(int src, int dst) {
-    if (src == dst || src < 0 || dst < 0) return false;
-    static std::mutex mu;
-    static std::vector<std::pair<int, int>> enabled;
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        for (const auto& p : enabled)
-            if (p.first == src && p.second == dst) return true;
-    }
-    int can = 0;
-    if (cudaDeviceCanAccessPeer(&can, src, dst) != cudaSuccess || !can) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    const core::OnDevice od(src);
-    const cudaError_t e = cudaDeviceEnablePeerAccess(dst, 0);
-    if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) {
-        (void) cudaGetLastError();
-        std::lock_guard<std::mutex> lk(mu);
-        enabled.emplace_back(src, dst);
-        return true;
-    }
-    (void) cudaGetLastError();
-    return false;
 }
 
 }  // namespace
@@ -265,7 +240,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         err = "out of memory for the second card's prompt share";
         return false;
     }
-    m->p2p_m2p = enable_p2p(main_device, peer_device);
+    m->p2p_m2p = core::can_access_peer(main_device, peer_device);
     Impl* w = m.get();
     m->worker = std::thread([w] { w->work(); });
     m_ = std::move(m);
@@ -618,5 +593,6 @@ bool PeerShare::join(void* stream, std::string& err) {
 }
 
 void* PeerShare::done_event() const { return m_ ? (void*) m_->ev_end : nullptr; }
+bool PeerShare::p2p_active() const { return m_ && m_->p2p_m2p; }
 
 }  // namespace basalt::prefill
