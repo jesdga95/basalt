@@ -712,10 +712,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     }
 
     // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
     slots_ = 1;
     batch_rows_ = 0;
-    verify_rows_ = sz.verify_rows;
+    verify_rows_ = verify_window_rows(req, drafts_);
     // the main head's 2-bit verify proxy, split as the head is
     const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
                             bk::mx_vhead_supported((int) E, (int) head_[1].rows, verify_rows_);
