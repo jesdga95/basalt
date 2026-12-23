@@ -105,6 +105,7 @@ int main() {
         TensorRef norm_t;
         norm_t.name = "blk.0.attn_norm.weight";
         norm_t.type = 30;
+        norm_t.shape = {6656};
         norm_t.bytes = 6656 * 2;
         np.tensors[norm_t.name] = norm_t;
         TensorRef up_scale;
@@ -115,6 +116,16 @@ int main() {
         const basalt::model::SplitSpec ns = split_spec_of(np, 4096, KvType::F16, c, 3000, 200, reserve);
         check(ns.layer[0] == s.layer[0] + basalt::core::cuda_malloc_bytes(norm_t.bytes * 2),
               "BF16 norm widens to fp32 and ffn_up.input_scale is skipped");
+
+        TensorRef proj;
+        proj.name = "blk.0.attn_output.weight";
+        proj.type = 30;
+        proj.shape = {4096, 6656};
+        proj.bytes = 4096 * 6656 * 2;
+        np.tensors[proj.name] = proj;
+        const auto ps = split_spec_of(np, 4096, KvType::F16, c, 3000, 200, reserve);
+        check(ps.layer[0] == ns.layer[0] + basalt::core::cuda_malloc_bytes(proj.bytes),
+              "a BF16 attention matrix stays at its stored size alongside a widened norm");
     }
 
     // Zero reserve still leaves card 1's kSplitMargin intact and gives card 0 its full free bytes.
@@ -239,6 +250,7 @@ int main() {
             }
             for (const char* nname : {"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"}) {
                 add_t(b + nname, 30, (uint64_t) E * 2);
+                mp.tensors.at(b + nname).shape = {E};
                 if (l == 0) {
                     layer_raw_w += (uint64_t) E * 2;
                     layer_alloc_w += cm::cuda_malloc_bytes((uint64_t) E * 4);
@@ -396,6 +408,11 @@ int main() {
     pack.mx8 = true;
     check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");
     pack.mx8 = false;
+    for (int bits : {6, 8}) {
+        pack.geo.mlp_bits = bits;
+        check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "grouped packs keep their normed inputs");
+    }
+    pack.geo.mlp_bits = 0;
     check(!split_ahead(pack, one, false), "no overlap on one card");
     cut.devices[1] = 0;
     check(!split_ahead(pack, cut, false), "no overlap on a repeated device");
