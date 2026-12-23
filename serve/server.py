@@ -49,6 +49,7 @@ from serve.config_text import ConfigText
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+from serve.adapted import adapted_services  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, listen_socket, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
@@ -680,7 +681,7 @@ def main() -> int:
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
     registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
                           Path(m.model).name if m.model else "basalt",
-                          configured_max_context(cli_engine, file_engine))
+                          configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters])
                          for m, _, file_engine, cli_engine in settings])
     shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
                                         cards=list if a.mock_engine else machine_cards)
@@ -774,6 +775,10 @@ def main() -> int:
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
+                try:
+                    adapted = adapted_services(s, m, cfgs[i])
+                except ValueError as e:
+                    raise ModelError(str(e)) from None
                 for replica in replicas[1:]:
                     replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
@@ -801,7 +806,7 @@ def main() -> int:
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
                 replica.on_loaded = announcer(replica, m)
-            router.add_service(s, i, pool)
+            router.add_service(s, i, pool, adapted)
         services = list(router.services)
         if not services:
             return no_models()

@@ -14,7 +14,7 @@ from pathlib import Path
 if __name__ == "__main__":  # basalt-bench runs this file from the caller's working directory
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve import ROOT, flag_table
+from serve import ROOT, adapters, flag_table
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.config_json import load_config_json, without_comments
@@ -134,6 +134,9 @@ class ModelEntry:
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
     vision_exe: str | None = None
+    index: int = 0                              # its place in the file's "models"
+    adapters: list[adapters.AdapterEntry] = field(default_factory=list)    # the entries that name it as their base
+    adapter_files: list[str] = field(default_factory=list)                 # its own "adapter"
 
 
 @dataclass
@@ -322,7 +325,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     for key, value in shared.items():
         try:
             name = config_name(key)
-            if name in ENTRY_OPTIONS:
+            if name in ENTRY_OPTIONS or name in ("adapter", "base"):
                 raise ValueError(f"engine.{key}: set it in a model entry")
             if name in MODEL_OPTIONS:
                 shared_model[name] = option_words("engine", key, value, known[name], here)
@@ -333,17 +336,25 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         except ValueError as e:
             refuse(e)
     models: list[ModelEntry] = []
+    adapted: list[adapters.AdapterEntry] = []
     for i, entry in enumerate(entries):
         where = f"models[{i}]"
+        if "base" in entry:
+            adapted += adapter_entry(i, entries, shared_model, known, here, refuse)
+            continue
         if not isinstance(entry.get("model"), str) or not entry["model"].strip():
-            refuse(ValueError(f'{where}: "model" names the model file'))
+            refuse(ValueError(f'{where}.adapter: needs "model" beside it, or "base": the alias of the model entry it adapts'
+                              if "adapter" in entry and "model" not in entry else f'{where}: "model" names the model file'))
             entry = {**entry, "model": "?"}
         entry_model: dict[str, list[str]] = {}
         entry_engine: dict[str, list[str]] = {}
+        adapter_files: list[str] = []
         for key, value in entry.items():
             try:
                 name = config_name(key)
-                if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+                if name == "adapter":
+                    entry_engine[name], adapter_files = adapters.read(f"{where}.{key}", value, here)
+                elif name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
                     entry_model[name] = option_words(where, key, value, known[name], here)
                 elif name in known:
                     raise ValueError(f'{where}.{key}: a server option, set it under "server"')
@@ -358,8 +369,51 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
         if vision_exe is not None and not isinstance(vision_exe, str):
             refuse(ValueError(f'{where}.vision-exe: expected a string path'))
-        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe))
+        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe, i,
+                                 adapter_files=adapter_files))
+    for a in adapted:
+        base = next(m for m in models if m.index == a.base)
+        base.adapters.append(a)
+        base.own_words += a.words
     return ConfigFile(server_argv, models)
+
+
+def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], known: dict, here: Path, refuse) -> list[adapters.AdapterEntry]:
+    """Entry `i`, which names a `base`, as a list of one; empty when something in it is wrong, each error given to `refuse`.
+    `shared`: the option words of the top-level "engine", of which it takes those an adapter entry may set."""
+    where, entry = f"models[{i}]", entries[i]
+    good, base, words, files, alias = True, 0, [], [], entry.get("alias")
+    argv = {k: w for k, w in shared.items() if k in adapters.OPTIONS}
+
+    def wrong(message: str) -> None:
+        nonlocal good
+        good = False
+        refuse(ValueError(message))
+    try:
+        base = adapters.base_of_entry(i, entries)
+    except ValueError as e:
+        wrong(str(e))
+    if not isinstance(alias, str) or not alias.strip():
+        wrong(f'{where}: an entry with a "base" needs an "alias", the name its requests ask for')
+    elif any(e.get("alias") == alias for k, e in enumerate(entries) if k != i):
+        wrong(f"{where}.alias: {json.dumps(alias, ensure_ascii=False)} names two entries: give each its own alias")
+    if "adapter" not in entry:
+        wrong(f'{where}: an entry with a "base" needs an "adapter", the file it runs with')
+    for key, value in entry.items():
+        try:
+            name = config_name(key)
+            if name == "adapter":
+                words, files = adapters.read(f"{where}.{key}", value, here, alias if isinstance(alias, str) else "?")
+            elif name == "model":
+                raise ValueError(f'{where}.{key}: an entry with a "base" runs on that entry\'s model: leave "model" out')
+            elif name in adapters.OPTIONS:
+                argv[name] = option_words(where, key, value, known[name], here)
+            elif name not in ("alias", "base"):
+                raise ValueError(f"{where}.{key}: not a setting of an adapter entry: the engine is the base entry\'s, so set it there "
+                                 "(an adapter entry has its own sampling and thinking settings)")
+        except ValueError as e:
+            wrong(str(e))
+    return [adapters.AdapterEntry(i, alias, base, [w for ws in argv.values() for w in ws], words, files)] if good else []
 
 
 def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, text: str | None = None) -> list[tuple]:
@@ -388,6 +442,8 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, te
                 kept += group
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
         settings[0].skipped = skipped
+        settings[0].adapter_files = entry.adapter_files
+        settings[0].adapters = [(e, parse_settings(ap, cli, cfg.server_argv, e.argv)[0]) for e in entry.adapters]
         out.append(settings)
     return out
 
@@ -401,6 +457,7 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     file_argv, file_words = [*server_argv, *model_argv], list(words)
     a = ap.parse_known_args(file_argv + cli)[0]
     a.skipped = []
+    a.adapters, a.adapter_files = [], []        # a config file's (model_settings)
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}
     a.sampling_cli = {k for k in a.sampling_launch if getattr(a_cli, k) is not None}
     a.pricing_cli = set()
@@ -500,7 +557,8 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     """The engine words from --config and the command line as key=value items for a model's startup line, a flag given
     twice shown once with the value that wins. `grammar` is (on, origin), None when left at its default. The
     conversation folder shows only with --debug."""
-    groups = engine_groups(file_words) + engine_groups(cli_words)
+    groups = [g for g in engine_groups(file_words) + engine_groups(cli_words)
+              if g[0] != "--adapter" or ",name=" not in g[-1]]      # an adapter entry has a line of its own
     last = {g[0]: i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
@@ -861,7 +919,8 @@ def bench_args(path: str, engine_bin: str) -> list[str]:
     for flag, value in (("--gpu", args.gpu), ("--gpu-mode", args.gpu_mode), ("--gpu-share", args.gpu_share)):
         if value is not None:
             out += [flag, value]
-    out += words
+    # (an adapter entry is another model name of the server's: the benchmark runs the model entry)
+    out += [w for group in engine_groups(words) if group[0] != "--adapter" or ",name=" not in group[-1] for w in group]
     if any(not word or "\0" in word for word in out):
         raise ValueError("empty argument or NUL in an engine argument")
     return out

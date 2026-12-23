@@ -803,7 +803,7 @@ class EveryOption(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=flag):
                     load_config_file(conf({"engine": {flag: 1}}), build_parser())
                 continue
-            if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
+            if flag[2:] in ENGINE_VALUE_FORMS or flag == "--adapter":   # several values, or a form of its own (test_adapters.py)
                 continue
             cli = [flag, "5"] if takes_value else [flag]
             cfgv = 5 if takes_value else True

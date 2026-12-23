@@ -33,6 +33,7 @@ import time
 
 from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
                                  QueueTimeout, ServerPaused, ServerStarting)
+from serve.adapted import base_of
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
@@ -110,6 +111,7 @@ class Router(RouterStatus):
         self.busy = collections.Counter()               # each model's granted requests that have not left
         self.slept: list = []                           # the models externally parked; no automatic turns until wake
         self.services = list(services)
+        self.adapted: list = []                         # the adapter entries' services, each on one of `services`
         self.pools = pools or {}
         self.pool_spread = pool_spread
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
@@ -144,7 +146,7 @@ class Router(RouterStatus):
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
 
     def replicas_for(self, svc):
-        return self.pools.get(svc, (svc,))
+        return self.pools.get(base_of(svc), (base_of(svc),))
 
     @property
     def current(self):
@@ -214,6 +216,11 @@ class Router(RouterStatus):
         return max(len(self.services), len(self.registry.slots) if self.registry else 0) > 1
 
     @property
+    def one_name(self) -> bool:
+        """One model and no adapter entry on it: a request need not name it."""
+        return not (self.multi or self.adapted or self.registry and any(s.adapted for s in self.registry.slots))
+
+    @property
     def registering(self) -> bool:
         return self.registry is not None and not self.registry.done
 
@@ -221,9 +228,10 @@ class Router(RouterStatus):
         status = self.registry.status() if self.registry else {"checked": 0, "total": 0}
         return f"the server is starting: {status['checked']} of {status['total']} models checked; try again shortly"
 
-    def add_service(self, svc, index: int, replicas=()) -> None:
-        """Register the model of slot `index`: from now on requests are served by it."""
+    def add_service(self, svc, index: int, replicas=(), adapted=()) -> None:
+        """Register the model of slot `index`, and `adapted`, its adapter entries: requests are served by them from now on."""
         with self.cv:
+            self.adapted.extend(adapted)
             if replicas:
                 self.pools[svc] = replicas
                 self.primary.update((r, svc) for r in replicas)
@@ -233,7 +241,7 @@ class Router(RouterStatus):
                 self._front = svc
             if not self.multi and svc not in self.pools:
                 self.current = svc
-        self.registry.ready(index, svc)
+        self.registry.ready(index, svc, adapted)
 
     def set_cache(self, cache_mib: int, ram_floor_mib: int) -> None:
         """The model cache of a router whose models came after its start."""
@@ -253,11 +261,11 @@ class Router(RouterStatus):
 
     def service_for(self, name) -> object | None:
         """The service answering to `name`: a listed name or a model file's name. A request that names no model goes to
-        the only one configured; with several configured it names nothing and the request is the caller's 404."""
+        the only one configured; with several names configured it names nothing and the request is the caller's 404."""
         if name is None:
-            return None if self.multi else self.front
+            return self.front if self.one_name else None
         if isinstance(name, str):
-            for svc in self.services:
+            for svc in [*self.services, *self.adapted]:
                 if name in svc.served_names():
                     return svc
         return None
@@ -272,12 +280,14 @@ class Router(RouterStatus):
         """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
         not registered yet (or refused) come from the config alone."""
         if self.registry is not None:
-            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
-                    for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
+            return [row for slot in list(self.registry.slots) for row in (
+                [self._row(svc) for svc in (slot.svc, *slot.views)] if slot.state == READY else
+                [self.registry.placeholder(slot, self.created), *self.registry.adapted_rows(slot, self.created)])]
+        return [self._row(svc) for svc in [*self.services, *self.adapted]]
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()
+        svc = base_of(svc)
         if svc in self.pools and any(r.loading for r in self.pools[svc]):
             model["status"] = {"value": "loading"}
         elif svc in self.pools and any(r.loaded() for r in self.pools[svc]):
@@ -331,6 +341,7 @@ class Router(RouterStatus):
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
              forced: bool = False) -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
+        svc = base_of(svc)
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
         turn = Turn(svc, generation=generation, session=key, prefix=prefix, forced=forced, at=self.clock())
@@ -515,6 +526,7 @@ class Router(RouterStatus):
     def sleep_model(self, svc, wake: bool = False) -> str:
         """One model sleeps as idle-sleep does (its VRAM freed, its next request wakes it) or wakes, every loaded replica
         of a pool, while the others serve. It holds the model like an unload: no swap, unload, load or hold overlaps it."""
+        svc = base_of(svc)
         with self.cv:
             if self.stopping or self.slept or self._sleep_control:
                 return Outcome("busy", "GPU control is held; POST /wake before using the models")
@@ -537,6 +549,7 @@ class Router(RouterStatus):
 
     def unload(self, svc, idle_for: float | None = None) -> str:
         """Unload `svc`: evict a parked model without waking it; else stop its engine and drop it from the loaded."""
+        svc = base_of(svc)
         primary = self.primary.get(svc, svc)
         if primary in self.pools:
             return self._unload_pool(primary, svc, idle_for)

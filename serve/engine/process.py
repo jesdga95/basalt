@@ -83,7 +83,7 @@ from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
 from serve.engine.flags import flag_int, flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import CLIP_KEY, REPLY_KEY
+from serve.prompt import ADAPTER_KEY, CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
@@ -742,6 +742,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
         penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
         keys = " clip=1" if sampling.get(CLIP_KEY) else ""
+        if sampling.get(ADAPTER_KEY):                   # an adapter entry's request (serve/adapted.py)
+            keys += f" adapter={sampling[ADAPTER_KEY]}"
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"

@@ -1,0 +1,95 @@
+# Adapters
+
+An adapter changes how a model answers without a second copy of it: a LoRA adapter, or a control vector. The model's weights are
+read once and stay as they are. Each adapter is a small set of numbers beside them, and it gets a model name of its own.
+Qwen3.8-Flash-Next and Qwen4-35B-A3B take adapters.
+
+```json
+{
+  "version": 2,
+  "models": [
+    { "alias": "Qwen4", "model": "qwen4.basalt", "max-running": 4 },
+    { "alias": "Qwen4-plain", "base": "Qwen4", "adapter": "antislop/adapter_model.safetensors" },
+    { "alias": "Qwen4-agent", "base": "Qwen4", "adapter": [{ "file": "agent.gguf", "scale": 0.8 }, "languages.gguf"],
+      "temperature": 0.3 },
+    { "alias": "Qwen4-steered", "base": "Qwen4", "adapter": { "file": "vector.gguf", "mode": "project", "layers": [12, 29] } }
+  ]
+}
+```
+
+A request picks one by its `model`: `Qwen4` is the model itself, `Qwen4-plain` the same engine with that adapter. Going from one
+name to another swaps nothing, and requests for all of them run at the same time.
+
+## An adapter entry
+
+- `alias`: the name requests ask for. Required.
+- `base`: the alias of the model entry it runs on. That entry has a `model`; it cannot be an adapter entry itself.
+- `adapter`: what it runs with. Required.
+- Its own sampling defaults and thinking settings: `temperature`, `top-p`, `top-k`, `min-p`, the penalties, `seed`,
+  `reasoning-effort`, `reasoning-budget-tokens`, `reasoning-wrap-up`, `thinking-loop-tokens`, `thinking-max-codeblocks`, `answer-room`,
+  `fit-max-tokens`. It takes the top-level `engine`'s values for these, not the base entry's.
+
+Every other setting (`kv`, `gpu`, `max-running`, `vision`, ...) belongs to the engine. Set it in the base entry; in an adapter
+entry it stops the start.
+
+An `adapter` in an entry with a `model` is always on for that name. Adapter entries on it run with their own files only, not with
+the base's as well.
+
+## The `adapter` setting
+
+A file name, an object, or a list of these. A list is added up into one adapter.
+
+| Key | Meaning |
+|---|---|
+| `file` | The adapter, relative to the config file: a PEFT folder or its `.safetensors` file (with `adapter_config.json` beside it), or a GGUF |
+| `scale` | How strongly it applies. `1` by default; not `0` |
+| `layers` | `[first, last]`: only these layers. All by default |
+| `mode` | For a control vector, and required unless its file names one: `add` adds it to the residual stream, `project` removes its direction from it. A LoRA takes none |
+
+Two strengths of one adapter are two entries.
+
+Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project]` on the `basalt serve` command line is always on.
+
+## What a file may change
+
+An adapter may change the attention and DeltaNet projections, the shared expert, the routed experts' down projection, the output
+head, the token embedding and, as a control vector, the residual stream.
+
+A file that changes anything else stops the start with a line that names it: the router, the routed experts' gate and up
+projections, the hyper-connection matrices, normalization layers, the vision encoder. So do DoRA, a trained bias, whole modules
+saved beside the factors, a rank above 256, pickled files (`.bin`, `.pt`) and an adapter made for another model. Nothing is skipped silently.
+
+`basalt config check FILE` finds a wrong entry without starting anything: an unknown `base`, a `base` that is an adapter entry, an
+engine setting in an adapter entry, a wrong value under `adapter`. The adapter files themselves are read at the start.
+
+## The model list
+
+`/v1/models` lists every name. An adapter entry's row has `parent`, the name of its base:
+
+```json
+{ "id": "Qwen4-plain", "object": "model", "parent": "Qwen4", ... }
+```
+
+With an adapter entry configured, a request must name its model: a missing or unknown name is a 404, never an answer from the
+wrong one.
+
+## Limits
+
+- **Adapters are chosen at the start.** To add or change one, restart the server.
+- **They take VRAM for as long as the server runs:** from about 1 MB for a small one to several hundred MB for a high rank over every
+  layer. The expert cache gets that much less, and the first requests with an adapter take a little more of it. On a card that does
+  not hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, each card holds a copy, except that the factors for routed
+  experts are only on the card that has their layers.
+- **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher
+  rank. A single request with an adapter also does not use the fastest path the plain model has when it runs alone.
+- **Plain and adapted requests take turns.** They run at the same time, but not in one batch, so a mix of both is slower than the same
+  number of either. Requests with different adapters do share a batch.
+- **With `gpu-mode` `peer`, an adapter that changes routed experts slows down every adapter on that model**, also those that leave the
+  experts alone. Plain requests run as before. If you do not need it, leave that adapter out. It works with one
+  peer card, not with two or more, and not with a peer card of an older GPU generation.
+- **Long prompts with such an adapter** are read by one card alone, without the peer's or the CPU's help.
+- **Not with** `gpu-mode` `tensor`, `kv` `k8v4`, `kv` `fp16` together with `kv-resident`, or the `control-vector` flags.
+- **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
+- **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
+  accepted. The output is the adapted model's either way.
+- **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start.

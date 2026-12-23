@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+from serve import adapters
 from serve.flag_table import facts
 
 PATH = "docs/configuration/basalt_config.schema.json"
@@ -22,6 +23,16 @@ OWN_FORMS = {
     "gpu-share": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
     "kv-pool": {"anyOf": [{"const": True}, {"type": ["string", "integer"]}]},
 }
+
+# one file of an `adapter` (serve/adapters.py read)
+ADAPTER_FILE = {"type": "object", "required": ["file"], "additionalProperties": False, "properties": {
+    "file": {"type": "string", "description": "A PEFT folder or safetensors file, or a GGUF: a LoRA adapter or a control vector."},
+    "scale": {"type": "number", "description": "How strongly it applies, 1 by default; not 0."},
+    "layers": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2,
+               "description": "The first and the last layer it applies to; all by default."},
+    "mode": {"enum": list(adapters.MODES), "description": "What a control vector does: added to the residual stream, or projected out of it."}}}
+ADAPTER = {"anyOf": [{"type": "string"}, ADAPTER_FILE,
+                     {"type": "array", "minItems": 1, "items": {"anyOf": [{"type": "string"}, ADAPTER_FILE]}}]}
 
 
 def described(schema: dict, entry: dict, entries: dict) -> dict:
@@ -69,9 +80,13 @@ def schema(table: dict) -> dict:
         if scope in scopes and not flag.get("hidden"):
             scopes[scope][key] = described(server_value(key, flag), entry, server)
     flags = {key: described(engine_value(facts(entry)), entry, engine) for key, entry in engine.items()
-             if key not in server and key != "help" and not facts(entry).get("command")}
+             if key not in server and key not in ("help", "adapter") and not facts(entry).get("command")}
     parts = {"modelSettings": scopes["entry"], "engineFlags": flags}
     refs = [{"$ref": f"#/$defs/{name}"} for name in parts]
+    adapter = {"adapter": described(ADAPTER, engine["adapter"], engine)}
+    own = {"alias": scopes["model-entry"]["alias"],
+           "base": {"type": "string", "description": "The alias of the model entry it adapts, whose engine it uses."}, **adapter,
+           **{key: value for key, value in scopes["entry"].items() if key in adapters.OPTIONS}}
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "basalt_config.json",
@@ -85,9 +100,12 @@ def schema(table: dict) -> dict:
                        "properties": scopes["server"]},
             "engine": {"description": "What applies to every model that takes it.", "type": "object", "allOf": refs,
                        "unevaluatedProperties": False},
-            "models": {"description": "One entry per model; its settings win over engine's.", "type": "array", "minItems": 1,
-                       "items": {"type": "object", "required": ["model"], "properties": scopes["model-entry"], "allOf": refs,
-                                 "unevaluatedProperties": False}},
+            "models": {"description": "One entry per model, and one per adapter with a name of its own; an entry's settings win "
+                                      "over engine's.", "type": "array", "minItems": 1,
+                       "items": {"type": "object", "if": {"required": ["base"]},
+                                 "then": {"required": ["alias", "base", "adapter"], "properties": own, "additionalProperties": False},
+                                 "else": {"required": ["model"], "properties": {**scopes["model-entry"], **adapter}, "allOf": refs,
+                                          "unevaluatedProperties": False}}},
         },
         "$defs": {name: {"properties": properties} for name, properties in parts.items()},
     }
