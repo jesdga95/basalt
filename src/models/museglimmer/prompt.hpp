@@ -107,6 +107,8 @@ private:
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
+    uint16_t* in16_ = nullptr;
+    float* gu_ = nullptr;
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t

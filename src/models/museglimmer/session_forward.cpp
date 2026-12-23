@@ -115,7 +115,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
         return;
     }
     wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
+    c.fmt = g_.mlp_bits ? wg::Format::Bf16 : wg::Format::Nvfp4;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
@@ -164,6 +164,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        else if (g_.attention_int8) grouped_gemm(w.qgkv.w, 8, (int)QG, E, x.act, rows, x.qg, x.grouped_tiles, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
@@ -192,11 +193,17 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         }
         attn_rows(a, qd, rows, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else if (g_.attention_int8) grouped_gemm(w.o.w, 8, E, (int)qd, x.act, rows, x.tmp, x.grouped_tiles, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (m_.pack().mx8) {
+        if (g_.mlp_bits) {
+            const int F = g_.n_ff;
+            grouped_gemm(w.gate_up.w, g_.mlp_bits, 2 * F, E, x.act, rows, x.mx_gu, x.grouped_tiles, st);
+            grouped_swiglu(x.mx_gu, F, rows, x.act_h, F, st);
+            grouped_gemm(w.down.w, g_.mlp_bits, E, F, x.act_h, rows, x.mlp, x.grouped_tiles, st);
+        } else if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,

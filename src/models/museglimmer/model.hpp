@@ -32,7 +32,7 @@ constexpr int kChunk = 2048;
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
-    const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
+    const bool nvfp4 = !pack.has_stq && !pack.mx8 && !pack.geo.mlp_bits;   // an STQ or 8-bit pack keeps the block width
     return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 && !split
                ? kLookupRows : kRows;
 }
@@ -41,9 +41,9 @@ constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
-// the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
+// the others in its unused projection matrix. STQ, MXFP8 and grouped packs use the second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
-    if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.has_stq || pack.mx8 || pack.geo.mlp_bits || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (!draft) return true;
     int taps = 0;
     for (int l : kTapLayers) taps += l >= cut.begin(1);
@@ -94,7 +94,7 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
+    const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4, MXFP8 or BF16 for grouped packs
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
@@ -184,11 +184,12 @@ private:
 };
 
 /// The embedding's rows of `tokens` (device) into `out` [rows][n_embd], normed without a weight unless `norm` is false
-/// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
+/// (the drafter's anchor and mask rows): select the reader by the embedding type.
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (g.mlp_bits) embed_bf16(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    else if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
 }
 

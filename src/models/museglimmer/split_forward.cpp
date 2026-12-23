@@ -257,7 +257,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         split_check(cudaStreamWaitEvent(cd.stream, before.done, 0), "cudaStreamWaitEvent");
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         split_check(cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
-        if (m_.pack().mx8 || m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {   // the next layer's input as fp32 normed rows
+        if (m_.geo().mlp_bits || m_.pack().mx8 || m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {   // the next layer's input as fp32 normed rows
             split_check(cudaMemcpyPeerAsync(p.xn_rows(), cd.dev, prev->xn_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
         } else {
             split_check(cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream), "cudaMemcpyPeerAsync");

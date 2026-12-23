@@ -7,6 +7,7 @@
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp8.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -352,6 +353,218 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
     if (rows <= 0) return;
     bk::launch_pdl(softcap_kernel, dim3(64, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, in, ld_in, n, mult, cap, out);
     check("softcap_rows");
+}
+
+namespace {
+__global__ void embed_bf_kernel(const __nv_bfloat16* table, const int32_t* tokens, int width, float eps, bool norm, float* out) {
+    const int r = blockIdx.x;
+    const auto* src = table + (size_t)tokens[r] * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        float v = __bfloat162float(src[i]);
+        ss += v * v;
+    }
+    const float total = block_sum(ss);
+    const float inv = norm ? 1.f / sqrtf(total / width + eps) : 1.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) out[(size_t)r * width + i] = __bfloat162float(src[i]) * inv;
+}
+
+// A warp reads one 8x32 tile. Each lane owns the four pairs of B for two m16n8k16 steps.
+template <int Bits> __device__ __forceinline__ void pairs(const uint8_t* base, int lane, unsigned (&b)[4]) {
+    const float scale = __half2float(reinterpret_cast<const __half*>(base + Bits * 32)[lane >> 2]);
+    unsigned lo, hi;
+    if constexpr (Bits == 8) {
+        const uint2 q = reinterpret_cast<const uint2*>(base)[lane];
+        lo = q.x;
+        hi = q.y;
+    } else {
+        lo = reinterpret_cast<const unsigned*>(base)[lane];
+        hi = reinterpret_cast<const unsigned short*>(base + 128)[lane];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned codes;
+        if constexpr (Bits == 8)
+            codes = ((i < 2 ? lo : hi) >> ((i & 1) * 16)) & 0xffff;
+        else
+            codes = ((lo >> (16 * (i & 1) + 4 * (i >> 1))) & 0x0f0f) | (((hi >> (2 * i)) & 0x0303) << 4);
+        constexpr int bias = 1 << (Bits - 1);
+        const float x = (int(codes & 255) - bias) * scale;
+        const float y = (int(codes >> 8) - bias) * scale;
+        const auto pair = __floats2bfloat162_rn(x, y);
+        b[i] = reinterpret_cast<const unsigned&>(pair);
+    }
+}
+template <int Bits> __global__ void unpack_kernel(const uint8_t* w, int K, unsigned* out) {
+    const int tile = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int groups = K / 32;
+    unsigned b[4];
+    pairs<Bits>(w + (size_t)tile * (Bits * 32 + 16), lane, b);
+    const int base = (tile / groups * 8 + lane / 4) * (K / 2) + (tile % groups) * 16 + lane % 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[base + i * 4] = b[i];
+}
+
+__device__ __forceinline__ void mma(float* d, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Read activations once into the register layout required by the MMA instructions.
+__global__ void tile_input(const unsigned* input, int K, int rows, uint4* packed) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int g = tid >> 5;
+    const int l = tid & 31;
+    if (g >= K / 32) return;
+    const int r = blockIdx.y * 16;
+    {
+        const int a = r + l / 4;
+        const int k = g * 16 + l % 4;
+        const unsigned* p = input + a * (K / 2) + k;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint4 v = {0, 0, 0, 0};
+            if (a < rows) {
+                v.x = p[8 * i];
+                v.z = p[8 * i + 4];
+            }
+            if (a + 8 < rows) {
+                v.y = p[8 * i + 4 * K];
+                v.w = p[8 * i + 4 * K + 4];
+            }
+            packed[(g * ((rows + 15) / 16) + blockIdx.y) * 64 + i * 32 + l] = v;
+        }
+    }
+}
+
+template <int T, int Bits, int Cols, int U>
+__global__ void __launch_bounds__(128)
+    grouped_kernel(const uint8_t* __restrict__ w, int N, int K, const uint4* __restrict__ x, int rows, float* __restrict__ y) {
+    const int l = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int G = K / 32;
+    w += (size_t)blockIdx.x * Cols * G * (Bits * 32 + 16);
+    float d[Cols][T][4] = {};
+#pragma unroll U
+    for (int g = warp; g < G; g += 4) {
+        unsigned b[Cols][4];
+#pragma unroll
+        for (int h = 0; h < Cols; ++h) pairs<Bits>(w + (g + h * G) * (Bits * 32 + 16), l, b[h]);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            uint4 a = x[(g * T + t) * 64 + l];
+            uint4 c = x[(g * T + t) * 64 + l + 32];
+#pragma unroll
+            for (int h = 0; h < Cols; ++h) {
+                mma(d[h][t], a.x, a.y, a.z, a.w, b[h][0], b[h][1]);
+                mma(d[h][t], c.x, c.y, c.z, c.w, b[h][2], b[h][3]);
+            }
+        }
+    }
+    __shared__ float4 part[4][Cols][T][32];
+#pragma unroll
+    for (int h = 0; h < Cols; h++)
+#pragma unroll
+        for (int t = 0; t < T; t++) part[warp][h][t][l] = make_float4(d[h][t][0], d[h][t][1], d[h][t][2], d[h][t][3]);
+    __syncthreads();
+    if (warp < T) {
+#pragma unroll
+        for (int h = 0; h < Cols; ++h) {
+            float4 z = part[0][h][warp][l];
+#pragma unroll
+            for (int i = 1; i < 4; i++) {
+                float4 u = part[i][h][warp][l];
+                z.x += u.x;
+                z.y += u.y;
+                z.z += u.z;
+                z.w += u.w;
+            }
+            const int r = 16 * warp + l / 4;
+            const int col = (blockIdx.x * Cols + h) * 4 + l % 4;
+            if (r < rows) ((float2*)y)[r * (N / 2) + col] = make_float2(z.x, z.y);
+            if (r + 8 < rows) ((float2*)y)[(r + 8) * (N / 2) + col] = make_float2(z.z, z.w);
+        }
+    }
+}
+__global__ void grouped_act(const float* gu, int F, int rows, __nv_bfloat16* out, int stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= F * rows) return;
+    const int r = i / F, j = i % F;
+    const float* p = gu + 2 * r * F + j;
+    out[r * stride + j] = __float2bfloat16_rn((p[0] / (1.f + __expf(-p[0]))) * p[F]);
+}
+} // namespace
+
+void embed_bf16(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                bool norm) {
+    if (rows <= 0) return;
+    embed_bf_kernel<<<rows, kThreads, 0, (cudaStream_t)stream>>>(reinterpret_cast<const __nv_bfloat16*>(table), tokens, width,
+                                                                 eps, norm, out);
+    check("embed_bf16");
+}
+
+void grouped_unpack(const uint8_t* w, int bits, int N, int K, uint16_t* out, void* st) {
+    const int blocks = (N / 8) * (K / 32) / 4;
+    if (bits == 6)
+        unpack_kernel<6><<<blocks, 128, 0, (cudaStream_t)st>>>(w, K, (unsigned*)out);
+    else
+        unpack_kernel<8><<<blocks, 128, 0, (cudaStream_t)st>>>(w, K, (unsigned*)out);
+    check("grouped_unpack");
+}
+
+template <int Bits>
+void grouped_window(const uint8_t* w, int N, int K, const void* x, int rows, float* y, uint4* tmp, cudaStream_t st) {
+    const int tiles = (rows + 15) / 16;
+    tile_input<<<dim3((K + 127) / 128, tiles), 128, 0, st>>>(static_cast<const unsigned*>(x), K, rows, tmp);
+    // Share the same activation fragment across four output tiles on wider batches.
+    // The four independent K sums and the order of the final additions never change.
+    if (tiles == 1 || N % 32 != 0) {
+        switch (tiles) {
+        case 1:
+            grouped_kernel<1, Bits, 1, 2><<<N / 8, 128, 0, st>>>(w, N, K, tmp, rows, y);
+            break;
+        case 2:
+            grouped_kernel<2, Bits, 1, 1><<<N / 8, 128, 0, st>>>(w, N, K, tmp, rows, y);
+            break;
+        case 3:
+            grouped_kernel<3, Bits, 1, 2><<<N / 8, 128, 0, st>>>(w, N, K, tmp, rows, y);
+            break;
+        case 4:
+            grouped_kernel<4, Bits, 1, 2><<<N / 8, 128, 0, st>>>(w, N, K, tmp, rows, y);
+            break;
+        }
+    } else {
+        switch (tiles) {
+        case 2:
+            grouped_kernel<2, Bits, 4, 2><<<N / 32, 128, 0, st>>>(w, N, K, tmp, rows, y);
+            break;
+        case 3:
+            grouped_kernel<3, Bits, 4, 2><<<N / 32, 128, 0, st>>>(w, N, K, tmp, rows, y);
+            break;
+        case 4:
+            grouped_kernel<4, Bits, 4, 2><<<N / 32, 128, 0, st>>>(w, N, K, tmp, rows, y);
+            break;
+        }
+    }
+}
+
+void grouped_gemm(const uint8_t* w, int bits, int N, int K, const void* x, int rows, float* y, void* scratch, void* st) {
+    for (int r = 0; r < rows; r += 64) {
+        const int count = rows - r > 64 ? 64 : rows - r;
+        const auto* in = static_cast<const uint16_t*>(x) + r * K;
+        if (bits == 8)
+            grouped_window<8>(w, N, K, in, count, y + r * N, (uint4*)scratch, (cudaStream_t)st);
+        else
+            grouped_window<6>(w, N, K, in, count, y + r * N, (uint4*)scratch, (cudaStream_t)st);
+    }
+    check("grouped_gemm");
+}
+
+void grouped_swiglu(const float* gu, int F, int rows, void* out, int stride, void* st) {
+    grouped_act<<<(rows * F + 255) / 256, 256, 0, (cudaStream_t)st>>>(gu, F, rows, (__nv_bfloat16*)out, stride);
+    check("grouped_swiglu");
 }
 
 }  // namespace basalt::models::museglimmer

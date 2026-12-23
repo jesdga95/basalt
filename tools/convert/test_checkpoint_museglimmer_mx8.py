@@ -128,6 +128,48 @@ class MuseGlimmerMx8ConvertTest(unittest.TestCase):
         blk = b.reshape(R, K // 128, 132)
         return blk[:, :, :4].astype(np.int32).reshape(R, K // 32) - 127, E4M3[blk[:, :, 4:]].reshape(R, K)
 
+    def test_grouped_packs(self):
+        for bits in (6, 8):
+            for attn in (False, True):
+                out = self.d / f"grouped-{bits}-{attn}.basalt"
+                flags = ["--attention-int8"] if attn else []
+                r = convert(self.d / "bf", out, "--mlp-bits", bits, *flags,
+                            "--drafter", self.d / "draft", "--vision-from", self.d / "nv")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(VM.verify(str(out), str(self.d / "bf"), str(self.d / "draft"), str(self.d / "nv")))
+                for name in ("output", "token_embd"):
+                    self.assertEqual(self.tensor(name + ".weight", out)[1]["type"], "BF16")
+                for name, (k, rows) in MATRICES.items():
+                    b, t = self.tensor(f"blk.0.{name}.weight", out)
+                    width = bits if name.startswith("ffn_") else 8 if attn else 0
+                    self.assertEqual(t["type"], f"G{width}_32" if width else "BF16")
+                    self.assertEqual(len(b), rows * k * (width * 4 + 2 if width else 64) // 32)
+
+    def test_grouped_codes(self):
+        # Decode a tile independently, one pair per lane at offsets 0, 8, 16, 24.
+        a = self.vals[TEXT + "layers.0.mlp.down_proj.weight"][:8, :32].copy()
+        for bits in (6, 8):
+            raw = M.grouped((a.view(np.uint32) >> 16).astype("<u2"), 32, bits)
+            limit = (1 << (bits - 1)) - 1
+            for r, row in enumerate(a):
+                scale = np.float16(np.max(np.abs(row)) / limit)
+                self.assertEqual(scale, np.frombuffer(raw[-16:], "<f2")[r])
+                for i, x in enumerate(row):
+                    lane, j = r * 4 + i % 8 // 2, 2 * (i // 8) + i % 2
+                    if bits == 8:
+                        code = raw[8 * lane + j]
+                    else:
+                        lo = (raw[4 * lane + j % 4] >> (4 * (j // 4))) & 15
+                        hi = (raw[128 + 2 * lane + j % 2] >> (2 * (j // 2))) & 3
+                        code = lo | (hi << 4)
+                    want = np.clip(np.rint(x / np.float32(scale)), -limit, limit) if scale else 0
+                    self.assertEqual(code - limit - 1, want)
+
+    def test_grouped_refusals(self):
+        for source, flags in (("bf", ["--attention-int8"]), ("nv", ["--mlp-bits", "6"]),
+                              ("bf", ["--mlp-bits", "4"])):
+            self.assertNotEqual(convert(self.d / source, self.d / "bad.basalt", *flags).returncode, 0)
+
     def test_verify_passes(self):
         self.assertTrue(VM.verify(str(self.pack), str(self.d / "bf")))
         self.assertTrue(VM.verify(str(self.full), str(self.d / "bf"), str(self.d / "draft"), str(self.d / "nv")))

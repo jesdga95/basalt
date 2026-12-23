@@ -11,7 +11,7 @@ an 8-bit pack): this file as a command, or tools/convert/convert.py --verify PAC
     the release's tensors, and every text and vision tensor of the release found in the pack;
   * with --drafter DIR (the pack carries dflash.*), the drafter release likewise: its file and config against the meta,
     every dflash.* tensor repeated from it, and every drafter tensor byte for byte;
-  * an 8-bit pack (text matrices MXFP8, rounded from BF16): the rounding repeated and compared byte for byte in the
+  * MXFP8 and grouped packs converted from BF16: the rounding repeated and compared byte for byte in the
     repeated conversion above, the norms as the release's bits; with --vision-from DIR (the pack carries v.*), that
     release's files and config against the meta and its tower's bits as an NVFP4 pack's.
 Writes nothing; returns True when everything agrees. Needs numpy.
@@ -107,10 +107,13 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
                 bad(f"--vision-from {p.name}: differs from the source the pack records")
         for name in vh:
             bad(f"--vision-from {name}: a source of the pack the release lacks")
-    plan = M.Plan(ck, g, dck, vck)
+    bits = meta["checkpoint"].get("mlp_bits", 0)
+    plan = M.Plan(ck, g, dck, vck, bits, meta["checkpoint"].get("attention_int8", False))
     if [it[0] for it in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
     kv = M.model_kv(ck, g, meta["name"], plan.dg, vck)
+    if bits:
+        kv["general.file_type"] = M.TYPE_ID[f"G{bits}_32"]
     gpath, goff, _ = m.at("gguf")
     gmap = np.memmap(gpath, dtype=np.uint8, mode="r")
     with tempfile.TemporaryDirectory() as tmp:
@@ -177,7 +180,7 @@ def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None, plan=None) -> i
             continue                                  # the vision tower's, below
         if t["type"] == "NVFP4_PLANES":
             continue                                  # with its .scale below
-        if how == "mxfp8_own":
+        if how in ("mxfp8_own", "bf16_rows", "grouped"):
             # rounded, so the release's bits are not in the pack: verify() repeated the rounding and compared it
             covered.update(s for it in plan.items if it[0] == name for s in it[5])
             continue

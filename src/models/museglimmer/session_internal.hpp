@@ -61,6 +61,7 @@ struct Shared {
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
+    void* grouped_tiles = nullptr;  // K-major BF16 MMA fragments for grouped MLPs
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
     float* mx_in = nullptr;                                              // an 8-bit pack's, for act_h: a product's bf16 rows widened [R][max(E, qd)]
     void* mx_q = nullptr;                                                // a product's input as Q8_1 blocks [R][max(E, qd, n_ff)]

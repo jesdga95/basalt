@@ -22,6 +22,13 @@ struct DraftGeometry {
 };
 
 struct Geometry {
+    bool attention_int8 = false;
+    int mlp_bits = 0;   // grouped MLP with BF16 embeddings and head
+
+    const char* grouped_format() const {
+        if (mlp_bits == 6) return attention_int8 ? "INT8 attention + INT6 MLP" : "BF16 attention + INT6 MLP";
+        return attention_int8 ? "INT8 attention + INT8 MLP" : "BF16 attention + INT8 MLP";
+    }
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
@@ -92,13 +99,16 @@ inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
 }
 
 constexpr int kTypeMxfp8 = 46;
+constexpr int kGroup6 = 220, kGroup8 = 221;
+inline uint64_t grouped_bytes(int bits, int64_t rows, int64_t K) {
+    return (uint64_t) rows * (K / 32) * (4 * bits + 2);
+}
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
-/// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.mx8` when the embedding is
-/// MXFP8. An 8-bit pack must then hold every text matrix as MXFP8 of the geometry's shape (the gate and up projections
-/// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
-/// tensors: false with the first offender in `err`. Any other pack is left to the loader.
+/// Detect MXFP8 or grouped text from the embedding and first block. Both use stacked gate/up weights.
+/// Check every matrix's type, shape and length, rejecting separate scales and STQ tensors.
+/// Other formats are left to the loader.
 bool text_table(Pack& p, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this

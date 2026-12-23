@@ -40,7 +40,8 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
         if (name.rfind("blk.", 0) != 0) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;   // prompt path reads gate's for both
         const int l = std::atoi(name.c_str() + 4);
-        if (l >= 0 && l < g.n_layers) s.layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
+        const bool norm = t.type == kTypeBF16 && t.shape.size() == 1;
+        if (l >= 0 && l < g.n_layers) s.layer[(size_t) l] += core::cuda_malloc_bytes(norm ? t.bytes * 2 : t.bytes);
     }
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
@@ -180,7 +181,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards; context %lld x %d sessions",
                       (double) weight_bytes_ / (double) (1ull << 30),
-                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", cut_.cards(),
+                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : g.mlp_bits ? g.grouped_format() : "NVFP4 as the release stores them", cut_.cards(),
                       (long long) ctx_, n_sess);
     return {};
 }

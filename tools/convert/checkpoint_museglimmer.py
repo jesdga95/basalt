@@ -27,6 +27,9 @@ power-of-two scale per 32 values from their largest magnitude, E4M3 codes to nea
 stacked as `ffn_gate_up`, no `.scale` or `.input_scale`; norms BF16 as stored. Its vision tower is not rounded here: with
 --vision-from DIR it is the NVFP4 release's, byte for byte as above; without, the pack has none.
 
+With --mlp-bits the MLP instead uses symmetric integer weights scaled per 32 inputs. Embedding and head stay BF16,
+as do the attention projections unless --attention-int8 is set. Vision and drafter use the same sources as for MXFP8.
+
 Needs numpy.
 """
 from __future__ import annotations
@@ -51,7 +54,7 @@ sys.path.insert(0, str(HERE.parent))
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "museglimmer"
-TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": V.MXFP8}
+TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": V.MXFP8, "G6_32": 220, "G8_32": 221}
 TEXT = "model.language_model."
 # the pre-tokenizer split of the release's tokenizer.json (OpenAI's o200k expression, digits in threes from the left)
 SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -170,10 +173,46 @@ class Geometry:
                 raise S.ConvertError(f"quantization_config: {n} is not W4A16_NVFP4")
 
 
+def check_grouped_options(a, ap, checkpoint_model_type):
+    if a.attention_int8 and not a.mlp_bits:
+        ap.error("--attention-int8 requires --mlp-bits 6 or 8")
+    if a.mlp_bits and (not a.checkpoint or a.verify or checkpoint_model_type(pathlib.Path(a.checkpoint)) != "muse_glimmer"):
+        ap.error("--mlp-bits requires conversion of a Muse Glimmer --checkpoint")
+
+
+def grouped(u, K, bits):
+    """Tiles of 8 outputs x 32 weights. Each lane holds four BF16 pairs in MMA order.
+    Codes are offset binary. INT6 stores the low nibbles followed by the high pairs.
+    The tile ends in eight little-endian FP16 scales."""
+    bound = (1 << (bits - 1)) - 1
+    x = (u.astype(np.uint32) << np.uint32(16)).view(np.float32).reshape(-1, 32)
+    scale = (np.abs(x).max(axis=1) / bound).astype("<f2")
+    if not np.isfinite(scale).all():
+        raise S.ConvertError("non-finite scale")
+    x /= np.maximum(scale.astype(np.float32), 1e-15)[:, None]
+    np.rint(x, out=x)
+    np.clip(x, -bound, bound, out=x)
+    x += bound + 1
+    q = x.astype(np.uint8).reshape(-1, 8, K // 32, 4, 4, 2).transpose(0, 2, 1, 4, 3, 5).reshape(-1, 32, 8)
+    scales = scale.reshape(-1, 8, K // 32).transpose(0, 2, 1).copy().reshape(-1, 8).view(np.uint8)
+    if bits == 8:
+        return np.concatenate((q.reshape(-1, 256), scales), axis=1).tobytes()
+    lo = (q[:, :, :4] & 15) | (q[:, :, 4:] << 4)
+    h = q >> 4
+    hi = h[:, :, :2] | (h[:, :, 2:4] << 2) | (h[:, :, 4:6] << 4) | (h[:, :, 6:] << 6)
+    return np.concatenate((lo.reshape(-1, 128), hi.reshape(-1, 64), scales), axis=1).tobytes()
+
+
 class Plan:
     """The pack's `gguf` tensors in order: (name, type, ne [K, rows] or [n], bytes function or chunk generator, how)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, dck: Checkpoint | None = None, vck: Checkpoint | None = None):
+    def __init__(self, ck: Checkpoint, g: Geometry, dck: Checkpoint | None = None, vck: Checkpoint | None = None, bits=0, attention_int8=False):
+        if bits not in (0, 6, 8) or (bits and not g.mx8):
+            raise S.ConvertError("--mlp-bits requires BF16 Muse Glimmer weights and 6 or 8 bits")
+        self.bits = bits
+        self.attention_int8 = attention_int8
+        if attention_int8 and not bits:
+            raise S.ConvertError("INT8 attention requires grouped MLP weights")
         self.ck, self.g = ck, g
         self.items: list[tuple] = []
         if g.mx8:
@@ -297,6 +336,33 @@ class Plan:
         n = sum(rows)
         R = pad128(n) if pad else n
 
+        if self.bits:
+            bits = self.bits if ".ffn_" in name else 8 if self.attention_int8 and ".attn_" in name else 0
+            kind = f"G{bits}_32" if bits else "BF16"
+
+            def groups():
+                from concurrent.futures import ThreadPoolExecutor
+                from collections import deque
+                step = max(8, (8 << 20) // (16 * K) * 8)
+                with ThreadPoolExecutor(4) as pool:
+                    pending = deque()
+                    for b, r in zip(bases, rows):
+                        for r0 in range(0, r, step):
+                            u = ck.raw_rows(b + ".weight", r0, min(step, r - r0), 2 * K).view("<u2")
+                            if not bits:
+                                yield u.tobytes()
+                                continue
+                            pending.append(pool.submit(grouped, u.copy(), K, bits))
+                            if len(pending) >= 6:
+                                yield pending.popleft().result()
+                    while pending:
+                        yield pending.popleft().result()
+                if R > n:
+                    yield bytes((R - n) * K * 2)
+
+            self.add(name + ".weight", kind, [K, R], groups, "grouped" if bits else "bf16_rows", [b + ".weight" for b in bases])
+            return
+
         def chunks():
             step = max(1, MX8_CHUNK // (2 * K))
             for b, r in zip(bases, rows):
@@ -312,6 +378,8 @@ class Plan:
 
     @staticmethod
     def type_bytes(type_name, ne):
+        if type_name in ("G6_32", "G8_32"):
+            return ne[0] * ne[1] // 32 * (26 if type_name == "G6_32" else 34)
         if type_name == "NVFP4_PLANES":
             return planes_bytes(ne[1], ne[0])
         if type_name == "MXFP8":
@@ -322,7 +390,7 @@ class Plan:
         """A tensor's bytes, whole or as chunks (Stream)."""
         name, type_name, ne, fn, _, _ = item
         n = self.type_bytes(type_name, ne)
-        if type_name in ("NVFP4_PLANES", "MXFP8"):
+        if type_name in ("NVFP4_PLANES", "MXFP8") or item[4] in ("grouped", "bf16_rows"):
             return Stream(n, fn())
         b = fn()
         if len(b) != n:
@@ -414,9 +482,16 @@ def build(a, Job, fingerprint, die) -> None:
         g = Geometry(ck)
         dck = Checkpoint(a.drafter, single=True) if D.present(a) else None
         vck = Checkpoint(a.vision_from) if getattr(a, "vision_from", None) else None
-        plan = Plan(ck, g, dck, vck)
+        bits = getattr(a, "mlp_bits", 0)
+        plan = Plan(ck, g, dck, vck, bits, getattr(a, "attention_int8", False))
         name = a.name or ("Muse Glimmer 1.5 30B MXFP8" if g.mx8 else "Muse Glimmer 1.5 30B NVFP4")
+        if bits:
+            name = a.name or f"Muse Glimmer 1.5 30B BF16 MLP INT{bits}"
+        if plan.attention_int8:
+            name = a.name or f"Muse Glimmer 1.5 30B INT{bits} MLP INT8 attention"
         kv = model_kv(ck, g, name, plan.dg, vck)
+        if bits:
+            kv["general.file_type"] = TYPE_ID[f"G{bits}_32"]
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -494,6 +569,12 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
                      "a multiple of 128; no .scale and no .input_scale",
             "norms": meta["checkpoint"]["norms"],
         }
+        if getattr(a, "mlp_bits", 0):
+            del meta["checkpoint"]["mxfp8"]
+            meta["checkpoint"]["mlp_bits"] = a.mlp_bits
+            if getattr(a, "attention_int8", False):
+                meta["checkpoint"]["attention_int8"] = True
+            meta["checkpoint"]["layout"] = (f"BF16 embeddings and head, INT8 attention and INT{a.mlp_bits} MLP" if getattr(a, "attention_int8", False) else "BF16 text with grouped symmetric MLP weights") + ", 32 per FP16 scale, tile 8x32"
         if vck is not None:
             meta["checkpoint"]["vision"] = vision
             meta["vision"] = V.record(vck, fingerprint)

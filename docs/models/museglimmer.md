@@ -50,6 +50,15 @@ takes the format from the pack's tensor types ([model file](../model-file/musegl
 [precision](../precision/museglimmer.md#8-bit-packs)). It is closer to the BF16 model than the NVFP4 pack (mean KLD 0.0084
 against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-packs)).
 
+## Grouped integer packs
+
+From the BF16 checkpoint, add `--mlp-bits 6` or `--mlp-bits 8` to the conversion above. This keeps the embedding,
+output head, norms and attention projections in BF16. Adding `--attention-int8` rounds the attention projections to
+eight bits too. Both options are for conversion only. Load the resulting file with the usual model command. The
+cache precision is independent. Without these options, conversion of the BF16 text still gives MXFP8.
+
+See [layout](../model-file/museglimmer.md#grouped-integer-packs) and [quality](../precision/museglimmer.md#grouped-integer-packs).
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.

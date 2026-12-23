@@ -154,3 +154,15 @@ two that brings the largest magnitude within E4M3's 448, each value divided by i
 - **Quality suite:** Meta's BF16 checkpoint as an 8-bit pack, over the [suite above](#quality-suite) (417 conversations,
   322,164 assistant rows, `--kv int8`, `--spec 0`, decode): mean KLD 0.0084 +- 0.0002, top-1 97.19 +- 0.07%, PPL ratio
   1.0072 +- 0.0002. The NVFP4 pack on the same rows: 0.0493 +- 0.0012, 93.09 +- 0.16%, 1.071 +- 0.002.
+
+## Grouped integer packs
+
+The converter rounds the BF16 checkpoint once, in symmetric groups of 32 with a binary16 scale.
+The MLP uses six or eight bits per code. The attention projections use BF16 or eight bits.
+The token embedding, norms and head remain BF16. The cache precision is independent.
+See the [layout](../model-file/museglimmer.md#grouped-integer-packs).
+
+During decode, each warp reconstructs the weights as BF16 pairs. The tensor cores multiply them by BF16
+activations and accumulate in FP32. Four partial sums are added in a fixed order. The SwiGLU output is
+rounded to BF16 before the down projection. For prompts, the engine reconstructs stripes of the same
+weights for BF16 matrix products with FP32 accumulation. No full dequantized copy is kept.

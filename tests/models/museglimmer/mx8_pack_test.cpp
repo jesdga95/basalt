@@ -77,6 +77,26 @@ void refused(mg::Pack p, const std::string& tensor, const char* what) {
 
 int main() {
     std::string err;
+    for (int bits : {6, 8}) {
+        for (bool attention : {false, true}) {
+            mg::Pack p = table(true);
+            for (auto& [name, t] : p.tensors) {
+                if (t.type != mg::kTypeMxfp8) continue;
+                const int b = name.find(".ffn_") != std::string::npos ? bits :
+                              attention && name.find(".attn_") != std::string::npos ? 8 : 0;
+                t.type = b == 6 ? mg::kGroup6 : b ? mg::kGroup8 : kTypeBF16;
+                t.bytes = b ? mg::grouped_bytes(b, t.shape[1], t.shape[0]) : 2 * t.shape[0] * t.shape[1];
+            }
+            check(mg::text_table(p, err) && !p.mx8 && p.geo.mlp_bits == bits && p.geo.attention_int8 == attention,
+                  "the table selects grouped projections");
+            const std::string target = "blk.1.attn_output.weight";
+            --p.tensors[target].bytes;
+            refused(p, target, "truncated attention");
+            ++p.tensors[target].bytes;
+            p.tensors[target].type = mg::kGroup6;
+            refused(p, target, "unexpected attention type");
+        }
+    }
     {
         mg::Pack p = table(true);
         check(mg::text_table(p, err) && p.mx8, "an 8-bit table is accepted and sets mx8");
