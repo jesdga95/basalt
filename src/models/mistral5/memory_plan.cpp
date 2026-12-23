@@ -96,7 +96,8 @@ struct TensorDense {
         for (const char* n : {"idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) rep(b + n);
     }
     void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down"}) rep(b + n);
+        if (b != "mtp." || pk.find(b + "moe_norm")) rep(b + "moe_norm");   // a drafter routing after its mixer has none
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down"}) rep(b + n);
         for (const char* n : {"moe_lat_up", "shexp_up", "shexp_down"}) half(b + n);
     }
 };

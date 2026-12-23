@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -492,8 +493,8 @@ void test_add_ar(Ranks& rk, const char* tag) {
 
 // ---- 5. tp_mtp_sdsa_moe_ar ------------------------------------------------------------------------------------------
 
-void test_mtp(Ranks& rk, const char* tag) {
-    const int we = 3072, wl = 768, k = 10;
+void test_mtp(Ranks& rk, const char* tag, int we = 3072, int wl = 768) {
+    const int k = 10;
     for (const bool in_place : {false, true}) {
         Rng g{(uint64_t) (900 + in_place)};
         DBuf<float> x[2], sp[2], res[2];
@@ -954,6 +955,10 @@ int main(int argc, char** argv) {
             test_latent_ar(fdec, kFl);
             test_ar_stream_step(fdec, kFe);
             test_mtp_ffn_ar_norm(fdec, kFe);
+            test_mtp_rows(fdec, kFe, kFl);
+            test_mtp_attn(fdec, kFe, {1, 4, 32});
+            test_mtp(fmtp, " (drafter pair)", kFe, kFl);
+            test_mtp_attn(fmtp, kFe, {1});
             test_mtp_ffn_ar_norm(fmtp, kFe);
             if (bench_ar) bench_ar_wire(fdec, kFe, true);
         }
@@ -962,6 +967,8 @@ int main(int argc, char** argv) {
             test_latent_fallback(small);
             test_add_ar(small, " (2048-float inbox, chunked)");
             test_mtp(small, " (2048-float inbox, fallback)");
+            test_mtp(small, " (2048-float inbox, fallback)", 5632, 1536);
+            test_mtp_attn(small, 5632, {1});
         }
     }
     std::printf("mistral5_tp_ops_test: %d passed, %d failed\n", g_pass, g_fail);

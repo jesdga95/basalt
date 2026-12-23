@@ -401,7 +401,10 @@ bool Mistral5Model::moe_tp2(const std::string& b, int layer, core::LoadPlan& rea
         err = b + "shexp_up width is not divisible by 256 for gpu-mode tensor";
         return false;
     }
-    return small_rep_tp2(b + "moe_norm", (uint64_t) E, reads, file, w0.norm, w1.norm, err) &&
+    // a drafter without its own MoE norm routes after its mixer, on the shared expert's input
+    const bool after_mixer = b == "mtp." && !pack_.find(b + "moe_norm");
+    if (after_mixer) w0.norm = w1.norm = nullptr;
+    return (after_mixer || small_rep_tp2(b + "moe_norm", (uint64_t) E, reads, file, w0.norm, w1.norm, err)) &&
            small_rep_tp2(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, w0.bias, w1.bias, err) &&
            small_rep_tp2(b + "moe_lat_norm", (uint64_t) LT, reads, file, w0.lat_norm, w1.lat_norm, err) &&
            bf16_rep_tp2(b + "moe_router", g.n_expert, E, reads, file, w0.router, w1.router, err) &&

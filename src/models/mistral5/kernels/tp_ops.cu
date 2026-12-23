@@ -897,7 +897,7 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
     if (!aligned16(x_in) || !aligned16(sdsa_partial) || !aligned16(res_out) ||
         (width_l > 0 && (!aligned16(ex_rows) || !aligned16(lat_out) || !aligned16(lat_norm))))
         throw std::runtime_error("mistral5 tp_mtp_sdsa_moe_ar: 16-byte alignment required");
-    const bool fast = width_l > 0 && width_e + width_l <= 4096 && width_e + width_l <= sync.max_f32_elems;
+    const bool fast = width_e + width_l <= sync.max_f32_elems;
     if (fast && rows == 1) {
         bk::launch_pdl(tp_mtp_ar_kernel<false, true>, dim3(1), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out,
                        ex_rows, rw, ids, own_mask, k, width_e, width_l, lat_norm, eps, lat_out, sync_args(sync));
