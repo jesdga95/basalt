@@ -3,7 +3,7 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
+// card's from the tier, the others copied from the RAM tier into one or two staging buffers. The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
@@ -111,7 +111,8 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
-    bool restore_tier(cudaStream_t st, std::string& err);
+    /// A nested loan restores only the arena mapped when that specific operation began.
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
@@ -138,7 +139,7 @@ public:
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
@@ -151,7 +152,7 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
-    size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -162,6 +163,8 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
+    int banks_ = 2;
+    int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read

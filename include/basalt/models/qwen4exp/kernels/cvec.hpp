@@ -34,7 +34,44 @@ struct Cvec {
     /// per request: it changes where the residual write happens, so the graphs depend on it.
     bool covers(int64_t l) const { return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l]; }
     std::vector<bool> steered;    ///< host copy of s_l != 0
+    std::string identity;         ///< deterministic identity of the loaded direction and scale buffers
 };
+
+/// Deterministic disk-cache identity derived directly from loaded control-vector buffers and parameters.
+/// Empty when buffer sizes are invalid.
+inline std::string cvec_identity(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first,
+                                 int last, int64_t n_embd, int64_t hc) {
+    if (s.empty() || n_embd < 1 || dir.size() != s.size() * (size_t) n_embd) return {};
+    auto mix = [](uint64_t h, uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 31;
+        return h;
+    };
+    auto fbits = [](float f) -> uint32_t {
+        if (f == 0.0f) f = 0.0f;   // normalize -0.0f to +0.0f
+        uint32_t u = 0;
+        for (size_t i = 0; i < sizeof u; ++i) u |= (uint32_t) reinterpret_cast<const uint8_t*>(&f)[i] << (i * 8);
+        return u;
+    };
+    uint64_t h1 = 0xcbf29ce484222325ULL;
+    uint64_t h2 = 0x84222325cbf29ce4ULL;
+    const uint64_t meta[] = {(uint64_t) (uint32_t) mode, (uint64_t) (uint32_t) first, (uint64_t) (uint32_t) last,
+                             (uint64_t) n_embd, (uint64_t) hc, (uint64_t) s.size()};
+    for (uint64_t m : meta) { h1 = mix(h1, m); h2 = mix(h2, m ^ 0x517cc1b727220a95ULL); }
+    for (float v : s) {
+        const uint64_t b = fbits(v);
+        h1 = mix(h1, b);
+        h2 = mix(h2, b ^ 0x94d049bb133111ebULL);
+    }
+    for (float v : dir) {
+        const uint64_t b = fbits(v);
+        h1 = mix(h1, b);
+        h2 = mix(h2, b ^ 0x2545f4914f6cdd1dULL);
+    }
+    return std::to_string(mode) + ":" + std::to_string(first) + ":" + std::to_string(last) + ":" +
+           std::to_string(n_embd) + ":" + std::to_string(hc) + ":" + std::to_string(h1) + ":" + std::to_string(h2);
+}
 
 /// The loaded vector (empty until `cvec_upload`).
 const Cvec& cvec();
