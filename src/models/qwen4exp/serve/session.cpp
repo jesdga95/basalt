@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "../load/window_rows.hpp"
 #include <utility>
 #include <vector>
 
@@ -12,6 +13,8 @@ namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
 using basalt::model::Status;
+using basalt::models::qwen4exp::generate::round_draft_rows;
+using basalt::models::qwen4exp::generate::window_pack_rows;
 
 namespace {
 // stable insertion sort for the few slots a window holds
@@ -60,6 +63,8 @@ void Session::reset() {
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
 // A window of more rows than the device-planned expert tail holds plans its experts on the host, which costs a round more
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
+// One window packs at most batch_rows() of them (the tail's rows), so a round of more slots than that runs several windows:
+// the round's rows are not held to batch_rows() here.
 // With every expert resident (the zero-doorbell graph) no row is host-planned: drafts fill the whole window, and slots whose
 // whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
@@ -70,8 +75,8 @@ int Session::round_rows(int slots) const {
         const int b = batch_rows(), want = slots * std::min(max_lookup_window(), basalt::kernels::kSegMaxT);
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
-    const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyHostPlanRows;
-    return std::min(batch_rows(), std::max(slots, dm));
+    const int packed = batch_rows();
+    return packed > 0 ? round_draft_rows(slots, e_.ver.dm_rows(), e_.ver.max_t()) : 0;
 }
 
 // the batch windows' bucketed row counts captured at the start (Verifier::batch_graph_bucket): trim speculative
@@ -88,10 +93,12 @@ std::pair<int, int> Session::routed_experts() const {
     return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
 }
 
-// a round packs a window whose experts the host plans to at most kVerifyHostMaxT rows
+// a round packs a window to the rows its experts are planned the same way at: the whole window with every expert resident,
+// the device-planned tail's rows while some are out (a wider window would plan on the host, and its rows differ), and at
+// most kVerifyHostMaxT rows when no tail is built (every window is host-planned)
 int Session::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
-    return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
+    return window_pack_rows(e_.ver.zero_doorbell(), e_.ver.dm_rows(), e_.ver.max_t());
 }
 // a window holds up to the verifier's rows in either mode: experts leaving VRAM between a window's packing and its run turn
 // it into a host-planned one, whose tables hold as many rows (expert_dispatch.cpp's kMaxWindowRows)
@@ -880,6 +887,13 @@ int Session::prefill_alone_rows() const {
     const int64_t chunk = e_.read_cap();
     if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
     return kAloneRows;
+}
+
+// --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
+// it routes, and a read across cards overlaps its chunks: both stay one part.
+int64_t Session::prompt_checkpoint_rows() const {
+    if (!e_.stages.empty() || e_.split_ready || e_.xcache.slots() < e_.g.n_layers * e_.g.n_expert) return 0;
+    return std::max<int64_t>(e_.o.prompt_cache_every, 0);
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are

@@ -85,7 +85,7 @@ std::string SharedRamRegion::make_key(const std::string& group, const std::strin
     return buf;
 }
 
-bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char* label) {
+bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char* label, bool defer_attach) {
     close();
     if (key.empty() || capacity == 0) return false;
 
@@ -119,7 +119,7 @@ bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char
         state = hdr->state.load(std::memory_order_acquire);
     }
     const bool ok = state != 0 && hdr->magic == kMagic && hdr->version == kVersion && hdr->capacity == capacity;
-    if (!ok || !wait_for_ready(hdr, label)) {
+    if (!ok || (!defer_attach && !wait_for_ready(hdr, label))) {
         reg->close();
         return false;
     }
@@ -127,8 +127,14 @@ bool SharedRamRegion::open(const std::string& key, uint64_t capacity, const char
     data_ = static_cast<uint8_t*>(region_->base()) + hdr_align;
     capacity_ = capacity;
     is_owner_ = false;
-    ready_marked_ = true;
+    ready_marked_ = !defer_attach;
     return true;
+}
+
+bool SharedRamRegion::await_ready(const char* label) {
+    if (!region_ || is_owner_) return false;
+    if (!ready_marked_) ready_marked_ = wait_for_ready(static_cast<Header*>(region_->base()), label);
+    return ready_marked_;
 }
 
 void SharedRamRegion::mark_ready() {

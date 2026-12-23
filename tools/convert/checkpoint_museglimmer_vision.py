@@ -12,10 +12,12 @@ from Meta's NVFP4 release, for checkpoint_museglimmer.py; and the byte check of 
                         MXFP8 (type 46), the codes and scales as stored, moved into blocks
   v.blk.L.ffn_up        the MLP's fc1 (W4A16 NVFP4) as NVFP4_PLANES with its tensor scale `.scale`, as the text model's
 
-Every value is the release's bytes; verify_museglimmer.py undoes each move with release_bits() below. Needs numpy.
+Every value is the release's bytes; verify_museglimmer.py undoes each move with release_bits() below. An 8-bit pack (a
+BF16 checkpoint's text model) takes the same tensors from the release named with --vision-from. Needs numpy.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -110,9 +112,9 @@ def blocks_split(b: np.ndarray, rows: int, K: int) -> tuple[np.ndarray, np.ndarr
     return np.ascontiguousarray(t[:, :, 4:]).reshape(rows, K), np.ascontiguousarray(t[:, :, :4]).reshape(rows, K // 32)
 
 
-def add(plan) -> None:
-    """The tower's tensors appended to `plan` (checkpoint_museglimmer.Plan), after the text model's."""
-    ck = plan.ck
+def add(plan, ck) -> None:
+    """The tower's tensors appended to `plan` (checkpoint_museglimmer.Plan), after the text model's, from the release
+    `ck`: the plan's own, or the one an 8-bit pack names with --vision-from."""
     vg = VisionGeometry(ck)
     plan.vg = vg
     W, F = vg.w, vg.ff
@@ -120,40 +122,39 @@ def add(plan) -> None:
               "v.adapter_fc1": [vg.proj_hidden, vg.out_hidden], "v.adapter_fc2": [vg.proj_hidden, vg.proj_hidden],
               "v.projection": [vg.text_w, vg.proj_hidden]}
     for name, src in GLOBALS.items():
-        bf16(plan, name, src, shapes.get(name, [W]))
+        bf16(plan, ck, name, src, shapes.get(name, [W]))
     for l in range(vg.layers):
         P, b = f"{VIS}layers.{l}.", f"v.blk.{l}."
         for suf, src in LAYER_BF16.items():
-            bf16(plan, b + suf, P + src, [F] if suf == "ffn_up.bias" else [W])
-        mxfp8(plan, b + "attn_qkv", [P + n for n in QKV], W, [W, W, W])
-        stacked_bf16(plan, b + "attn_qkv.bias", [P + n + ".bias" for n in QKV], W)
-        mxfp8(plan, b + "attn_out", [P + "attn.proj"], W, [W])
-        plan.fp4(b + "ffn_up", [P + "mlp.fc1"], W, rows=[F])
-        mxfp8(plan, b + "ffn_down", [P + "mlp.fc2"], F, [W])
+            bf16(plan, ck, b + suf, P + src, [F] if suf == "ffn_up.bias" else [W])
+        mxfp8(plan, ck, b + "attn_qkv", [P + n for n in QKV], W, [W, W, W])
+        stacked_bf16(plan, ck, b + "attn_qkv.bias", [P + n + ".bias" for n in QKV], W)
+        mxfp8(plan, ck, b + "attn_out", [P + "attn.proj"], W, [W])
+        plan.fp4(b + "ffn_up", [P + "mlp.fc1"], W, rows=[F], ck=ck)
+        mxfp8(plan, ck, b + "ffn_down", [P + "mlp.fc2"], F, [W])
     used = {s for it in plan.items for s in it[5]}
     left = [k for k in ck.t if k.startswith((VIS, "model.vision_adapter.", "model.vision_projection.")) and k not in used]
     if left:
         raise S.ConvertError("vision tensors with no pack counterpart: " + ", ".join(left[:8]))
 
 
-def bf16(plan, name, src, shape):
+def bf16(plan, ck, name, src, shape):
     """A BF16 tensor as stored; `shape` the release's (rows first), ne the GGUF order (contiguous axis first)."""
-    plan.ck.need(src, "BF16", shape)
+    ck.need(src, "BF16", shape)
     ne = list(reversed(shape))
-    plan.add(name, "BF16", ne, lambda: plan.ck.raw(src), "as_stored", [src])
+    plan.add(name, "BF16", ne, lambda: ck.raw(src), "as_stored", [src])
 
 
-def stacked_bf16(plan, name, srcs, n):
+def stacked_bf16(plan, ck, name, srcs, n):
     """BF16 vectors of n values each, one after the other."""
     for s in srcs:
-        plan.ck.need(s, "BF16", [n])
-    plan.add(name, "BF16", [n * len(srcs)], lambda: b"".join(plan.ck.raw(s) for s in srcs), "bf16_stacked", srcs)
+        ck.need(s, "BF16", [n])
+    plan.add(name, "BF16", [n * len(srcs)], lambda: b"".join(ck.raw(s) for s in srcs), "bf16_stacked", srcs)
 
 
-def mxfp8(plan, name, bases, K, rows):
+def mxfp8(plan, ck, name, bases, K, rows):
     """MXFP8 matrices `bases` (`<base>.weight` F8_E4M3 [r][K], `.weight_scale_inv` U8 [r][K/32]) stacked by rows into
     one type 46 matrix."""
-    ck = plan.ck
     for b, r in zip(bases, rows):
         ck.need(b + ".weight", "F8_E4M3", [r, K])
         ck.need(b + ".weight_scale_inv", "U8", [r, K // 32])
@@ -214,6 +215,13 @@ def kv(ck) -> dict:
         A + "video_max_frames": int(vid.get("num_frames", 600)),
         A + "video_compression_ratio": video_ratio(vg.video_ratio, vid),
     }
+
+
+def record(vck, fingerprint) -> dict:
+    """The meta's account of the release an 8-bit pack's tower came from (verify_museglimmer checks it)."""
+    return {"dir": vck.dir.name, "config_sha256": hashlib.sha256((vck.dir / "config.json").read_bytes()).hexdigest(),
+            "sources": [{"path": p.name, "size": p.stat().st_size,
+                         "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in vck.shards]}
 
 
 # ------------------------------------------------------------------ verify
