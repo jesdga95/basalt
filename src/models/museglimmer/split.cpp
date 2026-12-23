@@ -13,6 +13,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/loop/schedule.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -104,7 +105,9 @@ model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
                          card_fixed_bytes(pack_.geo, split_want_, n, draft, pack_.has_stq, pack_.mx8, gran), split_main_reserve(flags_));
 }
 
-bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
+bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
+    // a looped adapter's core runs its passes on one card: a cut inside [core_lb, core_le) is refused
+    if (loop_cfg_.on() && !model::loop::check_cuts(loop_cfg_, cut.first, pack_.geo.n_layers, err)) return false;
     cut_.first = cut.first;
     cut_.devices = devices;
     cut_.n_layers = pack_.geo.n_layers;

@@ -2,11 +2,14 @@
 // include/basalt/models/museglimmer/loop_hooks.hpp.
 #include "basalt/models/museglimmer/loop_hooks.hpp"
 
+#include "basalt/model/loop/checkpoint.hpp"
 #include "basalt/model/loop/schedule.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -113,6 +116,36 @@ std::vector<LoopStep> loop_steps(const Geometry& g, const LoopAdapter* a, int64_
         steps.push_back(s);
     }
     return steps;
+}
+
+bool loop_checkpoint_read(const std::string& path, int passes, const Geometry& g, model::loop::Checkpoint& ck,
+                          std::string& err) {
+    return model::loop::read_checkpoint(path, passes, loop_model_spec(g), ck, err);
+}
+
+int loop_device(const model::loop::Config& c, const std::vector<int>& first, const std::vector<int>& devices,
+                int64_t n_layers) {
+    const int s = model::loop::core_stage(c, first, n_layers);
+    return s > 0 && (size_t) s < devices.size() ? devices[(size_t) s] : -1;
+}
+
+bool loop_adapter_upload(const model::loop::Checkpoint& ck, LoopAdapter& a, std::string& summary, std::string& err) {
+    if (!a.upload(ck, err)) return false;
+    summary = ck.summary();
+    if (a.on()) {
+        char mib[48];
+        std::snprintf(mib, sizeof mib, ", %.0f MiB", (double) a.bytes() / (1 << 20));
+        summary += mib;
+    }
+    return true;
+}
+
+std::string loop_identity_words(const model::loop::Config& c) {
+    return c.on() ? "loop " + std::to_string(c.identity) : std::string();
+}
+
+std::string loop_identity_words(const LoopAdapter* a) {
+    return a != nullptr ? loop_identity_words(a->config()) : std::string();
 }
 
 }  // namespace basalt::models::museglimmer

@@ -19,7 +19,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4
-  prefill_mxfp8 cublas_library core model_loop ${_gpu_runtime_target})
+  prefill_mxfp8 cublas_library core model_loop model_loop_kernels ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 
@@ -41,6 +41,13 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_loop_slots_test PRIVATE model_museglimmer model_loop model_loop_kernels ${_gpu_runtime_target})
   basalt_cpu_test(NAME museglimmer_loop_slots_test COMMAND museglimmer_loop_slots_test)
   set_tests_properties(museglimmer_loop_slots_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
+  # the looped adapter's checkpoint wiring: the reader against the museglimmer spec, the folded gates, the identity words,
+  # the upload arena and loop_device (CPU, host only, synthetic checkpoints)
+  add_executable(museglimmer_loop_ckpt_test tests/models/museglimmer/loop_ckpt_test.cpp)
+  target_include_directories(museglimmer_loop_ckpt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_loop_ckpt_test PRIVATE model_museglimmer model_loop ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_loop_ckpt_test COMMAND museglimmer_loop_ckpt_test)
+  set_tests_properties(museglimmer_loop_ckpt_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
   # dense STQ_PAIR1 pack parsing: stq section, stq.layout, meta.stq and type ids 192..212 (CPU; skips without a pack)
   add_executable(museglimmer_stq_pack_test tests/models/museglimmer/stq_pack_test.cpp)
   target_include_directories(museglimmer_stq_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

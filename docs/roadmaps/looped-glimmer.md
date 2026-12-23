@@ -173,7 +173,9 @@ exam-style run). More thorough testing only if looping + adapter training works 
       Amuse-Glummer is the baseline the looped model must beat; closing the gap to stock is the "recover quality" target.
       Raw: `~/basalt/quality-refs/runs/amuse/full.json`, `~/basalt/quality-refs/runs/stock-full.json`.
       Command (per pack): `basalt-bench --model <pack> --kv int8 --spec 0 --quality <ref> --quality-max-context 36864 --quality-boot 2000 -o json`
-- [ ] Confirm the `disk_identity_extra` follow-up (loop identity in the disk cache key).
+- [x] Confirm the `disk_identity_extra` follow-up (loop identity in the disk cache key): `Session::disk_identity_extra`
+      now appends `loop <Config::identity>` (adapter content hash + effective T) when the museglimmer adapter is on
+      (`loop_identity_words`, task-bf7e263b, PR #5).
 
 ### Phase 2 — museglimmer loop hooks (design → implement)
 - [x] Design doc `docs/roadmaps/looped-glimmer-design.md` (2026-12-23): core `[18,34)` 16 layers (T=2 default),
@@ -186,10 +188,18 @@ exam-style run). More thorough testing only if looping + adapter training works 
             per-visit KV slot hooks (`loop_slot`, `loop_extra_global`/`loop_extra_window`, `loop_extra_cells`,
             `loop_extra_bytes`, `loop_steps`) in `include/basalt/models/museglimmer/loop_hooks.hpp`,
             `src/models/museglimmer/loop/hooks.cpp` (task-b914b3c3, PR #3).
+      - [x] 2/4 checkpoint wiring (design §8 step 3): `loop_checkpoint_read` (shared v3 reader against the museglimmer
+            spec, gates folded there), `loop_device`, `loop_adapter_upload` arena, `loop_identity_words`; `plan()`
+            reads `--loop-adapter` before the split, uploads on the core's card, sets `ModelDesc::state_identity`;
+            `split_place` refuses a cut inside the core; `finish_flags` checks `--loop-passes` needs `--loop-adapter`
+            (task-bf7e263b, PR #5).
       - [ ] layout wiring: `pool_cells` / `kv_floor_shape` / session caches account for the extra slots.
 - [ ] Parity + unit tests for the new hooks; `ctest -R loop` still green.
       - [x] `museglimmer_loop_spec_test`, `museglimmer_loop_slots_test` (CPU; §7 numbers: 288 MiB global +
             48.375 MiB window per lane at T=2) pass — `ctest -R museglimmer_loop` 2/2 (task-b914b3c3, PR #3).
+      - [x] `museglimmer_loop_ckpt_test` (CPU, 57 checks): reader vs the museglimmer spec, folded entry/mixer/LoRA-B
+            gates at slot(pass-1)/slot(T-1-pass), identity vs T and content, upload arena, `loop_device`, refusals —
+            `ctest -R museglimmer_loop` 3/3, `ctest -R loop` 8/8 (task-bf7e263b, PR #5).
       - [ ] `museglimmer_loop_parity_test`, prompt-vs-decode agreement, save/restore round-trip.
 
 ### Phase 3 — Evaluate training-free loop (Light, no adapter)
@@ -278,3 +288,8 @@ Strata's schema.
   slot hooks (`loop_slot`/`loop_extra_global`/`loop_extra_window`/`loop_extra_cells`/`loop_extra_bytes`/`loop_steps`)
   in `include/basalt/models/museglimmer/loop_hooks.hpp` + `src/models/museglimmer/loop/hooks.cpp`; CPU tests
   `museglimmer_loop_spec_test` and `museglimmer_loop_slots_test` pass (`ctest -R museglimmer_loop`, 2/2).
+- 2026-12-23 evening (task-bf7e263b, PR #5): museglimmer loop hooks 2/4 — checkpoint wiring: `loop_checkpoint_read`
+  (shared v3 reader, spec-checked, gates folded), `loop_device`, `loop_adapter_upload`, `loop_identity_words`;
+  `--loop-adapter`/`--loop-passes` read before the split and uploaded on the core's card, `ModelDesc::state_identity`
+  and `Session::disk_identity_extra` carry the adapter hash + T; CPU test `museglimmer_loop_ckpt_test` (57 checks) passes
+  (`ctest -R museglimmer_loop` 3/3, `ctest -R loop` 8/8).

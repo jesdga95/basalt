@@ -6,6 +6,7 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/loop/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -103,6 +104,9 @@ public:
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
+    /// The looped adapter's device tables (null: no adapter ran; its config carries the core, the pass count and the
+    /// identity words, loop_hooks.hpp).
+    const model::loop::Adapter* loop() const { return loop_.get(); }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
     const DraftWeights& drafter() const { return *draft_; }
@@ -161,6 +165,8 @@ private:
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
+    std::unique_ptr<model::loop::Adapter> loop_;   ///< the looped adapter's tables, uploaded on the core's card
+    model::loop::Config loop_cfg_;                 ///< its config from the reader (the split's cut check, before upload)
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;

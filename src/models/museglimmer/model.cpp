@@ -6,6 +6,7 @@
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/models/museglimmer/loop_hooks.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -331,6 +332,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     kv_ = kv_type_of(req.kv);
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    // the looped adapter's checkpoint, read before the layer split: a split prices and checks its core, and a cut inside
+    // the core is refused (split_place).  The reader folds every per-pass gate into the host tables below.
+    model::loop::Checkpoint loop_ck;
+    loop_cfg_ = {};
+    if (flags_.loop.given()) {
+        if (!loop_checkpoint_read(flags_.loop.adapter, flags_.loop.passes, g, loop_ck, err))
+            return {model::Status::Error, "museglimmer: " + err};
+        loop_cfg_ = loop_ck.cfg;
+    }
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -350,6 +360,23 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (fd_ < 0) return {model::Status::Error, "museglimmer: cannot open " + path};
     const int file = reads.file_fd(fd_);
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
+    // the adapter's tables on the card whose stage runs the core (a layer split's later stage reads them from its own
+    // memory); its content hash and pass count key the server's persisted state (ModelDesc::state_identity) and the disk
+    // cache (Session::disk_identity_extra).  The session's extra KV slots come with the layout wiring, not here.
+    const auto finish_loop = [&]() -> model::Result {
+        if (!loop_ck.cfg.on()) return {};
+        const int loop_dev = cut_.split() ? loop_device(loop_ck.cfg, cut_.first, cut_.devices, g.n_layers) : -1;
+        {
+            const core::OnDevice on(loop_dev);
+            loop_ = std::make_unique<model::loop::Adapter>();
+            std::string summary, le;
+            if (!loop_adapter_upload(loop_ck, *loop_, summary, le)) return fail(le);
+            if (loop_dev >= 0) summary += ", on CUDA" + std::to_string(loop_dev) + " (the stage that runs the core)";
+            basalt::log::info("basalt museglimmer", "loop adapter %s", summary.c_str());
+        }
+        desc_.state_identity = loop_->config().identity;
+        return {};
+    };
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
@@ -485,6 +512,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             SplitFitMiss miss;
             model::Result fit = split_fit(want, vision_extra, vision_modules, &miss);
             if (fit.ok()) {
+                if (model::Result r = finish_loop(); !r.ok()) return r;
                 reads.append(layer_reads);
                 return fit;
             }
@@ -528,6 +556,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
+    if (model::Result r = finish_loop(); !r.ok()) return r;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB,
                       pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,

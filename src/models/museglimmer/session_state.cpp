@@ -2,6 +2,8 @@
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/models/museglimmer/loop_hooks.hpp"
+
 namespace basalt::models::museglimmer {
 
 size_t Session::running_bytes() const {
@@ -20,6 +22,10 @@ size_t Session::running_bytes() const {
 bool Session::disk_identity_extra(std::string& out) const {
     out = "rings cut";
     for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    // the adapter's content hash and pass count: a looped conversation never restores into an unlooped engine or across
+    // pass counts
+    const std::string loop = loop_identity_words(m_.loop());
+    if (!loop.empty()) out += " " + loop;
     return true;
 }
 

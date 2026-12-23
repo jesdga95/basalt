@@ -18,6 +18,7 @@
 #include "models/museglimmer/pack.hpp"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace basalt::models::museglimmer {
@@ -76,5 +77,25 @@ uint64_t loop_extra_bytes(const Geometry& g, KvType kv, const LoopAdapter* a, in
 
 /// The stage's visits in order, with their KV slots.
 std::vector<LoopStep> loop_steps(const Geometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
+
+/// Reads the checkpoint at `path` with `passes` (0: its num_passes) against the model (host only): before a layer split
+/// is planned, so a cut inside the core is refused.  The reader folds every per-pass gate (workspace entry, mixer,
+/// LoRA B) into the host tables; the model keeps no gate math of its own.
+bool loop_checkpoint_read(const std::string& path, int passes, const Geometry& g, model::loop::Checkpoint& ck,
+                          std::string& err);
+
+/// The card the adapter's tables go on: under a layer split whose stages start at `first` on `devices`, the card of the
+/// stage that runs the core; -1 (the current card) on one card and when the first stage holds it.
+int loop_device(const model::loop::Config& c, const std::vector<int>& first, const std::vector<int>& devices,
+                int64_t n_layers);
+
+/// Uploads `ck` into `a` on the current device; `summary` describes it.
+bool loop_adapter_upload(const model::loop::Checkpoint& ck, LoopAdapter& a, std::string& summary, std::string& err);
+
+/// The words the disk conversation cache appends for the loop: "loop <identity>" (the adapter's content hash and its
+/// effective pass count, Config::identity, so a looped conversation never restores into an unlooped engine or across
+/// pass counts); empty without an adapter and at one pass.
+std::string loop_identity_words(const model::loop::Config& c);
+std::string loop_identity_words(const LoopAdapter* a);
 
 }  // namespace basalt::models::museglimmer
