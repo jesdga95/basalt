@@ -184,11 +184,11 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    bool is_stq = false;
+    bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the reference drafts' NVFP4
     {
         models::museglimmer::Pack pk;
         std::string perr;
-        if (models::museglimmer::open_pack(pack, pk, perr)) is_stq = pk.has_stq;
+        if (models::museglimmer::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.mx8;
     }
     {
         program::CommonOptions o;
@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
     req.draft = true;
     req.spec = 16;
     if (tensor) {
-        if (devices < 2 || is_stq) {
+        if (devices < 2 || own_rounding) {
             std::printf("skip: --tensor needs two CUDA devices and an NVFP4 pack\n");
             return 77;
         }
@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
         }
         if (cudaSetDevice(0) != cudaSuccess) return 1;
     }
-    if (!is_stq) {
+    if (!own_rounding) {
         check_lookup(*a, req);
         check_multi_slot_lookup(*a, req);
     }
@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
     need(ss[0]->draft_batch(ss, next, pos, want_n, 2), "draft_batch");
     for (int k = 0; k < 2; ++k) need(ss[k]->draft_end(ids[k], conf[k], 15, n[k], {}), "draft_end");
     check(n[0] == 15, "the shared pass offers 15 drafts");
-    if (!is_stq) {
+    if (!own_rounding) {
         bool ids_ok = n[0] == 15;
         double max_d = 0;
         for (int i = 0; i < n[0]; ++i) {
@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
         bool valid_stq = n[0] == 15;
         for (int i = 0; i < n[0]; ++i)
             valid_stq = valid_stq && ids[0][i] >= 0 && std::isfinite(conf[0][i]) && conf[0][i] >= 0.f && conf[0][i] <= 1.f;
-        check(valid_stq, "STQ drafter offers 15 valid draft ids and finite confidences");
+        check(valid_stq, "an STQ or 8-bit pack's drafter offers 15 valid draft ids and finite confidences");
     }
     check(n[1] == n[0] && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 && std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0,
           "both sessions' paths are the same bit for bit");
@@ -286,7 +286,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < tn[0]; ++i) marked = marked && tconf[0][i] == 2.0f;
     std::printf("  tree: %d nodes after the root, first %d\n", tn[0], tids[0][0]);
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
-    check(tn[0] > 0 && tids[0][0] == (is_stq ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
+    check(tn[0] > 0 && tids[0][0] == (own_rounding ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

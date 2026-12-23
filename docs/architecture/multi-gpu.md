@@ -223,9 +223,9 @@ Model-specific peer behaviour worth knowing when extending:
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
-- **Muse Glimmer** split: a window runs one graph per card, the fp32 residual and the next layer's bf16 input crossing in
-  mapped page-locked memory, the final-normed rows back to the main card for the head; a prompt chunk or a picture runs each
-  card's prompt path in turn. For a two-card NVFP4 text prompt, the main card can start the next chunk as soon as the
+- **Muse Glimmer** split: each card runs its layers after the preceding card's CUDA event. The fp32 residual and bf16
+  attention input cross in mapped page-locked memory. A final graph on the main card handles the head and any returning
+  drafter taps. A prompt chunk or picture runs each card's prompt path in turn. For a two-card NVFP4 text prompt, the main card can start the next chunk as soon as the
   second has taken its input. A stop drains that chunk and reports the completed rows. Its window products plan by the main card's SM count and a later card's prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a

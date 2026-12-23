@@ -629,6 +629,7 @@ class MuseGlimmer(Dialect):
     video_marker = VIDEO_PAD
     in_engine_vision = True
     vision_layers_key = "museglimmer.vision.block_count"   # the tower is stored with the text tensors (v.*)
+    none_effort = True                  # thinking off renders as low, and the model still opens its reasoning message
     # chat_template.jinja: tools and several calls per turn, four effort levels, system messages, and every assistant
     # message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

@@ -33,11 +33,14 @@ void Request::respell_prompt() {
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
     int64_t best_cap = 0;
+    int64_t longest_shared = -1;
     HeldMeet left;            // the longest spelling the cells alone left
     std::string left_from;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
-        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
+        int64_t shared;
+        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes, &shared);
+        longest_shared = std::max(longest_shared, shared);
         const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, runtime_.admit_backed);
         if (refusal == RespellRefusal::PastCells && m.held > left.held) {
             left = m;
@@ -82,6 +85,13 @@ void Request::respell_prompt() {
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) runtime_.admit_backed);
+    if (first_token_timing) {
+        const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
+                              longest_shared < 0 ? "no candidate" : "no eligible continuation";
+        basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
+                          "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
+                          (long long) meet.held);
+    }
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = respell_grown(meet, n);
     want = best_cap;
@@ -240,20 +250,22 @@ Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Match);
     const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
-    if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
+    if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low()))
         runtime_.shed_if_low();
+    if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         if (runtime_.ram_low_steady) {
             uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
-            basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
-                              "the request starts without waiting", (unsigned long long) (avail >> 20),
-                              (unsigned long long) (floor >> 20));
+            bool commit = false;
+            (void) basalt::platform::ram_guard_level(&avail, &floor, nullptr, nullptr, &commit);
+            basalt::log::info("basalt serve", "%s, as through the last wait: the request starts without waiting",
+                              basalt::platform::ram_low_text(avail, floor, commit).c_str());
         } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
                                                           n - resume)) {
             uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
-            basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard): the request waits up "
-                              "to %llu s", (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20),
+            bool commit = false;
+            (void) basalt::platform::ram_guard_level(&avail, &floor, nullptr, nullptr, &commit);
+            basalt::log::info("basalt serve", "%s: the request waits up to %llu s",
+                              basalt::platform::ram_low_text(avail, floor, commit).c_str(),
                               (unsigned long long) (basalt::platform::kRamAdmitWaitMs / 1000));
             basalt::core::progress_at("RAM wait");
             const auto w0 = Clock::now();
@@ -282,15 +294,16 @@ Flow Request::restore() {
                 std::fflush(stdout);
                 return Flow::next;
             }
-            const basalt::platform::RamLevel level = basalt::platform::ram_guard_level(&avail, &floor);
+            const basalt::platform::RamLevel level =
+                basalt::platform::ram_guard_level(&avail, &floor, nullptr, nullptr, &commit);
             if (level == basalt::platform::RamLevel::Ok)
                 basalt::log::info("basalt serve", "RAM back after %.1f s (%llu MiB free): the request starts",
                                   waited() / 1000.0, (unsigned long long) (avail >> 20));
             else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load()) {
                 runtime_.ram_low_steady = true;
-                basalt::log::warn("basalt serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
-                                  "the request starts, and the next ones start without waiting while it stays low",
-                                  waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
+                basalt::log::warn("basalt serve", "%s, still after %.1f s: the request starts, and the next ones start "
+                                  "without waiting while it stays low",
+                                  basalt::platform::ram_low_text(avail, floor, commit).c_str(), waited() / 1000.0);
             }
             basalt::core::progress_at("request");
         }

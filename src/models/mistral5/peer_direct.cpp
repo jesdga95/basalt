@@ -1,6 +1,7 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -261,7 +262,8 @@ struct PeerDirect::Impl {
         for (Side& s : sides) {
             auto it = s.graphs.find(rows);
             if (it == s.graphs.end()) {
-                if (s.graphs.size() >= kMaxGraphs) {   // the least recently launched goes (its last launch is done with: the exec's destroy waits)
+                // Evict the least recently launched graph. Its buffers stay alive until the side's stream drains.
+                if (s.graphs.size() >= kMaxGraphs) {
                     auto old = s.graphs.begin();
                     for (auto j = s.graphs.begin(); j != s.graphs.end(); ++j)
                         if (j->second.used < old->second.used) old = j;
@@ -373,23 +375,10 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         }
     }
     for (Impl::Side& s : p.sides) {
-        int a = 0, b = 0;
-        if (cudaDeviceCanAccessPeer(&a, p.main_dev, s.dev) != cudaSuccess || cudaDeviceCanAccessPeer(&b, s.dev, p.main_dev) != cudaSuccess ||
-            !a || !b) {
-            (void) cudaGetLastError();
+        if (!core::enable_peer_access_pair(p.main_dev, s.dev) ||
+            !core::enable_peer_access_pair(s.dev, p.main_dev)) {
             why = "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) + " cannot reach each other";
             return nullptr;
-        }
-        const int ways[2][2] = {{p.main_dev, s.dev}, {s.dev, p.main_dev}};
-        for (const auto& way : ways) {
-            core::OnDevice on(way[0]);
-            const cudaError_t ce = cudaDeviceEnablePeerAccess(way[1], 0);
-            if (ce != cudaSuccess && ce != cudaErrorPeerAccessAlreadyEnabled) {
-                (void) cudaGetLastError();
-                why = "peer access refused";
-                return nullptr;
-            }
-            (void) cudaGetLastError();
         }
         // The batched copy in the probe cannot run on the legacy null stream.
         bool link_ok = false;
