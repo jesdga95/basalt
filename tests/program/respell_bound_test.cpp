@@ -61,6 +61,8 @@ struct TestRequest final : Request {
     using Request::ids;
     using Request::ids32;
     using Request::n;
+    using Request::req_reply;
+    using Request::reply_drawn;
     using Request::max_new;
     using Request::resume;
     using Request::resumed_partial;
@@ -178,6 +180,41 @@ int main() {
         CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
         CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
         CHECK(h.req.shift_calls == 1 && h.req.shift_delta == -1);
+    }
+    {   // GENI continues a two-token reply. Growing or shrinking its prompt preserves the draw index.
+        for (bool grow : {true, false}) {
+            const std::vector<int32_t> joined = {10, 11, 3, 4, 5, 6, 1, 2};
+            const std::vector<int32_t> split = {10, 11, 1, 2, 4, 5, 6, 1, 2};
+            Harness h(grow ? joined : split, 9);
+            h.opts.image_pad_id = 4;
+            h.req.geni = true;
+            h.req.req_reply = h.req.n - 2;
+            h.rt.req_imgs = {{grow ? 3 : 4, 42}};
+            h.rt.live = grow ? std::vector<int32_t>{10, 11, 1, 2} : std::vector<int32_t>{10, 11, 3};
+            h.req.respell_prompt();
+            CHECK(h.req.n == (grow ? 9 : 8));
+            CHECK(h.req.reply_drawn() == 2);
+            CHECK(h.rt.req_imgs.front().start == (grow ? 4 : 3));
+        }
+    }
+    {   // The held token ab would join the last prompt token a to the first reply token b.
+        Harness h({10, 11, 1, 2, 4, 5}, 6);
+        h.req.req_reply = 3;
+        h.rt.live = {10, 11, 3};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.req.reply_drawn() == 3);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5}));
+    }
+    {   // A prefix ending exactly at the boundary may move it. An empty reply stays empty too.
+        for (int64_t reply : {3, 6}) {
+            Harness h({10, 11, 3, 4, 5, 6}, 7);
+            h.req.req_reply = reply;
+            h.rt.live = {10, 11, 1, 2};
+            h.req.respell_prompt();
+            CHECK(h.req.n == 7);
+            CHECK(h.req.reply_drawn() == 6 - reply);
+        }
     }
     {   // GENI with multiple images after respelled text: all image starts shift consistently and keep hashes.
         Harness h({10, 11, 3, 4, 5, 4, 6}, 8);

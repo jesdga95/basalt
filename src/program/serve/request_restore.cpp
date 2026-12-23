@@ -39,6 +39,7 @@ void Request::respell_prompt() {
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>* best = nullptr;
     HeldMeet meet;
+    const bool has_reply_boundary = req_reply > 0 && req_reply <= n;
     std::string from;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
@@ -51,6 +52,8 @@ void Request::respell_prompt() {
         int64_t shared;
         const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes, &shared);
         longest_shared = std::max(longest_shared, shared);
+        // A continuation must keep the reply tokens already drawn, even when the prompt changes length.
+        if (has_reply_boundary && m.respelled() && m.resume > req_reply) return false;
         if ((geni || first_image >= 0) &&
             respell_introduces_pad(held.data(), shared, m, runtime_.o.image_pad_id, runtime_.o.video_pad_id))
             return false;
@@ -114,6 +117,7 @@ void Request::respell_prompt() {
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
     if (delta != 0) {
+        if (has_reply_boundary) req_reply += delta;
         for (ImgKey& img : runtime_.req_imgs) img.start += delta;
         shift_media(delta);
     }
