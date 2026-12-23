@@ -80,7 +80,7 @@ bool run_windows(const std::string& path, int fd, uint64_t blob, int ram, std::v
         g.n_expert = kExperts;
         g.n_used = kUsed;
         g.n_embd = kDim;
-        experts = gemma4::TierExperts::make(g, false, tier, host_rows, err);
+        experts = gemma4::TierExperts::make(g, false, tier, 0, kLayers, host_rows, err);
         ok = experts != nullptr;
     }
     cudaStream_t st = nullptr;
