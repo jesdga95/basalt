@@ -225,6 +225,9 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// Whether the server may insert mid-prompt checkpoints at boundaries shared by concurrent prompts. Models whose
+    /// partial-residency prompt path changes expert dispatch or kernel precision on short tails return false.
+    virtual bool shares_prompt_prefixes() const { return true; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.

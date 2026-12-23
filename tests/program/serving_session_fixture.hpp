@@ -26,7 +26,7 @@ struct Session final : basalt::model::ModelSession {
     struct Head { uint64_t hash = 0; int64_t position = 0; } state;
     const void* owner;
     Counts& counts;
-    bool copying, eligible = true;
+    bool copying, eligible = true, sharing_prefixes = true;
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int64_t max_restore_positions = -1;
@@ -122,6 +122,7 @@ struct Session final : basalt::model::ModelSession {
         return {};
     }
     bool copies_cells() const override { return copying; }
+    bool shares_prompt_prefixes() const override { return sharing_prefixes; }
     bool streams_cells() const override { return true; }
     Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& kv,
                               basalt::core::ConversationKvRead& reader, int64_t positions) override {
