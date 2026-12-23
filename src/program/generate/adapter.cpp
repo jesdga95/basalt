@@ -446,6 +446,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv = o.kv;
     lreq.ple_io = o.ple_io;
+    lreq.ple_row_cache = o.engram_cache_rows;
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
@@ -586,6 +587,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
         else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
         return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
+    } catch (const std::bad_alloc&) {
+        return fatal_start_error("out of memory: the host refused an allocation" + basalt::platform::commit_headroom_note());
     } catch (const std::exception& e) {
         return fatal_start_error(e.what());
     }

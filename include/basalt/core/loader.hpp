@@ -155,8 +155,8 @@ inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
 bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
                      uint64_t available_bytes, uint64_t cgroup_limit_bytes);
 
-/// Live host-memory check using `platform::host_available_memory()`. Optionally writes `hm.available` to
-/// `available_bytes_out`.
+/// Live host-memory check using `platform::host_available_memory()`: the file pages against the free RAM alone, since
+/// they take no commit charge. Optionally writes that free RAM to `available_bytes_out`.
 bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes = 0,
                             uint64_t* available_bytes_out = nullptr);
 

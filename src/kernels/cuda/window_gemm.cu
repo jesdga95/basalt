@@ -482,7 +482,9 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
     const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    const Kernel& k = !wide ? kernel_for(c, nt)
+                      : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K)
+                                                  : detail::nvfp4_wide(nt);
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {

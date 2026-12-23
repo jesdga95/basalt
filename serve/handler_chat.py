@@ -271,8 +271,10 @@ class ChatRoutes:
             self.svc.require_grammar(response_format)
         except ValueError as e:
             raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
+        choice = req.get("tool_choice")
+        parallel = not (isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True)
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), response_format), tools)
+            tools, choice, req.get("tools"), response_format, parallel), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         checked_sampling(req)                             # likewise a sampling value out of range
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for

@@ -3,12 +3,8 @@
 // Decodes a synthetic sequence twice: into a fully resident pool with the identity page table, and into a streamed
 // layer (host copy + a small VRAM slot pool that must evict constantly). Every few cells a batch of 1-8 queries
 // with selections shaped like the indexer's (whole 4-cell blocks, a partial threshold block, the tail block, half of
-// them recent) is attended in both; `kv_stream_resolve` runs before the streamed attention. Checks:
-//   1. the attention outputs are BITWISE equal (the streamed readers see exactly the resident values);
-//   2. the residency map is consistent after every call (slot_block and page_table invert each other);
-//   3. no call overflowed, and the hit/miss counters add up;
-//   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool;
-//   5. that ring saved back (kv_ring_save) over a second host copy gives the first's bytes.
+// them recent) is attended in both. Check bitwise attention parity, inverse maps, counters, shared page claims
+// and a byte-exact round trip through the drafter's ring.
 // INT8, FP16 and NVFP4 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
 //
 //     build/kv_stream_parity [--bench]
@@ -20,6 +16,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+
+#include "kv_stream_selection.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,6 +31,7 @@
 #include <vector>
 
 namespace k = basalt::kernels;
+using kv_stream_test::selection;
 
 namespace {
 int g_fail = 0;
@@ -106,28 +105,6 @@ void append(const Pools& pl, const int32_t* table, const int32_t* step, const fl
     if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host, true);
     else if (fmt == k::kKvInt8) k::kv_append_q8_step(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, step, kc, vc, s, nullptr, host);
     else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host);
-}
-
-// A selection like qsa_block_topk's: ascending cells, whole blocks, the tail block's cells, and one partial block.
-std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
-    std::vector<int32_t> ids;
-    if (n_kv <= width) {
-        for (int64_t c = 0; c < n_kv; ++c) ids.push_back((int32_t) c);
-        return ids;
-    }
-    const int64_t n_bid = n_kv / 4, tail = n_kv - n_bid * 4;
-    std::set<int64_t> blocks;
-    const int64_t want_full = (width - tail) / 4, part = (width - tail) % 4;
-    std::uniform_int_distribution<int64_t> any(0, n_bid - 1), recent(std::max<int64_t>(0, n_bid - 2048), n_bid - 1);
-    while ((int64_t) blocks.size() < want_full + (part ? 1 : 0)) blocks.insert(rng() % 2 ? recent(rng) : any(rng));
-    int64_t partial_block = part ? *std::next(blocks.begin(), (long) (rng() % blocks.size())) : -1;
-    for (int64_t b : blocks) {
-        const int64_t take = b == partial_block ? part : 4;
-        for (int64_t i = 0; i < take; ++i) ids.push_back((int32_t) (b * 4 + i));
-    }
-    for (int64_t c = n_bid * 4; c < n_kv; ++c) ids.push_back((int32_t) c);
-    std::sort(ids.begin(), ids.end());
-    return ids;
 }
 
 const uint8_t* host_of(const void* dev) {   // a mapped host pool's host address
