@@ -195,3 +195,9 @@ read it:
 Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
 All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long
 fields cut; Clear all empties it.
+
+While Mistral 5 is writing a tool call, `GET /api/monitor?id=…` can include a `pending_tool_call` in the active request's
+details. It shows the tool `name` (up to 240 characters) and the last 2,048 characters of `arguments`. When `truncated`
+is true, the beginning of the arguments is missing. This text is **unvalidated** (`unvalidated: true`) and may be
+incomplete or rejected. Never execute it. The preview disappears when the call ends and stays out of the request
+list, history and client streams. Only validated calls enter `tool_calls`.
