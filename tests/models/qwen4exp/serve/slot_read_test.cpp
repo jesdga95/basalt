@@ -1,5 +1,6 @@
 #include "models/qwen4exp/serve/slot_read.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -93,6 +94,58 @@ bool check_prompt_writes() {
     }
     return true;
 }
+
+// A prompt read in parts into a slot that admission backed and a reset, restore or rewind then cut: no part may write past
+// the cells the slot holds, and the cells never move while a loan is out.
+bool check_read_cells() {
+    using basalt::models::qwen4exp::serve::read_backed;
+    using basalt::models::qwen4exp::serve::read_positions;
+    constexpr int64_t kMargin = 128;   // a slot backs a little past what it is asked for
+    constexpr int64_t kPart = 8192;
+    for (const int64_t total : {int64_t{4710}, 3 * kPart, 5 * kPart + 17})
+        for (const int64_t part : {kPart, int64_t{4394}})
+            for (const int64_t from : {int64_t{0}, int64_t{1024}})
+                for (const int64_t left : {int64_t{0}, from + kMargin, from + part + kMargin, total + kMargin}) {
+                    int64_t cells = left;
+                    bool lent = false;
+                    int backs = 0;
+                    for (int64_t at = from; at < total;) {
+                        const int64_t n = std::min(part, total - at);
+                        const bool ok = read_backed(read_positions(at, n, total - at), lent,
+                            [&](int64_t want) { return cells >= want + kMargin; },
+                            [&] { lent = false; return true; },
+                            [&](int64_t want) {
+                                if (lent) return false;
+                                ++backs;
+                                cells = want + kMargin;
+                                return true;
+                            });
+                        if (!ok || at + n > cells) {
+                            std::fprintf(stderr, "a part [%lld, %lld) of %lld written into %lld cells\n", (long long) at,
+                                         (long long) (at + n), (long long) total, (long long) cells);
+                            return false;
+                        }
+                        lent = true;   // the part's buffers stay borrowed until the prompt ends
+                        at += n;
+                    }
+                    if (backs != (left < total + kMargin ? 1 : 0)) return false;   // once for the prompt, never when admission's stand
+                }
+    // a picture's part knows only its own rows: the text after it has to grow the slot, and the loan goes back first
+    int64_t cells = 0;
+    bool lent = false;
+    int returned = 0;
+    const auto read = [&](int64_t at, int64_t n, int64_t total, bool returns, bool room) {
+        const bool ok = read_backed(read_positions(at, n, total), lent, [&](int64_t want) { return cells >= want; },
+            [&] { ++returned; lent = !returns; return returns; },
+            [&](int64_t want) { if (room) cells = want; return room && !lent; });
+        lent = lent || ok;
+        return ok;
+    };
+    if (!read(0, 256, 256, true, true) || cells != 256 || returned != 0) return false;
+    if (read(256, 100, 5000, false, true) || cells != 256 || returned != 1) return false;   // the loan stays out: nothing moves
+    if (read(256, 100, 5000, true, false) || cells != 256) return false;                    // no room: the read is refused
+    return read(256, 100, 5000, true, true) && cells == 5256;
+}
 }  // namespace
 
 // Model the row address at capture time, not the contents of the position table.
@@ -100,6 +153,10 @@ bool check_prompt_writes() {
 int main() {
     if (!check_prompt_writes()) {
         std::fprintf(stderr, "prompt draft K/V dispatch or store round trip failed\n");
+        return 1;
+    }
+    if (!check_read_cells()) {
+        std::fprintf(stderr, "a prompt read past its slot's cells\n");
         return 1;
     }
     constexpr int offset = 64, cell = 7;
