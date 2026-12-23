@@ -212,6 +212,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
+    case Flag::conversation_cache_page_lock: o.conversation_cache_page_lock = text == "on"; break;
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;

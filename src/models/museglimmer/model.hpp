@@ -41,6 +41,16 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
+// Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
+// the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
+inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
+    if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (!draft) return true;
+    int taps = 0;
+    for (int l : kTapLayers) taps += l >= cut.begin(1);
+    return (taps - 1) * kChunk <= pack.geo.n_embd;
+}
+
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
 /// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
 struct Mat {
@@ -137,12 +147,13 @@ private:
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
+    void release_dev_from(size_t mark);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
-    model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);
+    model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules, SplitFitMiss* miss = nullptr);
     model::Result split_pools();
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;

@@ -473,6 +473,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     const int64_t pos = (int64_t) at->ids.size();
     basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
     if (r.ok()) r = restore_running_from(at->state_a, pos);
+    if (r.ok()) r = session().set_history(at->ids.data(), pos);
     if (!r.ok()) { e = r.message; return false; }
     return true;
 }

@@ -309,7 +309,8 @@ expert's rows on each, summed across the cards after each half layer. Every expe
   (RTX 5060 Ti)`. Either card may be listed first; the first card plans the window products' splits for both.
 - **Link:** with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`) each card writes its sums straight into
   the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
-  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one.
+  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one. In every mode the start copies test
+  data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory.
 - **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
   the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
 - **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the

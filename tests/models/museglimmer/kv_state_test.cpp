@@ -4,8 +4,9 @@
 // saves to the same bytes and decodes the same greedy tokens; filled to within 12 positions of the context end, fewer
 // than a drafter block, the drafter offers nothing and the last positions still decode. Needs a Muse Glimmer pack
 // (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either, and leaves the tensor cases out with fewer
-// than two GPUs; `--tensor` runs only the two-card tensor cases and exits 77 without two GPUs; the drafter's checks need
-// a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
+// than two GPUs; `--tensor` runs only the two-card tensor cases and exits 77 without two GPUs; `--split` runs only the
+// two-card split cases (hand-off, stop/resume and fp8 checks); the drafter's checks need a pack that carries it. The
+// cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -15,6 +16,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -128,7 +130,63 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
     compare();
 }
 
-void run(const std::string& pack, const char* kv, bool drafter, bool tensor) {
+enum class Mode { Single, Split, Tensor };
+
+// Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the hand-off.
+void split_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
+    using models::museglimmer::kChunk;
+    const bool drafter = m.has_drafter();
+    const bool ahead = models::museglimmer::split_ahead(m.pack(), m.cut(), drafter);
+    const auto rings = save(s, p.n_tokens);
+    std::vector<core::ConversationKv> cells;
+    need(s.save_cells(cells, p.n_tokens), "save split cells");
+    const auto draft = [&] {
+        std::vector<int32_t> ids(15);
+        if (drafter) {
+            float conf[15]{};
+            int n = 0;
+            need(s.draft_begin(1000, p.n_tokens, 15), "split draft_begin");
+            need(s.draft_end(ids.data(), conf, 15, n, {}), "split draft_end");
+            check(n == 15, "full split draft block");
+        }
+        return ids;
+    };
+    const auto expected = draft();
+    const auto compare = [&] {
+        check(save(s, p.n_tokens) == rings, "identical split window rings");
+        std::vector<core::ConversationKv> got;
+        need(s.save_cells(got, p.n_tokens), "read split cells");
+        check(cells.size() == got.size() && std::equal(cells.begin(), cells.end(), got.begin(), [](const auto& a, const auto& b) {
+            return a.k == b.k && a.v == b.v;
+        }), "identical split global cells");
+        if (drafter) check(draft() == expected, "identical split drafts");
+    };
+    model::PrefillRequest q = p;
+    for (int i = 0; i < p.n_tokens; i += q.n_tokens) {
+        q.pos = i, q.tokens = p.tokens + i, q.n_tokens = std::min(kChunk, p.n_tokens - i);
+        need(s.prefill_chunk(q), "one chunk at a time");
+    }
+    compare();
+    // A session can resume inside a grid chunk. The first and last pieces are then both short.
+    q = p;
+    q.n_tokens = 219;
+    need(s.prefill_chunk(q), "partial first chunk");
+    q.pos = q.n_tokens, q.tokens += q.n_tokens, q.n_tokens = p.n_tokens - q.n_tokens;
+    need(s.prefill_chunk(q), "resume inside the grid");
+    compare();
+    q = p;
+    int reached = 0;
+    q.progress = [&](int n) { reached = n; };
+    q.stop = [&] { return reached > 0; };
+    need(s.prefill_chunk(q), "stop a split read");
+    check(reached == (ahead ? 2 : 1) * kChunk, "only the in-flight chunk drains after a stop");
+    q = p;
+    q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
+    need(s.prefill_chunk(q), "resume a split read");
+    compare();
+}
+
+void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -138,7 +196,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool tensor) {
     req.kv = kv;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
-    if (tensor) {
+    if (mode == Mode::Tensor) {
         req.gpus.mode = program::GpuMode::Tensor;
         for (int d = 0; d < 2; ++d) {
             model::GpuCards::Card card;
@@ -147,13 +205,26 @@ void run(const std::string& pack, const char* kv, bool drafter, bool tensor) {
             card.label = "GPU " + std::to_string(d);
             req.gpus.cards.push_back(card);
         }
+    } else if (mode == Mode::Split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
     }
     model::Started started;
     need(a->start(req, started), "start");
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (") + (tensor ? "tensor, --kv " : "--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (") + (mode == Mode::Tensor ? "tensor, --kv " : mode == Mode::Split ? "split, --kv " : "--kv ") + kv + ")";
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
@@ -161,7 +232,8 @@ void run(const std::string& pack, const char* kv, bool drafter, bool tensor) {
     p.n_tokens = kPrompt - 1;
     p.total_tokens = kPrompt - 1;
     need(s.prefill_chunk(p), "prefill");
-    if (tensor) pipelined_read(s, p, static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model));
+    if (mode == Mode::Tensor) pipelined_read(s, p, static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model));
+    else if (mode == Mode::Split) split_read(s, p, static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model));
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
     const int64_t at = kPrompt - 1 + 8;
     int32_t ids[32] = {};
@@ -219,9 +291,10 @@ void run(const std::string& pack, const char* kv, bool drafter, bool tensor) {
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     std::string pack;
-    bool tensor_only = false;
+    bool tensor_only = false, split_run = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--tensor") == 0) tensor_only = true;
+        else if (std::strcmp(argv[i], "--split") == 0) split_run = true;
         else if (pack.empty()) pack = argv[i];
     }
     if (pack.empty() && env) pack = env;
@@ -234,20 +307,29 @@ int main(int argc, char** argv) {
         std::printf("skip: --tensor needs two CUDA devices (found %d)\n", devices);
         return 77;
     }
+    if (split_run && devices < 2) {
+        std::printf("skip: --split needs two CUDA devices (found %d)\n", devices);
+        return 77;
+    }
     if (tensor_only) std::printf("note: --tensor runs only the two-card tensor cases\n");
+    if (split_run) std::printf("note: --split runs only the two-card split cases\n");
     program::CommonOptions o;
     o.model = pack;
     const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
-    if (tensor_only) {
-        for (const char* kv : {"int8", "fp16", "fp8", "nvfp4"}) run(pack, kv, drafter, true);
-    } else {
-        for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, false);
+    if (split_run) {
+        for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, Mode::Split);
+        run(pack, "fp8", drafter, Mode::Split);
+        if (drafter) run(pack, "int8", false, Mode::Split);
+    }
+    if (!tensor_only && !split_run) {
+        for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, Mode::Single);
         if (devices < 2) {
             std::printf("skip: tensor cases need two CUDA devices (found %d)\n", devices);
-        } else {
-            for (const char* kv : {"int8", "fp16", "fp8", "nvfp4"}) run(pack, kv, drafter, true);
         }
+    }
+    if (tensor_only || (!split_run && devices >= 2)) {
+        for (const char* kv : {"int8", "fp16", "fp8", "nvfp4"}) run(pack, kv, drafter, Mode::Tensor);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
