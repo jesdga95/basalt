@@ -12,6 +12,7 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -186,7 +187,7 @@ void split_read(model::ModelSession& s, const model::PrefillRequest& p, const mo
     compare();
 }
 
-void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
+void run(const std::string& pack, const char* kv, bool drafter, Mode mode, bool kv_host_vmm = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -194,6 +195,7 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
     req.max_context = kContext;
     req.sessions = 1;
     req.kv = kv;
+    req.kv_host_vmm = kv_host_vmm;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
     if (mode == Mode::Tensor) {
@@ -224,7 +226,8 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (") + (mode == Mode::Tensor ? "tensor, --kv " : mode == Mode::Split ? "split, --kv " : "--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (") + (mode == Mode::Tensor ? "tensor, --kv " : mode == Mode::Split ? "split, --kv " : "--kv ") + kv +
+                              (kv_host_vmm ? " --kv-resident host)" : ")");
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
@@ -345,6 +348,8 @@ int main(int argc, char** argv) {
     }
     if (!tensor_only && !split_run) {
         for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, Mode::Single);
+        if (core::vmm::host_granularity() > 0)
+            for (const char* kv : {"fp16", "nvfp4"}) run(pack, kv, drafter, Mode::Single, true);
         if (devices < 2) {
             std::printf("skip: tensor cases need two CUDA devices (found %d)\n", devices);
         }

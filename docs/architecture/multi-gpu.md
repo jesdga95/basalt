@@ -185,7 +185,7 @@ pinned host memory; the first card holds half of every expert and runs the draft
 `dense_i8` and `hc_fp8` rows and a server or bench start, and its output is not bitwise against one card
 ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
 
-**Muse Glimmer 1.5** runs its release NVFP4 pack in tensor; STQ-Trellis and 8-bit (MXFP8) packs run on one card or with `--gpu-mode split` only.
+**Muse Glimmer 1.5** runs its release NVFP4 pack in tensor; STQ-Trellis and 8-bit (MXFP8) packs and `--kv-resident host` run on one card or with `--gpu-mode split` only.
 It splits each layer's attention heads, KV heads and MLP width in half (each must be even), repeats the norms and input scales
 on both cards, and gives each card its half of every layer's KV cache. Every sharded projection must be NVFP4 on its tile
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
