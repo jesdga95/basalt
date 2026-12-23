@@ -1,0 +1,47 @@
+{
+  "submitter": "R6DJO",
+  "date": "2026-12-23",
+  "commit": "a4938fb580",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 6.9,
+      "sm_mhz": 2820,
+      "mem_mhz": 15001
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 6.9,
+      "sm_mhz": 2812,
+      "mem_mhz": 15001
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "Intel Xeon CPU E5-2690 v4, 14 cores",
+  "ram_gbps": 53.3,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 1574.4,
+  "prefill_64k_tps": 871.2,
+  "decode_tps": 531.4,
+  "decode_conv_tps": 234.7,
+  "decode_struct_tps": 753.6,
+  "decode_prose_tps": 303.7,
+  "accept_conv_pct": 97.7,
+  "accept_struct_pct": 99.9,
+  "accept_prose_pct": 99.9,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 14.5,
+  "draft_len_prose": 2.9,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}
