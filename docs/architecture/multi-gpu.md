@@ -215,6 +215,7 @@ Model-specific peer behaviour worth knowing when extending:
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
   there after the main card's own taps, in their order, so the drafts are those of one card.
+  A lone request's window verifies the drafter's tree, each card on its own layers' cells.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.
