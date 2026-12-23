@@ -156,6 +156,7 @@ struct TierAsk {
     int peer_slots = 0;             ///< homes per layer on the second cards
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
+    uint64_t host_physical = 0;   ///< the RAM alone where host_available is bounded by the commit charge, else 0
     uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};
 };
 
