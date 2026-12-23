@@ -263,7 +263,8 @@ int main() {
         Harness h({10, 11, 3, 4, 5, 6}, 7);
         h.opts.image_pad_id = 4;
         h.req.geni = true;
-        h.req.ppl = &basalt::program::PplGate::get();
+        basalt::program::PplGate::Session gate(basalt::program::PplGate::get());
+        h.req.ppl = &gate;
         h.rt.req_imgs = {{3, 42}};
         h.rt.live = {10, 11, 1, 2};
         h.req.respell_prompt();
