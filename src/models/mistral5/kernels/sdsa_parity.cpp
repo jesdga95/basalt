@@ -538,6 +538,35 @@ void bench_idx_topk_depth(cudaStream_t st) {
     for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
 }
 
+// Give the prefix exactly its strided rows. Separate mapped allocations catch reads across a page.
+struct SplitCache {
+    SdsaCache c{};
+    std::vector<uint8_t*> pages;
+    SplitCache(KvFmt fmt, int prefix, int64_t keys) {
+        const size_t rb = kv_row_bytes(fmt);
+        c.fmt = fmt;
+        c.cs = (int64_t) rb + 192;
+        c.resident = prefix;
+        c.kv = zeros<uint8_t>((size_t) prefix * c.cs);
+        std::vector<uint8_t*> table;
+        for (int64_t i = prefix; i < keys; i += kKvPage) {
+            uint8_t *page = nullptr, *mapped = nullptr;
+            ck(cudaHostAlloc((void**) &page, kKvPage * rb, cudaHostAllocMapped), "mapped KV");
+            ck(cudaHostGetDevicePointer((void**) &mapped, page, 0), "mapped KV pointer");
+            std::memset(page, 0, kKvPage * rb);
+            pages.push_back(page);
+            table.push_back(mapped);
+        }
+        c.pages = dev(table);
+    }
+    ~SplitCache() {
+        cudaFree(c.kv);
+        cudaFree(c.pages);
+        cudaFree(c.staged);
+        for (auto* p : pages) cudaFreeHost(p);
+    }
+};
+
 void test_attend_and_q8_parity(cudaStream_t st) {
     constexpr int kHeads = 16, kTop = 2048;
     const int64_t n_keys = 4096;
@@ -549,7 +578,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     auto q_in = rnd((size_t) 16 * ld_q, -1.5f, 1.5f, 303);
     std::vector<int32_t> all_pos((size_t) n_keys), sel_h((size_t) 16 * kTop); std::iota(all_pos.begin(), all_pos.end(), 0);
     for (int r = 0; r < 16; ++r) for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 2 + r) % n_keys);
-    const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 64, 2048, 4095, 15, 1999, 3000, 2049};
+    const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 129, 2048, 4095, 2175, 2176, 3000, 2049};
     float *d_k = dev(k_in), *d_v = dev(v_in), *d_k2 = dev(k_in2), *d_v2 = dev(v_in2), *d_q = dev(q_in);
     int32_t *d_all_pos = dev(all_pos), *d_qpos = dev(qpos_h), *d_sel = dev(sel_h);
     void* d_scr = zeros<uint8_t>(attn_scratch_bytes(16, kHeads, kTop, n_keys));
@@ -645,8 +674,8 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, c_a, st);
             kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, c_b, st);
 
-            const uint8_t* h_tab[4] = {c_a.kv, c_b.kv, c_a.kv, c_b.kv};
-            const uint8_t** d_tab = nullptr;
+            const KvRows h_tab[4] = {c_a.rows(), c_b.rows(), c_a.rows(), c_b.rows()};
+            KvRows* d_tab = nullptr;
             ck(cudaMalloc((void**) &d_tab, sizeof(h_tab)), "malloc tab");
             ck(cudaMemcpyAsync(d_tab, h_tab, sizeof(h_tab), cudaMemcpyHostToDevice, st), "cpy tab");
             SdsaCache none = c_a;
@@ -668,6 +697,37 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             const auto b_ref = host(static_cast<const uint8_t*>(d_q8_ref), nb4);
             std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend_q8_1 row_kv multi-cache strided bit-exact (fmt=%d)", (int) fmt);
             expect(b_tab == b_ref, rmsg);
+
+            SplitCache a(fmt, 128, n_keys), b(fmt, 128, n_keys);
+            kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, a.c, st);
+            kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, b.c, st);
+            const KvRows split_tab[] = {a.c.rows(), b.c.rows(), a.c.rows(), b.c.rows()};
+            ck(cudaMemcpyAsync(d_tab, split_tab, sizeof(split_tab), cudaMemcpyHostToDevice, st), "split row table");
+            ck(cudaMemsetAsync(d_q8_fused, 0, nb4, st), "clear split output");
+            sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, a.c, n_keys, d_scr, d_q8_fused, st, d_tab);
+            ck(cudaStreamSynchronize(st), "split table");
+            expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref, "mapped multi-slot q8 bits");
+
+            const size_t bytes = kv_row_bytes(fmt);
+            const auto packed = host(cache.kv, (size_t) n_keys * bytes);
+            const auto prefix = host(a.c.kv, (size_t) a.c.resident * a.c.cs);
+            bool same = true;
+            for (int i = 0; i < n_keys; ++i) {
+                const int j = i - a.c.resident;
+                const auto* p = j < 0 ? prefix.data() + i * a.c.cs : a.pages[j / kKvPage] + (j % kKvPage) * bytes;
+                if (std::memcmp(p, packed.data() + i * bytes, bytes)) same = false;
+            }
+            expect(same, "strided prefix and mapped K/V bytes");
+            for (bool stage : {false, true}) {
+                if (stage) a.c.staged = dev(std::vector<uint8_t>(packed.begin() + a.c.resident * bytes, packed.end()));
+                sdsa_attend(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, a.c, n_keys, d_scr, d_out, st);
+                sdsa_attend_rows(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, a.c, d_out_rows, st);
+                ck(cudaStreamSynchronize(st), "split attention");
+                const auto out = host(d_out, h16.size()), prompt = host(d_out_rows, hrows.size());
+                expect(std::memcmp(out.data(), h16.data(), h16.size() * sizeof(float)) == 0 &&
+                       std::memcmp(prompt.data(), hrows.data(), hrows.size() * sizeof(float)) == 0,
+                       stage ? "staged attention bits" : "mapped attention bits");
+            }
 
             // Also test 4-byte-only stride fallback (not 16-byte aligned).
             const int64_t cs4 = (int64_t) kv_row_bytes(fmt) + 4;
@@ -752,90 +812,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         cudaFree(p);
 }
 
-// TP=2 8-head specialization parity: sdsa_attend and sdsa_attend_rows at heads=8 vs FP64 CPU ref
-// and bit-exact vs heads=16 padded with 8 zero heads (across Fp8, Int8, Bf16).
-void test_attend_h8_parity(cudaStream_t st) {
-    constexpr int kH8 = 8, kH16 = 16, kTop = 2048, kRows = 4;
-    const int64_t n_keys = 3072;
-    const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
-    const auto k_in = rnd((size_t) n_keys * kSdsaHeadDim, -1.f, 1.f, 901);
-    const auto v_in = rnd((size_t) n_keys * kSdsaHeadDim, -1.f, 1.f, 902);
-    const auto q8_raw = rnd((size_t) kRows * kH8 * kSdsaHeadDim, -1.f, 1.f, 903);
-    std::vector<float> q16_in((size_t) kRows * kH16 * kSdsaHeadDim, 0.f);
-    for (int r = 0; r < kRows; ++r)
-        std::memcpy(&q16_in[(size_t) r * kH16 * kSdsaHeadDim], &q8_raw[(size_t) r * kH8 * kSdsaHeadDim],
-                    (size_t) kH8 * kSdsaHeadDim * sizeof(float));
-    std::vector<int32_t> all_pos((size_t) n_keys), qpos = {127, 511, 2047, 3071};
-    std::iota(all_pos.begin(), all_pos.end(), 0);
-    std::vector<int32_t> sel_h((size_t) kRows * kTop);
-    for (int r = 0; r < kRows; ++r)
-        for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 3 + r * 5) % (qpos[r] + 1));
-    float *dk = dev(k_in), *dv = dev(v_in), *dq8 = dev(q8_raw), *dq16 = dev(q16_in);
-    int32_t *d_all = dev(all_pos), *d_qpos = dev(qpos), *d_sel = dev(sel_h);
-    float *o8 = zeros<float>((size_t) kRows * kH8 * kSdsaHeadDim), *o16 = zeros<float>((size_t) kRows * kH16 * kSdsaHeadDim);
-    float *or8 = zeros<float>((size_t) kRows * kH8 * kSdsaHeadDim), *or16 = zeros<float>((size_t) kRows * kH16 * kSdsaHeadDim);
-    void* scr = zeros<uint8_t>(std::max(attn_scratch_bytes(kRows, kH8, kTop, n_keys), attn_scratch_bytes(kRows, kH16, kTop, n_keys)));
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
-        SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
-        kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
-        sdsa_attend(dq8, kH8 * kSdsaHeadDim, d_qpos, d_sel, kRows, kH8, kTop, scale, c, n_keys, scr, o8, st);
-        sdsa_attend(dq16, kH16 * kSdsaHeadDim, d_qpos, d_sel, kRows, kH16, kTop, scale, c, n_keys, scr, o16, st);
-        sdsa_attend_rows(dq8, kH8 * kSdsaHeadDim, d_qpos, d_sel, kRows, kH8, kTop, scale, c, or8, st);
-        sdsa_attend_rows(dq16, kH16 * kSdsaHeadDim, d_qpos, d_sel, kRows, kH16, kTop, scale, c, or16, st);
-        ck(cudaStreamSynchronize(st), "h8 attend");
-        const auto h8 = host(o8, (size_t) kRows * kH8 * kSdsaHeadDim), h16 = host(o16, (size_t) kRows * kH16 * kSdsaHeadDim);
-        const auto hr8 = host(or8, (size_t) kRows * kH8 * kSdsaHeadDim), hr16 = host(or16, (size_t) kRows * kH16 * kSdsaHeadDim);
-        bool exact_a = true, exact_r = true;
-        for (int r = 0; r < kRows; ++r)
-            for (int i = 0; i < kH8 * kSdsaHeadDim; ++i) {
-                if (std::memcmp(&h8[(size_t) r * kH8 * kSdsaHeadDim + i], &h16[(size_t) r * kH16 * kSdsaHeadDim + i], 4) != 0) exact_a = false;
-                if (std::memcmp(&hr8[(size_t) r * kH8 * kSdsaHeadDim + i], &hr16[(size_t) r * kH16 * kSdsaHeadDim + i], 4) != 0) exact_r = false;
-            }
-        const auto hkv = host(c.kv, (size_t) n_keys * kv_row_bytes(fmt));
-        const size_t rb = kv_row_bytes(fmt);
-        auto dec = [&](int64_t key, int part, double out_v[kSdsaHeadDim]) {
-            const uint8_t* row = hkv.data() + (size_t) key * rb;
-            if (fmt == KvFmt::Bf16) {
-                const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
-                for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
-            } else {
-                float sc[4];
-                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
-                for (int d = 0; d < kSdsaHeadDim; ++d) {
-                    const uint8_t cd = row[part * kSdsaHeadDim + d];
-                    out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(cd) : (double) (int8_t) cd) * (double) sc[part * 2 + (d >= 128)];
-                }
-            }
-        };
-        double max_abs = 0.0, max_abs_r = 0.0;
-        for (int h = 0; h < kH8; ++h) {
-            std::vector<double> scores((size_t) kTop);
-            double mx = -1e300, sum = 0.0, acc[kSdsaHeadDim] = {};
-            for (int ki = 0; ki < kTop; ++ki) {
-                double kk[kSdsaHeadDim]; dec(sel_h[(size_t) 3 * kTop + ki], 0, kk);
-                double dot = 0.0;
-                for (int d = 0; d < kSdsaHeadDim; ++d) dot += (double) q8_raw[((size_t) 3 * kH8 + h) * kSdsaHeadDim + d] * kk[d];
-                scores[(size_t) ki] = dot * scale; mx = std::max(mx, scores[(size_t) ki]);
-            }
-            for (int ki = 0; ki < kTop; ++ki) {
-                const double w = std::exp(scores[(size_t) ki] - mx); sum += w;
-                double vv[kSdsaHeadDim]; dec(sel_h[(size_t) 3 * kTop + ki], 1, vv);
-                for (int d = 0; d < kSdsaHeadDim; ++d) acc[d] += w * vv[d];
-            }
-            for (int d = 0; d < kSdsaHeadDim; ++d) {
-                const double ref = acc[d] / sum;
-                max_abs = std::max(max_abs, std::fabs((double) h8[((size_t) 3 * kH8 + h) * kSdsaHeadDim + d] - ref));
-                max_abs_r = std::max(max_abs_r, std::fabs((double) hr8[((size_t) 3 * kH8 + h) * kSdsaHeadDim + d] - ref));
-            }
-        }
-        char msg[160];
-        std::snprintf(msg, sizeof(msg), "sdsa_attend h8 vs h16-pad bit-exact & fp64 (fmt=%d max=%.2e rows=%.2e)", (int) fmt, max_abs, max_abs_r);
-        expect(exact_a && exact_r && max_abs < 5e-3 && max_abs_r < 5e-3, msg);
-        cudaFree(c.kv);
-    }
-    for (void* p : {(void*) dk, (void*) dv, (void*) dq8, (void*) dq16, (void*) d_all, (void*) d_qpos, (void*) d_sel,
-                    (void*) o8, (void*) o16, (void*) or8, (void*) or16, scr}) cudaFree(p);
-}
+#include "sdsa_parity_h8.inc"
 
 void run_microbenches(cudaStream_t st) {
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -882,6 +859,11 @@ void run_microbenches(cudaStream_t st) {
     bench("sdsa_attend_q8_1 rows=4 nk=2048 fp8", 100, 4.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 4, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_q8, st); });
     bench("sdsa_attend rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, n_keys, d_att_scr, d_out, st); });
     bench("sdsa_attend_rows rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8), [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
+
+    // Like the resident measurement above, this reuses the same selected keys (hot cache, logical bytes).
+    SplitCache split(KvFmt::Fp8, 8192, n_keys);
+    bench("mapped sdsa_attend_q8_1 rows=1 nk=2048 fp8", 100, 2048.0 * kv_row_bytes(KvFmt::Fp8),
+          [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 1, kHeads, kTop, scale, split.c, n_keys, d_att_scr, d_q8, st); });
 
     cudaEventDestroy(ev0);
     cudaEventDestroy(ev1);

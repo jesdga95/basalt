@@ -514,11 +514,11 @@ void test_sdsa(KvFmt fmt) {
             sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o5, nullptr);
             const auto o5 = host(d_o5, (size_t) R * heads * D), sc2 = host(d_sc2, (size_t) P * lds);
             // a launch's rows from a table of caches (as a batch's conversations): each row the same bits
-            const uint8_t* tab_h[64];
-            for (int r = 0; r < R; ++r) tab_h[r] = c2.kv;
-            const uint8_t** tab = nullptr;
-            cudaMalloc((void**) &tab, sizeof(void*) * (size_t) R);
-            cudaMemcpy(tab, tab_h, sizeof(void*) * (size_t) R, cudaMemcpyHostToDevice);
+            KvRows tab_h[64];
+            for (int r = 0; r < R; ++r) tab_h[r] = c2.rows();
+            KvRows* tab = nullptr;
+            cudaMalloc((void**) &tab, sizeof(KvRows) * (size_t) R);
+            cudaMemcpy(tab, tab_h, sizeof(KvRows) * (size_t) R, cudaMemcpyHostToDevice);
             float* d_o6 = zeros<float>((size_t) R * heads * D);
             SdsaCache none = c2;
             none.kv = nullptr;
