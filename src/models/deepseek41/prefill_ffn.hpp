@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class ExpertTier;
+}  // namespace basalt::core
+
 namespace basalt::prefill {
 class PeerShare;
 struct ShareRates;
@@ -91,5 +95,10 @@ public:
 /// single card runs them.
 std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
                                              int card = 0);
+
+/// Pre-calibrates per-format CPU prefill rates during model attach so the first eligible prompt request incurs zero
+/// calibration latency. No-op when adaptive CPU prefill is not eligible (peer/split/STQ/reproducible/single-worker/
+/// integrated GPU/insufficient RAM experts).
+void warm_cpu_prefill_rates(const DsModel& model, core::ExpertTier& tier, int device, int tier_lo, int run_layers);
 
 }  // namespace basalt::models::deepseek41

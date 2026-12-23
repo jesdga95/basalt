@@ -154,10 +154,11 @@ modes it runs.
   and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
   concurrent expert streaming.
 - On one discrete card, prompt chunks of at least 128 tokens below the read-ahead threshold can split pinned RAM
-  experts between the GPU and CPU. The planner measures CPU costs once per model instance, format and active worker count.
-  It considers experts with fewer rows first, copies only distinct input tokens and charges for each returned output row.
-  Peer or split configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the
-  fixed small-row rule. Read-ahead and decode use their own schedules.
+  experts between the GPU and CPU. The planner measures CPU costs once per format during model attach (and again only
+  if the active worker count changes), so the first eligible prompt incurs no calibration latency. It considers experts
+  with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
+  configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
+  small-row rule. Read-ahead and decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
