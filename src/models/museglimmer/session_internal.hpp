@@ -260,9 +260,11 @@ private:
     bool tensor_init(std::string& err);
     bool tensor_sync() const;
     KvSegs kv_segs_rank(int l, int rank) const;
-    void tensor_layers(Shared& x, int rank, int rows, int64_t full_keys, cudaStream_t st, bool tree);
-    void tensor_rank_body(int rank, int rows, int head, int64_t full_keys, float* logits, bool tree);
-    bool tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
+    // a card's part of a window: its rows in, layer after layer, and the main card's head
+    void tensor_begin(int rank, int rows);
+    void tensor_layer(int l, int rank, int rows, bool tree);
+    void tensor_head(int rows, int head, float* logits);
+    bool tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false);
     void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0);
     int tensor_read(const model::PrefillRequest& r, int t0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
@@ -284,7 +286,6 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
-    std::map<uint64_t, std::array<core::CapturedGraph, kTensorCards>> tensor_graphs_;   // [tensor] by window shape
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;

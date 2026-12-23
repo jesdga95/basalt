@@ -1,10 +1,9 @@
 // src/models/museglimmer/tensor.hpp - two-card tensor parallelism (gpu-mode tensor) for Muse Glimmer: every layer's
 // attention heads, KV heads and MLP projections are sharded across two cards, each card holding half the layer weights and
-// half the KV cache. Decode windows run one CUDA graph per card with fused mapped-memory AllReduces; prompt chunks run both
+// half the KV cache. Decode windows run both cards' kernels in step with fused mapped-memory AllReduces; prompt chunks run both
 // cards concurrently over sharded W4A4 projections and flash attention.
 #pragma once
 
-#include "basalt/core/graph.hpp"
 #include "basalt/model/batch_window.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -16,6 +15,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -54,8 +54,8 @@ struct PromptLane {
     cudaEvent_t committed = nullptr;                    ///< the chunk's rows are in the drafter's rings
 };
 
-/// What a tensor-parallel model's sessions share across the two cards: rank 1's stream and scratch, the exchange buffers of
-/// decode windows and prompt chunks, and the batch windows' graph LRU. With peer access both ways each card's inbox (what
+/// What a tensor-parallel model's sessions share across the two cards: rank 1's stream and scratch, and the exchange buffers of
+/// decode windows and prompt chunks. With peer access both ways each card's inbox (what
 /// the other card sends it, and the flags it waits on) is in its own VRAM and the other card writes it; without, both
 /// cards' inboxes are in one mapped page-locked slab.
 struct TensorShared {
@@ -68,7 +68,7 @@ struct TensorShared {
     uint64_t* gen_dev[kTensorCards] = {};
     TpLink decode_link[kTensorCards];
     bool p2p = false;                        ///< the cards write each other's memory
-    model::GraphLru<std::array<core::CapturedGraph, kTensorCards>> batch{128};
+    std::set<uint64_t> loaded;               ///< the sets of kernels the windows so far have put on the cards (tensor_window)
     /// Two chunks of a long read run at once: lane 0 on the sessions' own prompt paths and streams, lane 1 on these.
     PromptLane lanes[2];
     std::unique_ptr<PromptPath> ahead[kTensorCards];

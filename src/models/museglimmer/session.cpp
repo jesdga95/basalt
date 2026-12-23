@@ -139,7 +139,6 @@ Session::~Session() {
     tensor_sync();
     graphs_.clear();
     split_graphs_.clear();
-    tensor_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)

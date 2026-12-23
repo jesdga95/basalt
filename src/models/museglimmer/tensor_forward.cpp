@@ -1,5 +1,5 @@
 // src/models/museglimmer/tensor_forward.cpp - two-card tensor-parallel execution (tensor.hpp): shared mapped-memory slab,
-// per-card CUDA graphs for decode and batch windows, and concurrent sharded prompt chunks.
+// decode and batch windows launched on both cards in step, and concurrent sharded prompt chunks.
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/card_link.hpp"
@@ -46,7 +46,6 @@ InboxLayout inbox_layout(int tile_rows, int E) {
 
 TensorShared::~TensorShared() {
     sync();
-    batch.clear();
     for (int r = 0; r < kTensorCards; ++r) {
         const core::OnDevice on(devs[r]);
         ahead[r].reset();
@@ -272,102 +271,102 @@ KvSegs Session::kv_segs_rank(int l, int rank) const {
     return s;
 }
 
-void Session::tensor_layers(Shared& x, int rank, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
-    const int E = g_.n_embd;
-    const int n_head = g_.n_head / 2;
-    const int n_kv = g_.n_kv / 2;
-    const int64_t qd = (int64_t) n_head * g_.hd;
-    const int64_t kd = (int64_t) n_kv * g_.hd;
-    const int64_t QG = 2 * qd + 2 * kd;
-    const int32_t* pos = x.io + x.R;
-    const TpLink& link = sh_->tensor->decode_link[rank];
-    constexpr int64_t kWarmKeys = 8192;
-
-    for (int l = 0; l < g_.n_layers; ++l) {
-        const LayerWeights& w = m_.layer(l, rank);
-        const LayerShape& s = w.sh;
-        product(x, w.qgkv, x.qg, QG, rows, x.act, st);
-        Prep p;
-        p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
-        p.pos = pos;
-        p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
-        p.sh = s;
-        p.kv_type = m_.layer_kv_type(l);
-        p.q_out = x.qp;
-        p.kv = kv_segs_rank(l, rank);
-        p.tree = tree ? x.tree : nullptr;
-        p.warm_keys = kWarmKeys;
-        attn_prep(p, rows, st);
-
-        Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
-        a.kv = p.kv;
-        a.max_keys = s.window > 0 ? s.window : full_keys;
-        a.scratch = x.attn_scr;
-        a.act = x.act;
-        a.tree = p.tree;
-        attn_rows(a, qd, rows, st);
-
-        product(x, w.o, x.tmp, E, rows, x.act, st);
-        tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st);
-
-        {
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, w.gate.rows};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, w.up.rows};
-            c.n = 2;
-            c.epi = wg::Epilogue::SwiGLU;
-            c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, st);
-        }
-        product(x, w.down, x.mlp, E, rows, x.act_h, st);
-
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {
-            fe.next_w = m_.layer(l + 1, rank).attn_norm;
-            fe.act = x.act;
-        } else if (rank == 0) {
-            fe.next_w = m_.output_norm();
-            fe.xn = x.xn;
-        }
-        tp_allreduce_ffn_end(fe, rows, E, link, st);
-
-        if (rank == 0) {
-            for (int j = 0; j < kTaps; ++j)
-                if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
-        }
-    }
-}
-
-void Session::tensor_rank_body(int rank, int rows, int head, int64_t full_keys, float* logits, bool tree) {
+void Session::tensor_begin(int rank, int rows) {
     TensorShared& ts = *sh_->tensor;
     const int E = g_.n_embd;
-    bk::PdlScope pdl(true, true);
-    if (rank == 0) {
-        Shared& x = *x_;
-        const Mat& em = m_.embedding();
-        embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
-        wg::norm_pack(x.x, m_.layer(0, 0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], stream_);
-        tensor_layers(x, 0, rows, full_keys, stream_, tree);
-        if (head <= 0) return;
-        wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-        const Mat& hm = m_.head();
-        product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-        softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
-    } else {
-        Shared& x = *ts.sh1;
-        tp_broadcast_recv(x.x, x.act, rows, E, ts.decode_link[1], ts.stream1);
-        tensor_layers(x, 1, rows, full_keys, ts.stream1, tree);
-    }
+    if (rank != 0) return tp_broadcast_recv(ts.sh1->x, ts.sh1->act, rows, E, ts.decode_link[1], ts.stream1);
+    Shared& x = *x_;
+    const Mat& em = m_.embedding();
+    embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
+    wg::norm_pack(x.x, m_.layer(0, 0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], stream_);
 }
 
-// A window on both cards, one graph a card. `tree`: a tree window (tree_window), whose key tables forward staged in tree_h_
-// and on the main card; the other card gets its own copy (`shape` holds the tree's bit, so its graphs are its own).
-bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree) {
+void Session::tensor_layer(int l, int rank, int rows, bool tree) {
+    const TensorShared& ts = *sh_->tensor;
+    Shared& x = rank == 0 ? *x_ : *ts.sh1;
+    const cudaStream_t st = rank == 0 ? stream_ : ts.stream1;
+    const TpLink& link = ts.decode_link[rank];
+    const int E = g_.n_embd;
+    const int64_t qd = (int64_t) (g_.n_head / 2) * g_.hd;
+    const int64_t kd = (int64_t) (g_.n_kv / 2) * g_.hd;
+    const int64_t QG = 2 * qd + 2 * kd;
+    const int32_t* pos = x.io + x.R;
+    constexpr int64_t kWarmKeys = 8192;
+
+    const LayerWeights& w = m_.layer(l, rank);
+    const LayerShape& s = w.sh;
+    product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+    Prep p;
+    p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+    p.pos = pos;
+    p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
+    p.sh = s;
+    p.kv_type = m_.layer_kv_type(l);
+    p.q_out = x.qp;
+    p.kv = kv_segs_rank(l, rank);
+    p.tree = tree ? x.tree : nullptr;
+    p.warm_keys = kWarmKeys;
+    attn_prep(p, rows, st);
+
+    Attn a;
+    a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+    a.kv = p.kv;
+    a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
+    a.scratch = x.attn_scr;
+    a.act = x.act;
+    a.tree = p.tree;
+    attn_rows(a, qd, rows, st);
+
+    product(x, w.o, x.tmp, E, rows, x.act, st);
+    tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st);
+
+    {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = E;
+        c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, w.gate.rows};
+        c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, w.up.rows};
+        c.n = 2;
+        c.epi = wg::Epilogue::SwiGLU;
+        c.act_out = x.act_h;
+        wg::gemm(c, x.act, rows, x.ws, st);
+    }
+    product(x, w.down, x.mlp, E, rows, x.act_h, st);
+
+    FfnEnd fe;
+    fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+    if (l + 1 < g_.n_layers) {
+        fe.next_w = m_.layer(l + 1, rank).attn_norm;
+        fe.act = x.act;
+    } else if (rank == 0) {
+        fe.next_w = m_.output_norm();
+        fe.xn = x.xn;
+    }
+    tp_allreduce_ffn_end(fe, rows, E, link, st);
+
+    for (int j = 0; rank == 0 && j < kTaps; ++j)
+        if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
+}
+
+void Session::tensor_head(int rows, int head, float* logits) {
+    if (head <= 0) return;
+    Shared& x = *x_;
+    const int E = g_.n_embd;
+    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    const Mat& hm = m_.head();
+    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+// A window on both cards, launched a layer on each at a time: the cards start while the rest goes out, where a graph holds a
+// window up for its launch (1.4 ms here) and a batch's new composition for its capture (6 ms). A kernel's first launch may
+// wait for its card, and the card for the other one's kernel, which is not out yet: the first window of a set of kernels is
+// captured once and the graph dropped, which loads them with both cards idle. `shape` names a solo window's kernels, a batch
+// window's follow from its rows.
+// `tree`: a tree window (tree_window), whose key tables forward staged in tree_h_ and on the main card; the other card gets
+// its own copy.
+bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree) {
     TensorShared& ts = *sh_->tensor;
     if (*ts.err_host != 0) {
         err = "tensor-parallel peer synchronization timed out";
@@ -379,37 +378,34 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
         if (tree)
             cudaMemcpyAsync(ts.sh1->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, ts.stream1);
     }
-    std::array<core::CapturedGraph, kTensorCards>* gs = nullptr;
-    std::vector<uint64_t> key;
-    if (view_) {
-        key = {(uint64_t) full_keys, (uint64_t) rows};
-        for (int i = 0; i < view_->n; ++i)
-            key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows,
-                                   (uint64_t) view_->head[i]});
-        gs = ts.batch.find(key);
-    } else if (auto it = tensor_graphs_.find(shape); it != tensor_graphs_.end()) {
-        gs = &it->second;
-    }
-    if (!gs) {
+    const auto run = [&](int r, bool first, auto&& f) {
+        const core::OnDevice on(ts.devs[r]);
+        const bk::PdlScope pdl(true, first);
+        f(r);
+    };
+    if (ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t) rows : shape).second) {   // kernels no window has run
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) {
-            err = "a card's stream failed before graph capture";
+            err = "a card's stream failed before a window of new kernels";
             return false;
         }
-        std::array<core::CapturedGraph, kTensorCards> fresh;
         for (int r = kTensorCards - 1; r >= 0; --r) {
             const core::OnDevice on(ts.devs[r]);
             const cudaStream_t st = r == 0 ? stream_ : ts.stream1;
-            if (!fresh[(size_t) r].begin(st, err)) return false;
-            tensor_rank_body(r, rows, head, full_keys, logits, tree);
-            if (!fresh[(size_t) r].end(st, err)) return false;
+            core::CapturedGraph load;
+            if (!load.begin(st, err)) return false;
+            run(r, true, [&](int) { tensor_begin(r, rows); });
+            run(r, false, [&](int) {
+                for (int l = 0; l < g_.n_layers; ++l) tensor_layer(l, r, rows, tree);
+                if (r == 0) tensor_head(rows, head, logits);
+            });
+            if (!load.end(st, err)) return false;
         }
-        gs = view_ ? &ts.batch.insert(std::move(key), std::move(fresh)) : &(tensor_graphs_[shape] = std::move(fresh));
     }
-    {
-        const core::OnDevice on(ts.devs[1]);
-        if (!(*gs)[1].launch(ts.stream1, err)) return false;
-    }
-    return (*gs)[0].launch(stream_, err);
+    for (int r = kTensorCards - 1; r >= 0; --r) run(r, true, [&](int) { tensor_begin(r, rows); });
+    for (int l = 0; l < g_.n_layers; ++l)
+        for (int r = kTensorCards - 1; r >= 0; --r) run(r, false, [&](int) { tensor_layer(l, r, rows, tree); });
+    run(0, false, [&](int) { tensor_head(rows, head, logits); });
+    return check(err);
 }
 
 // One chunk on lane `k`, queued: both cards run every sublayer on their half. The attention's output crosses as the NVFP4 rows
