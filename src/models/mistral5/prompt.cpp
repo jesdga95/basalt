@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -30,6 +31,7 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
+constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
@@ -298,7 +300,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
     uint64_t extra = most > 0 ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
-        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for the prompt path";
@@ -306,6 +307,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         free_b += tier->lent_bytes();
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        // above the tier's floor, with one block (the loan or the free memory beside it) as large as the staging
+        const uint64_t staging = 2 * (uint64_t) most * slot;
+        const uint64_t need = staging_need(own + extra + staging, avail, tier->lent_bytes(), tier->free_floor(),
+                                           most > 0 ? staging + kStageRoom : 0);
         if (avail >= need) break;
         // without partial_lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
         if (!shrunk && !tier->partial_lend()) {
@@ -365,11 +370,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+        // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
+        // the other chunks' streams fit beside what the buffers take.
+        const uint64_t held = tier->free_floor() + own - savings() + 2 * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
         free_b += tier->lent_bytes();
-        const uint64_t spare = free_b > need ? free_b - need : 0;
-        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
-                                        (uint64_t) whole()});
+        pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
