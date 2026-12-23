@@ -52,8 +52,7 @@ void Prefill::Run::Chunk::adapt_experts(int64_t l, const int32_t* experts, int n
     if (!expert_steps || !adapted(l, Proj::ExpertDown)) return;
     namespace ka = basalt::kernels::adapter;
     const int place = adapter_place(l, Proj::ExpertDown);
-    ka::Factors f;   // by value, as a launch argument: the row the card's table has
-    if (!g.adapters->on_card(place, owner.adapter_, m.device, f)) return;
+    const ka::Factors f = g.adapters->on_card(place, owner.adapter_, m.device);   // by value, as a launch argument
     for (int i0 = 0; i0 < n; i0 += ka::ChunkExperts::kMax) {
         ka::ChunkExperts p;
         p.n = std::min(n - i0, ka::ChunkExperts::kMax);

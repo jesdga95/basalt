@@ -399,7 +399,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     load_dev_ = device_;
     if (adapters() != nullptr) {
-        if (!bank_.upload(err)) return fail(err);
+        if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return fail(err);
         if (bank_.touches(embed_place(g))) {
             const std::vector<float> one((size_t) E, 1.0f);
             ones_ = (float*) device_buf((uint64_t) E * 4);

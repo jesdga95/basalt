@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 
 namespace basalt::adapter {
 
@@ -110,16 +111,35 @@ int Bank::by_id(uint64_t id) const {
     return kUnknown;
 }
 
-const kernels::adapter::Factors* Bank::slots(int place, int device) const {
+bool Bank::holds(int64_t first, int64_t last, bool experts, std::string& err) const {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) { err = "adapters: no current device"; return false; }
     const auto it = cards_.find(device);
-    return it == cards_.end() || it->second.table == nullptr ? nullptr : it->second.table + place;
+    for (size_t a = 0; a < adapters_.size(); ++a)
+        for (const Factors& f : adapters_[a].at) {
+            const Place& at = places_.list[(size_t) f.place];
+            if ((at.experts > 0 && !experts) || (at.layer >= 0 && (at.layer < first || at.layer >= last))) continue;
+            const bool there = it != cards_.end() && it->second.table != nullptr;
+            const kernels::adapter::Factors row = there ? it->second.rows[a * places_.list.size() + (size_t) f.place] : kernels::adapter::Factors{};
+            if (row.rank == f.rank && (row.bias != nullptr) == !f.bias.empty()) continue;
+            err = "adapters: CUDA" + std::to_string(device) + " runs " + (at.layer < 0 ? std::string("the embedding or the head") : "layer " + std::to_string(at.layer)) +
+                  " without the factors of adapter " + (names_[a].empty() ? "the model starts with" : names_[a]);
+            return false;
+        }
+    return true;
 }
 
-bool Bank::on_card(int place, int adapter, int device, kernels::adapter::Factors& out) const {
+const kernels::adapter::Factors* Bank::slots(int place, int device) const {
     const auto it = cards_.find(device);
-    if (adapter < 0 || it == cards_.end() || it->second.rows.empty()) return false;
-    out = it->second.rows[(size_t) adapter * places_.list.size() + (size_t) place];
-    return out.rank != 0;
+    if (it == cards_.end() || it->second.table == nullptr) throw std::logic_error("adapters: CUDA" + std::to_string(device) + " holds no factors");
+    return it->second.table + place;
+}
+
+kernels::adapter::Factors Bank::on_card(int place, int adapter, int device) const {
+    (void) slots(place, device);
+    const kernels::adapter::Factors row = cards_.at(device).rows[(size_t) adapter * places_.list.size() + (size_t) place];
+    if (row.rank == 0) throw std::logic_error("adapters: CUDA" + std::to_string(device) + " lacks the factors of a routed expert's layer");
+    return row;
 }
 
 const Factors* Bank::host(int place, int adapter) const {

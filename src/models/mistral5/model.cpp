@@ -511,7 +511,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
 
-    if (adapters() != nullptr && !bank_.upload(err)) return fail(err);
+    if (adapters() != nullptr && (!bank_.upload(err) || !bank_.holds(0, (int64_t) g.blocks.size(), true, err))) return fail(err);
 
     // the context: what the weights leave, less the card's spare
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;

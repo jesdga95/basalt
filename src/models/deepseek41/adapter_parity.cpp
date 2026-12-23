@@ -110,7 +110,13 @@ struct Synthetic {
         const fs::path v = dir / "vector.gguf";
         write(v, {{"general.architecture", "controlvector"}}, {{"direction.0", {(uint64_t) kAttnEmbd}, vector}});
         named.push_back({"vector", {{v.string(), 1.f, -1, -1, "add"}}});
-        const bool ok = m.bank_.read(m.places(), named, err) && m.bank_.upload(err);
+        bool ok = m.bank_.read(m.places(), named, err);
+        std::string missing;
+        if (ok && (m.bank_.holds(0, 1, false, missing) || missing.find("runs layer 0 without the factors of adapter blk.0.attn_kv") == std::string::npos)) {
+            err = "a card without factors was taken for one that has them: " + missing;
+            return false;
+        }
+        ok = ok && m.bank_.upload(err) && m.bank_.holds(0, 1, true, err);
         fs::remove_all(dir);
         g.adapter_rank = m.bank_.max_rank();
         return ok;

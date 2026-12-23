@@ -186,4 +186,7 @@ int dispatch(Context& context);
 int prefill(Context& context);
 int decode(Context& context);
 
+/// Every card that runs adapted layers holds their factors; false with a line naming the card. Once every card has its layers.
+bool adapters_placed(const Context& context, std::string& err);
+
 }

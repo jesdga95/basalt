@@ -49,4 +49,19 @@ int read_adapters(const Options& o, bool split_same, bool tensor, bool multi_gpu
     return 0;
 }
 
+bool adapters_placed(const Context& context, std::string& err) {
+    const basalt::adapter::Bank* bank = context.adapters;
+    if (bank == nullptr) return true;
+    const int64_t layers = context.g->n_layers;
+    const auto on = [&](int device, int64_t first, int64_t last, bool experts) {
+        const core::OnDevice here(device);
+        return bank->holds(first, last, experts, err);
+    };
+    bool ok = on(0, 0, *context.multi_gpu ? (*context.split_at)[0] : layers, true);
+    for (const auto& st : *context.stages) ok = ok && on(st->dev, st->lb, st->le, true);
+    for (const auto& st : *context.pstages) ok = ok && on(st->dev, st->lo, st->hi, false);   // (such a prompt keeps to the main card)
+    if (context.peer->valid()) ok = ok && on(context.peer->device(), 0, layers, true);
+    return ok;
+}
+
 }  // namespace basalt::models::qwen4exp::generate

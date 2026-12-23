@@ -31,15 +31,19 @@ public:
     /// The routed experts' of layers [first, last) too: a card holds them for the experts it may run.
     bool upload_experts(int64_t first, int64_t last, std::string& err);
 
+    /// Whether the current device holds every adapter's factors for layers [first, last) and outside the layers, the routed experts' too
+    /// with `experts`; false with a line naming the card and the first place it lacks. For a start, once every card has its layers.
+    bool holds(int64_t first, int64_t last, bool experts, std::string& err) const;
+
     /// The adapter of a request that names `name` (empty: names none).
     int find(const std::string& name) const;
     uint64_t id(int adapter) const { return adapter < 0 ? 0 : adapters_[(size_t) adapter].id; }
     int by_id(uint64_t id) const;
 
-    /// The table's column of `place` on `device`; its rows are `stride()` apart, one an adapter.
+    /// The table's column of `place` on `device`; its rows are `stride()` apart, one an adapter. Throws on a card without a table.
     const kernels::adapter::Factors* slots(int place, int device) const;
-    /// The table's entry itself; false: the card has no factors of the adapter there.
-    bool on_card(int place, int adapter, int device, kernels::adapter::Factors& out) const;
+    /// The table's entry of an adapter that has factors at `place` (host()). Throws on a card without them.
+    kernels::adapter::Factors on_card(int place, int adapter, int device) const;
     int stride() const { return (int) places_.list.size(); }
     /// The highest rank an adapter has at `place`; 0: none has factors there. `biased`: one adds a constant.
     int rank(int place) const { return ranks_[(size_t) place]; }

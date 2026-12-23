@@ -58,6 +58,10 @@ int dispatch(Context& context) {
     auto& xcache = *context.xcache;
     auto& peer = *context.peer;
     auto& xpeers = *context.xpeers;
+    if (!adapters_placed(context, err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
     auto& drive = *context.drive;
     auto& host_res = *context.host_res;
     auto& res_put = context.res_put;
