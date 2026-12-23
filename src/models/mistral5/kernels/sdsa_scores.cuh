@@ -8,6 +8,24 @@ constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = 32;   // a wide bl
 constexpr int kScoreLd = kIdxDim + 16;
 constexpr int kScoreTilesPerBlock = 8;   // key tiles a wide block runs, at most, when there are many
 
+// A long prompt row's screen (sdsa_panels.cuh, and the wide scorer's for any head count): a sampled cutoff, the keys
+// at or above it appended into kStripes lists a row, then the exact top-k of the lists.
+enum class PanelMode { Full, Sample, Filter };
+constexpr int kStripes = 16;
+constexpr int kSampleKeys = 8192;
+constexpr int kPanelTop = 2048;
+static_assert(kPanelTop == 2 * kTopThreads && kSampleKeys == 8 * kTopThreads);
+
+struct TopCut {
+    uint32_t key;
+    int equal_end;
+};
+struct PanelScreen {
+    const TopCut* cuts;
+    uint32_t* counts;
+    uint64_t* kept;
+};
+
 // A tile's keys are read as 4-byte words (a key's codes, then its scale). Every word of a tile is loaded into registers
 // before any is stored to shared memory, so all of a thread's loads are in flight together.
 constexpr int kKeyWords = kIdxDim / 4 + 1;
@@ -74,6 +92,33 @@ __device__ __forceinline__ void score_tile_issue(uint8_t (*sb)[kScoreLd], float*
     }
 }
 
+// A sample tile: virtual key v of the 8,192 is key 8 * band + v % 8 of the `prefix` every row of the group sees, eight
+// adjacent keys from each of 1,024 strata (the strata and their offsets as idx_panel_select's sample takes them).
+__device__ __forceinline__ void sample_tile_issue(uint8_t (*sb)[kScoreLd], float* sks, const uint8_t* __restrict__ idx,
+                                                  int64_t cs, int key0, int prefix) {
+    constexpr int kThreads = kScoreWarps * 32;
+    const auto source = [&](int kk) {
+        const unsigned group = (unsigned) (key0 + kk) / 8;
+        const unsigned tick = group * 64 + ((group * 2654435761u + 980026789u) >> 26);
+        const unsigned band = unsigned((uint64_t(tick) * (unsigned(prefix) >> 3)) >> 16);
+        return (int64_t) band * 8 + (kk & 7);
+    };
+    if (((cs | (uintptr_t) idx) & 15u) == 0u) {
+#pragma unroll
+        for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 16); i += kThreads) {
+            const int kk = i >> 3, c = i & 7;
+            cp_async16(&sb[kk][c * 16], idx + (size_t) source(kk) * cs + c * 16, 16);
+        }
+    } else {
+#pragma unroll
+        for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4); i += kThreads) {
+            const int kk = i >> 5, c = i & 31;
+            cp_async4(&sb[kk][c * 4], idx + (size_t) source(kk) * cs + c * 4, 4);
+        }
+    }
+    if (threadIdx.x < kScoreKeys) cp_async4(&sks[threadIdx.x], idx + (size_t) source(threadIdx.x) * cs + kIdxDim, 4);
+}
+
 // A block scores kScoreRows query rows against a run of 128 key tiles, one after the other (the grid strides over the tiles).
 // Warp w takes the 8 rows from 8 * (w & 3) and the 64 keys of a tile from 64 * (w >> 2): H / 2 MMA tiles of 16 A rows, tile
 // tau holding heads 2 tau and 2 tau + 1 of the 8 queries. A thread then holds the H heads of one (query, key) in its own
@@ -97,10 +142,14 @@ __device__ __forceinline__ float head_sum(const float (&h)[H]) {
     else return __fadd_rn(s4, __fadd_rn(__fadd_rn(h[4], h[5]), __fadd_rn(h[6], h[7])));
 }
 
-template <int H, bool kStream>
+// Mode Sample scores the group's 8,192 sample keys into scores [rows][kSampleKeys] (ld kSampleKeys); Mode Filter appends
+// each row's keys at or above its cut to the row's lists in `screen` instead of storing the scores (both: see
+// idx_select_screened).
+template <int H, bool kStream, PanelMode Mode = PanelMode::Full>
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
-                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld,
+                                      PanelScreen screen = {}) {
     constexpr int kTau = H / 2;              // MMA tiles of the queries' heads, two heads each
     constexpr int kJJ = H == 4 ? 2 : 1;      // key groups of 8 a part takes (fewer with more heads: the registers)
     const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -118,12 +167,16 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     __shared__ __align__(16) uint8_t sb[2][kScoreKeys][kScoreLd];
     __shared__ float sks[2][kScoreKeys];
     __syncthreads();
-    const int n_all = (int) s_n, step = gridDim.x;   // a position is an int
+    // A sample's keys come from the prefix the group's first row sees (its positions are consecutive).
+    const int prefix = Mode == PanelMode::Sample ? pos[r0] + 1 : 0;
+    const int n_all = Mode == PanelMode::Sample ? (s_n > 0 ? kSampleKeys : 0) : (int) s_n, step = gridDim.x;
     if ((int) blockIdx.x * kScoreKeys >= n_all) return;
-    score_tile_issue(sb[0], sks[0], idx, cs, (int) blockIdx.x * kScoreKeys, n_all);
+    if constexpr (Mode == PanelMode::Sample) sample_tile_issue(sb[0], sks[0], idx, cs, (int) blockIdx.x * kScoreKeys, prefix);
+    else score_tile_issue(sb[0], sks[0], idx, cs, (int) blockIdx.x * kScoreKeys, n_all);
     cp_async_commit();
     const bool live = rq < rows && (int64_t) pos[rq] + 1 > top_k;
-    const int n_row = live ? pos[rq] + 1 : 0;
+    const int n_row = !live ? 0 : Mode == PanelMode::Sample ? kSampleKeys : pos[rq] + 1;
+    const TopCut cut = Mode == PanelMode::Filter && live ? screen.cuts[rq] : TopCut{};
     float* row_dst = scores + (size_t) rq * ld;
     float w[H];
 #pragma unroll
@@ -145,13 +198,27 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                 a[tau][ks][q] = word;
             }
     const bool pair_ok = ((reinterpret_cast<uintptr_t>(scores) | (uintptr_t) (ld * 4)) & 7u) == 0;   // 8 byte stores
+    // Filter: a part's kept keys are stored after the next part's MMAs, so no warp waits on its slots' atomics.
+    unsigned kept_at[kJJ][2], kept_bin = 0;
+    uint64_t kept_key[kJJ][2];
+    const auto keep = [&] {
+#pragma unroll
+        for (int jj = 0; jj < kJJ; ++jj)
+#pragma unroll
+            for (int e = 0; e < 2; ++e)
+                if (kept_at[jj][e] < kTopThreads) screen.kept[(size_t) kept_bin * kTopThreads + kept_at[jj][e]] = kept_key[jj][e];
+    };
+    if constexpr (Mode == PanelMode::Filter)
+#pragma unroll
+        for (int jj = 0; jj < kJJ; ++jj) kept_at[jj][0] = kept_at[jj][1] = kTopThreads;
     int buf = 0;
     for (int tile = blockIdx.x; tile * kScoreKeys < n_all; tile += step, buf ^= 1) {
         const int key0 = tile * kScoreKeys;
         cp_async_wait_all();
         __syncthreads();   // this tile's keys have landed, and every warp is done with the buffer the next tile goes to
         if ((tile + step) * kScoreKeys < n_all) {
-            score_tile_issue(sb[buf ^ 1], sks[buf ^ 1], idx, cs, key0 + step * kScoreKeys, n_all);
+            if constexpr (Mode == PanelMode::Sample) sample_tile_issue(sb[buf ^ 1], sks[buf ^ 1], idx, cs, key0 + step * kScoreKeys, prefix);
+            else score_tile_issue(sb[buf ^ 1], sks[buf ^ 1], idx, cs, key0 + step * kScoreKeys, n_all);
             cp_async_commit();
         }
 #pragma unroll 1
@@ -166,6 +233,10 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
 #pragma unroll
                     for (int tau = 0; tau < kTau; ++tau) mma_e4m3(acc[tau][jj], a[tau][ks], b0, b1);
                 }
+            }
+            if constexpr (Mode == PanelMode::Filter) {
+                keep();
+                kept_bin = (unsigned) rq * kStripes + (tile & (kStripes - 1));
             }
 #pragma unroll
             for (int jj = 0; jj < kJJ; ++jj) {
@@ -182,6 +253,16 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                     s[e] = __fmul_rn(head_sum<H>(hv), sks[buf][kk + e]);
                 }
                 const int key = key0 + kk;
+                if constexpr (Mode == PanelMode::Filter) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const uint32_t bits = order_key(s[e]);
+                        const bool kept = key + e < n_row && (bits > cut.key || (bits == cut.key && key + e < cut.equal_end));
+                        kept_key[jj][e] = (uint64_t(bits) << 32) | uint32_t(key + e);
+                        kept_at[jj][e] = kept ? atomicAdd(screen.counts + kept_bin, 1u) : kTopThreads;
+                    }
+                    continue;
+                }
                 float* dst = row_dst + key;
                 if (pair_ok && key + 1 < n_row) {
                     if constexpr (kStream) __stcs(reinterpret_cast<float2*>(dst), make_float2(s[0], s[1]));
@@ -193,6 +274,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
             }
         }
     }
+    if constexpr (Mode == PanelMode::Filter) keep();
 }
 
 // Eight heads hold twice the query fragments: one block an SM keeps them in registers.
@@ -204,6 +286,15 @@ __global__ void __launch_bounds__(kScoreWarps * 32, H == 4 ? 2 : 1) idx_scores_k
                                                                       float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
     idx_scores_wide_stage<H, kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+}
+
+// The screen's sample (8,192 keys a group) and filter passes over the wide scorer's layout.
+template <int H, PanelMode Mode>
+__global__ void __launch_bounds__(kScoreWarps * 32, H == 4 ? 2 : 1) idx_screen_scores_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld, PanelScreen screen) {
+    bk::pdl_wait();
+    idx_scores_wide_stage<H, false, Mode>(qf, qw, pos, rows, top_k, idx, cs, scores, ld, screen);
 }
 
 // Narrow (decode) stage: 16 / H rows (16 A rows of their heads) x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM.

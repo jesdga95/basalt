@@ -573,6 +573,61 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     check("idx_scores");
 }
 
+namespace {
+// Each row's cut from its group's sample: idx_screen_cut for 32 rows at a time, one group's first row at r & ~31.
+__global__ void __launch_bounds__(kTopThreads) idx_screen_cut_groups(const float* samples, const int32_t* pos, TopCut* cuts,
+                                                                     uint32_t* counts) {
+    bk::pdl_wait();
+    const int r = blockIdx.x, g0 = r & ~31;
+    screen_cut_stage(r - g0, samples + (size_t) g0 * kSampleKeys, pos[g0 + 31] + 1, cuts + g0, counts + (size_t) g0 * kStripes);
+}
+}  // namespace
+
+size_t idx_screen_bytes(int rows) {
+    return (size_t) rows * (kSampleKeys * sizeof(float) + sizeof(TopCut) + kStripes * sizeof(uint32_t) +
+                            (size_t) kStripes * kTopThreads * sizeof(uint64_t));
+}
+
+bool idx_select_screened(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                         const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, int32_t* sel, void* topk_scratch,
+                         void* stream) {
+    if (rows <= 0 || rows % 32 != 0 || (heads != 4 && heads != 8) || top_k != kPanelTop || ld < max_keys ||
+        max_keys > (1 << 20) ||
+        idx_screen_bytes(rows) + (size_t) rows * sizeof(int32_t) > (size_t) rows * (size_t) ld * sizeof(float) ||
+        ((uintptr_t) scores & 15u) != 0)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t cs = idx_stride(c);
+    auto* cuts = reinterpret_cast<TopCut*>(scores + (size_t) rows * kSampleKeys);
+    auto* counts = reinterpret_cast<uint32_t*>(cuts + rows);
+    auto* kept = reinterpret_cast<uint64_t*>(counts + (size_t) rows * kStripes);
+    // The rows to select again take the scores' last `rows` words, which a half's full selection leaves alone.
+    auto* retry = reinterpret_cast<int32_t*>(scores + (size_t) rows * (size_t) ld) - rows;
+    const PanelScreen buffers{cuts, counts, kept};
+    const int groups = rows / kScoreRows;
+    // The filter takes idx_scores' grid: a block a run of tiles, two blocks a multiprocessor when tiles are few.
+    const int64_t tiles = (max_keys + kScoreKeys - 1) / kScoreKeys;
+    const int64_t workers = std::max<int64_t>((tiles + kScoreTilesPerBlock - 1) / kScoreTilesPerBlock,
+                                              (2 * score_sm_count() + groups - 1) / groups);
+    const auto sample = heads == 4 ? idx_screen_scores_kernel<4, PanelMode::Sample> : idx_screen_scores_kernel<8, PanelMode::Sample>;
+    const auto filter = heads == 4 ? idx_screen_scores_kernel<4, PanelMode::Filter> : idx_screen_scores_kernel<8, PanelMode::Filter>;
+    bk::launch_pdl(sample, dim3(kSampleKeys / kScoreKeys, groups), dim3(kScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k,
+                   c.idx, cs, scores, (int64_t) kSampleKeys, buffers);
+    bk::launch_pdl(idx_screen_cut_groups, dim3(rows), dim3(kTopThreads), 0, st, scores, pos, cuts, counts);
+    bk::launch_pdl(filter, dim3((unsigned) std::min(tiles, workers), groups), dim3(kScoreWarps * 32), 0, st, qf, qw, pos,
+                   rows, top_k, c.idx, cs, scores, ld, buffers);
+    bk::launch_pdl(idx_finish_screen, dim3(rows), dim3(kTopThreads), 0, st, kept, counts, pos, retry, sel);
+    check("idx_select_screened");
+    // Both stages skip a row at position -1, keeping its screened selection. Each half's scores take rows / 2 * ld words.
+    for (int r0 = 0; r0 < rows; r0 += rows / 2) {
+        const int n = rows / 2;
+        idx_scores(qf + (size_t) r0 * heads * kIdxDim, qw + (size_t) r0 * heads, retry + r0, n, heads, top_k, c, max_keys,
+                   scores, ld, stream);
+        idx_topk(scores, ld, retry + r0, n, top_k, max_keys, sel + (size_t) r0 * top_k, topk_scratch, stream);
+    }
+    return true;
+}
+
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     if (max_keys < kTopChunkMinKeys) return 0;
     const int sms = multiprocessors(nullptr);

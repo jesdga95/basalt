@@ -312,6 +312,18 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
 /// selected positions and idx_topk_scratch_bytes(32, 2048, ld) bytes of scratch. False requests ordinary selection.
 bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int rows,
                       int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream);
+/// Bytes of the screen's lists for `rows` rows, at most rows * ld floats of the scores they share.
+size_t idx_screen_bytes(int rows);
+/// idx_scores + idx_topk for `rows` (a positive multiple of 32) prompt rows of consecutive positions, each 32-row group
+/// screened as idx_panel_select screens its panel: a cut from 8,192 sampled keys of the group's first row, every
+/// visible key scored, those at or above the cut kept, the exact top 2,048 of them ascending (ties to the lower
+/// position), so the same selection. A row whose lists come short or overflow runs the full selection again. Positions
+/// stay below 2^20 (max_keys at most 1,048,576). `scores` holds rows * ld floats (16-byte aligned; the lists, and the
+/// positions to select again in its last `rows` words), `topk_scratch` idx_topk_scratch_bytes(rows, top_k, max_keys).
+/// False (nothing launched) when the shapes do not fit: top_k other than 2,048 or a buffer too small.
+bool idx_select_screened(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                         const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, int32_t* sel, void* topk_scratch,
+                         void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
