@@ -102,9 +102,12 @@ struct ProcessMemory {
     unsigned long long faults = 0;       ///< page faults (hard ones on Linux, all of them on Windows)
     unsigned long long rss_mib = 0;      ///< resident set
     unsigned long long avail_mib = 0;    ///< RAM the system can hand out
-    unsigned long long commit_mib = 0;   ///< what is swapped out
+    unsigned long long swap_mib = 0;     ///< swapped out where measured
     unsigned long long footprint_mib = 0; ///< private commit or resident set for tracking own growth
     unsigned long long file_cache_mib = 0; ///< system file cache resident (Windows); the pack's buffered reads land here
+
+    /// A stall report sample with labels matching the counters the OS supplies.
+    std::string stall_line() const;
 };
 ProcessMemory process_memory();
 

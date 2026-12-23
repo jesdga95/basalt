@@ -30,6 +30,19 @@ extern "C" { extern char** environ; }
 
 namespace basalt::platform {
 
+std::string ProcessMemory::stall_line() const {
+#if defined(_WIN32)
+    // Private commit includes untouched pages. PageFaultCount includes soft faults.
+    const std::string backing = std::to_string(footprint_mib) + " MiB private commit";
+    const char* kind = " total page faults so far";
+#else
+    const std::string backing = std::to_string(swap_mib) + " MiB in swap";
+    const char* kind = " major page faults so far";
+#endif
+    return "  memory: " + std::to_string(rss_mib) + " MiB resident, " + backing + ", " +
+           std::to_string(avail_mib) + " MiB RAM available; " + std::to_string(faults) + kind + "\n";
+}
+
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr) {
     if (argv.empty()) return std::nullopt;
 #if defined(_WIN32)
@@ -246,7 +259,6 @@ ProcessMemory process_memory() {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) {
         m.faults = pmc.PageFaultCount;
         m.rss_mib = pmc.WorkingSetSize >> 20;
-        m.commit_mib = pmc.PrivateUsage > pmc.WorkingSetSize ? (pmc.PrivateUsage - pmc.WorkingSetSize) >> 20 : 0;
         m.footprint_mib = pmc.PrivateUsage >> 20;
     }
     PERFORMANCE_INFORMATION pi{};
@@ -329,7 +341,7 @@ ProcessMemory process_memory() {
     };
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
     m.footprint_mib = m.rss_mib;
-    m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
+    m.swap_mib = kb("/proc/self/status", "VmSwap:") >> 10;
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
     return m;
 }
