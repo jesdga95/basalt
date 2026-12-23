@@ -16,6 +16,7 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
   half again as fast ([guide](../models/museglimmer.md#arithmetic)).
 - **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)); an 8-bit pack of the BF16 model scores 0.0084 and 97.19% ([8-bit packs](#8-bit-packs)).
+  For integer MLPs, see [grouped integer packs](#grouped-integer-packs).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
 
@@ -166,3 +167,25 @@ During decode, each warp reconstructs the weights as BF16 pairs. The tensor core
 activations and accumulate in FP32. Four partial sums are added in a fixed order. The SwiGLU output is
 rounded to BF16 before the down projection. For prompts, the engine reconstructs stripes of the same
 weights for BF16 matrix products with FP32 accumulation. No full dequantized copy is kept.
+
+[Quality suite v2](quality-suite.md), 417 conversations and 322,164 assistant targets, INT8 KV, teacher-forced
+decode. Uncertainty is one conversation bootstrap standard error (2,000 resamples). ATBF16 keeps the attention
+weights in BF16 and AT8 rounds them to eight bits. File sizes include vision and the drafter. KLD uses the
+top 256 entries and a leftover bucket. Missing reference entries are bounded at the last returned log probability.
+
+| Pack | GiB | KLD ↓ | Top-1 vs BF16 | PPL ratio |
+|---|---:|---:|---:|---:|
+| INT8-ATBF16 | 37.17 | 0.001174 ± 0.000029 | 99.024 ± 0.025% | 1.000424 ± 0.000067 |
+| INT8-AT8 | 33.30 | 0.001380 ± 0.000030 | 98.928 ± 0.028% | 1.000640 ± 0.000081 |
+| INT6-ATBF16 | 32.34 | 0.004141 ± 0.000088 | 98.050 ± 0.049% | 1.003278 ± 0.000142 |
+| INT6-AT8 | 28.47 | 0.004334 ± 0.000091 | 97.985 ± 0.049% | 1.003543 ± 0.000143 |
+| MXFP8 | 30.14 | 0.008374 ± 0.000174 | 97.194 ± 0.064% | 1.007223 ± 0.000235 |
+| NVFP4 | 17.98 | 0.049251 ± 0.001199 | 93.093 ± 0.163% | 1.070675 ± 0.001896 |
+
+| Pack minus MXFP8 | Δ mean KLD | Δ top-1 (pp) |
+|---|---:|---:|
+| INT8-ATBF16 | -0.007200 ± 0.000157 | +1.830434 ± 0.048847 |
+| INT8-AT8 | -0.006994 ± 0.000154 | +1.734520 ± 0.046519 |
+| INT6-ATBF16 | -0.004233 ± 0.000103 | +0.856396 ± 0.036146 |
+| INT6-AT8 | -0.004040 ± 0.000099 | +0.790902 ± 0.036581 |
+| NVFP4 | +0.040878 ± 0.001053 | -4.101017 ± 0.111054 |
