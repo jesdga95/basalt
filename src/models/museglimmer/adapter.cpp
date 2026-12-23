@@ -47,6 +47,7 @@ public:
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
         f.trigger = "<atem:function_calls>";
+        f.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
         f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
