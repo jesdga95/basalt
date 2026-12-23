@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from serve.flag_table import SECTIONS, facts, help_blocks, spelling
+from serve.flag_table import SECTIONS, facts, help_blocks, risky, spelling
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY_KEYS = {"flag", "help", "help_in", "doc", "doc_in"}
@@ -18,11 +18,11 @@ TYPES = {
 }
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
-               "models", "except", "label", "short", "command"},
+               "models", "except", "label", "short", "command", "by_hand"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
-               "hidden", "forward"},
+               "hidden", "forward", "by_hand"},
 }
 FORMS = {"optional", "two", "list"}
 SCOPES = {"server", "entry", "model-entry", "command-line"}
@@ -77,6 +77,11 @@ def problems(table: dict, models: list[str]) -> list[str]:
                         out.append(f"{where}: {k} names {m}, which cmake/models.cmake does not build")
             if "models" in flag and "except" in flag:
                 out.append(f"{where}: models and except do not go together")
+            if not isinstance(flag.get("by_hand", True), bool):
+                out.append(f"{where}: by_hand is true or false")
+            if section in ("engine", "server") and "by_hand" not in flag and risky(key, entry):
+                out.append(f"{where}: it takes a path or an address, says who may use the server or is a diagnostic: set by_hand, "
+                           "true unless the console's Salty may change it")
             if "scope" in flag and flag["scope"] not in SCOPES:
                 out.append(f"{where}: scope is one of {', '.join(sorted(SCOPES))}")
             if "action" in flag and flag["action"] not in ACTIONS:

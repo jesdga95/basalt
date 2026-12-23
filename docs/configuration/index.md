@@ -120,6 +120,13 @@ Command line `--name`; the Where column says which config block takes it.
 | `script` | server | string, repeatable | a short greeting | The mock engine's answers, in turn; the last one repeats. |
 | `tokenizer` | server | directory | `pack/full/tokenizer` | The mock engine's tokenizer (a byte tokenizer if absent). |
 
+### JSON Schema patterns
+
+The grammar converter supports a subset of regular expressions. For example, use `^[0-9]+$` for
+ASCII digits. If the converter encounters an unsupported pattern such as `^\d+$`, it accepts any
+string for that field and logs a warning once per grammar. The request can still succeed. Validate
+the result in your application if you rely on the pattern.
+
 ### Allowed tools in Responses requests
 
 `/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`.
