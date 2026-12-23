@@ -251,7 +251,8 @@ private:
     void split_card_body(int card, int rows);
     void split_main_body(int rows);
     void split_head_body(int rows, int head, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0,
+                      bool want_draft = true, bool next_want_draft = true);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

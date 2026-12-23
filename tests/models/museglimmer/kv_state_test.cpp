@@ -173,9 +173,44 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     float conf[32] = {};
     int nd = 0;
     if (drafter) {
+        const auto& mm = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
+        const int64_t draft_cells = (int64_t) mm.geo().draft.window + models::museglimmer::kBatchRows;
+        check(p.n_tokens > 2 * models::museglimmer::kChunk + draft_cells,
+              "multi-chunk prompt covers skip->skip, skip->live and live->live drafter transitions" + at_kv);
         need(s.draft_begin(lead.back(), at, 15), "draft_begin");
         need(s.draft_end(ids, conf, 15, nd, {}), "draft_end");
         check(nd == 15, "the drafter offers 15 drafts past the ring wrap" + at_kv);
+        // Multi-chunk prefill skipping dead drafter chunks (solo and split) must yield identical drafts to
+        // chunk-by-chunk commits and across an early r.stop() before the live tail followed by resume.
+        const std::vector<int32_t> expected_ids(ids, ids + nd);
+        const std::vector<float> expected_conf(conf, conf + nd);
+        auto check_drafts = [&](const char* label) {
+            const std::vector<int32_t> lead2 = greedy(s, prompt.back(), kPrompt - 1, 8);
+            int32_t ids2[32] = {};
+            float conf2[32] = {};
+            int nd2 = 0;
+            need(s.draft_begin(lead2.back(), at, 15), "draft_begin compare");
+            need(s.draft_end(ids2, conf2, 15, nd2, {}), "draft_end compare");
+            check(lead2 == lead && nd2 == nd && std::equal(expected_ids.begin(), expected_ids.end(), ids2) &&
+                      std::equal(expected_conf.begin(), expected_conf.end(), conf2),
+                  std::string(label) + at_kv);
+        };
+        model::PrefillRequest q = p;
+        for (int i = 0; i < p.n_tokens; i += q.n_tokens) {
+            q.pos = i, q.tokens = p.tokens + i, q.n_tokens = std::min(models::museglimmer::kChunk, p.n_tokens - i);
+            need(s.prefill_chunk(q), "chunk-by-chunk prefill");
+        }
+        check_drafts("skipping dead prompt drafter chunks keeps drafts identical to chunk-by-chunk");
+        q = p;
+        int reached = 0;
+        q.progress = [&](int n) { reached = n; };
+        q.stop = [&] { return reached > 0; };
+        need(s.prefill_chunk(q), "stop before live drafter tail");
+        check(reached > 0 && reached < p.n_tokens - draft_cells, "early stop happened before live drafter tail" + at_kv);
+        q = p;
+        q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
+        need(s.prefill_chunk(q), "resume after early stop");
+        check_drafts("early stop before live drafter tail + resume keeps drafts identical");
     }
     const std::vector<uint8_t> state = save(s, at);
     check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
