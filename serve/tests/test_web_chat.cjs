@@ -195,7 +195,7 @@ let cardHtml = chatCard({ p: prop, state: "open" }, 7, T);
 assert.equal(code(cardHtml), '<span class="rm">- &quot;gpu&quot;: 0</span><span class="ad">+ &quot;gpu&quot;: [0, 1]</span>'
   + '<span class="ad">+ &quot;gpu-mode&quot;: &quot;peer&quot;</span><span class="rm">- &quot;spec&quot;: 4</span>', "one line for each value: old, new, added, removed");
 assert.match(cardHtml, /^<div class="cfg" role="group" title="cfgEntry[^"]*q&lt;b&gt;[^"]*" aria-label="cfgEntry[^"]*q&lt;b&gt;/, "the target is the card's name");
-assert.equal(bar(cardHtml).match(/<button/g).length, 1);
+assert.deepEqual(bar(cardHtml).match(/data-c[vs]="7"/g), [`data-cv="7"`, `data-cs="7"`], "Show in file, then Apply");
 assert.match(bar(cardHtml), /data-cs="7".*>cfgApply<\/button>/);
 assert.ok(!cardHtml.replace(/<div class="cfg"[^>]*>/, "").includes("q&lt;b&gt;") && !cardHtml.includes("cft"));
 assert.match(chatCard({ p: { ...prop, block: "engine" }, state: "open" }, 7, T), /aria-label="cfgEngine"/);

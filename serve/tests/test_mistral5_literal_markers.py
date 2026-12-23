@@ -3,7 +3,7 @@ The parser alone, then the whole reply through the server."""
 import json
 import unittest
 
-from serve.models.mistral5 import ARGS, CALL, Mistral5Parser
+from serve.models.mistral5 import ARGS, CALL, EOS, Mistral5Parser
 from serve.tests.test_mistral5_calls import TOOLS, Base
 
 
@@ -79,6 +79,31 @@ ASK = [{"role": "user", "content": "weather?"}]
 
 
 class QuotedMarkersServed(Base):
+    def test_control_tokens_swallowed_by_an_unclosed_string_do_not_make_a_call(self):
+        for end in ('{"}', '{" }'):
+            text = CALL + 'get_weather[ARGS]{"wait":"300}' + CALL + 'get_weather[ARGS]' + end
+            self.serve(text)
+            body = {"messages": ASK, "tools": TOOLS}
+            message = self.post(body)["choices"][0]["message"]
+            self.assertFalse(message.get("tool_calls"))
+            self.assertEqual(message["content"], text)
+            self.assertEqual(self.streamed(body), ("", text, [], "stop"))
+
+    def test_same_bytes_as_ordinary_tokens_stay_in_the_string(self):
+        prefix = CALL + 'get_weather[ARGS]{"wait":"300}'
+        tail = CALL + 'get_weather[ARGS]{"}'
+        self.serve(prefix + tail)
+        ids = self.tok.encode(prefix, parse_special=True) + self.tok.encode(tail, parse_special=False)
+        self.engine.script = ids + self.tok.encode(EOS, parse_special=True)
+        _, _, calls, finish = self.streamed({"messages": ASK, "tools": TOOLS})
+        self.assertEqual(finish, "tool_calls")
+        self.assertEqual(calls, [("get_weather", '{"wait":"300}' + tail)])
+
+    def test_control_header_in_arguments_is_not_executed_and_a_later_call_survives(self):
+        bad = CALL + 'get_weather[ARGS]{"city":"x' + CALL + 'time[ARGS]{}"}'
+        self.serve(bad + CALL + 'time[ARGS]{}')
+        self.assertEqual(self.streamed({"messages": ASK, "tools": TOOLS}), ("", bad, [("time", "{}")], "tool_calls"))
+
     def test_a_whole_reply_has_one_call(self):
         self.serve(SERVED)
         choice = self.post({"messages": ASK, "tools": TOOLS})["choices"][0]

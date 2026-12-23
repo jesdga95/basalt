@@ -147,12 +147,24 @@ def _entries(blank: str, root: _Block) -> _Block:
     return _Block(blank, root.find("models")[-1][2])
 
 
+def _entry_like(text: str, blank: str, entries: _Block, entry: dict) -> str:
+    """A model entry's text in the shape of the one before it: a line for each key where that one has them so."""
+    last = entries.members[-1][2] if entries.members else 0
+    keys = _Block(blank, last).members if entries.members else []
+    if not keys or "\n" not in blank[last:keys[0][1]]:
+        return _object_text(entry)
+    nl = "\r\n" if "\r\n" in text else "\n"
+    indent = nl + _indent(text, keys[0][1])
+    return "{" + indent + ("," + indent).join(_member(k, v) for k, v in entry.items()) + nl + _indent(text, last) + "}"
+
+
 def edit_text(text: str, target: str | int, changes: dict) -> str:
     """The config's text with `changes` made in one block: "engine", "server" or the index of a model entry; NEW adds an entry
     of them. Everything else keeps its bytes."""
     if target == NEW:
         blank, root = _root(text)
-        return _insert(text, blank, _entries(blank, root), _object_text(changes))
+        entries = _entries(blank, root)
+        return _insert(text, blank, entries, _entry_like(text, blank, entries, changes))
     for key, value in changes.items():
         while True:
             blank, root = _root(text)
@@ -559,6 +571,18 @@ class ConfigEditor:
                 "changes": [{"key": k, "from": None, "to": v} for k, v in want.items()], "paste": "no-file",
                 "add": (subprocess.list2cmdline if os.name == "nt" else shlex.join)(words)}
 
+    def write(self, new: str, revision: str) -> None:
+        """Put `new` in the place of the file `revision` names, which is kept as `backup`; the caller holds `lock`."""
+        real = os.path.realpath(self.path)
+        like, old = os.stat(real), Path(real).read_bytes()
+        if hashlib.sha256(old).hexdigest() != revision:
+            raise Conflict("the config file changed since this was proposed")
+        data = (BOM if old.startswith(BOM) else b"") + new.encode("utf-8")
+        if revision != self.written or not os.path.exists(self.backup):
+            _put(self.backup, old, like)
+        _put(real, data, like)
+        self.written = hashlib.sha256(data).hexdigest()
+
     def save(self, target, changes, revision, remove: bool = False) -> dict:
         """Make a proposed change in the file. Conflict when the file is not the one `revision` names. The file it replaces
         is kept as `backup`, unless that is this server's own last save: the backup stays the version from before Salty's
@@ -571,14 +595,6 @@ class ConfigEditor:
             new, proposal = self._edit(target, changes, remove)
             if revision != proposal["revision"]:
                 raise Conflict("the config file changed since this was proposed")
-            real = os.path.realpath(self.path)
-            like, old = os.stat(real), Path(real).read_bytes()
-            if hashlib.sha256(old).hexdigest() != revision:
-                raise Conflict("the config file changed since this was proposed")
-            data = (BOM if old.startswith(BOM) else b"") + new.encode("utf-8")
-            if revision != self.written or not os.path.exists(self.backup):
-                _put(self.backup, old, like)
-            _put(real, data, like)
-            self.written = hashlib.sha256(data).hexdigest()
+            self.write(new, revision)
             return {"status": "saved", "file": proposal["file"], "changes": proposal["changes"],
                     "backup": os.path.basename(self.backup)}
