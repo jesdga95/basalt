@@ -882,7 +882,7 @@ int main() {
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() | commit_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {

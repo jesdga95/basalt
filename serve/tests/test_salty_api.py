@@ -1,10 +1,13 @@
-"""The console chat's read-only routes: /api/docs/search, /api/docs/read and /api/salty/config."""
+"""The console chat's routes: /api/docs/search, /api/docs/read, /api/salty/config, and the config changes Salty proposes and
+a person saves (/api/salty/propose, /api/salty/save)."""
 import json
 import math
 import os
 import re
 import tempfile
 import unittest
+from unittest import mock
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,6 +16,7 @@ from pathlib import Path
 from serve import ROOT
 from serve.frontend import ChatTemplate
 from serve.config import settings_view
+from serve.config_edit import ConfigEditor
 from serve.docs_api import LOW, SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
 from serve.handler import serve
 from serve.service import Service
@@ -316,20 +320,21 @@ class Routes(unittest.TestCase):
             path = os.path.join(d, "basalt.json")
             with open(path, "w") as f:
                 f.write('{"version": 2, // a comment\n "server": {"port": 9000, "api-key": "s1"},'
-                        ' "engine": {"kv": "int8", "hf-token": "s2", "apiKey": "s3"},'
+                        ' "engine": {"kv": "int8", "hf-token": "s2", "apiKey": "s3", "turn-token": 7},'
                         ' "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5, "password": "s4",'
                         ' "nested": {"secret": "s5", "keep": [{"token": "s6", "n": 1}]}}]}')
             self.svc.settings_view = settings_view(path, ["--config", path, "--api-key", "s7", "--host", "0.0.0.0",
                                                           "--api-key=s8", "--hf-token", "s9", "--max-running", "4"])
             code, body = self.get("/api/salty/config")
         self.assertEqual(code, 200)
-        self.assertEqual(body, {"config_path": path, "command_line": ["--config", path, "--host", "0.0.0.0", "--max-running", "4"],
-                                "config": {"version": 2, "server": {"port": 9000}, "engine": {"kv": "int8"},
-                                           "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5,
-                                                       "nested": {"keep": [{"n": 1}]}}]}})
+        self.assertEqual(body, {"config_path": path, "command_line": ["--config", path, "--api-key", "(hidden)", "--host", "0.0.0.0", "--api-key=(hidden)",
+                                                                     "--hf-token", "(hidden)", "--max-running", "4"],
+                                "config": {"version": 2, "server": {"port": 9000, "api-key": "(hidden)"}, "engine": {"kv": "int8", "hf-token": "(hidden)", "apiKey": "(hidden)", "turn-token": 7},
+                                           "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5, "password": "(hidden)",
+                                                       "nested": {"secret": "(hidden)", "keep": [{"token": "(hidden)", "n": 1}]}}]}})
         # no config file: the command line alone
         self.svc.settings_view = settings_view(None, ["--model", "/m/x.gguf", "--api-key", "s1", "--kv", "int8"])
-        self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--kv", "int8"]}))
+        self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--api-key", "(hidden)", "--kv", "int8"]}))
 
     def test_auth(self):
         self.svc.api_key = "secret"
@@ -338,6 +343,225 @@ class Routes(unittest.TestCase):
             with self.subTest(path=p):
                 self.assertEqual(self.get(p)[0], 401)
                 self.assertEqual(self.get(p, {"Authorization": "Bearer secret"})[0], 200)
+
+
+CONFIG = '{\n  "version": 2,\n  "models": [{ "model": "m.basalt", "alias": "a" }],\n  "engine": { "kv": "fp8" } // s3cret\n}\n'
+CHANGE = {"target": "engine", "changes": {"kv": "int8"}}
+
+
+class Changes(unittest.TestCase):
+    """Who may propose and save, each rule on its own. The socket peer is this machine unless `peer` says otherwise."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = Path(d.name) / "basalt_config.json"
+        self.path.write_text(CONFIG)
+        out = mock.patch("builtins.print")
+        out.start()
+        self.addCleanup(out.stop)
+
+    def start(self, web_port=None, **shared):
+        tok = ByteTokenizer()
+        svc = Service(RecordingEngine(tok, "hi", max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.settings_view = settings_view(str(self.path), [])
+        svc.config_editor = ConfigEditor(str(self.path), ["--mock-engine", "--config", str(self.path)])
+        for k, v in shared.items():
+            setattr(svc, k, v)
+        httpd = serve(svc, port=0, web_port=web_port)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.httpd, self.port = httpd, (httpd.web if web_port is not None else httpd).server_address[1]
+        self.own = f"127.0.0.1:{self.port}"
+
+    def post(self, path, body, drop=(), peer=None, port=None, **headers):
+        """A POST with the headers this server's own page sends, changed by `headers` (_ is -) and without `drop`."""
+        send = {"Host": self.own, "Origin": f"http://{self.own}", "Content-Type": "application/json",
+                "Sec-Fetch-Site": "same-origin", **{k.replace("_", "-"): v for k, v in headers.items()}}
+        c = http.client.HTTPConnection("127.0.0.1", port or self.port, timeout=10)
+        real = "serve.security.peer_of"
+        with mock.patch(real, return_value=peer) if peer else mock.patch(real, side_effect=lambda a: str(a[0])):
+            c.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
+            for k, v in send.items():
+                if k not in drop:
+                    c.putheader(k, v)
+            data = json.dumps(body).encode()
+            c.putheader("Content-Length", str(len(data)))
+            c.endheaders(data)
+            r = c.getresponse()
+            text = r.read()
+        c.close()
+        self.cors = r.getheader("Access-Control-Allow-Origin")
+        return r.status, json.loads(text)
+
+    def propose(self, **kw):
+        return self.post("/api/salty/propose", CHANGE, **kw)
+
+    def revision(self):
+        return self.httpd_editor().propose("engine", {"kv": "int8"}, True)["revision"]
+
+    def httpd_editor(self):
+        return self.httpd.router.shared.config_editor
+
+    def save(self, **kw):
+        return self.post("/api/salty/save", {**CHANGE, "revision": self.revision()}, **kw)
+
+    def refused(self, code=403, **kw):
+        """Save is refused, the file is untouched, and a proposal offers no save."""
+        got = self.save(**kw)
+        self.assertEqual(got[0], code, got)
+        self.assertEqual(self.path.read_text(), CONFIG)
+        code, body = self.propose(**kw)
+        self.assertNotIn("s3cret", json.dumps(body))
+        self.assertNotIn("revision", body)
+        return code, body
+
+    def test_the_page_on_this_machine(self):
+        self.start()
+        code, p = self.propose()
+        self.assertEqual((code, p["changes"]), (200, [{"key": "kv", "from": "fp8", "to": "int8"}]))
+        self.assertIsNone(self.cors)
+        self.assertEqual(self.path.read_text(), CONFIG)
+        code, done = self.post("/api/salty/save", {**CHANGE, "revision": p["revision"]})
+        self.assertEqual((code, done["status"], done["backup"]), (200, "saved", "basalt_config.prev.json"))
+        self.assertEqual(self.path.read_text(), CONFIG.replace("fp8", "int8"))
+        # the running settings and the file, side by side
+        with urllib.request.urlopen(f"http://{self.own}/api/salty/config", timeout=10) as r:
+            view = json.loads(r.read())
+        self.assertEqual((view["config"]["engine"], view["config_on_disk"]["engine"]), ({"kv": "fp8"}, {"kv": "int8"}))
+        # neither the file nor its backup is served
+        for name in ("basalt_config.prev.json", "basalt_config.json", "web/basalt_config.prev.json", "web/../basalt_config.prev.json"):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(f"http://{self.own}/{name}", timeout=10)
+            self.assertEqual(e.exception.code, 404)
+            e.exception.close()
+
+    def test_localhost_names(self):
+        self.start()
+        for host in ("localhost", "[::1]"):
+            self.assertIn("revision", self.propose(Host=f"{host}:{self.port}", Origin=f"http://{host}:{self.port}")[1])
+
+    def test_another_device_without_a_key(self):
+        self.start()
+        code, p = self.refused(peer="192.168.1.20")
+        self.assertEqual((code, p["paste"], p["add"]), (200, "remote", '"kv": "int8"'))
+
+    def test_a_container_or_lan_address_of_this_machine_is_another_device(self):
+        self.start()
+        self.assertEqual(self.refused(peer="172.17.0.1")[1]["paste"], "remote")
+
+    def test_with_a_key_the_holder_may_save_from_anywhere(self):
+        self.start(api_key="k")
+        self.refused(401)
+        self.refused(401, Authorization="Bearer wrong")
+        lan = "box.lan:8080"
+        # behind a proxy that keeps the Host, on https
+        code, _ = self.save(Authorization="Bearer k", peer="192.168.1.20", Host=lan, Origin=f"https://{lan}", X_Forwarded_For="1.2.3.4")
+        self.assertEqual(code, 200)
+
+    def test_with_a_key_other_sites_still_may_not(self):
+        self.start(api_key="k", cors_origins=["*"])
+        self.assertEqual(self.refused(Authorization="Bearer k", Origin="https://evil.example")[0], 403)
+        self.assertEqual(self.refused(Authorization="Bearer k", drop=("Origin",))[0], 403)
+
+    def test_a_reverse_proxy_without_a_key(self):
+        self.start()
+        for header in ("X-Forwarded-For", "Forwarded", "Via", "CF-Connecting-IP", "X-Real-IP"):
+            with self.subTest(header=header):
+                self.assertEqual(self.refused(**{header: "1.2.3.4"})[1]["paste"], "remote")
+        # one that names itself to the server as this machine: the browser's Origin is the public name
+        self.refused(Origin="https://chat.example.com", Sec_Fetch_Site="same-origin")
+
+    def test_another_site(self):
+        self.start(cors_origins=["*"], allowed_hosts=["*"])
+        for origin in ("https://evil.example", "null", f"http://localhost:{self.port + 1}", "http://127.0.0.1", "file://", "app://x",
+                       f"http://localhost:{self.port}", ""):
+            with self.subTest(origin=origin):
+                self.refused(Origin=origin)
+        self.refused(415, Content_Type="text/plain")                     # a form
+        self.refused(Sec_Fetch_Site="cross-site")
+        self.refused(Sec_Fetch_Site="same-site")
+        self.refused(drop=("Origin", "Sec-Fetch-Site"))                  # not a page
+        self.assertIsNone(self.cors)
+
+    def test_a_preflight_grants_nothing(self):
+        self.start(cors_origins=["*"])
+        req = urllib.request.Request(f"http://{self.own}/api/salty/save", method="OPTIONS",
+                                     headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertIsNone(r.getheader("Access-Control-Allow-Origin"))
+
+    def test_dns_rebinding(self):
+        self.start()
+        evil = f"evil.example:{self.port}"                               # the page's own name, now pointing here
+        self.refused(Host=evil, Origin=f"http://{evil}")
+        self.start(allowed_hosts=["*"])                                  # the Host check is off: still not local
+        evil = f"evil.example:{self.port}"
+        self.assertEqual(self.refused(Host=evil, Origin=f"http://{evil}")[1]["paste"], "remote")
+
+    def test_split_ports(self):
+        self.start(web_port=0)
+        self.assertEqual(self.post("/api/salty/propose", CHANGE, port=self.httpd.server_address[1])[0], 404)
+        self.assertEqual(self.save()[0], 200)
+
+    def test_a_conflict_answers_with_the_change_against_the_new_file(self):
+        self.start()
+        old = self.revision()
+        self.path.write_text(CONFIG.replace('"kv": "fp8"', '"kv": "nvfp4"'))
+        body = {**CHANGE, "revision": old}
+        code, got = self.post("/api/salty/save", body)
+        self.assertEqual(code, 409)
+        self.assertEqual(got["proposal"]["changes"], [{"key": "kv", "from": "nvfp4", "to": "int8"}])
+        self.assertNotEqual(got["proposal"]["revision"], old)
+        self.path.write_text(CONFIG.replace("fp8", "int8"))              # someone made the same change
+        code, got = self.post("/api/salty/save", body)
+        self.assertEqual((code, "proposal" in got), (409, False))
+
+    def test_adding_and_removing_a_model(self):
+        self.start()
+        for body in ({"target": "new", "changes": {"model": "n.basalt", "alias": "n"}}, {"target": "a", "remove": True}):
+            code, p = self.post("/api/salty/propose", body)
+            self.assertEqual(code, 200)
+            self.assertEqual(self.post("/api/salty/save", {**body, "revision": p["revision"]})[0], 200)
+        self.assertEqual(self.path.read_text(), CONFIG.replace('{ "model": "m.basalt", "alias": "a" }', '{ "model": "n.basalt", "alias": "n" }'))
+        self.assertEqual(self.post("/api/salty/propose", {"target": "n", "remove": "yes"})[0], 400)
+
+    def test_what_only_a_person_changes_is_refused_from_everywhere(self):
+        self.start(api_key="k")
+        lan = {"Authorization": "Bearer k", "peer": "192.168.1.20", "Host": "box.lan", "Origin": "http://box.lan"}
+        for target, changes in (("a", {"vision-exe": "/bin/sh"}), ("server", {"host": "0.0.0.0"}), ("server", {"api-key": "sk-123"}),
+                                ("server", {"cors-origin": ["*"]}), ("engine", {"trace-dir": "/x"})):
+            for who in ({"Authorization": "Bearer k"}, lan):
+                for path, extra in (("/api/salty/propose", {}), ("/api/salty/save", {"revision": self.revision()})):
+                    code, got = self.post(path, {"target": target, "changes": changes, **extra}, **who)
+                    self.assertEqual(code, 400)
+                    self.assertIn("by hand", got["error"]["message"])
+                    self.assertNotIn("sk-123", json.dumps(got))
+        self.assertEqual(self.path.read_text(), CONFIG)
+
+    def test_bad_requests(self):
+        self.start()
+        for body in ({}, {"target": "engine"}, {**CHANGE, "text": "{}"}, {**CHANGE, "path": "/etc/x"}, {**CHANGE, "revision": "x"},
+                     {"target": "engine", "changes": {"engine-bin": "/bin/sh"}}, []):
+            with self.subTest(body=body):
+                self.assertEqual(self.post("/api/salty/propose", body)[0], 400)
+        code, got = self.post("/api/salty/save", {"target": "server", "changes": {"host": "0.0.0.0"}, "revision": self.revision()})
+        self.assertEqual(code, 400)
+        self.assertIn("host can't be changed", got["error"]["message"])
+        self.assertEqual(self.path.read_text(), CONFIG)
+        with mock.patch.object(ConfigEditor, "save", side_effect=PermissionError(13, "Permission denied")):
+            code, got = self.save()
+        self.assertEqual((code, got["error"]["message"]), (500, "the config file can't be written: Permission denied"))
+        self.httpd.router.shared.config_editor = None
+        self.assertEqual(self.propose()[0], 409)
+
+    def test_no_save_while_the_models_register(self):
+        """The start reads the file once more for its engine checks: until those end a save could reach half of them."""
+        self.start()
+        with mock.patch("serve.router.Router.registering", new_callable=mock.PropertyMock, return_value=True):
+            code, got = self.save()
+        self.assertEqual((code, self.path.read_text()), (503, CONFIG))
+        self.assertIn("still starting", got["error"]["message"])
 
 
 if __name__ == "__main__":

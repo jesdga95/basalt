@@ -49,7 +49,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Experts:** 512 a layer, sigmoid router, top 10. The experts work in a latent of 768 values: the input projected down,
   each chosen expert's up rows, a capped squared ReLU, its down rows, the weighted sum normed and projected back up,
   beside a shared expert.
-- **Head:** the final norm and an untied output head.
+- **Head:** the final norm and an untied output head. A one-request decode window that needs only a greedy pick, a list of
+  at most 64 tokens, or a `min_p` of 0.001 or more with no `top_k` and no `top_p`, scores every row from a 2-bit copy (240 MiB
+  on the card), then exactly the rows that can be picked, with a margin ([precision](../precision/mistral5.md)).
+  Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
+  the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
   layer of its own, the same head; it chains up to three drafts.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
@@ -60,10 +64,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
-  streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
-  the engine halves its width and tries to fit the extra streams again at that width.
+  of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
+  (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
+  more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
+  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
+  again at that width.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
