@@ -474,7 +474,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
     if (!want_out && !next && !logits_out) {
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
-        for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
+        for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync_yield(stream_on(c)));
         return true;
     }
 
@@ -504,7 +504,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         }
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-        DS_CUDA(core::window_sync::host_sync(stream_));
+        DS_CUDA(core::window_sync::host_sync_yield(stream_));
         std::copy(h_next_, h_next_ + T, next);
         return true;
     }
@@ -517,7 +517,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     if (logits_out)
         DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-    DS_CUDA(core::window_sync::host_sync(stream_));
+    DS_CUDA(core::window_sync::host_sync_yield(stream_));
     if (next) *next = *h_next_;
     return true;
 }

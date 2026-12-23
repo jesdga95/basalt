@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/core/window_clock.hpp"
 
 namespace basalt::core::window_sync {
@@ -22,6 +23,14 @@ inline cudaError_t host_sync(cudaStream_t s) {
 inline cudaError_t host_sync(cudaEvent_t e) {
     window_clock::Timer t(window_clock::Part::gpu_wait);
     return cudaEventSynchronize(e);
+}
+
+/// a stream synchronize that waits spin-then-sleep (sync_yield.hpp's query loop) instead of parking the thread,
+/// timed as gpu_wait: the guarded window drains' wait.  A plain host_sync parks for the whole wait; this catches
+/// a window that is about to finish without a park or wake, and frees the core once the wait runs long.
+inline cudaError_t host_sync_yield(cudaStream_t s) {
+    window_clock::Timer t(window_clock::Part::gpu_wait);
+    return core::sync_yield::stream_sync(s);
 }
 
 /// a host loop spinning on mapped memory for the GPU: its whole span is gpu_wait

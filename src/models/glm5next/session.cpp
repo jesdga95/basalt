@@ -383,7 +383,7 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
         if (cudaGetLastError() != cudaSuccess ||
             cudaMemcpyAsync(picks.data(), pick_, (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) !=
                 cudaSuccess ||
-            core::window_sync::host_sync(stream_) != cudaSuccess) {
+            core::window_sync::host_sync_yield(stream_) != cudaSuccess) {
             return {model::Status::Error, "glm5next: the sampled pick failed"};
         }
         // The engine may still want the row's logits; they are only worth copying when it does. A drafted window kept

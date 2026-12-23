@@ -3,6 +3,7 @@
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/session_internal.hpp"
 #include "models/museglimmer/split_run.hpp"
@@ -123,7 +124,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (!ds_) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     DraftState& ds = *ds_;
     if (ds.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
+    if (core::sync_yield::stream_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the drafter failed"};
     if (ds.tree_ready) {
         // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
         // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify

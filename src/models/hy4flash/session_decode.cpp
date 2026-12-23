@@ -1,6 +1,8 @@
 // src/models/hy4flash/session_decode.cpp - Session decode windows and drafts, history and logit bias, row resampling and logprobs, device bias and mask, and the draw.
 #include "models/hy4flash/session_internal.hpp"
 
+#include "basalt/core/sync_yield.hpp"
+
 namespace basalt::models::hy4flash {
 
 void Session::turn_count(int n) {
@@ -75,8 +77,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
         if (last && r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
     }
-    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
-    if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
+    if (core::window_sync::host_sync_yield(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
+    if (split_ && card_ != 0) core::sync_yield::stream_sync(cs_[0].stream);   // card 0's tail (idle by now) before the next call
     turn_count(r.n_tokens);
     return {};
 }

@@ -281,7 +281,7 @@ public:
                 (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(v1, i, err)) == nullptr)
                 return {Status::Error, who + ": " + err};
         }
-        const cudaError_t synced = cudaStreamSynchronize(st1);
+        const cudaError_t synced = core::sync_yield::stream_sync(st1);   // spin-then-sleep wait (sync_yield.hpp)
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
             return {Status::Error, who + (synced == cudaSuccess ? ": the window was stopped" : ": the batch window failed")};

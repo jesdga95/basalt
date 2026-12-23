@@ -147,7 +147,7 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
     }
     for (int c = 0; c < nc_; ++c) {   // the window's cards both stand still before the tier's bookkeeping
         ToCard there{*this, c};
-        if (!ck(core::window_sync::host_sync(stream_), "decode sync", err)) return {model::Status::Error, err};
+        if (!ck(core::window_sync::host_sync_yield(stream_), "decode sync", err)) return {model::Status::Error, err};
     }
     if (r.next_token) *r.next_token = picks.back();
     if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));

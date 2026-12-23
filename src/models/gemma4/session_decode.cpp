@@ -2,6 +2,8 @@
 // on a window's rows, and the assistant drafter's drafts.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/core/sync_yield.hpp"
+
 namespace basalt::models::gemma4 {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -34,7 +36,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "gemma4: copying the logits failed"};
     }
-    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
+    if (core::window_sync::host_sync_yield(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
     return {};
 }
 
@@ -188,7 +190,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
     if (ds_.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
+    if (core::sync_yield::stream_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[3 + i];

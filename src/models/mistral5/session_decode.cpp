@@ -155,14 +155,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (m_.tp2()) {
         if (!tp2_synced) {
             bool ok0 = false, ok1 = false;
-            m_.tp_worker().run_pair([&] { ok0 = core::window_sync::host_sync(stream_) == cudaSuccess; },
-                                    [&] { ok1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
+            m_.tp_worker().run_pair([&] { ok0 = core::window_sync::host_sync_yield(stream_) == cudaSuccess; },
+                                    [&] { ok1 = core::window_sync::host_sync_yield(r1_.stream) == cudaSuccess; });
             if (!ok0 || !ok1 || m_.tp_timed_out_any()) {
                 m_.tp_recover_or_exit(2000);
                 return {model::Status::Error, "mistral5: the tensor pair's window failed"};
             }
         }
-    } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+    } else if (core::window_sync::host_sync_yield(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
     }
     stale_ = false;

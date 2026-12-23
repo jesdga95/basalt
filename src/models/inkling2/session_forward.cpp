@@ -717,7 +717,7 @@ bool Session::complete(cudaError_t synced) {
 
 // The end of a call that took admission: its closing sync, then the abort's verdict on its results.
 model::Result Session::end_call(const char* failed) {
-    const cudaError_t synced = core::window_sync::host_sync(stream_);
+    const cudaError_t synced = core::window_sync::host_sync_yield(stream_);
     const bool kept = complete(synced);
     if (synced != cudaSuccess) return {model::Status::Error, std::string("inkling2: ") + failed};
     if (!kept) return {model::Status::Error, "inkling2: the CPU experts were stopped"};

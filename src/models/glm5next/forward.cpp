@@ -642,7 +642,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
     // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.
     if (drafts_ && !mtp_rows(tokens, n_tokens, pos, err)) return false;
-    return ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
+    return ck(core::window_sync::host_sync_yield(session_.stream()), "the forward pass", err);
 }
 
 bool GlmForward::copy_logits(float* out, std::string& err) {
