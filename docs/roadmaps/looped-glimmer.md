@@ -200,7 +200,7 @@ exam-style run). More thorough testing only if looping + adapter training works 
 ### Phase 4 — Train the loop adapter
 - [ ] Training harness (PyTorch) that mirrors the Basalt loop contract (per-pass LoRAs, fan-in scale 1/√T,
       cross-pass mixer) and exports the adapter checkpoint + `loop_config`.
-- [ ] Train v1 adapter on the Sparks (or 5090 offline); evaluate looped vs baseline on the benchmark suite.
+- [ ] Train v1 adapter on the **5090** (Rob 2026-12-23 16:37: use the 5090 for training, not the Spark pair); evaluate looped vs baseline on the benchmark suite. Training needs the 5090 to itself: :8011 (Glimmer) is stopped for the training window and restarted after.
 - [ ] Iterate: pass count, block size, targets, gate shape, LoopCD ω.
 
 ### Phase 5 — Maximise capability
