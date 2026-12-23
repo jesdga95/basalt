@@ -261,13 +261,13 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                                               " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
-    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
+    grid = {};
+    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
     if (borrow) {
         std::string rerr;
         if (!prompt_->restore_tier(stream_, rerr)) return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
-    grid = {};
     return {};
 }
 

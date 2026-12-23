@@ -3,6 +3,7 @@
 
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/program/expert_spill.hpp"
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -419,8 +420,10 @@ int64_t TpExpertStore::hits() const { return impl_->hits.load(std::memory_order_
 int64_t TpExpertStore::lookups() const { return impl_->lookups.load(std::memory_order_relaxed); }
 int64_t TpExpertStore::offloaded() const { return impl_->offloaded.load(std::memory_order_relaxed); }
 std::string TpExpertStore::info_words(const char* kv_str) const {
+    // every routed expert lives in the shared RAM tier (or a card cache): nothing stays on the SSD
+    const program::ExpertSpill spill{0, (int64_t) impl_->NL * impl_->NE, 0};
     std::string s = "expert_slots=" + std::to_string(gpu_slots(-1)) + " expert_slots_primary=" + std::to_string(gpu_slots(0)) +
-                    " ram_experts_mib=" + std::to_string(ram_bytes() >> 20);
+                    " ram_experts_mib=" + std::to_string(ram_bytes() >> 20) + " " + program::spill_words(spill);
     return kv_str && *kv_str ? s + " " + kv_str : s;
 }
 std::vector<model::ModelSession::CardExperts> TpExpertStore::experts_by_card() const { return {{impl_->dev[0], gpu_slots(0), gpu_bytes(0)}, {impl_->dev[1], gpu_slots(1), gpu_bytes(1)}}; }

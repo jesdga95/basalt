@@ -504,6 +504,7 @@ public:
     /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
     size_t evictable_bytes() const { return bytes_; }
     size_t evictions() const { return evictions_; }
+    size_t dropped() const { return dropped_; }   // of the evictions: those destroyed on the spot, not handed down
     /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
     /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
     size_t take_freed() { const size_t f = freed_; freed_ = 0; return f; }
@@ -689,8 +690,8 @@ public:
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
         SavedConversation gone = take(0);
-        drop_image(gone, recycle_limit, /*replace_pool=*/false);
-        ++evictions_;
+        drop_image(gone, recycle_limit, /*replace_pool=*/false);   // its replacement takes the room: the park is gone
+        ++evictions_; ++dropped_;
         return true;
     }
 
@@ -969,7 +970,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
-        else drop_image(gone, recycle_limit);
+        else { drop_image(gone, recycle_limit); ++dropped_; }   // nowhere below: the park is lost, not moved
         ++evictions_;
         return true;
     }
@@ -980,7 +981,7 @@ private:
         const double mib = (double) e.bytes() / (1024.0 * 1024.0);
         return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, freed_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, dropped_ = 0, superseded_ = 0, freed_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
     const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
     std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park
