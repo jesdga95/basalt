@@ -175,5 +175,37 @@ int main() {
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 1.0, 2, 10, 0, 1.0) == 1);
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 0, 0.0, 2, 5, 0, 0.0) == 1);
     }
+    // Deferred promotion retry: filling all staging slots holds `uses` saturated at admit_u (never resets to 0 or
+    // increments past admit_u); once a slot frees, the expert is retried and enqueued exactly once.
+    {
+        for (int admit_u : {2, 3}) {
+            const int stage_cap = admit_u == 3 ? (kAsyncStageSlots / 2) : kAsyncStageSlots;
+            int staged = stage_cap;
+            int enqueued = 0;
+            uint16_t uses = 0;
+            auto try_window = [&]() {
+                if (!tp_note_pending_use(uses, admit_u)) return;
+                const bool ok = staged < stage_cap;
+                if (ok) { ++staged; ++enqueued; }
+                tp_finish_enqueue(uses, ok);
+            };
+            // Warm up to admit_u while staging is completely full -> deferred, saturated at admit_u, 0 enqueued.
+            for (int w = 0; w < admit_u + 2; ++w) {
+                try_window();
+                CHECK(enqueued == 0);
+                CHECK((int) uses == std::min(w + 1, admit_u));
+            }
+            // Free 1 staging slot -> retried immediately, counted once, and uses resets to 0.
+            --staged;
+            try_window();
+            CHECK(enqueued == 1);
+            CHECK(uses == 0);
+            // Next miss starts fresh (does not double-enqueue on the immediately following window).
+            --staged;
+            try_window();
+            CHECK(enqueued == 1);
+            CHECK(uses == 1);
+        }
+    }
     std::puts("tensor expert limits OK");
 }

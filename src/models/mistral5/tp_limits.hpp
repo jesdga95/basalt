@@ -246,4 +246,16 @@ inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, si
     return q0 <= q1 ? 0 : 1;
 }
 
+// Saturating use counter for bounded async promotion queues: increments up to `admit_u` and leaves the counter
+// saturated while eligible so a rejected candidate retries on the next miss instead of restarting from 0.
+inline bool tp_note_pending_use(uint16_t& uses, int admit_u) {
+    if ((int) uses < admit_u) ++uses;
+    return (int) uses >= admit_u;
+}
+
+// Clears `uses` only when `promote()` actually enqueued the expert into a promotion batch.
+inline void tp_finish_enqueue(uint16_t& uses, bool enqueued) {
+    if (enqueued) uses = 0;
+}
+
 }  // namespace basalt::models::mistral5
