@@ -49,9 +49,11 @@ struct PrimaryCtxFns {
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
 
-bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only) {
+bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
+                           const std::vector<int>* mapped = nullptr) {
     if constexpr (!platform::kBoundHostRegistration) {
         (void) current_only;
+        (void) mapped;
         return platform::pin_budget(limit, why);
     } else {
         limit = 0;
@@ -66,6 +68,12 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only)
         std::vector<int> devices;
         if (current_only) {
             devices.push_back(current >= 0 ? current : 0);
+        } else if (mapped != nullptr) {
+            const int main = current >= 0 ? current : 0;
+            devices.push_back(main);
+            for (const int d : *mapped)
+                if (d >= 0 && d < count && std::find(devices.begin(), devices.end(), d) == devices.end())
+                    devices.push_back(d);
         } else {
             for (int d = 0; d < count; ++d)
                 if (d == current || device_ctx_active(d)) devices.push_back(d);
@@ -115,8 +123,8 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
     return query_host_pin_budget(limit, why, /*current_only=*/false);
 }
 
-bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices) {
-    return query_host_pin_budget(limit, why, /*current_only=*/!all_devices);
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices, const std::vector<int>* devices) {
+    return query_host_pin_budget(limit, why, /*current_only=*/!all_devices, devices);
 }
 
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
@@ -141,6 +149,22 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts,
 }
 
 namespace {
+cudaError_t register_ram(void* base, size_t bytes, unsigned flags, const uint8_t** device, const char*& operation) {
+    operation = "cudaHostRegister";
+    if (device) *device = nullptr;
+    const cudaError_t e = cudaHostRegister(base, bytes, flags);
+    if (e != cudaSuccess || !device) return e;
+    operation = "cudaHostGetDevicePointer";
+    void* alias = nullptr;
+    const cudaError_t mapped = cudaHostGetDevicePointer(&alias, base, 0);
+    if (mapped == cudaSuccess && alias) {
+        *device = (const uint8_t*) alias;
+        return cudaSuccess;
+    }
+    (void) cudaHostUnregister(base);
+    return mapped == cudaSuccess ? cudaErrorInvalidValue : mapped;
+}
+
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
                         bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
     RamPin p;
@@ -156,21 +180,13 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto register_range = [&](uint64_t off, uint64_t n, const uint8_t*& alias) {
         void* at = (uint8_t*) base + off;
-        const char* operation = "cudaHostRegister";
-        cudaError_t e = cudaHostRegister(at, (size_t) n, flags);
-        if (e == cudaSuccess && device) {
-            operation = "cudaHostGetDevicePointer";
-            void* d = nullptr;
-            e = cudaHostGetDevicePointer(&d, at, 0);
-            if (e == cudaSuccess && d == nullptr) e = cudaErrorInvalidValue;
-            if (e == cudaSuccess) alias = (const uint8_t*) d;
-            else (void) cudaHostUnregister(at);
-        }
+        const char* operation;
+        const cudaError_t e = register_ram(at, (size_t) n, flags, device ? &alias : nullptr, operation);
         if (e == cudaSuccess) return true;
-        p.refused = cudaGetErrorString(e);
+        p.refused = std::string(operation) + ": " + cudaGetErrorString(e);
         if (off != 0 || n != bytes)
             basalt::log::warn("RAM registration", "%s at %llu MiB for %llu MiB: %d (%s)", operation,
-                (unsigned long long) (off >> 20), (unsigned long long) (n >> 20), (int) e, p.refused.c_str());
+                (unsigned long long) (off >> 20), (unsigned long long) (n >> 20), (int) e, cudaGetErrorString(e));
         (void) cudaGetLastError();
         return false;
     };
@@ -217,6 +233,7 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
     if (platform::kBoundHostRegistration || bounds.size() >= 2)
         return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
     RamPin p;
+    if (device) *device = nullptr;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto lock_rest = [&](uint64_t from) {
         const platform::LockResult lr = platform::lock_resident((uint8_t*) base + from, lock_bytes - from);
@@ -229,21 +246,13 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
         lock_rest(0);
         return p;
     }
-    const cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
+    const char* operation;
+    const cudaError_t e = register_ram(base, (size_t) register_bytes, flags, device, operation);
     if (e == cudaSuccess) {
-        if (device == nullptr) {
-            p.registered_bytes = register_bytes;
-            return p;
-        }
-        void* alias = nullptr;
-        if (cudaHostGetDevicePointer(&alias, base, 0) == cudaSuccess && alias != nullptr) {
-            *device = (const uint8_t*) alias;
-            p.registered_bytes = register_bytes;
-            return p;
-        }
-        (void) cudaHostUnregister(base);
+        p.registered_bytes = register_bytes;
+        return p;
     }
-    p.refused = cudaGetErrorString(e);
+    p.refused = std::string(operation) + ": " + cudaGetErrorString(e);
     // read here: an error left set would be reported by the next unrelated call that checks
     (void) cudaGetLastError();
     lock_rest(0);
@@ -408,7 +417,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices) {
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices, const std::vector<int>* host_devices) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -423,11 +432,16 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 (void) cudaGetLastError();
                 cur_dev = 0;
             }
-            const bool shared = all_devices && multi_gpu;
+            const bool mapped_multi =
+                host_devices != nullptr
+                    ? std::any_of(host_devices->begin(), host_devices->end(),
+                                  [&](int d) { return d >= 0 && d != cur_dev; })
+                    : multi_gpu;
+            const bool shared = all_devices && mapped_multi;
             HostVmmTrack& track = shared ? g_host_vmm_shared : g_host_vmm_dev[cur_dev];
             uint64_t budget = 0;
             std::string why;
-            const bool known = host_vmm_pin_budget(budget, why, /*all_devices=*/shared);
+            const bool known = host_vmm_pin_budget(budget, why, /*all_devices=*/shared, host_devices);
             const uint64_t host_cap = known ? host_vmm_cap(budget, shared) : ~uint64_t(0);
             uint64_t cur_safe = host_cap;
             // On WDDM, mapping host VMM pages into a GPU context can hit a hidden local VidMm residency ceiling
@@ -458,8 +472,14 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         return true;
                     };
                     if (shared) {
+                        const auto in_scope = [&](int d) {
+                            if (host_devices != nullptr)
+                                return d == cur_dev ||
+                                       std::find(host_devices->begin(), host_devices->end(), d) != host_devices->end();
+                            return d == cur_dev || device_ctx_active(d);
+                        };
                         for (int d = 0; d < dev_count; ++d)
-                            if ((d == cur_dev || device_ctx_active(d)) && !check_dev(d)) return false;
+                            if (in_scope(d) && !check_dev(d)) return false;
                         return min_cuda_vf != ~uint64_t(0);
                     }
                     return check_dev(cur_dev);
@@ -513,7 +533,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // Track cumulative host-VMM allocations per adapter (or across adapters for shared peer mappings)
             // so multi-layer loops stay below WDDM host commit and hidden local VidMm ceilings.
             if ((!track.budget_known && !known) || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_, all_devices);
+                data_ = vmm::alloc_host(bytes, capacity_, all_devices, host_devices);
                 if (data_ != nullptr) {
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {

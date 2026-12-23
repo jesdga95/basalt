@@ -1,0 +1,47 @@
+{
+  "submitter": "boysie123",
+  "date": "2026-12-23",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 12.4,
+      "sm_mhz": 2917,
+      "mem_mhz": 14801
+    },
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 7.2,
+      "sm_mhz": 2872,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 121,
+  "cpu": "AMD Ryzen Threadripper 1950X, 16 cores",
+  "ram_gbps": 54.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7788.9,
+  "prefill_64k_tps": 14191.9,
+  "decode_tps": 556.5,
+  "decode_conv_tps": 317.8,
+  "decode_struct_tps": 788.1,
+  "decode_prose_tps": 275.5,
+  "accept_conv_pct": 58.5,
+  "accept_struct_pct": 92.5,
+  "accept_prose_pct": 51.8,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}

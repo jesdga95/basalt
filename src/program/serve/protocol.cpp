@@ -130,7 +130,9 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
         disk_figures = &df;
     }
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
-                                                                    conversations->evictions(), parking_refusals.total(),
+                                                                    conversations->retained_bytes(),
+                                                                    conversations->evictions(), conversations->dropped(),
+                                                                    parking_refusals.total(),
                                                                     restored, restored_ms, disk_figures,
                                                                     (long long) (conversations->locked_bytes() >> 20),
                                                                     (long long) (conversations->lock_skipped_bytes() >> 20), &park_figures));
@@ -145,8 +147,9 @@ bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor
     const auto reading = basalt::core::conversation_memory_reading(floor);
     const std::optional<uint64_t> avail = reading ? std::optional<uint64_t>(reading->available) : std::nullopt;
     const uint64_t eff_floor = reading ? reading->floor : floor.host;
-    const basalt::core::Admission a =
+    basalt::core::Admission a =
         basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need, eff_floor);
+    a.commit = reading && reading->commit;
     if (verdict) *verdict = a;
     return (bool) a;
 }
@@ -184,7 +187,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
         });
     if (shed)
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
-                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
+                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) (why.floor >> 20));
     return capture_admit(need, floor, verdict);
 }
 
@@ -267,9 +270,13 @@ bool Runtime::halted() {
     std::lock_guard<std::mutex> lock(ram_stop_mu);
     if (!ram_stop_reason.empty()) return true;
     uint64_t avail = 0, floor = 0;
-    bool cgroup = false;
+    bool cgroup = false, commit = false;
     basalt::platform::MemoryStalls stalls;
-    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls, &cgroup) != basalt::platform::RamLevel::Critical) return false;
+    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls, &cgroup, &commit) != basalt::platform::RamLevel::Critical) return false;
+    if (commit) {
+        ram_stop_reason = basalt::platform::commit_exhausted_message(": request stopped");
+        return true;
+    }
     const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
     const uint64_t footprint = (uint64_t) pm.footprint_mib << 20;
     const uint64_t cache = (uint64_t) pm.file_cache_mib << 20;

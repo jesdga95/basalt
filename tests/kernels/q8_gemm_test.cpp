@@ -17,42 +17,12 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
+#include "q8_gemm_fixture.hpp"
+
 namespace {
 
 using namespace basalt::prefill;
-struct alignas(2) block_q8_0 { uint16_t d; int8_t qs[32]; };
-static_assert(sizeof(block_q8_0) == 34);
-
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        std::printf("CUDA error at %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
-void make_q8_0(const std::vector<float>& w_f32, int64_t rows, int64_t cols, std::vector<block_q8_0>& out) {
-    const int64_t nb = cols / 32;
-    out.resize((size_t) (rows * nb));
-    for (int64_t r = 0; r < rows; ++r) {
-        for (int64_t b = 0; b < nb; ++b) {
-            const float* p = &w_f32[(size_t) (r * cols + b * 32)];
-            float amax = 0.0f;
-            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(p[i]));
-            const float d = amax / 127.0f;
-            const __half dh = __float2half(d);
-            const float d_eff = __half2float(dh);
-            const float id = d_eff > 0.0f ? (1.0f / d_eff) : 0.0f;
-            block_q8_0 blk{};
-            std::memcpy(&blk.d, &dh, sizeof(blk.d));
-            for (int i = 0; i < 32; ++i) {
-                int q = (int) std::lrintf(p[i] * id);
-                q = std::max(-127, std::min(127, q));
-                blk.qs[i] = (int8_t) q;
-            }
-            out[(size_t) (r * nb + b)] = blk;
-        }
-    }
-}
+using namespace q8_fixture;
 
 void ref_q8_double(const std::vector<float>& x, int64_t ntok, int64_t cols, const std::vector<block_q8_0>& w,
                    int64_t rows, std::vector<float>& out, bool add) {
@@ -60,64 +30,17 @@ void ref_q8_double(const std::vector<float>& x, int64_t ntok, int64_t cols, cons
     // Quantize activations per block-32 matching q8::quantize, then double-precision accumulate.
     std::vector<int8_t> aq((size_t) (ntok * cols));
     std::vector<float> ad((size_t) (ntok * nb));
-    for (int64_t t = 0; t < ntok; ++t) {
-        for (int64_t b = 0; b < nb; ++b) {
-            const float* p = &x[(size_t) (t * cols + b * 32)];
-            float amax = 0.0f;
-            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(p[i]));
-            const float d = amax * (1.0f / 127.0f);
-            const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-            ad[(size_t) (t * nb + b)] = d;
-            for (int i = 0; i < 32; ++i) aq[(size_t) (t * cols + b * 32 + i)] = (int8_t) std::lrintf(p[i] * id);
-        }
-    }
+    for (int64_t t = 0; t < ntok; ++t)
+        quantize_row_q8(&x[(size_t) (t * cols)], cols, &aq[(size_t) (t * cols)], &ad[(size_t) (t * nb)]);
     if (!add) out.assign((size_t) (ntok * rows), 0.0f);
     for (int64_t t = 0; t < ntok; ++t) {
         for (int64_t r = 0; r < rows; ++r) {
-            double s = 0.0;
-            for (int64_t b = 0; b < nb; ++b) {
-                const block_q8_0& blk = w[(size_t) (r * nb + b)];
-                const __half dh = __ushort_as_half(blk.d);
-                int idot = 0;
-                for (int i = 0; i < 32; ++i) idot += (int) aq[(size_t) (t * cols + b * 32 + i)] * (int) blk.qs[i];
-                s += (double) idot * ((double) ad[(size_t) (t * nb + b)] * (double) __half2float(dh));
-            }
+            const double s = dot_q8_double(&aq[(size_t) (t * cols)], &ad[(size_t) (t * nb)], &w[(size_t) (r * nb)], nb);
             if (add) out[(size_t) (t * rows + r)] += (float) s;
             else out[(size_t) (t * rows + r)] = (float) s;
         }
     }
 }
-
-struct GpuWeight {
-    void* planes = nullptr;
-    uint16_t* scales_t = nullptr;
-    int64_t rows = 0;
-    int64_t cols = 0;
-
-    void init(const std::vector<block_q8_0>& blocks, int64_t r, int64_t c) {
-        rows = r;
-        cols = c;
-        void* d_raw = nullptr;
-        ck(cudaMalloc(&d_raw, blocks.size() * sizeof(block_q8_0)), "malloc raw");
-        ck(cudaMemcpy(d_raw, blocks.data(), blocks.size() * sizeof(block_q8_0), cudaMemcpyHostToDevice), "cpy raw");
-        ck(cudaMalloc(&planes, (size_t)(r * (c / 32) * 34)), "malloc planes");
-        basalt::kernels::wgemm::q8_planes(d_raw, r, c, planes, nullptr);
-        ck(cudaFree(d_raw), "free raw");
-        ck(cudaMalloc(&scales_t, q8::scale_plane_bytes(r, c)), "malloc scales_t");
-        const uint16_t* row_sc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(planes) + r * c);
-        q8::transpose_scales(row_sc, r, c, scales_t, nullptr);
-        ck(cudaDeviceSynchronize(), "sync init");
-    }
-
-    const int8_t* codes() const { return static_cast<const int8_t*>(planes); }
-
-    void destroy() {
-        if (planes) cudaFree(planes);
-        if (scales_t) cudaFree(scales_t);
-        planes = nullptr;
-        scales_t = nullptr;
-    }
-};
 
 void test_case(std::mt19937& rng, int64_t ntok, int64_t rows, int64_t cols, bool add, int64_t ld_pad = 0) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -760,7 +683,8 @@ void test_native_entry(std::mt19937& rng) {
         const size_t ab = q8::act_bytes(tok, k);
         ck(cudaMalloc(&d_h, h.size() * 2), "m"); ck(cudaMalloc(&d_w, w.size() * 4), "m");
         ck(cudaMalloc(&d_a1, ab), "m"); ck(cudaMalloc(&d_a2, ab), "m");
-        ck(cudaMemset(d_a1, 0, ab), "z"); ck(cudaMemset(d_a2, 0, ab), "z");
+        // Distinct sentinels expose any scale padding left untouched by either producer.
+        ck(cudaMemset(d_a1, 0xaa, ab), "poison"); ck(cudaMemset(d_a2, 0xbb, ab), "poison");
         ck(cudaMemcpy(d_h, h.data(), h.size() * 2, cudaMemcpyHostToDevice), "c");
         ck(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "c");
         q8::quantize_h(d_h, bf != 0, tok, k, k, d_a1, nullptr);
@@ -772,12 +696,20 @@ void test_native_entry(std::mt19937& rng) {
         std::vector<uint16_t> hp((size_t) (tok * (k + 1)));
         for (int64_t t = 0; t < tok; ++t) std::memcpy(&hp[(size_t) (t * (k + 1))], &h[(size_t) (t * k)], (size_t) k * 2);
         uint16_t* d_hp = nullptr; void* d_a3 = nullptr;
-        ck(cudaMalloc(&d_hp, hp.size() * 2), "m"); ck(cudaMalloc(&d_a3, ab), "m"); ck(cudaMemset(d_a3, 0, ab), "z");
+        ck(cudaMalloc(&d_hp, hp.size() * 2), "m"); ck(cudaMalloc(&d_a3, ab), "m"); ck(cudaMemset(d_a3, 0xcc, ab), "poison");
         ck(cudaMemcpy(d_hp, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice), "c");
         q8::quantize_h(d_hp, bf != 0, tok, k, k + 1, d_a3, nullptr);
         std::vector<uint8_t> x3(ab);
         ck(cudaMemcpy(x3.data(), d_a3, ab, cudaMemcpyDeviceToHost), "d2h");
         cudaFree(d_hp); cudaFree(d_a3);
+        const int64_t stride = q8::act_scale_ld(tok);
+        for (int64_t b = 0; b < k / 32; ++b) {
+            const auto start = x2.begin() + tok * k + (b * stride + tok) * 4;
+            if (std::any_of(start, start + (stride - tok) * 4, [](uint8_t v) { return v != 0; })) {
+                std::printf("FAIL: nonzero activation scale padding in block %lld\n", (long long) b);
+                std::exit(1);
+            }
+        }
         if (x1 != x2 || x3 != x2) {
             std::printf("FAIL: quantize_h (%s) differs from quantize of the widened rows\n", bf ? "bf16" : "fp16");
             std::exit(1);
@@ -854,6 +786,11 @@ int main(int argc, char** argv) {
     test_i8row_window_invariance(rng);
     test_native_entry(rng);
     test_store_bf16(rng);
+    // Fresh allocations keep unwritten scale padding visible to Compute Sanitizer Initcheck.
+    // Exercise a two-float tail and a final partial K tile, then nearly two rounds of 128x128 tiles.
+    std::mt19937 tails(43);
+    test_case(tails, 126, 128, 192, false);
+    test_case(tails, 1025, std::max(1, 2 * prop.multiProcessorCount / 9) * 128, 512, false);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) run_bench(rng);
         if (std::strcmp(argv[i], "--bench-planes") == 0) run_bench_planes(rng);

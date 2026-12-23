@@ -250,6 +250,28 @@ class JsonText(unittest.TestCase):
             for width in WIDTHS:
                 self.assertEqual(merged(run(text, width)), [("content", text)], (text, width))
 
+    def test_a_brace_that_opens_no_object_streams(self):
+        call = json.dumps({"name": "edit_file", "arguments": ARGS}, indent=2)
+        for text in ("$$|x| = \\left\\{ \\begin{array}{ll} x & x \\ge 0 \\\\ -x & x < 0 \\end{array} \\right.$$ for real x.",
+                     "```c\nif (x) {\n    y = 1;\n```\nThe block above is open.",
+                     "if (x) {\n    y = 1;\n\nThe block above is open.",
+                     "Open with { here, or \"with\" {\n\n1, 2 as in a set."):
+            for width in WIDTHS:
+                p, got = Inkling2Parser(tools=TOOLS), ""
+                step = width or len(text)
+                for i in range(0, len(text), step):
+                    got += "".join(e.text for e in p.feed(text[i:i + step]) if e.kind == "content")
+                    held = text[len(got):i + step]
+                    self.assertEqual(held.strip(" \n{<"), "", (text, width))    # only what may still open a call
+                self.assertEqual(got, text, width)
+                self.assertEqual([g for g in merged(run(text + "\n\n" + call, width)) if g[0] != "args"],
+                                 [("content", text), CALL], (text, width))
+
+    def test_whitespace_after_the_brace_of_a_json_call(self):
+        for body in (json.dumps({"name": "edit_file", "arguments": ARGS}, indent=2), "{ \r\n\t" + self.body()[1:]):
+            for width in WIDTHS:
+                self.assertEqual([g for g in merged(run(body, width)) if g[0] != "args"], [CALL], (body, width))
+
     def test_a_json_call_cut_off_is_text(self):
         text = '{"name":"edit_file","arguments":{"path":"a'
         self.assertEqual(merged(run(text)), [("content", text)])

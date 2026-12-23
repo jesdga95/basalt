@@ -50,18 +50,39 @@ def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
 
 
 def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
-    """Publish a complete pack atomically and respect --force even when another writer finished first."""
+    """Publish a complete pack atomically and respect --force even when another writer finished first. Any failure but
+    a refused overwrite leaves the finished pack under its staging name."""
     try:
         if force:
             os.replace(partial, out)
         elif os.name == "nt":
             os.rename(partial, out)             # Windows refuses to replace an existing destination
         else:
-            os.link(partial, out)               # create the destination name only if it is still absent
-    except FileExistsError:
-        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
-    finally:
-        partial.unlink(missing_ok=True)
+            try:
+                os.link(partial, out)           # create the destination name only if it is still absent
+            except FileExistsError:
+                raise
+            except OSError:                     # no hard links here, which filesystems report with different errors
+                _claim_and_move(partial, out)
+    except OSError as e:
+        # a rename over an existing file can report "exists" too: only a name that is really taken is a refusal
+        if isinstance(e, FileExistsError) and not force and os.path.lexists(out):
+            partial.unlink(missing_ok=True)
+            raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+        raise SystemExit(f"convert: cannot publish {out}: {e}; the finished file is kept as {partial}") from e
+    partial.unlink(missing_ok=True)
+
+
+def _claim_and_move(partial: pathlib.Path, out: pathlib.Path) -> None:
+    """Claim the name with an exclusive create, then move the pack over the empty claim: two writers without --force
+    cannot both get the name, but a reader can see the empty file for a moment."""
+    open(out, "xb").close()
+    try:
+        os.replace(partial, out)
+    except BaseException:
+        if out.stat().st_size == 0:             # still the claim, not a pack that a writer with --force put there
+            out.unlink()
+        raise
 
 
 FLOAT = {"BF16", "F32", "F16"}
@@ -155,7 +176,7 @@ class SourceModel:
                               "but is not interpreted by the converter", UserWarning, stacklevel=2)
                 warned_meta_prefixes.add(prefix)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
-        self._maps: dict[pathlib.Path, np.ndarray] = {}
+        self._handles: dict[pathlib.Path, object] = {}   # one raw read handle per shard, opened on first read
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
@@ -175,12 +196,32 @@ class SourceModel:
         return self.bytes_len(name, self.size_of(name, self.where[name][1]))
 
     def bytes_len(self, name: str, n: int) -> np.ndarray:
-        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry)."""
+        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry).
+        Reads the range into a fresh buffer through one cached raw handle per shard: a process-lifetime
+        memmap keeps the pages it faults charged to the process, while a read through a raw handle leaves
+        them in the file cache, which the OS counts as available. Call sites are single-threaded."""
         g, t, p = self.where[name]
-        if p not in self._maps:
-            self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
-        a = g.data_start + t.offset
-        return self._maps[p][a:a + n]
+        h = self._handles.get(p)
+        if h is None:
+            h = self._handles[p] = open(p, "rb", buffering=0)
+        buf = bytearray(n)
+        mv = memoryview(buf)
+        h.seek(g.data_start + t.offset)
+        at = 0
+        while at < n:
+            r = h.readinto(mv[at:])
+            if not r:
+                raise ConvertError(f"{p.name}: ends at {at} of {n} bytes for {name}")
+            at += r
+        out = np.frombuffer(buf, dtype=np.uint8)
+        out.setflags(write=False)
+        return out
+
+    def close(self) -> None:
+        """Release the shard handles (idempotent)."""
+        for h in self._handles.values():
+            h.close()
+        self._handles.clear()
 
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""

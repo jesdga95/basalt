@@ -8,6 +8,7 @@
 #include "sdsa_sampled.cuh"
 #include "sdsa_topk.cuh"
 
+#include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -437,8 +438,6 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-#include "sdsa_panels.cuh"
-
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_reg8k_kernel(const float* __restrict__ scores, int64_t ld,
@@ -796,6 +795,8 @@ static int score_sm_count() {
     return n;
 }
 
+#include "sdsa_panels.cuh"
+
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream) {
     if (count <= 0 || rows < 32) return;
     if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panels: rows must be a multiple of 32");
@@ -816,7 +817,7 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
     const dim3 grid((unsigned) ((live + kKeyPanel - 1) / kKeyPanel), (unsigned) (rows / 32));
     const bool cs = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, grid, dim3(256), 0,
-                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld);
+                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{});
     check("idx_panel_scores");
 }
 
@@ -936,12 +937,15 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     return slice * chunks * kSdsaMaxHeads * (sizeof(Part) + kSdsaHeadDim * sizeof(float)) + 256;
 }
 
-int sdsa_pass_rows(int limit, void* stream) {
+int sdsa_pass_rows(int limit, void* stream, int heads, KvFmt fmt, bool decouple_scores) {
     // One block per row. A few blocks in a last wave can cost nearly a full wave.
-    // Move them into the next pass when they share the last indexer tile with this wave.
-    const int wave = kRowBlocksPerSm * multiprocessors((cudaStream_t) stream);
+    // Move them into the next pass when they share the last indexer tile (or always when the attend loop is decoupled).
+    const int bsm = fmt == KvFmt::Bf16 ? kRowBlocksPerSm : (heads <= 8 ? 4 : 3);
+    const int wave = bsm * multiprocessors((cudaStream_t) stream);
     const int full = limit / wave * wave;
-    return full && (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
+    if (!full) return limit;
+    if (decouple_scores) return full;
+    return (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

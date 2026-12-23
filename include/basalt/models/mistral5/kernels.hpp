@@ -12,6 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace basalt::kernels {
+struct TpSync;
+}
+
 namespace basalt::models::mistral5 {
 
 constexpr int kRows = 16;            ///< rows of a decode window
@@ -54,10 +58,22 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 and the q8_1 codes of y in `yq` (the bits of basalt::kernels::native_quantize_q8_1 of y); n a multiple of 32.
+/// `y` may be null to skip writing FP32 outputs when only `yq` is consumed.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Split the prompt router input in one pass. The first n values are hi = bf16(x),
+/// the next n are bf16(x - hi) for the correction product.
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream);
+/// Masked weighted latent sum: out[r] = sum_{j: ids_peer[r * k + j] >= 0} w[r][j] * e[r * k + j].
+void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, int rows, int k, int width, float* out,
+                     void* stream);
+/// Split routed expert ids [n] by on_peer [n_expert] (0 = main, non-zero = peer): ids_main holds main ids (-1 for peer),
+/// ids_peer holds peer ids (-1 for main).
+void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_main, int32_t* ids_peer, int n, void* stream);
+/// y = a + b over n values.
+void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
@@ -88,6 +104,14 @@ constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // Every wait gives up after kPeerWaitNs and sets `lost` (mapped host memory), which releases every other wait.
 constexpr int kPeerFlagStride = 16;                   ///< u64 words between two layers' flags
 constexpr unsigned long long kPeerWaitNs = 10000000000ull;
+/// The wires of a layer's second card, when two second cards share the layer (PeerLink::has is then 1 or 2 a pair).
+struct PeerSide {
+    unsigned long long* go = nullptr;           ///< that card's flag for the layer
+    int32_t* ids = nullptr;                     ///< that card's [kPeerPairs] choices
+    float* lat = nullptr;                       ///< that card's [kPeerRows][width] latent rows
+    const unsigned long long* done = nullptr;   ///< this card's flag, raised by that card to the send count
+    const float* rows = nullptr;                ///< this card's [kPeerPairs][width], that card's rows by pair
+};
 /// One layer's wires as the main card's kernels see them.
 struct PeerLink {
     unsigned long long* go = nullptr;           ///< the peer's flag for the layer
@@ -97,8 +121,9 @@ struct PeerLink {
     unsigned* arrive = nullptr;                 ///< this card's block counter of the send
     const unsigned long long* done = nullptr;   ///< this card's flag, raised by the peer to the send count
     const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
-    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where the peer computes the expert
+    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where a peer computes the expert (1: this link's card, 2: `second`)
     volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+    PeerSide second;                            ///< a second card for the same layer (go null: none)
 };
 /// One layer's wires as the peer card's kernels see them.
 struct PeerChain {
@@ -277,6 +302,11 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
+/// Screen one full 32-row, four-head prompt slice in the 1M bucket. Select 2,048 positions in ascending order.
+/// Positions must be consecutive and end at live - 1.
+/// Uses the ordinary score and selector buffers. False leaves selection to the caller's regular path.
+bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
+                      float* scores, int ld, int32_t* sel, void* scratch, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
@@ -301,8 +331,10 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
                       const uint8_t* const* row_kv = nullptr);
-/// Row count for a full prompt pass within the score buffer's limit, leaving the last pass its remaining rows.
-int sdsa_pass_rows(int limit, void* stream);
+/// Row count for a full prompt pass within `limit`, leaving the last pass its remaining rows. When `decouple_scores`
+/// is true (outer attend loop over pre-scored `w.sel`), snaps cleanly to a full GPU wave of `sdsa_attend_rows`.
+int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt = KvFmt::Bf16,
+                   bool decouple_scores = false);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
@@ -328,5 +360,121 @@ void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream);
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
+
+// ---- 2-GPU tensor parallelism (src/models/mistral5/kernels/tp_ops.cu, prefill_tp2_ops.cu, gdp_scan_tc.cu) -------------
+
+/// Gather `n_rows` MXFP8 rows (`row_bytes` each) from vocab-sharded head halves `h0` ([0, r0)) and `h1` ([r0, V)) into
+/// `dst[0..n_rows)`. Both pointers must be device-accessible from the stream's device (e.g. UVA P2P). `striped_128`:
+/// the halves hold striped 128-row blocks (basalt::kernels::tp_head_stripe_rank / tp_head_stripe_local), r0 unused.
+void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, int64_t row_bytes, const int32_t* ids,
+                     int64_t n_rows, uint8_t* dst, void* stream, bool striped_128 = false);
+
+/// Masked weighted latent sum: out[r][c] = sum_{j=0..k-1 : ids[r*k+j] >= 0 && (!own_mask || own_mask[ids[r*k+j]] != 0)}
+/// w[r*k+j] * e[(r*k+j)*width + c] in slot order. Skipped slots in `e` are never read.
+void latent_masked_sum(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask, int rows, int k,
+                       int width, float* out, void* stream);
+
+/// Fused TP=2 MoE latent combine + deterministic 2-GPU FP32 all-reduce + RMSNorm, with optional fused Rank 0 CPU
+/// doorbell wait and host-row merge (when `bell != nullptr`, any slot with `ring_tab[id] == 0` waits on `bell->done`
+/// and reads `host_rows` via `.cv`, avoiding a separate `moe_merge` launch and intermediate copy). Graph-capture & PDL safe.
+void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_t* ids, const uint8_t* own_mask,
+                                    int rows, int k, int width, const float* norm, float eps, float* out,
+                                    const unsigned long long* ring_tab, const float* host_rows, MoeBell* bell,
+                                    const uint32_t* seq, const basalt::kernels::TpSync& sync, void* stream);
+
+/// Broadcasts `n` (1..128) device `int32_t` from Rank 0 (`val[0..n)`) to Rank 1 (`val[0..n)`) over `sync`'s 4-slot ring
+/// in one exchange (a verify window's picks to Rank 1's MTP rows).
+void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream, int n = 1);
+
+/// A verify window's accepted row by exact match: *a_out = the first row r < rows - 1 with pick[r] != tok[r + 1], else
+/// rows - 1; out [width] = h's row *a_out ([rows][width]). One block; graph-capture & PDL safe.
+void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const float* h, int width, float* out,
+                   int32_t* a_out, void* stream);
+
+/// Fused TP=2 FP32 all-reduce (+ optional elementwise add of `update2`) + 3-stream residual update + RMSNorm reads
+/// (+ optional fused Q8_1 quantization). Replaces `tp_allreduce_f32`/`tp_add_allreduce_f32` + `stream_step` in one
+/// launch with zero intermediate `update` global round-trip and stream loads overlapped behind P2P flight time.
+void tp_ar_stream_step(float* streams, const float* update, const float* update2, const float* write,
+                       const float* retain, float max_forget, const StreamRead* reads, int n_reads, float eps, int rows,
+                       int width, const basalt::kernels::TpSync& sync, void* stream);
+
+/// Batched multi-layer DeltaProduct state settle scan: updates `state[l]` in place over `rows` recorded steps for all
+/// `n_layers` GDP layers in one launch.
+void gdp_scan_layers(const float* rec_conv, int64_t conv_layer_stride, const float* rec_ab, int64_t ab_layer_stride,
+                     int64_t ld_ab, float* state, int64_t state_layer_stride, int n_layers, int rows,
+                     const GdpShape& s, void* stream);
+
+/// Fused elementwise add + deterministic 2-GPU FP32 all-reduce:
+/// `out[i] = (a_r0[i] + b_r0[i]) + (a_r1[i] + b_r1[i])`, in-place safe (`out` may alias `a` or `b`). `n_elems % 4 == 0`.
+void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elems,
+                          const basalt::kernels::TpSync& sync, void* stream);
+
+/// Fused MTP step all-reduce: exchanges `sdsa_partial` [rows][width_e] and masked MoE latent partial [rows][width_l] in
+/// one epoch (`width_e + width_l <= 4096`; rows > 1: a CTA per row, rows * (width_e + width_l) within the inbox),
+/// writing `res_out = x_in + (sdsa_r0 + sdsa_r1)` and `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)` per row, each
+/// row's bits those of a 1-row call. Graph-capture & PDL safe.
+void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res_out, const float* ex_rows,
+                        const float* rw, const int32_t* ids, const uint8_t* own_mask, int k, int width_e, int width_l,
+                        const float* lat_norm, float eps, float* lat_out, const basalt::kernels::TpSync& sync,
+                        void* stream, int rows = 1);
+
+/// Fused MTP FFN all-reduce + residual add + RMSNorm + optional Q8_1 quantization:
+/// `sum = res + ((a_r0 + b_r0) + (a_r1 + b_r1))`, `out = rms_norm(sum, norm, eps)`, and when `out_q != nullptr`,
+/// `out_q = native_quantize_q8_1(out)`. Graph-capture & PDL safe. `width % 128 == 0`, `width <= 4096`.
+void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const float* norm, float eps, int rows,
+                        int width, float* out, void* out_q, const basalt::kernels::TpSync& sync, void* stream);
+
+/// Strided FP32->BF16 conversion for K-split prefill GEMMs: y[r * cols + c] = bf16(x[r * ldx + c]).
+void f32_to_bf16_strided(const float* x, int64_t ldx, uint16_t* y, int rows, int64_t cols, void* stream);
+
+/// Bulk BF16->FP32 conversion: y[i] = float(x[i]).
+void bf16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream);
+
+/// RMSNorm over split BF16 halves `lo`/`hi` (`rows` x `width`), writing rank's `width/2` half directly as BF16.
+void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
+                                 int rank, float eps, uint16_t* out_bf16, void* stream);
+
+/// 2-GPU P2P reduction of sharded draft-head `MxScreenPartial` (16 bytes per rank) into identical `(out_id, out_prob)`
+/// on both ranks over `sync`'s 4-slot ring. Graph-capture & PDL safe.
+void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
+                            const basalt::kernels::TpSync& sync, void* stream);
+
+/// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
+/// sharded head counts).
+void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                         int rows, const GdpShape& s, float* out, void* stream);
+
+/// Prefill stream_step reading split block-scaled INT8 halves (32-elem blocks: signed int8 codes [rows][W/2],
+/// uint16_t BF16 scales [rows][W/64] passed as 16B-aligned uint8_t*).
+void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8_t* lo_scales, const uint8_t* hi_codes,
+                            const uint8_t* hi_scales, const float* write, const float* retain, float max_forget,
+                            const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+
+/// RMSNorm over split block-scaled INT8 halves (`rows` x `width`), writing rank's `width/2` half directly as BF16.
+void rms_norm_fp8_halves_kshard(const uint8_t* lo_codes, const uint8_t* lo_scales, const uint8_t* hi_codes,
+                                const uint8_t* hi_scales, const float* norm, int rows, int width, int rank, float eps,
+                                uint16_t* out_bf16, void* stream);
+
+/// Fused gdp_conv_prep + gdp_gram for prompt slices (rows >= 1, conv == 4): computes causal depthwise conv + SiLU +
+/// L2-norm for q/k, writes `out` (and optional `in_copy`), computes decay/betas and Gram inner products (k_i . k_j,
+/// k_j . q) directly in registers/SMEM without re-reading `out` from HBM, and writes both `ab[0..heads*(1+n))` and
+/// `ab[heads*(1+n) + h*16 .. +16)` identically to `gdp_conv_prep` followed by `gdp_gram`.
+void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, const float* state, int rows,
+                               const GdpShape& s, float* out, float* in_copy, float* ab, int64_t ld_ab,
+                               const float* a_log, const float* dt_bias, void* stream);
+
+/// Fused gdp_gate_norm writing directly into MXFP8 activation planes `act` (E4M3 codes [rows][heads*kGdpV], then
+/// UE8M0 per-32 scales at `((rows * heads * kGdpV + 15) & ~15)`), matching `gdp_gate_norm` followed by
+/// `basalt::prefill::mxfp8::quantize_tokens` bit-for-bit.
+void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows,
+                         const GdpShape& s, void* act, void* stream);
+
+/// Chunk-16 BF16 tensor-core WY DeltaProduct prompt scan: chunked WY reformulation of the N-step Householder
+/// recurrence (~3e-3 relative state error vs FP64) using caller-owned device scratch (`scratch`, `scratch_bytes`) in
+/// strips with zero internal allocations. Falls back to `gdp_scan_prompt_tp2` if `rows < 64`, `n != 3`, or `scratch`
+/// is null / too small.
+void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
+                     int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
+                     size_t scratch_bytes = 0);
 
 }  // namespace basalt::models::mistral5
