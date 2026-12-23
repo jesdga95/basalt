@@ -366,8 +366,8 @@ class EngineSlots:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
-        slot (the longest held prefix, else an empty one, then the least recently used), then the session's other
-        own slot, and only then another session's: that owner lost its conversation.  None when none is free.
+        slot (the longest held prefix, else an empty one, then the least recently used), then a free empty slot before
+        displacing an idle conversation of our own. Other sessions' occupied slots come last. None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
@@ -422,6 +422,11 @@ class EngineSlots:
                 return top
         if unowned:
             return best(unowned)
+        if mine:
+            # An idle slot holding no tokens has no conversation to protect.
+            empty = [b for b in free if self.slot_held[b] == 0]
+            if empty:
+                return min(empty, key=lambda b: (self.slot_owner.get(b) != session, self.slot_used[b]))
         return best(mine or free)
 
     def stamp_slot(self, stamps, slot: int) -> None:

@@ -86,7 +86,7 @@ The session is the first of these headers that is set, then the request body's `
 slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
-takes an unowned one first; with every slot owned, the session's own least recently used one comes before another session's.
+takes an unowned one first, then an empty idle slot before displacing one of its own conversations.
 
 ### Prompts beside decoding slots
 
