@@ -112,11 +112,32 @@ union alignas(16) Storage {
     Reduction<TileColumns, kBlockK> reduction;
 };
 
+// Online log-sum-exp accumulator (m, s) = log(s * exp(m)), cancellation-free.
+__device__ __forceinline__ void lse_merge(double& m, double& s, double mo, double so) {
+    if (so <= 0.0) return;
+    if (s <= 0.0) { m = mo; s = so; return; }
+    const double mn = fmax(m, mo);
+    if (isfinite(mn)) {
+        const double a = isfinite(m) ? exp(m - mn) : 0.0;
+        const double b = isfinite(mo) ? exp(mo - mn) : 0.0;
+        s = s * a + so * b;
+        m = mn;
+    } else if (mn > 0.0) {
+        s = (m == mn ? s : 0.0) + (mo == mn ? so : 0.0);
+        m = mn;
+    }
+}
+__device__ __forceinline__ float lse_value(double m, double s) {
+    if (s <= 0.0) return -INFINITY;
+    return isfinite(m) ? (float) (m + log(s)) : (float) m;
+}
+__device__ __forceinline__ float quiet_nan_f32() { return __int_as_float(0x7fc00000); }
+
 template <int TileColumns, int kBlockK>
 __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void topk_mma_kernel(
     const __nv_bfloat16* __restrict__ hidden, Map map, const uint8_t* __restrict__ weight_codes,
     const float* __restrict__ row_scales, const int32_t* __restrict__ row_ids, int valid_rows,
-    uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
+    uint64_t* __restrict__ partial_keys, float2* __restrict__ partial_tail, int producer_groups, int columns) {
     constexpr int kKTiles = kHidden / kBlockK;
     constexpr int kBlockRows = kRowsPerProducer;
     constexpr int kSortItems = 2;
@@ -286,19 +307,75 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
             if (head >= 0) keys[item] = order_key(reusable.reduction.scores[column][local_row], head);
         }
         WarpSort(reusable.reduction.sort[reducer_warp]).Sort(keys, Greater{});
+        float ev_max = -INFINITY;
 #pragma unroll
         for (int item = 0; item < kSortItems; ++item) {
             const int rank = reducer_lane * kSortItems + item;
             if (rank < kTop)
                 partial_keys[((int64_t) (column_begin + column) * producer_groups + producer) * kTop + rank] = keys[item];
+            else if (keys[item] != 0)
+                ev_max = fmaxf(ev_max, score_of(keys[item]));
         }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ev_max = fmaxf(ev_max, __shfl_xor_sync(0xffffffffu, ev_max, o));
+        float ev_sum = 0.0f;
+        if (ev_max > -INFINITY) {
+#pragma unroll
+            for (int item = 0; item < kSortItems; ++item) {
+                const int rank = reducer_lane * kSortItems + item;
+                if (rank >= kTop && keys[item] != 0) {
+                    const float sc = score_of(keys[item]);
+                    ev_sum += isfinite(ev_max) ? expf(sc - ev_max) : (ev_max > 0.0f && sc == ev_max ? 1.0f : 0.0f);
+                }
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ev_sum += __shfl_xor_sync(0xffffffffu, ev_sum, o);
+        if (reducer_lane == 0)
+            partial_tail[(int64_t) (column_begin + column) * producer_groups + producer] = make_float2(ev_max, ev_sum);
     }
 }
 
 using MergeSort = cub::BlockMergeSort<uint64_t, kMergeThreads, kMergeItems>;
 
+__device__ __forceinline__ void block_tail_lse(const uint64_t (&keys)[kMergeItems], const float2* __restrict__ in_tail,
+                                               int input_groups, int column, int tid, double& out_m, double& out_s) {
+    constexpr int kWarps = kMergeThreads / 32;
+    __shared__ double wm[kWarps], ws[kWarps];
+    const int warp = tid >> 5, lane = tid & 31;
+    double m = -INFINITY, s = 0.0;
+    for (int g = tid; g < input_groups; g += kMergeThreads) {
+        const float2 t = in_tail[(int64_t) column * input_groups + g];
+        lse_merge(m, s, (double) t.x, (double) t.y);
+    }
+#pragma unroll
+    for (int item = 0; item < kMergeItems; ++item) {
+        const int rank = tid * kMergeItems + item;
+        if (rank >= kTop && keys[item] != 0) {
+            const float sc = score_of(keys[item]);
+            if (sc > -INFINITY) lse_merge(m, s, (double) sc, 1.0);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const double mo = __shfl_xor_sync(0xffffffffu, m, o);
+        const double so = __shfl_xor_sync(0xffffffffu, s, o);
+        lse_merge(m, s, mo, so);
+    }
+    if (lane == 0) { wm[warp] = m; ws[warp] = s; }
+    __syncthreads();
+    if (tid == 0) {
+        double tm = wm[0], ts = ws[0];
+        for (int w = 1; w < kWarps; ++w) lse_merge(tm, ts, wm[w], ws[w]);
+        out_m = tm;
+        out_s = ts;
+    }
+}
+
 __global__ __launch_bounds__(kMergeThreads, 2) void reduce_kernel(const uint64_t* __restrict__ input_keys,
-                                                                   uint64_t* __restrict__ output_keys, int input_groups,
+                                                                   uint64_t* __restrict__ output_keys,
+                                                                   const float2* __restrict__ input_tail,
+                                                                   float2* __restrict__ output_tail, int input_groups,
                                                                    int output_groups) {
     const int output_group = (int) blockIdx.x;
     const int column = (int) blockIdx.y;
@@ -320,25 +397,68 @@ __global__ __launch_bounds__(kMergeThreads, 2) void reduce_kernel(const uint64_t
         const int rank = tid * kMergeItems + item;
         if (rank < kTop) output_keys[((int64_t) column * output_groups + output_group) * kTop + rank] = keys[item];
     }
+    if (input_tail != nullptr) {
+        const int count = min(kMergeFanIn, input_groups - output_group * kMergeFanIn);
+        __shared__ double wm[kMergeThreads / 32], ws[kMergeThreads / 32];
+        const int warp = tid >> 5, lane = tid & 31;
+        double m = -INFINITY, s = 0.0;
+        if (tid < count) {
+            const float2 t = input_tail[(int64_t) column * input_groups + output_group * kMergeFanIn + tid];
+            lse_merge(m, s, (double) t.x, (double) t.y);
+        }
+#pragma unroll
+        for (int item = 0; item < kMergeItems; ++item) {
+            const int rank = tid * kMergeItems + item;
+            if (rank >= kTop && keys[item] != 0) {
+                const float sc = score_of(keys[item]);
+                if (sc > -INFINITY) lse_merge(m, s, (double) sc, 1.0);
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const double mo = __shfl_xor_sync(0xffffffffu, m, o);
+            const double so = __shfl_xor_sync(0xffffffffu, s, o);
+            lse_merge(m, s, mo, so);
+        }
+        if (lane == 0) { wm[warp] = m; ws[warp] = s; }
+        __syncthreads();
+        if (tid == 0) {
+            double tm = wm[0], ts = ws[0];
+            for (int w = 1; w < kMergeThreads / 32; ++w) lse_merge(tm, ts, wm[w], ws[w]);
+            output_tail[(int64_t) column * output_groups + output_group] = make_float2((float) tm, (float) ts);
+        }
+    }
 }
 
-__global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uint64_t* input, int input_groups, Map map,
-                                                                       float* out, int stride) {
+__global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uint64_t* input,
+                                                                       const float2* input_tail, int input_groups,
+                                                                       Map map, float* out, int stride) {
     __shared__ typename MergeSort::TempStorage storage;
     const int column = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
     uint64_t keys[kMergeItems];
     pdl_wait();
 #pragma unroll
     for (int item = 0; item < kMergeItems; ++item) {
-        const int rank = (int) threadIdx.x * kMergeItems + item;
+        const int rank = tid * kMergeItems + item;
         keys[item] = rank < input_groups * kTop ? input[(int64_t) column * input_groups * kTop + rank] : 0;
     }
     MergeSort(storage).Sort(keys, Greater{});
     float* o = out + (int64_t) map.row(column) * stride;
-    if (threadIdx.x == 0) o[0] = o[1] = 0.0f;
+    if (input_tail != nullptr) {
+        double tm = -INFINITY, ts = 0.0;
+        block_tail_lse(keys, input_tail, input_groups, column, tid, tm, ts);
+        if (tid == 0) {
+            o[0] = lse_value(tm, ts);
+            o[1] = 0.0f;
+        }
+    } else if (tid == 0) {
+        o[0] = quiet_nan_f32();
+        o[1] = 0.0f;
+    }
 #pragma unroll
     for (int item = 0; item < kMergeItems; ++item) {
-        const int rank = (int) threadIdx.x * kMergeItems + item;
+        const int rank = tid * kMergeItems + item;
         if (rank < kTop) {
             const int32_t id = id_of(keys[item]);
             o[2 + 2 * rank] = __int_as_float(id);
@@ -363,7 +483,8 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
                                                                          const uint8_t* __restrict__ weight_codes,
                                                                          const float* __restrict__ row_scales,
                                                                          const int32_t* __restrict__ row_ids, int valid_rows,
-                                                                         uint64_t* __restrict__ partial_keys, int producer_groups,
+                                                                         uint64_t* __restrict__ partial_keys,
+                                                                         float2* __restrict__ partial_tail, int producer_groups,
                                                                          int columns) {
     constexpr int kTileK = kSlicedTileK, kWarps = kSlicedWarps, kRows = kSlicedTileRows;
     constexpr int kBlockK = kSlicedBlockK, kGroups = kHidden / kBlockK, kTileCols = Capacity;
@@ -379,6 +500,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
     };
     struct TopK {
         uint64_t top_keys[Capacity][kTop];
+        float tail_m[Capacity], tail_s[Capacity];
         typename PairSort::TempStorage sort[kWarps];
     };
     __shared__ __align__(16) SharedStorage shared;
@@ -388,6 +510,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3;
     const int b_row = lane & 7, b_k_offset = ((lane >> 3) & 1) << 3, warp_k0 = warp * kTileK;
     for (int p = tid; p < Capacity * kTop; p += blockDim.x) topk.top_keys[p / kTop][p % kTop] = 0;
+    if (tid < Capacity) { topk.tail_m[tid] = -INFINITY; topk.tail_s[tid] = 0.0f; }
     const auto stage_codes = [&](int row_begin, int group_k0) {
 #pragma unroll
         for (int row_item = 0; row_item < kRowsPerLoaderWarp; ++row_item) {
@@ -556,6 +679,33 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
                 __syncwarp();
                 PairSort(topk.sort[warp]).Sort(key, Greater{});
                 if (lane < kTop) topk.top_keys[column][lane] = key[0];
+                if (partial_tail == nullptr) {
+                    __syncwarp();
+                    continue;
+                }
+                // Cancellation-free online tail-LSE over keys evicted from this producer's local top-16.
+                const bool evicted = lane >= kTop && key[0] != 0;
+                const float ev = evicted ? score_of(key[0]) : -INFINITY;
+                float mx = ev;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                if (mx > -INFINITY) {
+                    const float m_t = topk.tail_m[column];
+                    const float s_t = topk.tail_s[column];
+                    const float mn = fmaxf(m_t, mx);
+                    float e = 0.0f;
+                    if (evicted) e = isfinite(mn) ? expf(ev - mn) : (mn > 0.0f && ev == mn ? 1.0f : 0.0f);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+                    __syncwarp();   // finish every lane's tail reads before lane zero updates the shared pair
+                    if (lane == 0) {
+                        const float alpha = s_t > 0.0f ? (isfinite(mn) ? (isfinite(m_t) ? expf(m_t - mn) : 0.0f)
+                                                                       : (mn > 0.0f && m_t == mn ? 1.0f : 0.0f))
+                                                       : 0.0f;
+                        topk.tail_s[column] = fmaf(s_t, alpha, e);
+                        topk.tail_m[column] = mn;
+                    }
+                }
                 __syncwarp();
             }
         }
@@ -565,14 +715,16 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
         const int column = p / kTop, rank = p - column * kTop;
         partial_keys[((int64_t) column * producer_groups + blockIdx.x) * kTop + rank] = topk.top_keys[column][rank];
     }
+    if (partial_tail != nullptr && tid < columns)
+        partial_tail[(int64_t) tid * producer_groups + blockIdx.x] = make_float2(topk.tail_m[tid], topk.tail_s[tid]);
 }
 
 template <int Capacity>
 void launch_sliced(const uint16_t* x, Map map, int columns, const uint8_t* codes, const float* scales, const int32_t* ids,
-                   int rows, uint64_t* partial, int producers, cudaStream_t s) {
+                   int rows, uint64_t* partial, float2* partial_tail, int producers, cudaStream_t s) {
     launch_pdl(topk_sliced_kernel<Capacity>, dim3((unsigned) producers), dim3(kSlicedWarps * 32), 0, s,
                reinterpret_cast<const __nv_bfloat16*>(x), map, codes, scales, ids, rows,
-               partial, producers, columns);
+               partial, partial_tail, producers, columns);
 }
 
 struct Groups {
@@ -592,7 +744,7 @@ Groups groups_for(int64_t rows, int columns) {
 
 template <int TileColumns, int kBlockK>
 void launch_mma(const uint16_t* x, Map map, int columns, const uint8_t* codes, const float* scales, const int32_t* ids,
-                int rows, uint64_t* partial, int producers, cudaStream_t s) {
+                int rows, uint64_t* partial, float2* partial_tail, int producers, cudaStream_t s) {
     constexpr int smem = (int) sizeof(Storage<TileColumns, kBlockK>);
     int dev = 0;
     cudaGetDevice(&dev);
@@ -604,20 +756,32 @@ void launch_mma(const uint16_t* x, Map map, int columns, const uint8_t* codes, c
     }
     const dim3 grid((unsigned) producers, (unsigned) ((columns + TileColumns - 1) / TileColumns));
     topk_mma_kernel<TileColumns, kBlockK><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), map, codes, scales, ids, rows, partial,
+        reinterpret_cast<const __nv_bfloat16*>(x), map, codes, scales, ids, rows, partial, partial_tail,
         producers, columns);
 }
 
 }  // namespace
+}  // namespace basalt::kernels::head_topk
+
+#include "head_topk_hi6.cuh"
+
+namespace basalt::kernels::head_topk {
 
 size_t scratch_bytes(int64_t rows, int max_columns) {
     const Groups g = groups_for(rows, kSlicedMaxColumns + 1);   // the most producers (the 64-row tiles)
     const int c = max_columns < kMaxChunk ? max_columns : kMaxChunk;
-    return ((size_t) g.producer + g.merge + g.secondary) * c * kTop * sizeof(uint64_t);
+    size_t bytes = ((size_t) g.producer + g.merge + g.secondary) * c * (kTop * sizeof(uint64_t) + sizeof(float2));
+    if (rows >= kHi6MinRows && rows % kSlicedRows == 0) {
+        const Groups gs = groups_for(rows, 1);
+        const int cs = c < kSlicedMaxColumns ? c : kSlicedMaxColumns;
+        bytes = (bytes + 15) & ~(size_t) 15;
+        bytes += ((size_t) rows + gs.producer + 1) * (size_t) cs * sizeof(float);
+    }
+    return bytes;
 }
 
 void run(const uint16_t* x, int columns, int block, int per, const uint8_t* planes, const float* row_scales,
-         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream) {
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream, bool need_tail) {
     const cudaStream_t s = (cudaStream_t) stream;
     for (int first = 0; first < columns; first += kMaxChunk) {
         const int n = columns - first < kMaxChunk ? columns - first : kMaxChunk;
@@ -625,31 +789,50 @@ void run(const uint16_t* x, int columns, int block, int per, const uint8_t* plan
         uint64_t* partial = static_cast<uint64_t*>(scratch);
         uint64_t* merged = partial + (size_t) g.producer * n * kTop;
         uint64_t* secondary = merged + (size_t) g.merge * n * kTop;
+        float2* partial_tail = reinterpret_cast<float2*>(secondary + (size_t) g.secondary * n * kTop);
+        float2* merged_tail = partial_tail + (size_t) g.producer * n;
+        float2* secondary_tail = merged_tail + (size_t) g.merge * n;
         const Map map{first, block, per};
-        if (sliced(rows, n)) {
-            if (n <= 8) launch_sliced<8>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-            else if (n <= 16) launch_sliced<16>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-            else launch_sliced<24>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        } else if (n <= 32) launch_mma<32, 128>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else if (n <= 64) launch_mma<64, 128>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else if (n <= 96) launch_mma<96, 64>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else if (n <= 112) launch_mma<112, 64>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else launch_mma<128, 64>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+        bool use_tail = need_tail;
+        if (sliced(rows, n) && rows >= kHi6MinRows) {
+            use_tail = false;
+            const uintptr_t base = (reinterpret_cast<uintptr_t>(secondary_tail + (size_t) g.secondary * n) + 15) & ~(uintptr_t) 15;
+            float* bounds_hi = reinterpret_cast<float*>(base);
+            float* partial_lo = bounds_hi + (size_t) rows * n;
+            float* lo_thr = partial_lo + (size_t) g.producer * n;
+            if (n <= 8) launch_hi6<8>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, bounds_hi, partial_lo, lo_thr, g.producer, s);
+            else if (n <= 16) launch_hi6<16>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, bounds_hi, partial_lo, lo_thr, g.producer, s);
+            else launch_hi6<24>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, bounds_hi, partial_lo, lo_thr, g.producer, s);
+        } else if (sliced(rows, n)) {
+            if (!use_tail) partial_tail = nullptr;
+            if (n <= 8) launch_sliced<8>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
+            else if (n <= 16) launch_sliced<16>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
+            else launch_sliced<24>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
+        } else if (n <= 32) launch_mma<32, 128>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
+        else if (n <= 64) launch_mma<64, 128>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
+        else if (n <= 96) launch_mma<96, 64>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
+        else if (n <= 112) launch_mma<112, 64>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
+        else launch_mma<128, 64>(x, map, n, planes, row_scales, row_ids, (int) rows, partial, partial_tail, g.producer, s);
         const uint64_t* final_input = partial;
+        const float2* final_tail = use_tail ? partial_tail : nullptr;
         int final_groups = g.producer;
         if (g.producer > kMergeFanIn) {
             launch_pdl(reduce_kernel, dim3((unsigned) g.merge, (unsigned) n), dim3(kMergeThreads), 0, s, (const uint64_t*) partial,
-                       merged, g.producer, g.merge);
+                       merged, final_tail, use_tail ? merged_tail : nullptr, g.producer, g.merge);
             final_input = merged;
+            if (use_tail) final_tail = merged_tail;
             final_groups = g.merge;
             if (g.secondary != 0) {
                 launch_pdl(reduce_kernel, dim3((unsigned) g.secondary, (unsigned) n), dim3(kMergeThreads), 0, s,
-                           (const uint64_t*) merged, secondary, g.merge, g.secondary);
+                           (const uint64_t*) merged, secondary, final_tail, use_tail ? secondary_tail : nullptr, g.merge,
+                           g.secondary);
                 final_input = secondary;
+                if (use_tail) final_tail = secondary_tail;
                 final_groups = g.secondary;
             }
         }
-        launch_pdl(final_merge_kernel, dim3((unsigned) n), dim3(kMergeThreads), 0, s, final_input, final_groups, map, out, stride);
+        launch_pdl(final_merge_kernel, dim3((unsigned) n), dim3(kMergeThreads), 0, s, final_input, final_tail, final_groups,
+                   map, out, stride);
     }
 }
 

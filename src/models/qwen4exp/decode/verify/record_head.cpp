@@ -8,6 +8,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -33,6 +34,10 @@ bool Verifier::WindowRecorder::head() {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         bool head_q8 = false;
+        bool taps_last = false;
+        int df_tap_fused_k = -1;
+        const bool i8p_head_only = v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8p() != nullptr &&
+                                   !v_.hs_two_ && v_.hs_rows_ <= 0;
         if (fuse_head_gr) {
             std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
@@ -55,9 +60,19 @@ bool Verifier::WindowRecorder::head() {
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
-                if (v_.head_ != nullptr && v_.head_->loaded() && hc_fused_q8_rows_ok()) {
+                if (v_.head_ != nullptr && v_.head_->loaded() && !i8p_head_only && hc_fused_q8_rows_ok()) {
                     h.xq = v_.xq_;
                     head_q8 = true;
+                }
+                if (N == 2048 && v_.df_taps_bf16_ != nullptr && hc_fp8_mix_has(hd->data)) {
+                    for (size_t k = 0; k < v_.df_layers_.size(); ++k)
+                        if (v_.df_layers_[k] + 1 == g.n_layers) {
+                            df_tap_fused_k = (int) k;
+                            taps_last = true;
+                            h.tap_bf16 = v_.df_taps_bf16_ + k * N;
+                            h.tap_ld = v_.df_ld_;
+                            break;
+                        }
                 }
                 hc_fused_read(h, cs);
             } else {
@@ -76,14 +91,26 @@ bool Verifier::WindowRecorder::head() {
             }
         }
         // the block drafter's tap of the last layer: the mix entering the final norm (the head's read)
-        bool taps_last = false;
-        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-            if (v_.df_layers_[k] + 1 == g.n_layers) {
-                taps_last = true;
-                copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+        if (v_.df_taps_bf16_ != nullptr) {
+            for (size_t k = 0; k < v_.df_layers_.size(); ++k)
+                if (v_.df_layers_[k] + 1 == g.n_layers && (int) k != df_tap_fused_k) {
+                    taps_last = true;
+                    copy_2d_f32_to_bf16(v_.df_taps_bf16_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+                }
+        } else {
+            for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+                if (v_.df_layers_[k] + 1 == g.n_layers) {
+                    taps_last = true;
+                    copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+                }
+        }
+        if (taps_last) {
+            if (!fork_df_commit()) {
+                if (!err.empty()) return false;
+                if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
+                    cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
             }
-        if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
-            cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+        }
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
         const bool tp_topk_on = T <= kQwenHeadKeepMaxT && v_.head_keep_d_ != nullptr;
         if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
@@ -114,7 +141,7 @@ bool Verifier::WindowRecorder::head() {
         bool tp_sampled_here = false;
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (!head_q8 && !i8p_head_only) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
@@ -208,15 +235,26 @@ bool Verifier::WindowRecorder::head() {
                 return false;
             }
         }
-        // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
-        // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
-        // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+        if (df_forked && cudaStreamWaitEvent(cs, v_.ev_df_join_, 0) != cudaSuccess) {
+            err = "verify: dflash2 inline join wait failed";
+            return false;
+        }
+        // Greedy is recorded in the flat graph. On mapped-completion shapes it checks the staged run flag and
+        // publishes completion with release.sys; sampled or penalized requests re-sample after the replay with their
+        // own parameters and draw counter.
+        const bool solo_sig = !v_.batch_rec_ && v_.tp_sync_ == nullptr && v_.mapped_done_eligible(T);
         if (!tp_sampled_here) {
             SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
+            if (solo_sig) sp.run_flag = v_.done_meta_d_ + 1;
             sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
         }
+        if (solo_sig) signal_release_sys_if(v_.m_done_, v_.done_meta_d_, v_.done_meta_d_ + 1, cs);
+        // decouple cm_ from any subsequent wait(early_done_) queued on cs_ by dflash2.commit_after (only when external taps commit runs)
+        if (!df_forked && !v_.df_layers_.empty() && !v_.batch_rec_ && cs == v_.cs_ && v_.next_ == nullptr &&
+            v_.le_ == g.n_layers && v_.ev_commit_go_ != nullptr)
+            cudaEventRecordWithFlags(v_.ev_commit_go_, cs, cudaEventRecordExternal);
     }
     stamp(g.n_layers, 1);
     return true;

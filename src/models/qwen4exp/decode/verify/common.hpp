@@ -62,9 +62,9 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
     return true;
 }
 
-// The commit graph is two launches, its GDN part from 32 persistent blocks so it trickles beside the draft instead of
-// filling the card
+// The commit graph is two launches, its GDN part from persistent blocks that trickle beside the draft.
 constexpr int kCommitBlocks = 32;
+constexpr int kCommitBlocksResident = 64;
 // the blocks of a window's GDN commit: few enough that the drafts beside it find SMs free
 constexpr int kCommitSegBlocks = 128;
 // the segment tables reach the device as int32 words (copy_i32_from_mapped): a row's words follow its struct's size

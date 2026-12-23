@@ -399,6 +399,8 @@ public:
     /// whole window for, so its lookup asks for the window's own room; every other model keeps
     /// LONG_ORDER, which is what it asked for before.
     virtual int lookup_fill_cap() const { return owns_side_table() ? max_window() : spec::SuffixDrafter::LONG_ORDER; }
+    /// Whether a solo greedy window can use recent, unanimous votes to refine a block proposal.
+    virtual bool history_votes() const { return false; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }

@@ -20,7 +20,8 @@ namespace basalt::kernels {
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel) {
+                    void* stream, const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel,
+                    const CandidateDraw* draw_dev, bool has_tail_lse) {
     if (n <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path: %d candidates of rank %d", top, rank);
@@ -31,10 +32,10 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
                    lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
         launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
-                   conf, draw, u_scale, c_scale);
+                   conf, draw, u_scale, c_scale, draw_dev, has_tail_lse);
     } else {
         candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
-                                                  u_scale, c_scale, 0, 0, 0, 0, sel);
+                                                  u_scale, c_scale, 0, 0, 0, 0, sel, draw_dev, has_tail_lse);
     }
     check("candidate_path");
 }
@@ -44,7 +45,7 @@ size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * to
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel, const CandidateDraw* draws) {
+                          const SelectorRows& sel, const CandidateDraw* draws, bool has_tail_lse) {
     if (n <= 0 || nslots <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
@@ -52,8 +53,62 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
     }
     candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
         lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
-        anchor_slot, out_slot, sel, draws);
+        anchor_slot, out_slot, sel, draws, has_tail_lse);
     check("candidate_path_slots");
+}
+
+namespace {
+__global__ void __launch_bounds__(256) selector_ctx_sync_kernel(
+    const int32_t* __restrict__ ctx_ring, int first, int count, int ring_size, int32_t* slot_tok, int n_base, int rank,
+    uint16_t* pred, uint16_t* succ, const uint16_t* __restrict__ pred_all, const uint16_t* __restrict__ succ_all,
+    int32_t* col_of) {
+    const int tid = (int) threadIdx.x;
+    // Pass 1: clear evicted tokens before Pass 2 writes new slots (handles token moves across slots safely).
+    for (int i = tid; i < count; i += 256) {
+        const int r = (first + i) % ring_size;
+        const int32_t old_id = slot_tok[r];
+        const int32_t new_id = ctx_ring[r];
+        if (old_id >= 0 && old_id != new_id) col_of[old_id] = -1;
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31, warps = 8;
+    for (int i = warp; i < count; i += warps) {
+        const int r = (first + i) % ring_size;
+        const int32_t old_id = __shfl_sync(0xffffffffu, lane == 0 ? slot_tok[r] : 0, 0);
+        const int32_t new_id = __shfl_sync(0xffffffffu, lane == 0 ? ctx_ring[r] : 0, 0);
+        if (old_id == new_id) continue;
+        if (lane == 0) slot_tok[r] = new_id;
+        if (new_id >= 0) {
+            uint16_t* pd = pred + (size_t) (n_base + r) * rank;
+            uint16_t* sd = succ + (size_t) (n_base + r) * rank;
+            const uint16_t* ps = pred_all + (size_t) new_id * rank;
+            const uint16_t* ss = succ_all + (size_t) new_id * rank;
+            if ((rank & 7) == 0 && ((((uintptr_t) pd | (uintptr_t) sd | (uintptr_t) ps | (uintptr_t) ss) & 15u) == 0)) {
+                const int n8 = rank >> 3;
+                for (int j = lane; j < n8; j += 32) {
+                    reinterpret_cast<uint4*>(pd)[j] = reinterpret_cast<const uint4*>(ps)[j];
+                    reinterpret_cast<uint4*>(sd)[j] = reinterpret_cast<const uint4*>(ss)[j];
+                }
+            } else {
+                for (int j = lane; j < rank; j += 32) {
+                    pd[j] = ps[j];
+                    sd[j] = ss[j];
+                }
+            }
+            __syncwarp();
+            if (lane == 0) col_of[new_id] = n_base + r;
+        }
+    }
+}
+}  // namespace
+
+void selector_ctx_sync(const int32_t* ctx_ring, int first, int count, int ring_size, int32_t* slot_tok, int n_base, int rank,
+                       uint16_t* pred, uint16_t* succ, const uint16_t* pred_all, const uint16_t* succ_all, int32_t* col_of,
+                       void* stream) {
+    if (count <= 0 || ring_size <= 0) return;
+    selector_ctx_sync_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        ctx_ring, first, count, ring_size, slot_tok, n_base, rank, pred, succ, pred_all, succ_all, col_of);
+    check("selector_ctx_sync");
 }
 
 __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,

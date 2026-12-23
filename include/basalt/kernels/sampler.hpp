@@ -73,6 +73,8 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
+    const float* floor_thr = nullptr;    // optional device array [n_tokens]: lower bound <= each row's top-k threshold (hint only)
+    const uint32_t* run_flag = nullptr;  // optional device word (greedy path): 0 exits immediately without writing out
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
     int n_top = 0;               // -1 after it (0..32 ids per row; the greedy path leaves it unwritten)
     // Drawn drafts (speculative sampling), device arrays: rows t < n_drawn carry the draft drafts[t] (the token after
@@ -95,11 +97,16 @@ struct SamplerParams {
 // they all draw the same way but for their seed and draw index.  `sampler_rows_batchable`: no greedy, no penalty window, no
 // thinking phase, no bias, mask, kept-list output, drawn drafts or per-row array of its own (those are per request).
 // `sampler_rows_share`: the two rows' sampler settings are equal.  Both are host checks on the params the call would get.
+inline bool sampler_penalties_active(const SamplerParams& p) {
+    return p.penalty_last_n > 0 &&
+           (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+}
+
 inline bool sampler_rows_batchable(const SamplerParams& p) {
     return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f && p.logit_bias == nullptr &&
-           p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 && p.drafts == nullptr && p.q_ids == nullptr &&
-           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.row_offsets == nullptr &&
-           p.row_seeds == nullptr && p.row_counters == nullptr;
+           p.allow_mask == nullptr && p.floor_thr == nullptr && p.run_flag == nullptr && p.top_ids == nullptr && p.n_top == 0 &&
+           p.drafts == nullptr && p.q_ids == nullptr && p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts &&
+           p.xtc_prob <= 0.0f && p.row_offsets == nullptr && p.row_seeds == nullptr && p.row_counters == nullptr;
 }
 inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
     return a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
@@ -156,7 +163,8 @@ size_t sampler_wide_bytes(int n_vocab);
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (needs thread-block clusters): the same token as
 // sample_tokens' one-block argmax.  False (nothing launched) where it
 // cannot run: a device without thread-block clusters.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream,
+                           const uint32_t* run_flag = nullptr);
 
 // The draft head's tail in one launch (MTP_FUSE_TOP): sample_greedy_cluster's pick, its probability summed as
 // row_top_prob sums it (verify_kernels.hpp), then map_ids through `map` (nullptr: none).  Bitwise those three calls;

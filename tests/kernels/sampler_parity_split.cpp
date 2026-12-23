@@ -298,7 +298,79 @@ int split_parity(bool bench) {
     }
     std::printf("split parity: %d cases x 2 one-launch splits and the wide path, %d mismatches; kept lists vs the host "
                 "chain: %d rows, %d mismatches\n", ncase, nfail, nref, nref_fail);
-    bad += nfail + nref_fail;
+    // Explicit floor_thr parity against floor_thr == nullptr (exact K-th, tight, -inf, >32 survivors fallback, odd vocab).
+    int f_cases = 0, f_fail = 0;
+    {
+        float* d_thr = nullptr;
+        check(cudaMalloc(&d_thr, max_t * sizeof(float)), "floor_thr");
+        for (int nv : {248320, 106299, 4097, 300, 7}) {
+            const int T = 8;
+            for (int mode = 0; mode < 5; ++mode) {
+                std::vector<float> l((size_t) T * nv);
+                std::vector<float> thr((size_t) T, -std::numeric_limits<float>::infinity());
+                std::normal_distribution<float> g(0.0f, 3.0f);
+                for (int t = 0; t < T; ++t) {
+                    float* row = l.data() + (size_t) t * nv;
+                    if (mode == 3) {   // wide tie forcing > 32 survivors per warp (fallback path)
+                        for (int i = 0; i < nv; ++i) row[i] = 1.0f;
+                        row[t % nv] = 1.5f;
+                        thr[(size_t) t] = 1.0f;
+                    } else if (mode == 4) {   // chunk 0 compacts 1..31 survivors, chunk 1 overflows > 32 into fallback
+                        for (int i = 0; i < nv; ++i) row[i] = -10.0f;
+                        thr[(size_t) t] = 0.0f;
+                        const int c0 = std::min(12, nv);
+                        for (int i = 0; i < c0; ++i) row[i] = 1.0f + 0.01f * (float) i;
+                        const int c1_lo = std::min(256, nv);
+                        const int c1_hi = std::min(256 + 24, nv);
+                        for (int i = c1_lo; i < c1_hi; ++i) row[i] = 2.0f + 0.01f * (float) (i - c1_lo);
+                        row[t % nv] = 5.0f;
+                    } else {
+                        for (int i = 0; i < nv; ++i) row[i] = g(rng);
+                        row[(t * 131) % nv] += 10.0f;
+                        std::vector<float> sr(row, row + nv);
+                        std::sort(sr.begin(), sr.end(), std::greater<float>());
+                        const int kidx = std::min(nv - 1, 19);
+                        if (mode == 0) thr[(size_t) t] = sr[(size_t) kidx];                                 // exact K-th
+                        else if (mode == 1) thr[(size_t) t] = sr[(size_t) std::min(nv - 1, kidx + 5)];     // tight below K-th
+                        else thr[(size_t) t] = -std::numeric_limits<float>::infinity();                     // -inf fallback
+                    }
+                }
+                std::vector<int> q((size_t) T);
+                for (int t = 0; t < T; ++t) q[(size_t) t] = (t * 97) % nv;
+                check(cudaMemcpy(d_l, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "floor logits");
+                check(cudaMemcpy(d_thr, thr.data(), (size_t) T * 4, cudaMemcpyHostToDevice), "floor thr");
+                check(cudaMemcpy(d_q, q.data(), (size_t) T * 4, cudaMemcpyHostToDevice), "floor q");
+                SamplerParams p;
+                p.top_k = 20; p.top_p = 0.95f; p.temperature = 0.6f; p.seed = 321; p.counter = 77;
+                p.top_ids = d_top[0]; p.n_top = NTOP;
+                check(cudaMemset(d_p[0], 0xff, max_t * 4), "floor p0");
+                check(cudaMemset(d_top[0], 0x7f, (size_t) max_t * NTOP * 4), "floor t0");
+                sample_tokens_split(2, d_l, T, nv, nullptr, 0, p, d_o[0], d_q, T, d_p[0], s);
+                p.floor_thr = d_thr;
+                p.top_ids = d_top[1];
+                check(cudaMemset(d_p[1], 0xff, max_t * 4), "floor p1");
+                check(cudaMemset(d_top[1], 0x7f, (size_t) max_t * NTOP * 4), "floor t1");
+                sample_tokens_split(2, d_l, T, nv, nullptr, 0, p, d_o[1], d_q, T, d_p[1], s);
+                check(cudaStreamSynchronize(s), "floor sync");
+                std::vector<int> o0(T), o1(T), t0((size_t) T * NTOP), t1((size_t) T * NTOP);
+                std::vector<uint32_t> p0(T), p1(T);
+                check(cudaMemcpy(o0.data(), d_o[0], (size_t) T * 4, cudaMemcpyDeviceToHost), "fo0");
+                check(cudaMemcpy(o1.data(), d_o[1], (size_t) T * 4, cudaMemcpyDeviceToHost), "fo1");
+                check(cudaMemcpy(p0.data(), d_p[0], (size_t) T * 4, cudaMemcpyDeviceToHost), "fp0");
+                check(cudaMemcpy(p1.data(), d_p[1], (size_t) T * 4, cudaMemcpyDeviceToHost), "fp1");
+                check(cudaMemcpy(t0.data(), d_top[0], t0.size() * 4, cudaMemcpyDeviceToHost), "ft0");
+                check(cudaMemcpy(t1.data(), d_top[1], t1.size() * 4, cudaMemcpyDeviceToHost), "ft1");
+                ++f_cases;
+                if (o0 != o1 || p0 != p1 || t0 != t1) {
+                    ++f_fail;
+                    std::printf("  FAIL floor_thr nv %d mode %d: differs from floor_thr == nullptr\n", nv, mode);
+                }
+            }
+        }
+        cudaFree(d_thr);
+    }
+    std::printf("floor_thr parity: %d cases, %d mismatches\n", f_cases, f_fail);
+    bad += nfail + nref_fail + f_fail;
     if (bench) {
         const int NV = 248320;
         std::normal_distribution<float> g(0.0f, 3.0f);
@@ -349,6 +421,38 @@ int split_parity(bool bench) {
                 check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
                 std::printf("  bench: split n_vocab %d rows %d top_k 20 top_p 0.95 probe %-16s %7.2f us per call\n", NV,
                             T, "sorted + kept", 1000.0 * (double) ms / iters);
+            }
+            {   // the engine's split with a tight floor_thr and kept lists out
+                float* d_thr = nullptr;
+                check(cudaMalloc(&d_thr, max_t * sizeof(float)), "bench floor_thr");
+                std::vector<float> thr((size_t) T);
+                for (int t = 0; t < T; ++t) {
+                    const float* row = l.data() + (size_t) t * NV;
+                    std::vector<float> sr(row, row + NV);
+                    std::sort(sr.begin(), sr.end(), std::greater<float>());
+                    thr[(size_t) t] = sr[std::min(NV - 1, 24)];
+                }
+                check(cudaMemcpy(d_thr, thr.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice), "bench thr");
+                SamplerParams p;
+                p.top_k = 20; p.top_p = 0.95f; p.temperature = 0.6f; p.seed = 3;
+                p.top_ids = d_top[2]; p.n_top = NTOP;
+                p.floor_thr = d_thr;
+                const int iters = 400;
+                for (int w = 0; w < 10; ++w)
+                    sample_tokens_split(2, d_l, T, NV, nullptr, 0, p, d_o[2], d_q, T - 1, d_p[2], s);
+                check(cudaStreamSynchronize(s), "warmup");
+                check(cudaEventRecord(e0, s), "record");
+                for (int it = 0; it < iters; ++it) {
+                    p.counter = (uint64_t) it;
+                    sample_tokens_split(2, d_l, T, NV, nullptr, 0, p, d_o[2], d_q, T - 1, d_p[2], s);
+                }
+                check(cudaEventRecord(e1, s), "record");
+                check(cudaEventSynchronize(e1), "sync");
+                float ms = 0.0f;
+                check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                std::printf("  bench: split n_vocab %d rows %d top_k 20 top_p 0.95 probe %-16s %7.2f us per call\n", NV,
+                            T, "sorted + floor", 1000.0 * (double) ms / iters);
+                cudaFree(d_thr);
             }
         }
         cudaEventDestroy(e0);

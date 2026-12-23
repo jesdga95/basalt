@@ -4,6 +4,7 @@
 
 #include "sampler_split.cuh"
 
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -20,11 +21,12 @@ namespace {
 // k argmax rounds: a pair (value, id) that no round could pick (-inf, NaN) becomes the sentinel (-inf, n_vocab), which
 // is what a round that finds nothing yields; every other pair sorts by the selection order.  The order is strict on
 // the selectable pairs and every sentinel is the same pair, so each network's output is exactly the ordered list.
-constexpr int kSortSpan = 32;                         // entries per sorted list (one per lane)
-constexpr int kSortPer = 8;                           // logits per lane
+constexpr int kSortSpan = 32;                                    // entries per sorted list (one per lane)
+constexpr int kSortChunk = 8;                                    // logits per lane per pass (two float4 loads)
+constexpr int kSortChunks = 4;                                   // passes per warp
+constexpr int kSortPer = kSortChunk * kSortChunks;               // 32 logits per lane
 constexpr int kSortWarps = 16;
-static_assert(kSortWarps * 4 == kSplitMaxBlocks, "sampler_sort merge tree expects four split blocks per sort warp");
-constexpr int kSortBlockSpan = kSortWarps * 32 * kSortPer;   // 4,096: the split's block span
+constexpr int kSortBlockSpan = kSortWarps * 32 * kSortPer;       // 16,384: one-wave block span
 
 struct Cand {
     float v;
@@ -126,16 +128,16 @@ __device__ __forceinline__ bool cand_live(const Cand& c, float tau) {
 /// lane maxima sorted, the smallest j whose maximum has at least k live pairs at or above it bounds the warp's k-th
 /// value from below, so the first k are among the pairs at or above it: when at most 32 are, one sort of them is the
 /// answer; otherwise each set of 32 is sorted and the sets are merged.
-__device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortPer], int k, int n_vocab, Cand* buf) {
+__device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortChunk], int k, int n_vocab, Cand* buf) {
     const int lane = (int) (threadIdx.x & 31);
     float m = c[0].v;
 #pragma unroll
-    for (int j = 1; j < kSortPer; ++j) m = fmaxf(m, c[j].v);
+    for (int j = 1; j < kSortChunk; ++j) m = fmaxf(m, c[j].v);
     const float sm = warp_sort32_values(m);
     auto live_count = [&](float tau) {
         int n = 0;
 #pragma unroll
-        for (int j = 0; j < kSortPer; ++j) n += __popc(__ballot_sync(kFullMask, cand_live(c[j], tau)));
+        for (int j = 0; j < kSortChunk; ++j) n += __popc(__ballot_sync(kFullMask, cand_live(c[j], tau)));
         return n;
     };
     int lo = 0, hi = k - 1;
@@ -145,10 +147,10 @@ __device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortPer], int k, int n_v
         else lo = mid + 1;
     }
     const float tau = __shfl_sync(kFullMask, sm, lo);
-    unsigned bal[kSortPer];
+    unsigned bal[kSortChunk];
     int total = 0;
 #pragma unroll
-    for (int j = 0; j < kSortPer; ++j) {
+    for (int j = 0; j < kSortChunk; ++j) {
         bal[j] = __ballot_sync(kFullMask, cand_live(c[j], tau));
         total += __popc(bal[j]);
     }
@@ -157,7 +159,7 @@ __device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortPer], int k, int n_v
         if (lane >= total) buf[lane] = Cand{__int_as_float(0xff800000), n_vocab};
         int base = 0;
 #pragma unroll
-        for (int j = 0; j < kSortPer; ++j) {
+        for (int j = 0; j < kSortChunk; ++j) {
             if ((bal[j] >> lane) & 1u) buf[base + __popc(bal[j] & below)] = c[j];
             base += __popc(bal[j]);
         }
@@ -167,8 +169,39 @@ __device__ __forceinline__ Cand warp_first_k(Cand (&c)[kSortPer], int k, int n_v
         return warp_sort32(r);
     }
 #pragma unroll
-    for (int j = 0; j < kSortPer; ++j) c[j] = warp_sort32(c[j]);
+    for (int j = 0; j < kSortChunk; ++j) c[j] = warp_sort32(c[j]);
     return warp_merge_tree(c);
+}
+
+__device__ __forceinline__ void load_sort_chunk(const float* l, int n_vocab, int base_v, int lane, bool vec_ok,
+                                                const SamplerParams& p, bool use_bits, int blo,
+                                                const unsigned int* bits, const int* hrow, int hlen,
+                                                Cand (&c)[kSortChunk]) {
+    const float neg_inf = __int_as_float(0xff800000);
+    if (vec_ok && !use_bits && p.logit_bias == nullptr && p.allow_mask == nullptr && base_v + 256 <= n_vocab) {
+        const float4 a = *reinterpret_cast<const float4*>(l + base_v + lane * 4);
+        const float4 b = *reinterpret_cast<const float4*>(l + base_v + 128 + lane * 4);
+        const float vs[kSortChunk] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        const int ids[kSortChunk] = {base_v + lane * 4,     base_v + lane * 4 + 1,
+                                     base_v + lane * 4 + 2, base_v + lane * 4 + 3,
+                                     base_v + 128 + lane * 4,     base_v + 128 + lane * 4 + 1,
+                                     base_v + 128 + lane * 4 + 2, base_v + 128 + lane * 4 + 3};
+#pragma unroll
+        for (int j = 0; j < kSortChunk; ++j)
+            c[j] = vs[j] > neg_inf ? Cand{vs[j], ids[j]} : Cand{neg_inf, n_vocab};
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < kSortChunk; ++j) {
+        const int v = base_v + 32 * j + lane;
+        float s = v < n_vocab ? masked_logit(l, v, p) : neg_inf;
+        if (use_bits) {
+            const int bi = v - blo;
+            if (v < n_vocab && (bits[bi >> 5] & (1u << (bi & 31))) && token_allowed(p, v))
+                s = apply_penalties(s, history_count(hrow, hlen, v), p);
+        }
+        c[j] = s > neg_inf ? Cand{s, v} : Cand{neg_inf, n_vocab};
+    }
 }
 
 // The ordered running sum acc_i = (..((0 + a[0]) + a[1]) ..) + a[i] over i < n (n <= 32), each term added in turn:
@@ -249,7 +282,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     n_keep = tail_xtc(ts.x, ts.id, n_keep, p, t, ts.e1);
     if (p.top_ids != nullptr)
         for (int i = lane; i < p.n_top; i += 32) p.top_ids[(size_t) t * p.n_top + i] = i < n_keep ? ts.id[i] : -1;
-    ts.nk = n_keep;
+    if (lane == 0) ts.nk = n_keep;
     tail_pair_sync();                        // release warp 1: it computes e2/pre2 over the transformed survivors
     tail_pair_sync();                        // and re-joins us when they are written (both warps arrive twice)
     const double sum2 = n_keep > 0 ? ts.pre2[n_keep - 1] : 0.0;
@@ -276,16 +309,17 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     }
 }
 
-/// **THE SORTED SPLIT IN ONE LAUNCH.**  Grid (blocks per row, rows), 16 warps.  Each warp finds the first k of its
-/// 256 penalised logits (`warp_first_k`), warps 0-3 merge subgroups and warp 0 merges the result and writes it to `cand`
-/// (32 entries per block).  The row's last block (counted in `done[t]`, reset by it) merges the row's lists, 16 warps
-/// four lists each then four warps and warp 0 the 16 results, and runs the tail on two warps: the first k that
-/// `sampler_split_merge_kernel` finds, so the same token and probabilities, bit for bit.
+/// **THE SORTED SPLIT IN ONE LAUNCH.**  Grid (blocks per row, rows), 16 warps covering `kSortBlockSpan` logits per block
+/// (16,384: 4 chunks of 256 per warp).  Without penalties, bias or allow masks, a per-row `floor_thr` compacts up to 32
+/// survivors per warp directly via ballot; empty warps are skipped in the merge, and overflowing warps fall back to
+/// `warp_first_k`.  The row's last block (counted in `done[t]`, reset by it) merges the block lists and runs the tail
+/// on two warps, matching `sampler_split_merge_kernel` bit for bit.
 __global__ void __launch_bounds__(kSortWarps * 32)
-sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
+sampler_sort_kernel(const float* logits, int n_vocab, const int* __restrict__ history, int history_len,
                     const SamplerParams pv, int k, int n_blocks, int2* __restrict__ cand, unsigned* __restrict__ done,
                     int* __restrict__ out, const int* __restrict__ query, int nq, float* __restrict__ qprob,
                     const SamplerParams* __restrict__ prow = nullptr) {
+    pdl_wait();
     // Rows of one launch with a SamplerParams each (prow, a device array over the rows): row t is a one-row call of its
     // own, so its draw index, history and output are the one-row launch's (tl = 0, out + t).  A greedy row is not sampled
     // here; its slot is the caller's.
@@ -309,7 +343,14 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
         hrow += history_len - hlen;          // the window is the TAIL
     }
     __shared__ unsigned int bits[kSortBlockSpan / 32];
-    const bool use_bits = hrow != nullptr && hlen > 0;
+    __shared__ unsigned warp_nz;
+    __shared__ Cand wl[kSortWarps][kSortSpan];
+    __shared__ TailShared ts;
+    __shared__ int last;
+    const bool pen_on = p.penalty_last_n > 0 &&
+                        (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    const bool use_bits = hrow != nullptr && hlen > 0 && pen_on;
+    if (threadIdx.x == 0) warp_nz = 0u;
     if (use_bits) {
         for (int w = threadIdx.x; w < kSortBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
         __syncthreads();
@@ -318,40 +359,112 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
             if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSortBlockSpan)
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     const int lo = blo + warp * 32 * kSortPer;
-    Cand c[kSortPer];
+    const float neg_inf = __int_as_float(0xff800000);
+    const bool vec_ok = (n_vocab & 3) == 0 && (((uintptr_t) l) & 15u) == 0;
+    const bool plain = !use_bits && p.logit_bias == nullptr && p.allow_mask == nullptr;
+    const float tau = (plain && p.floor_thr != nullptr) ? __ldcg(&p.floor_thr[tl]) : neg_inf;
+    const bool use_floor = plain && p.floor_thr != nullptr && (tau > neg_inf);
+
+    bool handled = false;
+    if (use_floor) {
+        int n_surv = 0;
+        bool overflow = false;
+        const unsigned below = (1u << lane) - 1u;
+        for (int ch = 0; ch < kSortChunks; ++ch) {
+            const int base_v = lo + ch * 256;
+            if (base_v >= n_vocab) break;
+            float vs[kSortChunk];
+            int ids[kSortChunk];
+            if (vec_ok && base_v + 256 <= n_vocab) {
+                const float4 a = *reinterpret_cast<const float4*>(l + base_v + lane * 4);
+                const float4 b = *reinterpret_cast<const float4*>(l + base_v + 128 + lane * 4);
+                vs[0] = a.x; vs[1] = a.y; vs[2] = a.z; vs[3] = a.w;
+                vs[4] = b.x; vs[5] = b.y; vs[6] = b.z; vs[7] = b.w;
 #pragma unroll
-    for (int j = 0; j < kSortPer; ++j) {
-        const int v = lo + 32 * j + lane;
-        float s = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
-        if (use_bits) {
-            const int b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v)) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+                for (int j = 0; j < 4; ++j) {
+                    ids[j] = base_v + lane * 4 + j;
+                    ids[4 + j] = base_v + 128 + lane * 4 + j;
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < kSortChunk; ++j) {
+                    const int v = base_v + 32 * j + lane;
+                    vs[j] = v < n_vocab ? l[v] : neg_inf;
+                    ids[j] = v;
+                }
+            }
+            unsigned bal[kSortChunk];
+            int cnt = 0;
+#pragma unroll
+            for (int j = 0; j < kSortChunk; ++j) {
+                bal[j] = __ballot_sync(kFullMask, vs[j] >= tau);
+                cnt += __popc(bal[j]);
+            }
+            if (cnt == 0) continue;
+            if (n_surv + cnt > kSortSpan) { overflow = true; break; }
+#pragma unroll
+            for (int j = 0; j < kSortChunk; ++j) {
+                if ((bal[j] >> lane) & 1u) wl[warp][n_surv + __popc(bal[j] & below)] = Cand{vs[j], ids[j]};
+                n_surv += __popc(bal[j]);
+            }
         }
-        c[j] = s > __int_as_float(0xff800000) ? Cand{s, v} : Cand{__int_as_float(0xff800000), n_vocab};
+        if (!overflow) {
+            handled = true;
+            if (n_surv == 0) {
+                wl[warp][lane] = Cand{neg_inf, n_vocab};
+            } else {
+                __syncwarp();
+                const Cand r = lane < n_surv ? wl[warp][lane] : Cand{neg_inf, n_vocab};
+                __syncwarp();
+                wl[warp][lane] = warp_sort32(r);
+                if (lane == 0) atomicOr(&warp_nz, 1u << warp);
+            }
+        } else {
+            // Order earlier scattered writes into wl[warp] before warp_first_k reuses the same scratch.
+            __syncwarp();
+        }
     }
-    __shared__ Cand wl[kSortWarps][kSortSpan];
-    __shared__ TailShared ts;
-    __shared__ int last;
-    wl[warp][lane] = warp_first_k(c, k, n_vocab, wl[warp]);
+    if (!handled) {
+        Cand acc{neg_inf, n_vocab};
+        for (int ch = 0; ch < kSortChunks; ++ch) {
+            const int base_v = lo + ch * 256;
+            if (base_v >= n_vocab) break;
+            Cand c[kSortChunk];
+            load_sort_chunk(l, n_vocab, base_v, lane, vec_ok, p, use_bits, blo, bits, hrow, hlen, c);
+            const Cand part = warp_first_k(c, k, n_vocab, wl[warp]);
+            acc = ch == 0 ? part : warp_merge32(acc, part);
+        }
+        wl[warp][lane] = acc;
+        if (lane == 0 && lo < n_vocab) atomicOr(&warp_nz, 1u << warp);
+    }
     __syncthreads();
-    // Preserve the two low levels of the original merge tree, assigning each
-    // group its own warp. Its output overwrites only its own first input list.
-    if (warp < 4) {
-        Cand m[4];
+    const unsigned nz = warp_nz;
+    if (nz != 0u && (nz & (nz - 1u)) != 0u) {
+        // Two-level subgroup merge across four warps, overwriting each group's first list.
+        if (warp < 4) {
+            Cand m[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) m[i] = wl[4 * warp + i][lane];
-        wl[4 * warp][lane] = warp_merge_tree(m);
+            for (int i = 0; i < 4; ++i) m[i] = wl[4 * warp + i][lane];
+            wl[4 * warp][lane] = warp_merge_tree(m);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     if (warp == 0) {
-        Cand w[4];
+        Cand b{neg_inf, n_vocab};
+        if (nz != 0u) {
+            if ((nz & (nz - 1u)) == 0u) {
+                b = wl[__ffs((int) nz) - 1][lane];
+            } else {
+                Cand w[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) w[i] = wl[4 * i][lane];
-        const Cand b = warp_merge_tree(w);
+                for (int i = 0; i < 4; ++i) w[i] = wl[4 * i][lane];
+                b = warp_merge_tree(w);
+            }
+        }
         cand[((size_t) t * n_blocks + blockIdx.x) * kSortSpan + lane] = make_int2(b.id, __float_as_int(b.v));
         __threadfence();                     // the list is visible device-wide before the count that publishes it
     }
@@ -365,6 +478,23 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
     if (!last) return;
     __threadfence();
     const int2* src = cand + (size_t) t * n_blocks * kSortSpan;
+    if (n_blocks <= kSortWarps) {
+        if (warp > 1) return;
+        if (warp == 0) {
+            Cand w[kSortWarps];
+#pragma unroll
+            for (int i = 0; i < kSortWarps; ++i) {
+                const int2 x = i < n_blocks ? __ldcg(src + i * kSortSpan + lane) : make_int2(n_vocab, (int) 0xff800000u);
+                w[i] = Cand{__int_as_float(x.y), x.x};
+            }
+            const Cand r = warp_merge_tree(w);
+            ts.x[lane] = r.v;
+            ts.id[lane] = r.id < n_vocab ? r.id : 0;
+        }
+        tail_pair_sync();
+        sampled_tail_pair(ts, k, p, tl, out, query, nq, qprob);
+        return;
+    }
     {   // Each candidate has one consumer. Load in lane order into registers.
         Cand m[4];
 #pragma unroll

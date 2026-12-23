@@ -5,6 +5,7 @@
 
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "hc_fp8_mix_internal.hpp"
 
@@ -57,48 +58,111 @@ __device__ __forceinline__ void block8(const Inputs& o, int t, int d, float (&b)
     } else if constexpr (M == Mode::Parts) {
         const float* p = o.c_parts + (std::int64_t) t * o.c_k * G::kWidth + d;
         const float* w = o.c_w + t * o.c_k;
-        float4 lo = load_vec<float4>(p), hi = load_vec<float4>(p + 4);
-        const float w0 = w[0];
-        b[0] = lo.x * w0; b[1] = lo.y * w0; b[2] = lo.z * w0; b[3] = lo.w * w0;
-        b[4] = hi.x * w0; b[5] = hi.y * w0; b[6] = hi.z * w0; b[7] = hi.w * w0;
-        for (int j = 1; j < o.c_k; ++j) {
-            lo = load_vec<float4>(p + (std::int64_t) j * G::kWidth);
-            hi = load_vec<float4>(p + (std::int64_t) j * G::kWidth + 4);
-            const float wj = w[j];
-            b[0] = fmaf(lo.x, wj, b[0]); b[1] = fmaf(lo.y, wj, b[1]); b[2] = fmaf(lo.z, wj, b[2]); b[3] = fmaf(lo.w, wj, b[3]);
-            b[4] = fmaf(hi.x, wj, b[4]); b[5] = fmaf(hi.y, wj, b[5]); b[6] = fmaf(hi.z, wj, b[6]); b[7] = fmaf(hi.w, wj, b[7]);
+        const int ck = o.c_k;
+        const bool has_sh = o.c_shared != nullptr;
+        const float* sp = has_sh ? (o.c_shared + (std::int64_t) t * G::kWidth + d) : nullptr;
+        float4 lo[4], hi[4];
+        float wj[4];
+        float4 slo{}, shi{};
+        const int n0 = ck < 4 ? ck : 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i < n0) {
+                lo[i] = load_vec<float4>(p + (std::int64_t) i * G::kWidth);
+                hi[i] = load_vec<float4>(p + (std::int64_t) i * G::kWidth + 4);
+                wj[i] = w[i];
+            }
         }
-        if (o.c_shared != nullptr) {
-            lo = load_vec<float4>(o.c_shared + (std::int64_t) t * G::kWidth + d);
-            hi = load_vec<float4>(o.c_shared + (std::int64_t) t * G::kWidth + d + 4);
-            b[0] += lo.x; b[1] += lo.y; b[2] += lo.z; b[3] += lo.w; b[4] += hi.x; b[5] += hi.y; b[6] += hi.z; b[7] += hi.w;
+        if (has_sh && ck <= 4) {
+            slo = load_vec<float4>(sp);
+            shi = load_vec<float4>(sp + 4);
+        }
+        b[0] = lo[0].x * wj[0]; b[1] = lo[0].y * wj[0]; b[2] = lo[0].z * wj[0]; b[3] = lo[0].w * wj[0];
+        b[4] = hi[0].x * wj[0]; b[5] = hi[0].y * wj[0]; b[6] = hi[0].z * wj[0]; b[7] = hi[0].w * wj[0];
+#pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            if (i < n0) {
+                b[0] = fmaf(lo[i].x, wj[i], b[0]); b[1] = fmaf(lo[i].y, wj[i], b[1]);
+                b[2] = fmaf(lo[i].z, wj[i], b[2]); b[3] = fmaf(lo[i].w, wj[i], b[3]);
+                b[4] = fmaf(hi[i].x, wj[i], b[4]); b[5] = fmaf(hi[i].y, wj[i], b[5]);
+                b[6] = fmaf(hi[i].z, wj[i], b[6]); b[7] = fmaf(hi[i].w, wj[i], b[7]);
+            }
+        }
+        for (int j0 = 4; j0 < ck; j0 += 4) {
+            const int n = (ck - j0) < 4 ? (ck - j0) : 4;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i < n) {
+                    lo[i] = load_vec<float4>(p + (std::int64_t) (j0 + i) * G::kWidth);
+                    hi[i] = load_vec<float4>(p + (std::int64_t) (j0 + i) * G::kWidth + 4);
+                    wj[i] = w[j0 + i];
+                }
+            }
+            if (has_sh && j0 + 4 >= ck) {
+                slo = load_vec<float4>(sp);
+                shi = load_vec<float4>(sp + 4);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i < n) {
+                    b[0] = fmaf(lo[i].x, wj[i], b[0]); b[1] = fmaf(lo[i].y, wj[i], b[1]);
+                    b[2] = fmaf(lo[i].z, wj[i], b[2]); b[3] = fmaf(lo[i].w, wj[i], b[3]);
+                    b[4] = fmaf(hi[i].x, wj[i], b[4]); b[5] = fmaf(hi[i].y, wj[i], b[5]);
+                    b[6] = fmaf(hi[i].z, wj[i], b[6]); b[7] = fmaf(hi[i].w, wj[i], b[7]);
+                }
+            }
+        }
+        if (has_sh) {
+            b[0] += slo.x; b[1] += slo.y; b[2] += slo.z; b[3] += slo.w;
+            b[4] += shi.x; b[5] += shi.y; b[6] += shi.z; b[7] += shi.w;
         }
     }
 }
 
-// The block output of token t at features d, d + 1 when it is the routed experts' combine, as block8 forms it: every
-// pick's loads issued together (at most kMaxParts picks).
+// The block output of token t at features d, d + 1 when it is the routed experts' combine, as block8 forms it: loads are
+// batched in groups of 8 to keep register pressure bounded (at most kMaxParts picks).
 constexpr int kMaxParts = 16;
 __device__ __forceinline__ float2 parts2(const Inputs& o, int t, int d) {
     const float* p = o.c_parts + (std::int64_t) t * o.c_k * G::kWidth + d;
     const float* w = o.c_w + t * o.c_k;
-    float2 x[kMaxParts];
-    float wj[kMaxParts];
-#pragma unroll
-    for (int j = 0; j < kMaxParts; ++j)
-        if (j < o.c_k) {
-            x[j] = load_vec<float2>(p + (std::int64_t) j * G::kWidth);
-            wj[j] = w[j];
-        }
+    constexpr int kBatch = 8;
     float2 sh{};
     if (o.c_shared != nullptr) sh = load_vec<float2>(o.c_shared + (std::int64_t) t * G::kWidth + d);
-    float2 b{x[0].x * wj[0], x[0].y * wj[0]};
+    float2 b{};
+    {
+        float2 x[kBatch];
+        float wj[kBatch];
 #pragma unroll
-    for (int j = 1; j < kMaxParts; ++j)
-        if (j < o.c_k) {
-            b.x = fmaf(x[j].x, wj[j], b.x);
-            b.y = fmaf(x[j].y, wj[j], b.y);
-        }
+        for (int j = 0; j < kBatch; ++j)
+            if (j < o.c_k) {
+                x[j] = load_vec<float2>(p + (std::int64_t) j * G::kWidth);
+                wj[j] = w[j];
+            }
+        b.x = x[0].x * wj[0];
+        b.y = x[0].y * wj[0];
+#pragma unroll
+        for (int j = 1; j < kBatch; ++j)
+            if (j < o.c_k) {
+                b.x = fmaf(x[j].x, wj[j], b.x);
+                b.y = fmaf(x[j].y, wj[j], b.y);
+            }
+    }
+    if (o.c_k > kBatch) {
+        float2 x[kBatch];
+        float wj[kBatch];
+#pragma unroll
+        for (int j = 0; j < kBatch; ++j)
+            if (kBatch + j < o.c_k) {
+                x[j] = load_vec<float2>(p + (std::int64_t) (kBatch + j) * G::kWidth);
+                wj[j] = w[kBatch + j];
+            }
+#pragma unroll
+        for (int j = 0; j < kBatch; ++j)
+            if (kBatch + j < o.c_k) {
+                b.x = fmaf(x[j].x, wj[j], b.x);
+                b.y = fmaf(x[j].y, wj[j], b.y);
+            }
+    }
     if (o.c_shared != nullptr) {
         b.x += sh.x;
         b.y += sh.y;
@@ -152,8 +216,11 @@ __device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const floa
 // ---- outputs (mix/fp8/kernel/output.cuh) ----------------------------------------------------------------------------
 
 struct UpOutput {
-    const Bf* z;     // the normalized rows, BF16 [m][4H]
-    float* x;        // the mixed rows, FP32 [m][H]
+    const Bf* z;             // the normalized rows, BF16 [m][4H]
+    float* x;                // the mixed rows, FP32 [m][H]
+    Q81Fm* xq;               // optional q8_1 rows, [m][H/32]
+    std::uint16_t* tap_bf16; // optional BF16 tap output, [m][tap_ld]
+    std::int64_t tap_ld;
     int columns;
 };
 
@@ -214,7 +281,25 @@ struct A8UpEpilogue {
     template <int Tokens>
     __device__ static int at(int r, int t) {
         static_assert(Tokens % 8 == 0);
-        return ((r / 8) * (Tokens / 8) + t / 8) * 64 + (t % 8) * 8 + r % 8;
+        return ((r / 8) * (Tokens / 8) + t / 8) * 64 + ((t % 8) ^ ((r / 8) & 3)) * 8 + r % 8;
+    }
+
+    template <int Tokens>
+    __device__ __forceinline__ static void write_mixed(UpOutput o, const float* c, int first, int token0, int warp,
+                                                       int lane) {
+        constexpr int F = 32;
+        for (int t = warp; t < Tokens && token0 + t < o.columns; t += 8) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) sum += c[at<Tokens>(s * F + lane, t)];
+            const float mv = sum * .25F;
+            o.x[std::int64_t(token0 + t) * G::kWidth + first / 4 + lane] = mv;
+            if (o.xq != nullptr)
+                q8_1_store_fm(mv, o.xq, std::size_t(token0 + t) * (G::kWidth / 32) + (first / 4) / 32, lane);
+            if (o.tap_bf16 != nullptr)
+                o.tap_bf16[std::int64_t(token0 + t) * o.tap_ld + first / 4 + lane] =
+                    __bfloat16_as_ushort(__float2bfloat16_rn(mv));
+        }
     }
 
     template <class S, bool GuardGates, class A, class LoadGateInput>
@@ -247,20 +332,8 @@ struct A8UpEpilogue {
             }
         }
         __syncthreads();
-        for (int tile = warp; tile < Tokens / 8 * (F / 8); tile += S::kThreads / 32) {
-            const int t = tile / (F / 8) * 8 + (lane >> 2), d = tile % (F / 8) * 8 + 2 * (lane & 3);
-            if (token0 + t < o.columns) {
-                float2 sum{0, 0};
-#pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    const auto x = *reinterpret_cast<const float2*>(c + at<Tokens>(s * F + d, t));
-                    sum.x += x.x;
-                    sum.y += x.y;
-                }
-                *reinterpret_cast<float2*>(o.x + std::int64_t(token0 + t) * G::kWidth + first / 4 + d) =
-                    make_float2(sum.x * .25F, sum.y * .25F);
-            }
-        }
+        static_assert(F == 32 && S::kThreads == 256);
+        write_mixed<Tokens>(o, c, first, token0, warp, lane);
     }
 
     template <class S, bool Full, class A>

@@ -411,7 +411,7 @@ constexpr int HR_V = N / 8, HR_P = (HR_V + 255) / 256;
 static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
 // COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
 // the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
-template <bool WRITE, bool COMB, bool F8>
+template <bool WRITE, bool COMB, bool F8, int PICKS = 0>
 __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
@@ -434,18 +434,19 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     if (COMB) {
         // two values a thread (one 4-byte read of each pick's row), every pick's read in flight at once; the sum over
         // the picks in order, per element, as moe_combine16_kernel
-        constexpr int KMAX = 16;
+        constexpr int KMAX = PICKS ? PICKS : 16;
+        const int picks = PICKS ? PICKS : cb.k;
         const float gsh = sigm(cb.sg[t]);
         for (int d2 = threadIdx.x; d2 < N / 2; d2 += 256 * HC) {
             uint32_t raw[KMAX];
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < cb.k) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * cb.k + k] * N)[d2];
+                if (k < picks) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * picks + k] * N)[d2];
             float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < cb.k) {
-                    const float wk = cb.w[t * cb.k + k];
+                if (k < picks) {
+                    const float wk = cb.w[t * picks + k];
                     s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
                     s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
                 }

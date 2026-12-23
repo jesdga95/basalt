@@ -235,4 +235,14 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
 
+/// Publish a completion sequence number to host-mapped memory after a system-scope acquire-release fence.
+void signal_release_sys(uint32_t* done, uint32_t seq, void* stream);
+/// Publish `*seq_src` to `done` with release.sys when `run_flag` is null or nonzero; returns immediately when zero.
+void signal_release_sys_if(uint32_t* done, const uint32_t* seq_src, const uint32_t* run_flag, void* stream);
+/// Copy `n` bytes from mapped host memory to device memory using unsigned-char loads and stores.
+void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream);
+/// Copy `n` draft ids and confidences to mapped host memory, then publish `*seq_src` to `done` with release.sys.
+void dflash2_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n,
+                           uint32_t* done, const uint32_t* seq_src, void* stream);
+
 }  // namespace basalt::kernels

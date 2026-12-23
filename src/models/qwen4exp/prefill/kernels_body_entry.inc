@@ -114,7 +114,9 @@ void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm,
                uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-    if (cb != nullptr)
+    if (F8 && cb != nullptr && cb->k == 8)
+        hc_read_kernel<true, true, F8, 8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+    else if (cb != nullptr)
         hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
     else if (bo != nullptr)
         hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});

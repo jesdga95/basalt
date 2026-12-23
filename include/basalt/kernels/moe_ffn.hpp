@@ -59,6 +59,7 @@ struct TilePlan {
     const int32_t* dst = nullptr;
     const int32_t* tok = nullptr;
     int pairs = 0;
+    int max_group_entries = 0;   ///< proven upper bound on entries per nonempty group (0 = unknown)
 };
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);

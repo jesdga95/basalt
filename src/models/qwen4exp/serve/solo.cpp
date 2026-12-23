@@ -7,7 +7,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/platform/system.hpp"
 #include "session.hpp"
 
 #include <utility>
@@ -34,6 +33,7 @@ bool Engine::solo_enter(int b, int64_t pos) {
         make_tp_view(tp_rviews[(size_t) b], b);
         tp_view = &tp_rviews[(size_t) b];
     }
+    if (df_on && !df_rings(b, e)) return false;
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
     // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
     // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
@@ -100,7 +100,10 @@ void Engine::warm_dflash2_commit() {
     if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e)) {
         df_early_off = true;   // the warm failed: leave the taps hook unset, so commits take the post-window
         basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s", e.c_str());
+        return;
     }
+    if (!ver.has_dflash2_inline() && !dflash2.warm_commit_graphs(0, e))
+        basalt::log::warn("basalt serve", "the block drafter's commit graph warm skipped: %s", e.c_str());
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
@@ -205,12 +208,13 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
-    // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
+    // the block drafter's commit of the window's rows runs inline inside the captured verify graph when wired, else
+    // starts from the graph's taps event beside the window's head
     solo_early_ = false;
     solo_early_err_.clear();
     // A rejected suffix longer than a draft block can wrap the drafter's context ring.
     // In that case wait for acceptance and commit only the kept rows.
-    const bool early_df = df_on && !df_early_off && r.n_tokens <= dflash2.config().block;
+    const bool early_df = df_on && !df_early_off && !ver.has_dflash2_inline() && r.n_tokens <= dflash2.config().block;
     if ((early_df || dm_on) && ver.df_taps_event() != nullptr) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
@@ -230,6 +234,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
+    if (ran && df_on && ver.df_inline_committed()) solo_early_ = true;
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
@@ -341,18 +346,8 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    // A sampled solo window verifies against the dedicated solo proposal bank.
-    // Only draft() writes that bank. The batch graph writes the session's proposal instead.
-    // Restrict the default to native WDDM (StayAwake::supported() is false on Linux and WSL2).
-    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported();
-    uint64_t batch_gen = 0;
-    if (use_batch_graph) {
-        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
-            return {Status::Error, e};
-        batch_gen = dflash2.launch_gen();
-    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
+    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
         return {Status::Error, e};
-    }
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
@@ -366,10 +361,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
-    const bool took = use_batch_graph
-                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
-                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
-    if (!took) {
+    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
         clear_solo_proposal();
         return {Status::Error, e};
     }

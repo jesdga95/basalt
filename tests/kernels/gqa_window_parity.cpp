@@ -693,6 +693,7 @@ int main(int argc, char** argv) {
             run_suite("floor", 130000, causal != 0, false, false, false, floor_pos, false);
         }
         run_suite("wide_fp16", 0, false, true, true, false, wide_pos, false);
+        run_suite("wide_causal", 0, true, false, true, false, wide_pos, false);
         run_suite("wide_int8", 0, false, true, true, true, wide_pos, false);
         const bool ref_bad = !(pd_ref_abs <= 2e-3);
         std::printf("pos_dev captured sliding-window parity (0..256000, floor, wide fp16/int8): %d/%d bitwise equal; "

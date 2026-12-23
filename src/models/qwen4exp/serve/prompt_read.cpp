@@ -608,7 +608,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
             const basalt::core::OnDevice on_df(0);
             if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce,
-                                    rt_.multi_gpu ? head.last_dflash2_taps() : nullptr))
+                                    rt_.multi_gpu ? head.last_dflash2_taps_bf16() : nullptr))
                 return false;
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows

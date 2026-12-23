@@ -15,7 +15,9 @@ namespace basalt::kernels {
 
 /// The widest window the read takes on its stream route, which forms the routed experts' combine (HcFusedArgs::c_parts)
 /// once a feature: a window this narrow leaves its combine to the next read.
-inline constexpr int kHcFp8StreamColumns = 2;
+inline constexpr int kHcFp8StreamColumns = 1;
+/// The widest window whose routed-expert combine is folded into combine_stream_encode (at most kHcFp8CombineColumns).
+inline constexpr int kHcFp8CombineColumns = 4;
 /// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);
 /// Whether `w` has a registered copy.

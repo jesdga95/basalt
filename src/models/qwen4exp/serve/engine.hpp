@@ -276,9 +276,9 @@ private:
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     std::vector<float*> hand_hosts{};
     float* hb_host{};
-    std::vector<float*> df_tap_hosts{};
-    float* df_tap_dev[2]{};
-    std::vector<float*> df_pf_tap_dev{};
+    std::vector<uint16_t*> df_tap_hosts{};
+    uint16_t* df_tap_dev[2]{};
+    std::vector<uint16_t*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
     bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump

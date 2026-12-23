@@ -72,6 +72,8 @@ bool Verifier::WindowRecorder::inputs() {
         sg.add(v_.pos_, v_.m_pos_, (int64_t) T * NH);
         sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);
         sg.add(v_.pos_ + MT * (NH + NKV), v_.m_pos_ + MT * (NH + NKV), (int64_t) T * IQ);
+        if (!v_.batch_rec_ && v_.mapped_done_eligible(T))
+            sg.add(reinterpret_cast<int32_t*>(v_.done_meta_d_), reinterpret_cast<const int32_t*>(v_.m_done_ + 1), 2);
         copy_i32_segs_from_mapped(sg, cs);
     }
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped

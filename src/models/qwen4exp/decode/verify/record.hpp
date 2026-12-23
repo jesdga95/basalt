@@ -82,9 +82,12 @@ struct Verifier::WindowRecorder {
     void flush_comb();
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
+    bool fuse_sh_gate_ = false;   // post's native_moe_combine_multi applies sigmoid(sh_g_); shared_expert_multi skips scaling
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;
+    bool df_forked = false;
+    bool fork_df_commit();
 };
 
 }  // namespace basalt::core

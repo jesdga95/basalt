@@ -63,10 +63,13 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
 /// A null `gate_inp_bf16`: `g` already holds the per-token gate inputs (bf16_gemv_fp32_mmvf's, as from the router's
 /// bf16_gemv_fp32_mmvf_pair launch), ready once `g_ready` (an event, optional) is: the stream waits for it before the
-/// gate is applied.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
+/// gate is applied.  When `xq_ready` is true, `nw.q8_1` already holds `native_quantize_q8_1(x, ...)` for `n_tok` rows.
+/// When `apply_gate` is false (with null `gate_inp_bf16`), the final sigmoid scale is skipped so the caller's combine
+/// kernel can fuse it.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready = nullptr);
+                         int64_t n_ff, void* stream, void* g_ready = nullptr, bool xq_ready = false,
+                         bool apply_gate = true);
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's

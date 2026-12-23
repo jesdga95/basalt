@@ -53,6 +53,11 @@ int dense_tc_pair_mask();
 bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream);
+/// One half (0: query rows, 1: gate rows) of an int8-row head-paired projection (heads of 512 rows: 256 query, 256
+/// gate) at n_in = 2048, ncols 1..8, 16-byte aligned w and x_q8_1; matches dense_sk bit for bit.  blocks: grid limit
+/// (0: one CTA per 16-row tile for half 0, the gate SM share for half 1).
+void dense_sk_half(const void* w, float* y, int n_out, const void* x_q8_1, int n_in, int ncols, int half, int blocks,
+                   void* stream);
 
 /// Wide-window Q8_0 projections (dense_sk_q8.cu; past eight tokens on tensor cores): matches dense_tc's layout tree
 /// bit for bit.  w1 null: one matrix.

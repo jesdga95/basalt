@@ -11,10 +11,9 @@ namespace mkc {
 #define MID_SPLIT -1
 #endif
 constexpr int NJ = MID_N / 256;   // uint4 of bf16 per lane in an alpha/beta row
-// XT: a window's rows; RXT: the recurrence's q/k/v rows staged at a time (a wider window stages its second half after
-// the first half's tokens)
-constexpr int CT = 512, XT = kMidChainMaxT, RXT = 4, SMEM_MAX = 101376;
-static_assert(XT <= 2 * RXT, "the recurrence stages at most two halves");
+// RXT: q/k staging rows held at once (full XT on 2048-wide builds; 4 on 2560-wide builds to stay above Q6_K out tile).
+constexpr int CT = 512, XT = kMidChainMaxT, RXT = MID_N == 2048 ? XT : 4, SMEM_MAX = 101376;
+static_assert(XT == 8 && (RXT == 4 || RXT == 8) && XT <= 2 * RXT, "the recurrence stages one full window or two halves");
 // ---- pair
 // the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23, the int8-row form
 // kNativeI8Row (sb_bytes: a 256-value super-block's bytes; Q8_0 is eight 34-byte blocks, the int8-row form 256 codes)
@@ -30,8 +29,8 @@ constexpr int R_C = 2 * R_HK * S + R_HV * S, R_ZV = R_HV * S, R_CTA0 = 170 - R_H
 // out: the tile [0, 16 * row stride), red after it, x staged after red where it fits below OFF_PERM
 constexpr int O_NIN = R_HV * S, O_NOUT = MID_N, O_NLW = 24;
 constexpr int O_Q8_SMEM_CH = O_NIN / 512 < 9 ? O_NIN / 512 : 9;   // Q8_0 out: 512-value chunks of a row kept in smem
-// red holds rc columns per row: 4 for windows of up to RXT rows, else 8
-__host__ __device__ constexpr int o_rc(int rows) { return rows <= RXT ? 4 : 8; }
+// red holds rc columns per row: 4 for windows of up to 4 rows, else 8
+__host__ __device__ constexpr int o_rc(int rows) { return rows <= 4 ? 4 : 8; }
 __host__ __device__ constexpr int o_redb(int rc) { return O_NLW * 16 * rc * 4; }
 // ---- permanent tail: barriers + the IQ3_S grid
 constexpr int OFF_PERM = SMEM_MAX - 4096;
@@ -39,6 +38,7 @@ constexpr int OFF_PERM = SMEM_MAX - 4096;
 struct Geo {
     int tq, tz, to;     // types
     int tbq, tbz;       // pair tile bytes (16 rows)
+    int prsq, prsz;     // pair SMEM row stride (padded for kNativeI8Row)
     int ns, slotb;      // pair ring: slots, slot bytes
     int orb, ors, ored, ox;   // out: row bytes in smem, row stride, red offset, staged x offset
     int orow;           // out: a row's bytes in the weights (orb, or more when the row's tail is read from L2)
@@ -46,8 +46,12 @@ struct Geo {
 __host__ __device__ constexpr Geo make_geo(int tq, int tz, int to, int rc) {
     Geo g{};
     g.tq = tq; g.tz = tz; g.to = to;
-    g.tbq = 16 * (P_NIN / 256) * sb_bytes(tq); g.tbz = 16 * (P_NIN / 256) * sb_bytes(tz);
-    g.slotb = g.tbq > g.tbz ? g.tbq : g.tbz;
+    const int prq = (P_NIN / 256) * sb_bytes(tq), prz = (P_NIN / 256) * sb_bytes(tz);
+    g.tbq = 16 * prq; g.tbz = 16 * prz;
+    // Pad int8-row pair tiles in shared memory so the 8 MMA row groups hit disjoint banks.
+    g.prsq = tq == kNativeI8Row ? one_row_stride(prq) : prq;
+    g.prsz = tz == kNativeI8Row ? one_row_stride(prz) : prz;
+    g.slotb = 16 * (g.prsq > g.prsz ? g.prsq : g.prsz);
     g.ns = OFF_PRED / g.slotb < P_SLOTS ? OFF_PRED / g.slotb : P_SLOTS;
     // the two tile groups take alternate tiles: an odd ring would give a slot its consecutive tiles from different groups,
     // and one group's mbarrier wait for the slot's second use would pass before the first use's data arrived
@@ -106,19 +110,27 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
 enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OW = 8 };   // bits of the parity register
 #define MW(bar, bit) do { mwait(bar, (PH >> (bit)) & 1u); PH ^= 1u << (bit); } while (0)
 enum { C_H1DN, C_H1UP, C_PAIR, C_REC, C_OUT, C_H2DN, C_H2UP, C_RT, C_END, C_REL, C_PZ, NCTR = 16 };
-struct RecS {   // rec_rank's RecSmem with q/k/v for RXT tokens at a time, the alpha/beta rows shared by the 4 ranks
+struct RecS {
     float qn[RXT][S], kn[RXT][S];
-    float v[4][RXT][32], oc[4][XT][32];
-    float red_kv[4][RG][32], red_o[4][RG][32];
-    float part[4][2][XT][RG];
-    float g[4][XT], b[4][XT];
-    float wsum[XT][4];
-    DecRecArgs a;
+    float v_oc[4][XT][32];                 // holds v[t] until end of iter t, then oc[t]
+    union {
+        struct {
+            float red_kv[2][4][RG][32];    // double-buffered per-rank kv dot partials
+            float red_o[2][4][RG][32];     // double-buffered per-rank output dot partials
+        } r;
+        float part[2][XT][RG];             // q/k L2 partials (live only before the pre-loop cbar)
+    };
+    float wsum[XT][4];                     // outside union (written asynchronously per rank)
+    float g[XT], b[XT];                    // shared across all 4 ranks
 };
 constexpr int OFF_REC = (OFF_PERM - (int) sizeof(RecS)) & ~127;
+static_assert(sizeof(RecS) == (MID_N == 2048 ? 20672 : 16576), "exact RecS byte size, zero padding");
+static_assert(OFF_REC + (int) sizeof(RecS) <= OFF_PERM, "rec below permanent tail");
+static_assert(OFF_REC >= S * S * 4, "rec above 64 KB state tile");
 static_assert(OFF_REC >= 16 * (O_NIN / 256) * 210, "rec above the largest out tile (Q6_K)");
 static_assert(OFF_REC >= 16 * one_row_stride(O_Q8_SMEM_CH * 2 * 272), "rec above the Q8_0 out tile");
 static_assert(make_geo(14, 14, 14, 8).ox <= OFF_PERM && make_geo(8, 8, 8, 8).ox <= OFF_PERM, "8-column red below the tail");
+static_assert(make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ns >= 2, "two padded i8row pair slots below OFF_PRED");
 // the int8-row form's out tile whole in smem below rec (the 2048-wide build; a wider one runs the unfused kernels)
 constexpr bool I8ROW_FITS = OFF_REC >= 16 * one_row_stride((O_NIN / 256) * 256) &&
                             make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ox <= OFF_PERM;
@@ -195,6 +207,21 @@ __device__ __forceinline__ float conv_silu_x(const float (&hist)[3], const float
 #pragma unroll
     for (int j = 0; j < 3; ++j) { const int src = t + j; win[j] = src < 3 ? hist[src] : xv[src - 3]; }
     const float sum = fmaf(xv[t], w[3], fmaf(win[2], w[2], fmaf(win[0], w[0], win[1] * w[1])));
+    return sum / (1.0f + __expf(-sum));
+}
+// Same contraction as conv_silu_x for a runtime token index t, scanning xv with compile-time indices to avoid local spills.
+template <int N>
+__device__ __forceinline__ float conv_silu_x_reg(const float (&hist)[3], const float (&w)[4], const float (&xv)[N], int t) {
+    float win[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int src = t + j;
+#pragma unroll
+        for (int s = 0; s < 3; ++s) if (src == s) win[j] = hist[s];
+#pragma unroll
+        for (int s = 0; s < N; ++s) if (src == s + 3) win[j] = xv[s];
+    }
+    const float sum = fmaf(win[3], w[3], fmaf(win[2], w[2], fmaf(win[0], w[0], win[1] * w[1])));
     return sum / (1.0f + __expf(-sum));
 }
 // ------------------------------------------------------------ pair (k_pair<2>: two 8-warp tile groups)

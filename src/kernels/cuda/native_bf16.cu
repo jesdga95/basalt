@@ -208,6 +208,7 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float
                                                                       int64_t ldy, int n_tok, int n_out) {
     constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;
     pdl_wait();
+    pdl_launch_dependents();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
@@ -271,6 +272,7 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
                                                                            int b0_count, int n_tok) {
     constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;
     pdl_wait();
+    pdl_launch_dependents();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int k0 = blockIdx.y * NT;
     const bool hi = (int) blockIdx.x >= b0_count;
@@ -328,8 +330,9 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
 // bf16_f32_mmvf_multi_kernel over two matrices of the same input width as one: rows [0, n0) are w0's into y0, rows
 // [n0, n0 + n1) w1's into y1, R rows a block.  Each (row, token) keeps the single-row kernel's order exactly, so every
 // output is bit-identical to its own bf16_f32_mmvf_kernel launch.
+// x is the launch before's output: no __restrict__, so its loads stay below pdl_wait.
 template <int BLOCK_SIZE, int NT, int R>
-__global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
+__global__ void bf16_f32_mmvf_pair_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w0,
                                          float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
                                          float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
     const int t = threadIdx.x;
@@ -354,6 +357,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
             asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
     }
     pdl_wait();
+    pdl_launch_dependents();
     float acc[R][NT];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -643,12 +647,14 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     if (mmvf_xs(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_in, n_tok, st)) return;
     const int n_out = (int) (n0 + n1);
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
-    if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
+    if (n_in == 2048 && mmvf_block_size(n_in) == 256) {
         const int64_t wave = 2 * (int64_t) sm_count();
         auto pair_blocks = [&](int rb) -> int64_t {
             return ((n0 + rb - 1) / rb + (n1 + rb - 1) / rb) * (int64_t) tiles;
         };
-        const int rb = pair_blocks(8) <= wave ? 8 : pair_blocks(16) <= wave ? 16 : 32;
+        const int rb = tiles == 1 && pair_blocks(4) <= wave ? 4
+                     : pair_blocks(8) <= wave ? 8
+                     : pair_blocks(16) <= wave ? 16 : 32;
         const int b0_count = (int) ((n0 + rb - 1) / rb);
         const int b1_count = (int) ((n1 + rb - 1) / rb);
         const dim3 g2((unsigned) (b0_count + b1_count), tiles);
@@ -658,8 +664,11 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         else if (rb == 16)
             launch_pdl(bf16_f32_mmvf_pair_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, (int) n0,
                        w1, y1, ldy1, (int) n1, b0_count, n_tok);
-        else
+        else if (rb == 8)
             launch_pdl(bf16_f32_mmvf_pair_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, (int) n0,
+                       w1, y1, ldy1, (int) n1, b0_count, n_tok);
+        else
+            launch_pdl(bf16_f32_mmvf_pair_x2048_kernel<4>, g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, (int) n0,
                        w1, y1, ldy1, (int) n1, b0_count, n_tok);
         const cudaError_t r2 = cudaGetLastError();
         if (r2 != cudaSuccess)

@@ -101,6 +101,35 @@ void unit_tests() {
         check(n == 15 && std::memcmp(out, want, sizeof want) == 0 && out[15] == 0,
               "series carries across adjacent digit tokens and stops within the budget");
     }
+    {
+        using basalt::spec::repeated_window;
+        int32_t out[] = {7, 7};
+        int32_t hist[] = {3, 5, 6, 8, 9, 3, 5, 6, 8, 9, 3, 5};
+        check(repeated_window(hist, 12, 6, out, 2) && out[0] == 8 && out[1] == 9, "two complete matching continuations");
+        check(!repeated_window(hist, 12, 4, out, 2), "different anchor");
+        check(!repeated_window(hist, 12, 6, out, 5), "incomplete second continuation");
+        hist[9] = 4;
+        check(!repeated_window(hist, 12, 6, out, 2), "the last position must agree");
+        using basalt::spec::repeated_successors;
+        const float low[] = {0.1f, 0.9f}, high[] = {0.95f, 1.0f};
+        std::vector<int32_t> history = {7, 8, 9, 1, 2, 7, 8, 9, 1, 2, 7, 8};
+        int32_t w[] = {9, 4, 5};
+        auto vote = [&](const float* p) { return repeated_successors(history.data(), history.size(), w, 3, p); };
+        check(!vote(high) && w[1] == 4 && w[2] == 5, "high confidence keeps the neural choices");
+        check(vote(low) && w[0] == 9 && w[1] == 1 && w[2] == 2, "second vote uses the corrected prefix");
+        check(!vote(low), "agreeing with the history leaves the window unchanged");
+        history[3] = 4;
+        w[1] = 7;
+        check(!vote(low) && w[1] == 7, "conflicting votes keep the proposal");
+        history = {7, 8, 9, 1, 7, 8};
+        check(!vote(low), "one prior match is insufficient");
+        history = {7, 8, 9, 1};
+        history.insert(history.end(), 510, 0);
+        history.insert(history.end(), {7, 8, 9, 1, 7, 8});
+        check(!vote(low), "old votes have expired");
+        check(!repeated_successors(nullptr, 0, w, 3, low), "empty history");
+        check(!repeated_successors(history.data(), history.size(), w, 1, nullptr), "no proposal");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

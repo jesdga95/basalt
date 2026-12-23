@@ -16,7 +16,7 @@
 // `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (with thread-block clusters and without penalties,
 // `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has these
 // implementations, which pick the same token, bit for bit:
-//   - the SORTED SPLIT (top_k <= 32, the engine's): `sampler_sort_kernel` cuts each row into 4,096-logit blocks over
+//   - the SORTED SPLIT (top_k <= 32, the engine's): `sampler_sort_kernel` cuts each row into 16,384-logit blocks over
 //     the whole GPU, each finds its first k with bitonic networks, and the row's last block merges the lists and runs
 //     the tail (`sampled_tail_pair`), all in one launch;
 //   - the ROUNDS SPLIT (a wider top_k): `sampler_fused_kernel`, the same blocks with k warp-argmax rounds each, also in
@@ -70,7 +70,8 @@ bool sampler_wide_reserve(int n_vocab, void* stream) {
     return n_vocab > 0 && wide_buffers(stream, n_vocab, w);
 }
 
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream,
+                           const uint32_t* run_flag) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built
@@ -105,7 +106,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     }
     if (ok[dev] != 1) return false;
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out, run_flag);
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -205,17 +206,19 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         // `sampler_greedy_cluster_kernel`.
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(shmem == 0 && p.logit_bias == nullptr && p.allow_mask == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
+        if (!(shmem == 0 && p.logit_bias == nullptr && p.allow_mask == nullptr &&
+              sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream, p.run_flag))) {
             ensure_dynamic_smem((const void*) sampler_greedy_kernel, 0, shmem);
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
         }
     } else {
-        // The split top_k over 4,096-logit blocks (61 per row for 248,320 logits).  The one-block kernel when the
-        // split cannot run: a wider vocabulary than the merge holds, more than `kSplitMaxRows` rows (the engine
-        // samples at most a verify window), a stream under capture, no scratch.
+        // The split top_k over `kSplitBlockSpan`-logit blocks (or `kSortBlockSpan` in the sorted split).  The one-block
+        // kernel runs when the split cannot: a wider vocabulary than the merge holds, more than `kSplitMaxRows` rows,
+        // a stream under capture, or no scratch.
         const int k = sampled_k(p.top_k, n_vocab);
         const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+        const int sort_blocks = (n_vocab + kSortBlockSpan - 1) / kSortBlockSpan;
         int2* scratch = nullptr;
         unsigned* done = nullptr;
         if (k <= kSelMax && split != 3 && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
@@ -234,8 +237,8 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, out, query, n_query, qprob);
         } else if (split == 2 && k <= kSortSpan) {
-            sampler_sort_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
-                                                                  scratch, done, out, query, n_query, qprob);
+            sampler_sort_kernel<<<dim3((unsigned) sort_blocks, (unsigned) n_tokens), kSortWarps * 32, 0, cs>>>(
+                logits, n_vocab, history, history_len, p, k, sort_blocks, scratch, done, out, query, n_query, qprob);
         } else if (split >= 1) {
             sampler_fused_kernel<8, 16><<<grid, 512, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                               scratch, done, out, query, n_query, qprob);
@@ -258,7 +261,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
 
 bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream) {
     if (n_rows <= 0 || n_rows > kSplitMaxRows || stream_capturing(stream)) return false;
-    if ((n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan > kSplitMaxBlocks) return false;
+    if ((n_vocab + kSortBlockSpan - 1) / kSortBlockSpan > kSplitMaxBlocks) return false;
     for (int t = 0; t < n_rows; ++t) {
         const SamplerParams& p = host[t];
         if (p.greedy || p.temperature <= 0.0f) continue;
@@ -298,7 +301,7 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
         basalt::log::error("basalt", "sample_rows_sorted: the params upload failed");
         std::exit(1);
     }
-    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    const int n_blocks = (n_vocab + kSortBlockSpan - 1) / kSortBlockSpan;
     unsigned* done = nullptr;
     int2* scratch = split_scratch(stream, (size_t) (n_rows > 16 ? n_rows : 16) * n_blocks * kSelMax, &done);
     if (scratch == nullptr) {
