@@ -17,7 +17,7 @@ const DOWNLOAD_POLL_MS = 1000;
 const KIND = { moe: 'models.kindMoe', dense: 'models.kindDense' };
 const INPUT = { text: 'models.inputText', image: 'models.inputImage', video: 'models.inputVideo' };
 const DOCS_BLOB = "https://github.com/jesdga95/basalt/blob/main/docs/";
-let active = false, catalog = null, error = "", timer = null, loaded = new Set();
+let active = false, catalog = null, error = "", timer = null, loaded = new Set(), collapsed = new Set();
 let downloads = {}, pending = new Set(), progressTimer = null;
 let servePend = new Set(), serveErr = {};
 let catDir = "", catCustom = false, dirEditing = false, dirBusy = false, dirError = "", dirSaved = 0, dirInput = "";
@@ -106,13 +106,13 @@ function card(model) {
       <span class="mmeta">${esc(p.file)}${p.size != null ? ` · ${esc(gib(p.size))}` : ""}</span>
     </div>`).join("");
   const why = packs.map(p => p.alias && serveErr[p.alias]).find(Boolean);
-  return `<article class="mcard" role="listitem">
-    <div class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="mflags">${badge}${live}</div></div>
+  return `<details class="mcard" role="listitem" data-model="${esc(model.id)}"${collapsed.has(model.id) ? "" : " open"}>
+    <summary class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="mflags">${badge}${live}</div></summary>
     <dl class="mspec">${specHtml}</dl>
     <div class="mbody">${rows || `<p class="mempty">${esc(BTI18N.t('models.noPack'))}</p>`}</div>
     ${why ? `<p class="mfail">${esc(BTI18N.t('models.serveFailed', { why }))}</p>` : ""}
     ${downloadBlock(model)}
-  </article>`;
+  </details>`;
 }
 
 /* the folder the page finds packs in: its path, the change form and the saved note */
@@ -309,6 +309,14 @@ async function resumeDownload(id) {
   try { await send("/api/model-catalog/download/resume", id); } catch (e) { /* the next poll shows the server's state */ }
 }
 
+/* the header folds a card away; the set keeps the fold across the redraws the poll makes */
+function onToggle(ev) {
+  const d = ev.target;
+  if (!d || !d.classList || !d.classList.contains("mcard")) return;
+  const id = d.getAttribute("data-model");
+  if (d.open) collapsed.delete(id); else collapsed.add(id);
+}
+
 function onAction(ev) {
   const btn = ev.target && ev.target.closest ? ev.target.closest("[data-act]") : null;
   if (!btn) return;
@@ -330,7 +338,7 @@ BTI18N.onChange(() => { if (active) draw(); });
 const refreshBtn = document.getElementById("mcat-refresh");
 if (refreshBtn) refreshBtn.addEventListener("click", refresh);
 const gridEl = $("#mcat-grid");
-if (gridEl) gridEl.addEventListener("click", onAction);
+if (gridEl) { gridEl.addEventListener("click", onAction); gridEl.addEventListener("toggle", onToggle, true); }
 const dirEl = $("#mcat-dir");
 if (dirEl) {
   dirEl.addEventListener("click", onDirAction);
