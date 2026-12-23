@@ -541,8 +541,10 @@ void bench_idx_topk_depth(cudaStream_t st) {
     for (float* p : d_all) cudaFree(p);
 }
 
-void test_attend_and_q8_parity(cudaStream_t st) {
-    constexpr int kHeads = 16, kTop = 2048;
+// The attention at kHeads query heads (16 Nano, 32 Flash: two tiles of 16).
+void test_attend_and_q8_parity(cudaStream_t st, int kHeads = 16) {
+    constexpr int kTop = 2048;
+    std::printf("sdsa_attend parity: %d heads\n", kHeads);
     const int64_t n_keys = 4096;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t ld_q = (int64_t) kHeads * kSdsaHeadDim + 2 * kSdsaHeadDim;
@@ -596,8 +598,9 @@ void test_attend_and_q8_parity(cudaStream_t st) {
 
         if (fmt == KvFmt::Int8) {
             // Cross the score buffer boundary with a short tail. Each block must read its own query and choices.
-            constexpr int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
-            const int pass = sdsa_pass_rows(limit, st);
+            constexpr int limit = 1024, rows = limit + 1;
+            const int width = kHeads * kSdsaHeadDim;
+            const int pass = sdsa_pass_rows(limit, st, kHeads);
             expect(pass > 0 && pass <= limit, "sdsa_pass_rows: within the score buffer");
             std::vector<int32_t> sel((size_t) rows * kTop);
             for (int r = 0; r < rows; ++r)
@@ -909,7 +912,8 @@ int main(int argc, char** argv) {
         test_idx_scores_parity(st); test_idx_scores_parity(st, 8);
         test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, false, 8);
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
-        test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
+        test_attend_and_q8_parity(st); test_attend_and_q8_parity(st, 2 * kSdsaHeadTile); test_attend_head_tiles(st);
+        test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }

@@ -22,7 +22,8 @@ constexpr int kRows = 16;            ///< rows of a decode window
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
-constexpr int kSdsaMaxHeads = 16;    ///< its query heads
+constexpr int kSdsaHeadTile = 16;    ///< its query heads one block attends (the rows of an MMA tile)
+constexpr int kSdsaMaxHeads = 32;    ///< its query heads at most: whole tiles, a block each
 constexpr int kIdxDim = 128;         ///< the indexer's head width
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
@@ -338,7 +339,7 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
                       const uint8_t* const* row_kv = nullptr);
 /// Row count for a full prompt pass within `limit`, leaving the last pass its remaining rows. When `decouple_scores`
 /// is true (outer attend loop over pre-scored `w.sel`), snaps cleanly to a full GPU wave of `sdsa_attend_rows`.
-int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt = KvFmt::Bf16,
+int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaHeadTile, KvFmt fmt = KvFmt::Bf16,
                    bool decouple_scores = false);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
