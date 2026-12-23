@@ -832,7 +832,11 @@ class Router(RouterStatus):
         """(the model to load next, the loaded models it ends) once its swap may start, else None; the queued requests
         of loaded models that nothing holds back go first. Caller holds the lock."""
         for svc in dict.fromkeys(t.svc for t in self.queue):
-            if not self._held_back(svc):
+            if not self.auto_change_model and svc not in self.active and not self._keeps_loaded_set(svc):
+                # The load that justified waiting for this model is gone (canceled, or the model it
+                # replaced has already swapped in): refuse the batch instead of swapping it in now.
+                self._fail_batch(svc, ModelChangeRefused(self._change_refusal(svc)))
+            elif not self._held_back(svc):
                 self._grant_batch(svc)
         head = next((t.svc for t in self.queue if t.svc not in self.active), None)
         if head is None or self._unloading:

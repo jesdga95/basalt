@@ -6,6 +6,8 @@ import json
 import threading
 import unittest
 
+from serve.engine.errors import ModelChangeRefused
+from serve.router import FAILED
 from serve.tests.test_co_resident import CoResident
 
 
@@ -96,15 +98,38 @@ class ManualChange(CoResident):
         switched = {}
         waiting = self.chat_later("B", switched)              # allowed: B is being loaded explicitly
         self.wait_until(lambda: self.queued() == ["B", "B"])
+        late = self.chat_later("A", switched)              # A is loaded now; it must not undo the load
+        self.wait_until(lambda: self.queued() == ["B", "B", "A"] or "A" in switched)
         self.engines["A"].release.set()
         running.join(10)
         thread.join(10)
         waiting.join(10)
+        late.join(10)
         self.assertEqual(replies["A"][0], 200)
         self.assertEqual(loading["load"][0], 200, loading["load"][1])
         self.assertEqual(switched["B"][0], 200, switched["B"][1])
+        self.assertEqual(switched["A"][0], 409, switched["A"][1])   # refused once B has swapped in
         self.assertEqual(self.loaded(), ["B"])
         self.assertEqual(self.chat("A")[0], 409)
+
+    def test_a_follower_of_a_canceled_explicit_load_is_refused(self):
+        self.load("A")
+        self.engines["A"].release.clear()
+        replies = {}
+        running = self.chat_later("A", replies)
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        explicit = self.router.join(self.svcs["B"], explicit=True)   # POST /v1/load, waiting for A
+        follower = self.router.join(self.svcs["B"])                  # allowed: B is being loaded explicitly
+        self.wait_until(lambda: self.queued() == ["B", "B"])
+        self.router.leave(explicit)                                  # the load's client left before the swap
+        self.engines["A"].release.set()
+        running.join(10)
+        self.wait_until(lambda: follower.state == FAILED)
+        self.assertIsInstance(follower.error, ModelChangeRefused)
+        self.assertEqual(replies["A"][0], 200)
+        self.assertEqual(self.loaded(), ["A"])               # the follower did not swap B in
+        self.assertEqual(self.chat("B")[0], 409)
+        self.assertEqual(self.chat("A")[0], 200)
 
 
 if __name__ == "__main__":
