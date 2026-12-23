@@ -114,26 +114,46 @@ __device__ __forceinline__ float4 load_f4_checked(const uint8_t* p, bool aligned
     return make_float4(f[0], f[1], f[2], f[3]);
 }
 
-template <KvFmt F>
-__device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ cache, size_t rb, bool aligned16,
+// Positions come from the device even when a captured window crosses the split.
+template <bool Split>
+struct KvView {
+    KvRows rows;
+    size_t stride;
+    int resident;
+    uint8_t* staged;
+
+    __device__ __forceinline__ uint8_t* row(int key, size_t bytes) const {
+        if constexpr (Split) {
+            if (key >= resident) {
+                const int p = key - resident;
+                if (staged) return staged + (size_t) p * bytes;
+                return rows.pages[p / kKvPage] + (size_t) (p % kKvPage) * bytes;
+            }
+        }
+        return rows.kv + (size_t) key * stride;
+    }
+};
+
+template <KvFmt F, bool Split>
+__device__ __forceinline__ RawTile<F> load_raw_part(KvView<Split> cache, bool aligned16,
                                                     int32_t k_idx0, int32_t k_idx1, int part, int e_off) {
     RawTile<F> r{};
     if constexpr (F == KvFmt::Bf16) {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off) * 2;
         if (k_idx0 >= 0) {
-            const uint8_t* p = cache + (size_t) k_idx0 * rb + boff;
+            const uint8_t* p = cache.row(k_idx0, kv_row_bytes(F)) + boff;
             r.a0 = load_u4_checked(p, aligned16);
             r.a0b = load_u4_checked(p + 16, aligned16);
         }
         if (k_idx1 >= 0) {
-            const uint8_t* p = cache + (size_t) k_idx1 * rb + boff;
+            const uint8_t* p = cache.row(k_idx1, kv_row_bytes(F)) + boff;
             r.a1 = load_u4_checked(p, aligned16);
             r.a1b = load_u4_checked(p + 16, aligned16);
         }
     } else {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off);
-        if (k_idx0 >= 0) r.a0 = load_u4_checked(cache + (size_t) k_idx0 * rb + boff, aligned16);
-        if (k_idx1 >= 0) r.a1 = load_u4_checked(cache + (size_t) k_idx1 * rb + boff, aligned16);
+        if (k_idx0 >= 0) r.a0 = load_u4_checked(cache.row(k_idx0, kv_row_bytes(F)) + boff, aligned16);
+        if (k_idx1 >= 0) r.a1 = load_u4_checked(cache.row(k_idx1, kv_row_bytes(F)) + boff, aligned16);
     }
     return r;
 }
@@ -154,10 +174,10 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
 // normalised directly into out.
-template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
+template <KvFmt F, bool WHOLE_ROW, int MAX_H, bool Split>
 __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
-                                  const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
+                                  KvView<Split> cache, int chunks, Part* __restrict__ parts,
                                   float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm) {
     static_assert(MAX_H == 8 || MAX_H == kSdsaMaxHeads, "MAX_H must be 8 or kSdsaMaxHeads");
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
@@ -168,7 +188,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
     if (k0 >= nk) return;
     const int32_t k1 = WHOLE_ROW ? nk : min(nk, k0 + kAttnChunk);
-    const bool aligned16 = ((((uintptr_t) cache) | rb) & 15u) == 0u;
+    const bool aligned16 = ((((uintptr_t) cache.rows.kv) | cache.stride) & 15u) == 0u;
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
@@ -184,7 +204,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
         if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
         const int32_t key = key_at(t_base, tid);
-        return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
+        return load_f4_checked(cache.row(key, kv_row_bytes(F)) + 2 * kSdsaHeadDim, aligned16);
     };
 
     constexpr int kQRegs = (MAX_H == 8) ? 2 : 4;
@@ -213,7 +233,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     int nt = min(kAttnKeys, k1 - k0);
     int32_t k_idx0 = kk0 < nt ? key_at(k0, kk0) : -1;
     int32_t k_idx1 = kk1 < nt ? key_at(k0, kk1) : -1;
-    RawTile<F> rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off);
+    RawTile<F> rk = load_raw_part<F>(cache, aligned16, k_idx0, k_idx1, 0, e_off);
     float4 sc_reg = load_scales(k0, nt);
 
     constexpr int kORegs = (MAX_H == 8) ? 2 : 4;
@@ -229,7 +249,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         __syncthreads();
 
         // Issue V global loads into registers so memory latency overlaps with QK^T MMA.
-        const RawTile<F> rv = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 1, e_off);
+        const RawTile<F> rv = load_raw_part<F>(cache, aligned16, k_idx0, k_idx1, 1, e_off);
 
         {
             float acc[4] = {};
@@ -297,7 +317,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             nt = min(kAttnKeys, k1 - t_next);
             k_idx0 = kk0 < nt ? key_at(t_next, kk0) : -1;
             k_idx1 = kk1 < nt ? key_at(t_next, kk1) : -1;
-            rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off);
+            rk = load_raw_part<F>(cache, aligned16, k_idx0, k_idx1, 0, e_off);
             sc_reg = load_scales(t_next, nt);
         }
 
@@ -368,13 +388,13 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     }
 }
 
-template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
+template <KvFmt F, bool WHOLE_ROW, int MAX_H, bool Split>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
-                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
+                                   KvView<Split> cache, int chunks, Part* __restrict__ parts,
                                    float* __restrict__ outs, float* __restrict__ out, int r0) {
     __shared__ __align__(16) AttnSmem<MAX_H> sm;
-    attend_tiles_body<F, WHOLE_ROW, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
+    attend_tiles_body<F, WHOLE_ROW, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, chunks, parts, outs, out,
                                            r0, sm);
 }
 

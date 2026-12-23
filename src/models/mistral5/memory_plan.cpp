@@ -413,8 +413,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
     c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
+    p.host.pinned += sz.host_tail;   // streamed K/V pages (--kv-resident N), taken as a prompt grows
     const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
+    } else if (req.kv_resident < 0) {
+        p.why = "mistral5: --kv-resident must be >= 0";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {

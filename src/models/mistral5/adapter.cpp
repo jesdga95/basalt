@@ -98,8 +98,8 @@ public:
             basalt::log::error("basalt mistral5", "--kv-resident host is not supported with --gpu-mode %s", o.gpu_mode.c_str());
             return 2;
         }
-        if (o.kv_resident > 0) {
-            basalt::log::error("basalt mistral5", "--kv-resident %lld: mistral5 supports 0 or host", (long long) o.kv_resident);
+        if (o.kv_host_vmm && o.kv_resident > 0) {
+            basalt::log::error("basalt mistral5", "--kv-resident takes either host or N, not both");
             return 2;
         }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it

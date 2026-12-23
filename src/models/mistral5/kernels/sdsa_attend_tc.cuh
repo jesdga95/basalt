@@ -4,7 +4,7 @@
 // half-warp parallel softmax, and in-register 4x4 warp V transpose.
 #pragma once
 
-#include "basalt/models/mistral5/kernels.hpp"
+#include "sdsa_attend.cuh"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -163,9 +163,8 @@ __device__ __forceinline__ void tc_quant_p1(float w, float inv, uint8_t& c_hi, u
     }
 }
 
-template <int PART, bool ALIGNED16>
-__device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[4], const uint8_t* __restrict__ cache,
-                                              size_t rb, const int32_t* __restrict__ sel_r, int32_t t_base, int nt,
+template <int PART, bool ALIGNED16, KvFmt F, bool Split>
+__device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[4], KvView<Split> cache, const int32_t* __restrict__ sel_r, int32_t t_base, int nt,
                                               int tid, bool use_sel) {
     const int k0 = tid >> 4;
     const int k1 = k0 + 16;
@@ -174,8 +173,8 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
     const bool v1 = k1 < nt;
     const int32_t idx0 = v0 ? (use_sel ? __ldg(sel_r + t_base + k0) : (t_base + k0)) : 0;
     const int32_t idx1 = v1 ? (use_sel ? __ldg(sel_r + t_base + k1) : (t_base + k1)) : 0;
-    const uint8_t* row0 = cache + (size_t) idx0 * rb + PART * kTcD;
-    const uint8_t* row1 = cache + (size_t) idx1 * rb + PART * kTcD;
+    const uint8_t* row0 = cache.row(idx0, kv_row_bytes(F)) + PART * kTcD;
+    const uint8_t* row1 = cache.row(idx1, kv_row_bytes(F)) + PART * kTcD;
     const int sc0 = tc_swz(k0, col);
     const int sc1 = tc_swz(k1, col);
     if constexpr (ALIGNED16) {
@@ -185,7 +184,7 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
             if (tid < kTcKeys) {
                 const bool vs = tid < nt;
                 const int32_t idxs = vs ? (use_sel ? __ldg(sel_r + t_base + tid) : (t_base + tid)) : 0;
-                tc_cp_async16(&sc[tid][0], cache + (size_t) idxs * rb + 2 * kTcD, vs ? 16 : 0);
+                tc_cp_async16(&sc[tid][0], cache.row(idxs, kv_row_bytes(F)) + 2 * kTcD, vs ? 16 : 0);
             }
         }
     } else {
@@ -198,7 +197,7 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
             if (tid < kTcKeys) {
                 const bool vs = tid < nt;
                 const int32_t idxs = vs ? (use_sel ? __ldg(sel_r + t_base + tid) : (t_base + tid)) : 0;
-                const uint8_t* sp = cache + (size_t) idxs * rb + 2 * kTcD;
+                const uint8_t* sp = cache.row(idxs, kv_row_bytes(F)) + 2 * kTcD;
 #pragma unroll
                 for (int w = 0; w < 4; ++w) tc_cp_async4(&sc[tid][w], sp + 4 * w, vs ? 4 : 0);
             }
@@ -207,16 +206,16 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
     tc_cp_async_commit();
 }
 
-template <KvFmt F, int MAX_H, bool ALIGNED16>
+template <KvFmt F, int MAX_H, bool ALIGNED16, bool Split>
 __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, float scale,
-                                    const uint8_t* __restrict__ cache, size_t rb, const int32_t* __restrict__ sel_r,
+                                    KvView<Split> cache, const int32_t* __restrict__ sel_r,
                                     int32_t nk, float* __restrict__ out, int r, AttnTcSmem<MAX_H>& sm, bool use_sel) {
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
 
     // Prefetch tile 0 K + scales immediately so L2 latency overlaps Q quantization.
-    tc_issue_part<0, ALIGNED16>(sm.k, sm.sc, cache, rb, sel_r, 0, min(kTcKeys, nk), tid, use_sel);
+    tc_issue_part<0, ALIGNED16, F>(sm.k, sm.sc, cache, sel_r, 0, min(kTcKeys, nk), tid, use_sel);
 
     // Quantize Q as 2-term residual split (Q_hi + Q_lo) per (head, 128-half) directly into resident sm.q_hi/q_lo.
     // Keeping Q in SMEM frees 16-32 registers per thread so 3-4 CTAs/SM fit with zero spills.
@@ -271,7 +270,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
         __syncthreads();   // K[t0] + sc[t0] ready; Q ready (iter 0); prev PV done reading sm.v/p/alpha/p_scale
 
         const int nt_cur = min(kTcKeys, nk - t0);
-        tc_issue_part<1, ALIGNED16>(sm.v, sm.sc, cache, rb, sel_r, t0, nt_cur, tid, use_sel);
+        tc_issue_part<1, ALIGNED16, F>(sm.v, sm.sc, cache, sel_r, t0, nt_cur, tid, use_sel);
 
         // QK^T: 4 m16n8k32 steps over grp's 128 dims (Q_hi + Q_lo streamed from SMEM, sharing each K load).
         {
@@ -399,7 +398,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
 
         const int32_t t_next = t0 + kTcKeys;
         if (t_next < nk) {
-            tc_issue_part<0, ALIGNED16>(sm.k, sm.sc, cache, rb, sel_r, t_next, min(kTcKeys, nk - t_next), tid, use_sel);
+            tc_issue_part<0, ALIGNED16, F>(sm.k, sm.sc, cache, sel_r, t_next, min(kTcKeys, nk - t_next), tid, use_sel);
         }
 
         // PV: 4 m16n8k32 N-tiles (32 dims) per warp, K[t0+32] + sc[t0+32] in flight.
@@ -481,10 +480,10 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
     }
 }
 
-template <KvFmt F, int MAX_H, bool ALIGNED16 = true>
+template <KvFmt F, int MAX_H, bool ALIGNED16, bool Split>
 __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                      const int32_t* __restrict__ sel, int heads, int top_k, float scale,
-                                     const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out, int r0,
+                                     KvView<Split> cache, float* __restrict__ out, int r0,
                                      AttnTcSmem<MAX_H>& sm) {
     const int r = r0 + (int) blockIdx.x;
     const int32_t n = pos[r] + 1;
@@ -492,20 +491,20 @@ __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, 
     if (nk <= 0) return;
     const float* qr = q + (size_t) r * ld_q;
     const int32_t* sel_r = sel + (size_t) r * top_k;
-    attend_rows_tc_impl<F, MAX_H, ALIGNED16>(qr, heads, scale, cache, rb, sel_r, nk, out, r, sm, n > top_k);
+    attend_rows_tc_impl<F, MAX_H, ALIGNED16>(qr, heads, scale, cache, sel_r, nk, out, r, sm, n > top_k);
 }
 
 // Fast-path for TP=2 Mistral 5 (heads == 8, 16B-aligned cache, n > top_k): recomputes lane masks per phase to hit
 // REG:64, STACK:0, LOCAL:0 at 4 CTAs/SM in 24,352 B SMEM (vs 3 CTAs/SM in the general kernel).
-template <KvFmt F>
+template <KvFmt F, bool Split>
 __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                             const int32_t* __restrict__ sel, int top_k, float scale,
-                                            const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out,
+                                            KvView<Split> cache, float* __restrict__ out,
                                             AttnTcSmem<8>& sm) {
     const int32_t n = pos[blockIdx.x] + 1;
     if (n <= top_k || top_k <= kAttnChunk) return;
     const int tid = (int) threadIdx.x;
-    tc_issue_part<0, true>(sm.k, sm.sc, cache, rb, sel + (size_t) blockIdx.x * top_k, 0, min(kTcKeys, top_k), tid,
+    tc_issue_part<0, true, F>(sm.k, sm.sc, cache, sel + (size_t) blockIdx.x * top_k, 0, min(kTcKeys, top_k), tid,
                            true);
     {
         const int warp = tid >> 5, lane = tid & 31;
@@ -547,7 +546,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         tc_cp_async_wait_all();
         __syncthreads();
         const int nt_cur = min(kTcKeys, top_k - t0);
-        tc_issue_part<1, true>(sm.v, sm.sc, cache, rb, sel + (size_t) blockIdx.x * top_k, t0, nt_cur, tid, true);
+        tc_issue_part<1, true, F>(sm.v, sm.sc, cache, sel + (size_t) blockIdx.x * top_k, t0, nt_cur, tid, true);
         {
             const int grp = tid >> 7, wq = (tid >> 5) & 3, g = (tid >> 2) & 7, t = tid & 3;
             const int kb = wq * 8 + g, kk = wq * 8 + 2 * t;
@@ -633,7 +632,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         __syncthreads();
         const int32_t t_next = t0 + kTcKeys;
         if (t_next < top_k)
-            tc_issue_part<0, true>(sm.k, sm.sc, cache, rb, sel + (size_t) blockIdx.x * top_k, t_next,
+            tc_issue_part<0, true, F>(sm.k, sm.sc, cache, sel + (size_t) blockIdx.x * top_k, t_next,
                                    min(kTcKeys, top_k - t_next), tid, true);
         {
             const int grp = tid >> 7, wq = (tid >> 5) & 3, g = (tid >> 2) & 7, t = tid & 3;
@@ -682,10 +681,10 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
     }
 }
 
-template <KvFmt F, int MAX_H = kSdsaMaxHeads, bool ALIGNED16 = true, bool SKIP_SEL = false>
+template <KvFmt F, int MAX_H, bool ALIGNED16, bool SKIP_SEL, bool Split>
 __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
-    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
+    int heads, int top_k, float scale, KvView<Split> cache, float* __restrict__ out, int r0) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     const int32_t n = pos[r0 + (int) blockIdx.x] + 1;
     const int32_t nk = n > top_k ? top_k : n;
@@ -695,22 +694,22 @@ __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
 #endif
     ) {
         if (nk <= 64 || (SKIP_SEL && n > top_k)) return;
-        attend_rows_tc_stage<F, MAX_H, ALIGNED16>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, out, r0,
+        attend_rows_tc_stage<F, MAX_H, ALIGNED16>(q, ld_q, pos, sel, heads, top_k, scale, cache, out, r0,
                                                   *reinterpret_cast<AttnTcSmem<MAX_H>*>(dyn_smem));
     }
 }
 
-template <KvFmt F>
+template <KvFmt F, bool Split>
 __global__ void __launch_bounds__(kTcThreads, 4) attend_rows_tc_h8_sel_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
-    int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out) {
+    int top_k, float scale, KvView<Split> cache, float* __restrict__ out) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     if constexpr (F == KvFmt::Int8
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                   || F == KvFmt::Fp8
 #endif
     )
-        attend_rows_tc_h8_sel_stage<F>(q, ld_q, pos, sel, top_k, scale, cache, (size_t) cs, out,
+        attend_rows_tc_h8_sel_stage<F>(q, ld_q, pos, sel, top_k, scale, cache, out,
                                        *reinterpret_cast<AttnTcSmem<8>*>(dyn_smem));
 }
 
@@ -723,24 +722,24 @@ inline void optin_tc_smem(K kernel) {
         throw std::runtime_error("mistral5 sdsa_attend_rows: smem opt-in failed");
 }
 
-template <KvFmt F, int MAX_H>
+template <KvFmt F, int MAX_H, bool Split>
 inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows,
-                                       int heads, int top_k, float scale, const uint8_t* kv, int64_t cs, float* out,
+                                       int heads, int top_k, float scale, KvView<Split> kv, float* out,
                                        cudaStream_t st) {
-    const bool a16 = ((((uintptr_t) kv) | (size_t) cs) & 15u) == 0u;
+    const bool a16 = ((((uintptr_t) kv.rows.kv) | kv.stride) & 15u) == 0u;
     if constexpr (MAX_H == 8) {
         if (a16 && heads == 8) {
             static std::atomic<int> s[64];
             int dev = 0;
             if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !s[dev].load(std::memory_order_acquire)) {
-                optin_tc_smem<decltype(&attend_rows_tc_h8_sel_kernel<F>), 8>(attend_rows_tc_h8_sel_kernel<F>);
-                optin_tc_smem<decltype(&attend_rows_tc_kernel<F, 8, true, true>), 8>(attend_rows_tc_kernel<F, 8, true, true>);
+                optin_tc_smem<decltype(&attend_rows_tc_h8_sel_kernel<F, Split>), 8>(attend_rows_tc_h8_sel_kernel<F, Split>);
+                optin_tc_smem<decltype(&attend_rows_tc_kernel<F, 8, true, true, Split>), 8>(attend_rows_tc_kernel<F, 8, true, true, Split>);
                 s[dev].store(1, std::memory_order_release);
             }
-            attend_rows_tc_h8_sel_kernel<F><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
-                q, ld_q, pos, sel, top_k, scale, kv, cs, out);
-            attend_rows_tc_kernel<F, 8, true, true><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
-                q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+            attend_rows_tc_h8_sel_kernel<F, Split><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
+                q, ld_q, pos, sel, top_k, scale, kv, out);
+            attend_rows_tc_kernel<F, 8, true, true, Split><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
+                q, ld_q, pos, sel, heads, top_k, scale, kv, out, 0);
             return;
         }
     }
@@ -748,22 +747,22 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
         static std::atomic<int> s[64];
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !s[dev].load(std::memory_order_acquire)) {
-            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, true, false>), MAX_H>(
-                attend_rows_tc_kernel<F, MAX_H, true, false>);
+            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, true, false, Split>), MAX_H>(
+                attend_rows_tc_kernel<F, MAX_H, true, false, Split>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, true, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
-            q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+        attend_rows_tc_kernel<F, MAX_H, true, false, Split><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+            q, ld_q, pos, sel, heads, top_k, scale, kv, out, 0);
     } else {
         static std::atomic<int> s[64];
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !s[dev].load(std::memory_order_acquire)) {
-            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, false, false>), MAX_H>(
-                attend_rows_tc_kernel<F, MAX_H, false, false>);
+            optin_tc_smem<decltype(&attend_rows_tc_kernel<F, MAX_H, false, false, Split>), MAX_H>(
+                attend_rows_tc_kernel<F, MAX_H, false, false, Split>);
             s[dev].store(1, std::memory_order_release);
         }
-        attend_rows_tc_kernel<F, MAX_H, false, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
-            q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+        attend_rows_tc_kernel<F, MAX_H, false, false, Split><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
+            q, ld_q, pos, sel, heads, top_k, scale, kv, out, 0);
     }
 }
 

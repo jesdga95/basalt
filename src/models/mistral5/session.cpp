@@ -245,7 +245,7 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 // The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
-    b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
@@ -348,7 +348,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's segment tables";
         return false;
     }
-    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
+    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows), cudaHostAllocDefault) !=
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
@@ -397,6 +397,7 @@ Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     m_.unregister_session(this);
     if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
+    trim_tail(0);
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -406,6 +407,47 @@ Session::~Session() {
 }
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+
+// Keep the resident layout intact. With a split, only the index range grows past the prefix.
+bool Session::init_cells(bool mtp, std::string& err) {
+    const auto sizes = cell_sizes(g_, m_.kv_fmt(), mtp);
+    const size_t layers = sizes.size() / 2;
+    caches_.resize((size_t) g_.sdsa_layers());
+    std::vector<void*> at;
+    if (m_.resident() == m_.context()) {
+        cs_ = pk_.add_cells(sizes, m_.context(), at, err);
+        if (!cs_) return false;
+        cells_ = (uint8_t*) at.front();
+        for (size_t i = 0; i < caches_.size(); ++i)
+            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
+        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
+        return true;
+    }
+    std::vector<void*> idx;
+    const int64_t index_cs = pk_.add_cells(std::vector<uint64_t>(layers, kIdxRowBytes), m_.context(), idx, err);
+    if (!index_cs) return false;
+    std::vector<uint64_t> kv;
+    for (size_t i = 0; i < layers; ++i) kv.push_back(sizes[2 * i]);
+    const int64_t kv_cs = pk_.add_cells(kv, m_.resident(), at, err);
+    if (!kv_cs) return false;
+    cells_ = (uint8_t*) idx.front();
+    cs_ = index_cs + kv_cs;
+    page_bytes_ = (size_t) kv_cs * kKvPage;
+    const size_t pages = pages_for(m_.context());
+    bool ok = true;
+    auto** table = (uint8_t**) alloc(layers * pages * sizeof(uint8_t*), ok);
+    if (!ok) {
+        err = "cannot allocate the mapped KV page table";
+        return false;
+    }
+    for (size_t i = 0; i < layers; ++i) {
+        const bool draft = i == caches_.size();
+        auto& c = draft ? mtp_cache_ : caches_[i];
+        c = SdsaCache{(uint8_t*) at[i], (uint8_t*) idx[i], draft ? KvFmt::Bf16 : m_.kv_fmt(), kv_cs,
+                      index_cs, (int) m_.resident(), table + i * pages};
+    }
+    return true;
+}
 
 bool Session::init(std::string& err) {
     if (m_.tp2()) return init_tp2(err);
@@ -417,11 +459,9 @@ bool Session::init(std::string& err) {
             return false;
         }
     w_ = m_.batch().solo;
-    // the cells: when kv_host_vmm is on, split the small indexer keys (full-context linear scan) into fast VRAM and keep
-    // each layer's K/V rows in its own contiguous host NUMA VMM array so prompt prefill can DMA a layer's whole K/V
-    // slice sequentially into VRAM instead of issuing tens of millions of scattered PCIe reads.
     const bool mtp = m_.mtp() != nullptr;
     if (m_.kv_host_vmm()) {
+        // Hybrid host NUMA VMM: split small indexer keys into fast VRAM and each layer's K/V into host VMM.
         const int n_kv = g_.sdsa_layers() + (mtp ? 1 : 0);
         std::vector<uint64_t> idx_per((size_t) n_kv, (uint64_t) kIdxRowBytes);
         kv_layers_.clear();
@@ -448,17 +488,8 @@ bool Session::init(std::string& err) {
         if (mtp)
             mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
                                    KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
-    } else {
-        std::vector<void*> at;
-        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
-        if (cs_ == 0) return false;
-        cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
-        idx_cs_ = 0;
-        idx_cells_ = nullptr;
-        caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-        for (size_t i = 0; i < caches_.size(); ++i)
-            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_, 0};
-        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_, 0};
+    } else if (!init_cells(mtp, err)) {
+        return false;
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
