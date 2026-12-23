@@ -58,6 +58,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
+    if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
@@ -151,30 +152,38 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
 // segment's cells from its first row's position on the card (the window's staged positions). A product's row does not
 // depend on the rows beside it and the launch is bitwise one a segment, so each ring holds what its session's own commit of
 // the segment writes. The rows' positions [R][3] were staged by batch_stage; batch_take notes each ring's new end.
-void Session::batch_commit(const model::BatchView& v) {
+void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_o, float* dk_o, float* dv_o, int32_t* cpos_o,
+                           const int32_t* io_o, const wg::Workspace* ws_o) {
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     DraftScratch& d = sh_->draft;
+    float* dacc = dacc_o ? dacc_o : d.dacc;
+    void* dact = dact_o ? dact_o : d.dact;
+    float* dk = dk_o ? dk_o : d.dk;
+    float* dv = dv_o ? dv_o : d.dv;
+    int32_t* cpos = cpos_o ? cpos_o : d.cpos;
+    const int32_t* io = io_o ? io_o : x_->io;
+    const wg::Workspace& ws = ws_o ? *ws_o : sh_->ws;
     const cudaStream_t s = v.stream;
     const int R = v.w.rows, E = g_.n_embd;
-    wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
-    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
+    wg::norm_pack(dacc, w.hidden_norm, dg.eps, E, R, dact, nullptr, s);
+    DraftOps ops{w, g_, dact, nullptr, ws, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
-    kernels::PrepSegs ps;
+    kernels::PrepSegs ps{};
     ps.n = v.n;
     for (int i = 0; i < v.n; ++i) {
         ps.row0[i] = v.w.segs[(size_t) i].row0;
-        ps.cell0[i] = x_->io + x_->R + ps.row0[i];   // the segment's first position (stage)
+        ps.cell0[i] = io + x_->R + ps.row0[i];   // the segment's first position (stage)
     }
     ps.row0[v.n] = R;
     for (int l = 0; l < dg.layers; ++l) {
-        ops.kv(l, d.dact, d.dk, d.dv, R);
+        ops.kv(l, dact, dk, dv, R);
         for (int i = 0; i < v.n; ++i) {
             DraftState& ds = *static_cast<Session*>(v.ss[i])->ds_;
             ps.kc[i] = ds.dk[(size_t) l];
             ps.vc[i] = ds.dv[(size_t) l];
         }
-        kernels::attn_qk_prepare_segs(nullptr, d.dk, d.dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, d.cpos, 0, sh.n_kv, nullptr, ps, s,
+        kernels::attn_qk_prepare_segs(nullptr, dk, dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, cpos, 0, sh.n_kv, nullptr, ps, s,
                                       sh.head_dim, false, ds_->cells);
     }
 }

@@ -276,6 +276,12 @@ public:
     /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
     /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
     virtual bool split_pipeline_overlap_check() const { return false; }
+    /// True when splitting `total_rows` across `n_slots` into two pipelined microbatches is faster than one serial window.
+    virtual bool split_pipeline_worthwhile(int n_slots, int total_rows) const {
+        (void) n_slots;
+        (void) total_rows;
+        return true;
+    }
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
     virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {

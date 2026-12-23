@@ -6,10 +6,14 @@
 
 #include "basalt/core/cuda_error.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_window.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -55,8 +59,43 @@ struct SplitShared {
     /// One graph per card plus the main card's optional final graph.
     model::GraphLru<std::vector<core::CapturedGraph>> batch{128};
 
+    // Double-buffered 2-card split pipeline state (enabled when cards == 2 && sessions > 1).
+    struct PipeChain {
+        Hand into{};
+        float* ret = nullptr;
+        std::array<float*, kTaps> tap{};
+        int32_t* io_h = nullptr;           ///< pinned [2 * R] tokens then positions
+        int32_t* cpos_h = nullptr;         ///< pinned [R * 3] drafter context positions
+        int32_t* io0 = nullptr;            ///< card 0 [2 * R]
+        int32_t* cpos = nullptr;           ///< card 0 [R * 3]
+        float* dacc = nullptr;             ///< card 0 [R][E] drafter tap sum
+        float* blog = nullptr;             ///< card 0 [R][V] batch logits
+        cudaEvent_t stage0_done = nullptr; ///< card 0 stage 0 finished writing `into`
+        cudaEvent_t card1_done = nullptr;  ///< card 1 finished writing `ret` and `tap`
+        cudaEvent_t chain_free = nullptr;  ///< card 0 stage 1 finished reading/writing this chain
+        int rows = 0;
+        int head = 0;
+        bool commit = false;
+        bool any_head = false;
+    };
+    bool pipe_on = false;
+    int chain_cursor = 0;
+    PipeChain pipe[2];
+    cudaStream_t stage0_stream = nullptr;  ///< card 0 shared stage-0 stream (thread 1)
+    cudaStream_t head_stream = nullptr;    ///< card 0 dedicated stage-1 stream (thread 2)
+    cudaEvent_t stage0_idle = nullptr;     ///< card 0 stage 0 done with shared scratch/ws
+    float* head_xn = nullptr;              ///< isolated card 0 stage-1 scratch
+    void* head_act = nullptr;
+    float* head_mx_in = nullptr;
+    void* head_mx_q = nullptr;
+    float* head_hraw = nullptr;
+    float* head_dk = nullptr;
+    float* head_dv = nullptr;
+    kernels::wgemm::Workspace head_ws;
+    std::vector<void*> pipe_bufs;
+
     ~SplitShared();
-    bool init(const MuseGlimmerModel& m, int rows, std::string& err);
+    bool init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std::string& err);
     /// Every card's work done.
     bool sync() const;
 };

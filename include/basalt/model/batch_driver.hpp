@@ -274,12 +274,14 @@ public:
         }
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
         std::vector<const int32_t*> picks((size_t) n, nullptr);
+        const bool together = batch_draw_together(v1);
         for (int i = 0; i < n; ++i) {
             split_stage_.ss[(size_t) i]->batch_take(v1, i);
-            if (split_stage_.head[(size_t) i] > 0 &&
+            if (!together && split_stage_.head[(size_t) i] > 0 &&
                 (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(v1, i, err)) == nullptr)
                 return {Status::Error, who + ": " + err};
         }
+        if (together && !batch_draw_all(v1, picks.data(), err)) return {Status::Error, who + ": " + err};
         const cudaError_t synced = cudaStreamSynchronize(st1);
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)

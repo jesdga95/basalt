@@ -95,21 +95,26 @@ public:
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
+    void drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
+                          cudaStream_t st);
 
     int batch_rows() const override { return sh_->R; }
-    /// From kOneRowSlots running slots a round takes one row a slot, no drafts: the drafter's passes (a block of 16 rows
-    /// and the head over each of them) cost more than the drafts a slot's share of the rows can take (measured: the slots'
-    /// aggregate at 16 and 32 drafted is about two thirds of undrafted, at 8 about the same).
-    int round_rows(int slots) const override { return slots >= kOneRowSlots ? slots : batch_rows(); }
+    /// From kOneRowSlots running slots a round takes one row a slot, no drafts (doubled when the 2-card split pipeline is active).
+    int round_rows(int slots) const override {
+        if (batch_stage0_capable()) return slots >= 2 * kOneRowSlots ? slots : 2 * batch_rows();
+        return slots >= kOneRowSlots ? slots : batch_rows();
+    }
     static constexpr int kOneRowSlots = 16;
-    /// A batch window of one row a slot from kOneRowSlots slots drafts nothing after it: its rows skip the drafter's taps and
-    /// context (their cost was the gap to undrafted rounds), and a slot's rings start again from the first window that
-    /// commits once it drafts (note_commit), the block reading the context from there.
+    /// A batch window of one row a slot from kOneRowSlots slots drafts nothing after it.
     static bool no_context(const model::BatchView& v) { return v.n >= kOneRowSlots && v.w.rows == v.n; }
-    /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows: two slots' full
-    /// windows outrun the confident rule's two to four drafts a slot (measured: two slots +13% together, three +3%, four
-    /// and eight 5-8% below it). A lone slot keeps its own window.
-    bool full_draft_windows(int slots) const override { return slots >= 2 && slots <= kFullWindowSlots; }
+    /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows.
+    bool full_draft_windows(int slots) const override {
+        const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
+        return slots >= 2 && slots <= lim;
+    }
+    bool split_pipeline_worthwhile(int n_slots, int total_rows) const override {
+        return total_rows > n_slots || total_rows > batch_rows() / 2;
+    }
     static constexpr int kFullWindowSlots = 3;
 
 protected:
@@ -123,10 +128,22 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string&) override;
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
+    bool batch_stage0_capable() const override {
+        return m_.cut().cards() == 2 && m_.sessions() > 1 && sh_ && sh_->split && sh_->split->pipe_on;
+    }
+    bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
+    cudaStream_t batch_stream_stage0() const override { return sh_->split->stage0_stream; }
+    cudaStream_t batch_stream_stage1() const override { return sh_->split->head_stream; }
+    bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const model::DecodeRequest&, std::string&) override;
+    bool batch_forward_stage0(const model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const model::BatchView& v, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
+        const core::OnDevice on0(m_.device_of(0));
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
 public:
@@ -229,7 +246,8 @@ private:
     void body(int rows, int head, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false);
+    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false,
+                const int32_t* pos_override = nullptr, float* dacc = nullptr, float* const* tap_out = nullptr, bool do_taps = true);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -257,7 +275,9 @@ private:
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
-    void batch_commit(const model::BatchView& v);
+    void batch_commit(const model::BatchView& v, float* dacc = nullptr, void* dact = nullptr, float* dk = nullptr,
+                      float* dv = nullptr, int32_t* cpos = nullptr, const int32_t* io = nullptr,
+                      const wg::Workspace* ws = nullptr);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
@@ -278,6 +298,10 @@ private:
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
+    cudaEvent_t pipe_ev_ = nullptr;
+    int pipe_chain_ = 0;
+    bool pipe_active_ = false;
+    float* active_blog_ = nullptr;
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;

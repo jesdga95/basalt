@@ -83,7 +83,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
-| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start; a model whose `GpuModes::split_main_first` is set (Muse Glimmer) fills the main card first and gives each later card what the cards before it cannot hold, and its start line names no shares |
+| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start; a model whose `GpuModes::split_main_first` is set (Muse Glimmer, except on a two-card multi-slot start without `gpu-share`, which balances by free VRAM) fills the main card first and gives each later card what the cards before it cannot hold, and its start line names no shares |
 | peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | the peers' measured host links when the model gives one for every peer, otherwise their free VRAM |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
@@ -199,7 +199,8 @@ Model-specific peer behaviour worth knowing when extending:
   state on its card.
 - **Muse Glimmer** split: each card runs its layers after the preceding card's CUDA event. The fp32 residual and bf16
   attention input cross in mapped page-locked memory. A final graph on the main card handles the head and any returning
-  drafter taps. For a two-card NVFP4 text prompt, the main card can start the next chunk once the second has taken
+  drafter taps; on a two-card multi-slot start, decode overlaps two microbatches across the cards (`batch_stage0` /
+  `batch_stage1`) when drafted or past half a batch window. For a two-card NVFP4 text prompt, the main card can start the next chunk once the second has taken
   the current input. A stop drains the started chunk and reports the completed rows. Other prompts and pictures run
   each card's prompt path in turn. Window products plan by the main card's SM count and later prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
