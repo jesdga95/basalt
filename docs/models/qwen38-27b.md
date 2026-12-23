@@ -22,7 +22,7 @@ same command; how each compares against BF16: [precision](../precision/qwen38-27
 
 ## Architecture
 
-The `qwen35` architecture: 64 layers, 3 gated delta-net layers to 1 gated attention layer, a dense
+The `qwen35` architecture (Qwen3.5, 3.6 and 3.8 dense): 64 layers, 3 gated delta-net layers to 1 gated attention layer, a dense
 SwiGLU FFN in each, interleaved M-RoPE for pictures. It runs on Basalt's shared dense stack (`src/dense`), which reads every
 width from the pack; the GDN and attention kernels are shared with Flash-Next.
 

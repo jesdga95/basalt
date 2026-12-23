@@ -4,8 +4,6 @@ Releases, newest first. Versions are 0.x: a minor release adds a model or anothe
 
 From 0.10.1 an entry has this skeleton: the title `# X.Y.Z`; `Summary: <text>` on the line after the blank one below it, one line of at most 280 characters, which the Discord announcement posts and the GitHub Release body opens with (`python3 tools/check_changelog.py --body vX.Y.Z --repo jesdga95/basalt` writes that body); an intro paragraph; `## Highlights` with 3 to 6 bullets; any other sections; `## Upgrading` (never empty: "Nothing to change." when nothing does), which names every flag removed since the previous release; and `## Contributors` last, naming every pull request author since the previous release as `@login` (the owner included, bots aside). The entry's row below carries the same summary. `tools/check_changelog.py` checks the skeleton and the row in CI, and before a release is built also the Contributors and Upgrading against the history since the previous release tag.
 
-**Upgrading from 0.10.x** — Qwen3.6-27B and Qwen3.6-35B-A3B are no longer supported. Remove their entries from your server config and remove `qwen35moe` from selective builds. Qwen3.8-27B keeps its `qwen35` build target.
-
 | Release | Date | Summary |
 | --- | --- | --- |
 | [0.10.0](0.10.0.md) | 2026-12-19 | Muse Glimmer 1.5 30B from Meta's NVFP4 release bit for bit, with text, images, video, tools, Meta's DFlash 2 drafter, up to 64 requests at once, a layer split over up to 8 cards and Meta's 4-bit KV cache; Mistral 5 Nano's attention and drafter run faster, long prompts stage in passes, prompts and pictures keep room beside the card's experts and peer mode takes six cards; the Responses API streams thinking once; two adjacent images are read. |

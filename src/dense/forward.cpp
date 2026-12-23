@@ -35,7 +35,7 @@ namespace {
 // captured once per row count and replayed at any position.
 void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr) {
     const Geometry& g = m.g;
-    const Weights& w = m.w;
+    const Weights& w = m.wd;
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;

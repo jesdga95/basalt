@@ -91,7 +91,7 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   "models": [
     { "alias": "Qwen4", "model": "qwen4-35b-a3b.basalt", "gpu": "0" },
     { "alias": "Gemma", "model": "gemma-4-31b.basalt", "gpu": "1" },
-    { "alias": "Qwen3.8", "model": "qwen3.8-27b.basalt", "gpu": "0" }
+    { "alias": "Qwen3.6", "model": "qwen3.6-35b-a3b.basalt", "gpu": "0" }
   ],
   "server": { "max-loaded-models": 2 }
 }

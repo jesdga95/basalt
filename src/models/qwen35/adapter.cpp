@@ -6,7 +6,8 @@ namespace {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    const char* arch() const override { return "qwen35"; }
+    explicit Adapter(bool moe) : moe_(moe) {}
+    const char* arch() const override { return moe_ ? "qwen35moe" : "qwen35"; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
@@ -36,7 +37,7 @@ public:
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return has_drafter(o.model) ? 16 : 0;
+        return has_drafter(o.model) ? default_spec() : 0;
     }
 
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
@@ -54,7 +55,7 @@ public:
             return 2;
         }
         int spec_limit = 16;
-        if (o.spec_given && o.spec > 16) {
+        if (o.spec_given && o.spec > 16 && !moe_) {
             core::ModelFile file;
             std::string err;
             if (file.open(o.model, err) && file.load_meta(err)) {
@@ -66,7 +67,7 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
-        if (!o.spec_given) o.spec = has_drafter(o.model) ? 16 : 0;
+        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
             o.spec = 0;
@@ -76,6 +77,8 @@ public:
 
 private:
     static constexpr int kMaxRunning = 64;
+    // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
+    int default_spec() const { return moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {
         core::ModelFile file;
         std::string err;
@@ -83,10 +86,18 @@ private:
         const core::Json* t = file.meta().get("tensors");
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
     }
+    bool moe_;
 };
 
 }  // namespace
 
-std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(); }
+std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(false); }
+std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_unique<Adapter>(true); }
 
 }  // namespace basalt::models::qwen35
+
+// The routed-expert variant is the same adapter and layers with a routed-expert FFN, so it is registered from this library
+// as its own architecture id; the composition root finds it as basalt::models::qwen35moe::make_adapter().
+namespace basalt::models::qwen35moe {
+std::unique_ptr<model::ModelAdapter> make_adapter() { return qwen35::make_moe_adapter(); }
+}  // namespace basalt::models::qwen35moe

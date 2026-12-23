@@ -1,7 +1,9 @@
-// src/dense/model_planes.cpp - prepare the block drafter weights for decode windows.
+// src/dense/model_planes.cpp - the dense stack's weights in the forms decode windows read: the block drafter's matrices and a
+// routed-expert model's dense matrices as planes on the window gemm.
 #include "internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <algorithm>
@@ -151,6 +153,146 @@ bool decode_drafter(Model& m, std::string& err) {
         m.ws.w8.tickets_n = need_t;
     }
     return true;
+}
+
+// A routed-expert model's dense matrices (Q8_0 blocks, which prompt chunks read through MMQ) as Q8 planes on the window gemm for
+// decode windows, which it reads in a fraction of MMQ's time: copies, made once the weights have landed (attach_drafter).  Other
+// models read the weights as they are.
+bool decode_planes(Model& m, std::string& err) {
+    if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans
+        const size_t E = (size_t) m.g.moe_experts, blob = kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
+        auto table = [&](Layer& L) {
+            if (!L.experts) return true;
+            std::vector<unsigned long long> t(E);
+            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
+            void* p = nullptr;
+            if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (p) cudaFree(p);
+                return false;
+            }
+            m.owned.push_back(p);
+            L.expert_blobs = (const unsigned long long*) p;
+            return true;
+        };
+        bool ok = true;
+        for (Layer& L : m.w.layers) ok = ok && table(L);
+        if (m.w.mtp.present) ok = ok && table(m.w.mtp.layer);
+        if (!ok) {
+            err = m.o.arch + ": out of device memory for the experts' tables";
+            return false;
+        }
+    }
+    m.wd = m.w;
+    if (m.g.moe_experts <= 0) return true;
+    namespace wg = kernels::wgemm;
+    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
+    bool ok = true;
+    auto conv = [&](Linear& l) {
+        const size_t n = l.w ? (size_t) q8_planes_bytes(l.type, l.rows, l.cols) : 0;
+        if (n == 0) return;
+        void* p = nullptr;
+        if (cudaMalloc(&p, n) != cudaSuccess) {
+            ok = false;
+            return;
+        }
+        m.owned.push_back(p);
+        const void* w = l.w;
+        const int rows = l.rows, cols = l.cols;
+        steps.push_back([=](void*) {
+            kernels::wgemm::q8_planes(w, rows, cols, p, nullptr);
+            return true;
+        });
+        l.w = p;
+        l.type = kTypeQ8P;
+    };
+    auto layer = [&](Layer& L) {
+        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
+    };
+    for (Layer& L : m.wd.layers) layer(L);
+    if (m.o.drafter == Drafter::Mtp) {
+        conv(m.wd.mtp.fc);
+        layer(m.wd.mtp.layer);
+        // the drafter's head rows from the F8 head as NVFP4 planes: the drafts' precision only (every draft is verified
+        // exactly, so the output does not change); a bit over half the bytes each draft step's head reads
+        const Linear& hd = m.w.head;
+        const int64_t nv = mtp_vocab(m);
+        if (hd.type == kTypeF8 && hd.row_scales && nv < m.g.n_vocab && kernels::nvfp4p::fits(nv, hd.cols)) {
+            void *p = nullptr, *sc = nullptr;
+            if (cudaMalloc(&p, kernels::nvfp4p::bytes(nv, hd.cols)) != cudaSuccess || cudaMalloc(&sc, 16) != cudaSuccess) {
+                if (p) cudaFree(p);
+                err = m.o.arch + ": out of device memory for the drafter's head";
+                return false;
+            }
+            m.owned.push_back(p);
+            m.owned.push_back(sc);
+            const void* w = hd.w;
+            const float* rs = hd.row_scales;
+            const int64_t cols = hd.cols;
+            steps.push_back([=](void*) {
+                kernels::nvfp4p::from_f8(w, rs, nv, cols, p, (float*) sc, nullptr);
+                return true;
+            });
+            m.mtp_head = hd;
+            m.mtp_head.w = p;
+            m.mtp_head.rows = nv;
+            m.mtp_head.type = kTypeNvfp4Planes;
+            m.mtp_head.scale = (const float*) sc;
+            m.mtp_head.row_scales = nullptr;
+        }
+    }
+    // the window gemm's workspace for these calls (each matrix alone and the groups a layer runs together)
+    size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
+    auto need = [&](std::initializer_list<const Linear*> ls) {
+        wg::Call c;
+        c.fmt = wg::Format::Q8;
+        c.n = 0;
+        for (const Linear* l : ls) {
+            if (l->type != kTypeQ8P) return;
+            c.K = l->cols;
+            c.m[c.n++].rows = l->rows;
+        }
+        size_t p, t;
+        wg::workspace_need(c, p, t);
+        need_p = std::max(need_p, p);
+        need_t = std::max(need_t, t);
+    };
+    auto needs = [&](const Layer& L) {
+        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) need({l});
+        need({&L.qkv, &L.z});
+        need({&L.q, &L.k, &L.v});
+        need({&L.gate, &L.up});
+    };
+    for (const Layer& L : m.wd.layers) needs(L);
+    if (m.o.drafter == Drafter::Mtp) {
+        need({&m.wd.mtp.fc});
+        needs(m.wd.mtp.layer);
+    }
+    if (m.mtp_head.w) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = m.mtp_head.cols;
+        c.m[0].rows = m.mtp_head.rows;
+        size_t p, t;
+        wg::workspace_need(c, p, t);
+        need_p = std::max(need_p, p);
+        need_t = std::max(need_t, t);
+    }
+    if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
+        void *p = nullptr, *t = nullptr;
+        if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||
+            cudaMemset(t, 0, need_t * 4) != cudaSuccess) {
+            err = m.o.arch + ": out of device memory for the decode windows' workspace";
+            return false;
+        }
+        m.owned.push_back(p);
+        m.owned.push_back(t);
+        m.ws.w8.partial = (float*) p;
+        m.ws.w8.tickets = (int32_t*) t;
+        m.ws.w8.partial_floats = need_p;
+        m.ws.w8.tickets_n = need_t;
+    }
+    if (!ok) err = m.o.arch + ": out of device memory for the decode windows' Q8 planes";
+    return ok;
 }
 
 }  // namespace basalt::dense

@@ -9,6 +9,7 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
@@ -67,7 +68,11 @@ private:
     bool plan_stage(const GgufFile& gg, const dense::Geometry& g, const model::GpuCards& gpus, std::string& err);
     bool plan_stage_memory(const dense::Weights& sw, std::string& err);
     bool layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::Layer& L, std::string& err);
+    bool moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::string& p, int il, dense::Layer& L, std::string& err);
+    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err);
     bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err);
+    const uint16_t* bf16_concat(const GgufFile& gg, const std::string& a, int64_t ea, const std::string& b, int64_t eb,
+                                std::string& err);
     const uint16_t* bf16(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err);
     const TensorInfo* need(const GgufFile& gg, const std::string& name, int type, int64_t elems, std::string& err);
     bool reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err);
@@ -91,6 +96,9 @@ private:
     void* embd_ = nullptr;
     void* embd_dev_ = nullptr;
     int embd_dev_id_ = -1;
+    bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
+    uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
     core::LoadPlan* queue_to_ = &plan_;

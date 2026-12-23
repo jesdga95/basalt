@@ -103,6 +103,27 @@ struct WindowScratch {
     int32_t* bpos = nullptr;
 };
 
+/// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or Model::rows (a decode window's).
+/// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
+/// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
+constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
+constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
+struct MoeScratch {
+    float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
+    void* a4x = nullptr;         // the chunk's rows as FP4 token planes, and their token scales
+    float* gsx = nullptr;
+    void* a4h = nullptr;         // the SwiGLU rows as FP4 planes by expert tile, and their scales
+    float* gsh = nullptr;
+    int32_t *tile_off = nullptr, *blk_off = nullptr;   // [experts + 1] each: the tiles and GEMM blocks by expert
+    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr;   // the pairs by expert
+    float* logits = nullptr;     // [tile][experts + 1]: the router's outputs, then the shared expert's gate
+    int32_t* idx = nullptr;      // [tile][used]
+    float *wgt = nullptr, *y = nullptr;   // [tile][used], [tile * used][hidden]
+    uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
+    unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
+    int32_t *start = nullptr, *n_groups = nullptr;
+};
+
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
 struct ChunkScratch {
     float *x = nullptr, *xn = nullptr, *tmp = nullptr;
@@ -144,8 +165,11 @@ class Model {
 public:
     Geometry g;
     Weights w;
+    Weights wd;   // the weights decode windows read: w, with a routed-expert model's dense Q8_0 matrices as Q8 planes (copies)
     Options o;
-    Arena dec_arena, pre_arena;
+    Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
+    MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
+    MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
     int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)
     WindowScratch ws;
     ChunkScratch cs;
@@ -178,6 +202,9 @@ public:
     // a batch window's GDN gates run on gate_side beside the qkv/z product, from gate_fork to gate_join
     cudaStream_t gate_side = nullptr;
     cudaEvent_t gate_fork = nullptr, gate_join = nullptr;
+    // a decode window's shared expert runs on ffn_side beside the router and the routed experts, from ffn_fork to ffn_join
+    cudaStream_t ffn_side = nullptr;
+    cudaEvent_t ffn_fork = nullptr, ffn_join = nullptr;
     cudaEvent_t ws_done = nullptr;               // orders non-captured multi-stream accesses to shared ws
     // the GDN commits since the last window (each on its session's side stream, reading the window scratch's GDN rows): the
     // next window waits for them before it writes those rows again (rec_wait), the commits themselves run side by side
@@ -186,6 +213,7 @@ public:
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
+    Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
     std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
     size_t drafter_tmp = 0;                      // the scratch they go through
@@ -208,8 +236,10 @@ public:
     void vision_detach();
 };
 
-/// Prepare the block drafter matrices for decode windows.
+/// The decode windows' forms of the weights, which make_model makes (model_planes.cpp): the block drafter's matrices, and a
+/// routed-expert model's dense matrices as Q8 planes.
 bool decode_drafter(Model& m, std::string& err);
+bool decode_planes(Model& m, std::string& err);
 
 struct SessionState;
 struct PeerStateDeleter {
@@ -375,8 +405,8 @@ bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t
               std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
 /// One drafter step (mtp_step) for S sessions at once, a row each: row i reads `hid` (device [n_embd]) and the token at `tok`
 /// (device), at cell c0 of its session's drafter cache (`pos3`: its rope position, null: text), and leaves its output row
-/// in `out` and its pick in `lp` (row_logprobs layout). Each row's bits are its mtp_step's: the drafter's products and norms
-/// are row-invariant and its attention reads the row's own session's cache. Runs on `s`.
+/// in `out` and its pick in `lp` (row_logprobs layout). Each row's bits are its mtp_step's: the drafter's products, norms and
+/// experts are row-invariant and its attention reads the row's own session's cache. Runs on `s`.
 struct MtpRow {
     SessionState* st = nullptr;
     const float* hid = nullptr;

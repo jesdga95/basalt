@@ -456,7 +456,7 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
@@ -490,6 +490,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen35_linear_types_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen35_linear_types_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen35_linear_types_test COMMAND qwen35_linear_types_test)
+  # a qwen35moe pack's routed experts: the per-pair INT8 kernels against the grouped FP4 products and a host reference (a pack:
+  # argument; skipped without)
+  add_executable(qwen35_moe_parity_test tests/models/qwen35/moe_parity_test.cpp)
+  target_link_libraries(qwen35_moe_parity_test PRIVATE dense ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen35_moe_parity_test COMMAND qwen35_moe_parity_test)
+  set_tests_properties(qwen35_moe_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # where the 27B's layers go on two cards: the cut by the shares over its bytes, and the refusals (host only)
   add_executable(qwen35_split_plan_test tests/models/qwen35/split_plan_test.cpp src/model/multi_gpu.cpp)
   target_include_directories(qwen35_split_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -628,6 +634,12 @@ if(BUILD_TESTING)
   target_link_libraries(glm5next_adapter_test PRIVATE model_glm5next model_file grammar ${_gpu_runtime_target})
   basalt_cpu_test(NAME glm5next_adapter COMMAND glm5next_adapter_test)
 endif()
+endif()
+
+if(BASALT_MODEL_QWEN35MOE)
+# qwen35moe: the dense stack's routed-expert layers, registered from the qwen35 library (one adapter, two architecture ids)
+add_library(model_qwen35moe INTERFACE)
+target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
 endif()
 
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.

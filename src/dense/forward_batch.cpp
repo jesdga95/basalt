@@ -54,7 +54,7 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
     for (int k = 0; k < S; ++k) max_n = std::max(max_n, segs[k].T);
     uint64_t need_xn = 0;
     if (m.lb == 0) {
-        bool xn = !on_wg(m.w.head.type);
+        bool xn = !on_wg(m.wd.head.type);
         for (int k = 0; k < S && !xn; ++k) xn = segs[k].st->hid != nullptr;
         need_xn = xn ? 1u : 0u;
     }
@@ -85,7 +85,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
     const int ntl = m.n_attn > 0 ? batch_attn_ntl(m, segs, S, false) : 1;
     const int total_tiles = m.n_attn > 0 ? batch_total_tiles(g, segs, S, ntl) : 0;
     const size_t gdn_floats = segs[0].st->gdn_floats;
-    const Weights& w = m.w;
+    const Weights& w = m.wd;
     {
         kernels::PdlScope pdl(true);
         if (m.lb == 0) embed_rows(m, b.tok, rows, s);

@@ -10,7 +10,9 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -68,6 +70,8 @@ std::string Geometry::check() const {
         if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
         if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
     }
+    if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
+        return "routed experts: used 1-16 of at most 512, widths in 64-value blocks";
     if (gdn_layers() > 0) {
         if (!kernels::gdn_prompt_supported(gdn_state, gdn_k_heads, gdn_v_heads, gdn_conv)) return "GDN geometry not supported";
         if (!kernels::dec_gdn_rec_supported(n_embd)) return "GDN window kernel not built for this width";
@@ -267,6 +271,9 @@ Model::~Model() {
     if (gate_side) cudaStreamDestroy(gate_side);
     if (gate_fork) cudaEventDestroy(gate_fork);
     if (gate_join) cudaEventDestroy(gate_join);
+    if (ffn_side) cudaStreamDestroy(ffn_side);
+    if (ffn_fork) cudaEventDestroy(ffn_fork);
+    if (ffn_join) cudaEventDestroy(ffn_join);
     if (stage_side) cudaStreamDestroy(stage_side);
     if (stage_free) cudaEventDestroy(stage_free);
     if (stage_ready) cudaEventDestroy(stage_ready);
@@ -432,6 +439,51 @@ bool Model::ensure_chunk(std::string& err) {
 }
 
 namespace {
+// The bytes moe_scratch reserves for R rows.
+size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
+    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
+    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
+}
+
+// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
+bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
+    const Geometry& g = m.g;
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    if (!arena.reserve(moe_scratch_bytes(g, R, grouped))) return false;
+    ms.logits = arena.take<float>(R * (E + 1));
+    ms.idx = arena.take<int32_t>(R * K);
+    ms.wgt = arena.take<float>(R * K);
+    ms.y = arena.take<float>(P * H);
+    if (grouped) {
+        ms.gu = arena.take<float>(P * 2 * F);
+        ms.a4x = arena.take_bytes(a4x);
+        ms.a4h = arena.take_bytes(a4h);
+        ms.gsx = arena.take<float>(gsx);
+        ms.gsh = arena.take<float>(gsh);
+    }
+    ms.bounds = arena.take<int32_t>(E + 1);
+    ms.tile_off = arena.take<int32_t>(E + 1);
+    ms.blk_off = arena.take<int32_t>(E + 1);
+    ms.tok = arena.take<int32_t>(P);
+    ms.dst = arena.take<int32_t>(P);
+    ms.exp = arena.take<int32_t>(P);
+    ms.xh = arena.take<uint16_t>(R * H);
+    ms.h16 = arena.take<uint16_t>(P * F);
+    ms.ptr = arena.take<unsigned long long>(P);
+    ms.start = arena.take<int32_t>(P + 2);
+    ms.n_groups = arena.take<int32_t>(1);
+    return ms.n_groups != nullptr;
+}
 }  // namespace
 
 uint64_t position_bytes(const Geometry& g, const Options& o) {
@@ -448,6 +500,7 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
     uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
+    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
     if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
@@ -612,6 +665,11 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                           (double) m->encoder->weights_bytes() / 1073741824.0,
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
+    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
+                              !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
+        err = o.arch + ": out of device memory for the routed experts' scratch";
+        return nullptr;
+    }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;
@@ -681,6 +739,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             return nullptr;
         }
     }
+    if (g.moe_experts > 0 &&
+        (cudaStreamCreateWithPriority(&m->ffn_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_fork, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_join, cudaEventDisableTiming) != cudaSuccess)) {
+        err = o.arch + ": creating the shared expert stream failed";
+        return nullptr;
+    }
     b.btab = a.take<BatchTable>(1);
     b.attn_kv = a.take<kernels::AttnSegKv>(std::max<size_t>(1, (size_t) m->n_attn) * W);
     if (!b.bounds || !b.btab || !b.attn_kv) {
@@ -731,7 +796,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->kv8.ks = (uint16_t*) (m->kv8.v + cells);
         m->kv8.vs = m->kv8.ks + cells / 64;
     }
-    if (!decode_drafter(*m, err)) return nullptr;
+    if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
     if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = o.arch + ": readying the products failed";
         return nullptr;

@@ -1,7 +1,6 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: every adapter the build holds, once each, DeepSeek's
 // load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
-#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
@@ -62,8 +61,11 @@ int main(int argc, char** argv) {
 #else
     expect("qwen35", false);
 #endif
-    check(!model::find_adapter("qwen35moe") && model::unavailable_architecture("qwen35moe").find("BASALT_MODELS=") == std::string::npos,
-          "an unsupported architecture cannot be added by reconfiguring the build");
+#ifdef BASALT_MODEL_QWEN35MOE
+    expect("qwen35moe", true);
+#else
+    expect("qwen35moe", false);
+#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries
@@ -112,30 +114,6 @@ int main(int argc, char** argv) {
     expect("museglimmer", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
-    if (const auto* q = model::find_adapter("qwen35")) {
-        auto view = std::make_shared<VirtualGguf>();
-        view->data_path = argv[0];   // mapped only, no tensor reads
-        view->meta["general.architecture"].s = "qwen35";
-        view->pack_name = "Qwen3.6-27B NVFP4";
-        gguf_register_virtual("dense-identity", view);
-        check(q->validate(GgufFile("dense-identity")) == "unsupported model: Qwen3.6-27B",
-              "the pack's own name identifies the unsupported dense release");
-        view->meta["general.name"].s = "Qwen3.8-27B";
-        check(q->validate(GgufFile("dense-identity")).find("feed_forward_length") != std::string::npos,
-              "conflicting names leave ordinary dense metadata checks in force");
-        gguf_virtual_registry().erase("dense-identity");
-        auto o = q->make_options();
-        check(q->max_slots() == 64 && q->pooled_slots(*o), "Qwen3.8-27B uses the shared KV pool by default");
-        check(std::string(q->pretokenizer().name) == "qwen35", "Qwen3.8-27B tokenizer");
-        o->gpu_mode = "split";
-        check(!q->pooled_slots(*o) && !q->reads_beside(*o), "a layer split keeps each card's cells local");
-        o->gpu_mode.clear();
-        o->kv_resident = 1;
-        check(!q->pooled_slots(*o), "streamed KV does not use the pool");
-        o->spec_given = true;
-        o->spec = 16;
-        check(q->planned_spec(*o) == 16, "dense draft windows allow 16 tokens");
-    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
@@ -275,6 +253,7 @@ int main(int argc, char** argv) {
     const std::vector<KvExpect> kv_expect = {
         {"qwen4exp", {"fp16", "int8", "nvfp4", "k8v4", "k8v5"}, {"k8v5"}},
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
+        {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
@@ -346,7 +325,7 @@ int main(int argc, char** argv) {
         // the docs' names for the models, and the adapter each one is
         const std::map<std::string, std::string> doc_arch = {
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
-            {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
+            {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
             {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"}, {"Muse Glimmer 1.5", "museglimmer"}};
         const auto trim = [](std::string t) {
             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');

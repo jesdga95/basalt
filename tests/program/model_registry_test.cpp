@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
     struct Shape { const char* model; const char* arch; const char* prefix; int layers, width, experts; const char* kv; };
     const Shape shapes[] = {
         {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, ""},      {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, ""},
-        {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, -1, ""},
+        {"Qwen3.6-35B-A3B", "qwen35moe", "qwen35moe", 40, 2048, 256, ""},   {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, -1, ""},
         {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, ""},         {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, -1, ""},
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
@@ -82,21 +82,6 @@ int main(int argc, char** argv) {
         const PackIdentity id = identify(s.arch, s.prefix, s.layers, s.width, s.experts);
         check(id.known && id.model == s.model && id.model == table[i].model && id.community_kv == s.kv, std::string("identifies ") + s.model, id.model);
     }
-
-    check(!identify("qwen35moe", "qwen35moe", 40, 2048, 256).known, "removed expert model is unknown");
-    check(!identify("qwen35", "qwen35", 64, 5120, -1, "", "{}", "Qwen3.6-27B NVFP4").known,
-          "the older dense release is not labelled Qwen3.8");
-    for (const char* name : {"Qwen3.8-27B", "custom", "Qwen3.6-27Bigger", "my-Qwen3.6-27B"})
-        check(identify("qwen35", "qwen35", 64, 5120, -1, "", "{}", name).known, "keep dense packs without a positive match");
-    const auto dense = [](const std::string& fields) {
-        return identify_pack_meta(parse(R"({"gguf_kv":{"general.architecture":"qwen35","qwen35.block_count":64,"qwen35.embedding_length":5120,)"
-                                        + fields + "}}"), "").known;
-    };
-    check(!dense(R"("general.name":"Qwen/Qwen3.6-27B")"), "explicit GGUF model name");
-    check(!dense(R"("general.base_model.0.repo_url":"https://huggingface.co/Qwen/Qwen3.6-27B")"), "explicit release provenance");
-    check(dense(R"("general.name":"Qwen3.8-27B","general.base_model.0.name":"Qwen3.6 27B")"), "conflicting metadata");
-    check(dense(R"("general.base_model.0.name":"Qwen3.6 27B","general.base_model.1.name":"other")"), "ambiguous merge");
-    check(dense(R"("general.base_model.0.name":"Qwen3.6 27B","general.base_model.count":2)"), "multiple declared bases");
 
     // no guessing: a shape no entry has, an architecture without one, and a pack without metadata
     check(!identify("qwen4exp", "qwen4exp", 40, 2048, 512).known, "Qwen4 shape with another expert count is Unknown");

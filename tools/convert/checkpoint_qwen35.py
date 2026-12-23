@@ -109,16 +109,29 @@ class Tensor:
 class Plan:
     """The pack's `gguf` tensors in checkpoint order, each with how it is made."""
 
+    ARCH = ARCH
     TEXT_TYPE = "qwen3_5_text"
     RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
     V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has
+    DENSE = True                        # a dense FFN: the checkpoint has no experts
+
+    def keys(self, ck: C.Checkpoint):
+        """The checkpoint tensors this plan maps, in order."""
+        return ck.order
+
+    def make_kv(self, name: str | None) -> dict:
+        return model_kv(self.ck, name)
+
+    def write_sections(self, job, w, pool) -> dict:
+        """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
+        return {}
 
     def __init__(self, ck: C.Checkpoint, head: str | None = None):
         tc = ck.text
         self.ck = ck
         if tc.get("model_type") != self.TEXT_TYPE:
             raise S.ConvertError(f"config.json: text model_type {tc.get('model_type')}, expected {self.TEXT_TYPE}")
-        for k in ("num_experts", "hc_count"):
+        for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
             if k in tc:
                 raise S.ConvertError(f"config.json: {k} is not a dense qwen3_5 field")
         if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != self.V_HEADS \
@@ -131,7 +144,7 @@ class Plan:
         self.amax: dict[str, float] = {}      # FP4Q tensor -> its largest |value|
         self.row_scale: dict[str, np.ndarray] = {}   # F8Q tensor -> its rows' scales (float32)
         unknown = []
-        for k in ck.order:
+        for k in self.keys(ck):
             if k.startswith("model.visual.") or QUANT_SIDE.search(k):
                 continue
             key = k[:-len("_packed")] if k.endswith(".weight_packed") else k    # compressed-tensors' NVFP4 codes
@@ -479,18 +492,6 @@ def nvfp4_scale_tiles(sc: np.ndarray) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ metadata
-def unsupported_27b(name, bases):
-    """Match explicit release names only, allowing custom labels and conflicting provenance."""
-    releases = set()
-    for label in [name, *(bases if len(bases) == 1 else [])]:
-        if not label:
-            continue
-        match = re.match(r"qwen[-_ ]?3\.([68])[-_ ]27b(?:$|[-_ :(])", label.rsplit("/", 1)[-1], re.I)
-        if match:
-            releases.add(match[1])
-    return releases == {"6"}
-
-
 def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = C.QWEN35_HF_SPLIT) -> dict:
     c, tc = ck.config, ck.text
     A = arch + "."
@@ -513,8 +514,6 @@ def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = 
         kv["general.license"] = card["license"]
     bases = card.get("base_model") or []
     bases = [bases] if isinstance(bases, str) else bases
-    if unsupported_27b(name, bases):
-        raise S.ConvertError("unsupported model: Qwen3.6-27B")
     if bases:
         kv["general.base_model.count"] = len(bases)
         for i, b in enumerate(bases):
@@ -812,7 +811,7 @@ class Drafter:
 LICENSE = {"apache-2.0": "Apache License 2.0"}
 
 
-def build(a, Job, fingerprint, die) -> None:
+def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     def source_entry(p):
         return {"path": p.name, "size": p.stat().st_size, "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
 
@@ -822,11 +821,11 @@ def build(a, Job, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     try:
         ck = C.Checkpoint(a.checkpoint)
-        plan = Plan(ck, getattr(a, "head", None))
+        plan = plan_cls(ck, getattr(a, "head", None))
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
         name = a.name or base.split("/")[-1] + " NVFP4"
-        kv = model_kv(ck, name)
+        kv = plan.make_kv(name)
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:
             kv.update(drafter.kv())
@@ -865,6 +864,7 @@ def build(a, Job, fingerprint, die) -> None:
             tv = pathlib.Path(tmp) / "text_vocab.gguf"
             text_vocab(kv, tv)
             job.file("vision/text_vocab", tv)
+            extra = plan.write_sections(job, w, pool)
             tens = {}
             every = dict(plan.tensors, **(drafter.tensors if drafter else {}))
             for n, off in zip(names, offs):
@@ -877,13 +877,14 @@ def build(a, Job, fingerprint, die) -> None:
             used = sorted({t_.how for t_ in plan.tensors.values()})
             lic = kv.get("general.license", "")
             meta = {
-                "format": "basalt", "version": 2, "name": name, "arch": ARCH,
+                "format": "basalt", "version": 2, "name": name, "arch": plan.ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": [{"path": p.name, "size": p.stat().st_size,
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck.shards],
                 "gguf_kv": kv,
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
+                **extra,
                 "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
                 "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],

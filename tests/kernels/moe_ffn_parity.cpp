@@ -1,9 +1,12 @@
-// tests/kernels/moe_ffn_parity.cpp - the routed-expert kernels of moe_ffn.hpp at the supported geometry (hidden 2048, expert
+// tests/kernels/moe_ffn_parity.cpp - the routed-expert kernels of moe_ffn.hpp at the Qwen3.6-35B-A3B geometry (hidden 2048, expert
 // width 512, 256 experts, 8 used) on random weights and activations, against a CPU reference in double precision.
 //
+//   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
 //     kernels read them; a pair's rows are bitwise the same alone and in windows of 2 to 160 rows, under PDL, and at the
 //     F=256 tensor-parallel shard width.
+//   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
+//   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -92,12 +95,24 @@ void report(const char* what, const char* vs, const Stat& s, double tol, double 
     fails += ok ? 0 : 1;
 }
 
+float u2f(uint32_t u) {
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+uint32_t f2u(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
+
 }  // namespace
 
 int main() {
     const size_t blob = moe::blob_bytes(H, F), tail_at = moe::tail_offset(H, F);
     const size_t mat_bytes = (size_t) F * (H / 64) * 36;                  // gate (and up, and down: the same size)
-    std::printf("expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
+    std::printf("qwen35moe expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
 
     // ---- the experts: random matrices in the blob layout
     std::vector<uint8_t> hexperts((size_t) E * blob, 0);
@@ -121,7 +136,156 @@ int main() {
     uint8_t* dexp = up(hexperts);
     const moe::Experts ex{dexp, blob, E, H, F};
 
+    const int T = 12, P = T * K;
     std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) T * H);
+    for (float& v : x) v = nd(rng);
+    for (int t = 0; t < T; ++t)                                            // a few outliers, as real activations have
+        x[(size_t) t * H + rng() % H] *= 12.0f;
+    std::vector<int32_t> idx((size_t) P);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> all(E);
+        std::iota(all.begin(), all.end(), 0);
+        std::shuffle(all.begin(), all.end(), rng);
+        for (int k = 0; k < K; ++k) idx[(size_t) t * K + k] = all[(size_t) k];
+    }
+    float* dx = up(x);
+    int32_t* didx = up(idx);
+
+    // ---- the experts' rows the combine reads (the tile products are checked below)
+    std::vector<float> y((size_t) P * H);
+    for (float& v : y) v = 0.1f * nd(rng);
+    float* dy = up(y);
+
+    // ---- router and top_k
+    std::printf("router (BF16 rows . x), top_k (softmax, 8 largest, renormalised):\n");
+    const int RR = E + 1;
+    std::vector<uint16_t> w((size_t) RR * H);
+    for (uint16_t& v : w) v = (uint16_t) (f2u(0.04f * nd(rng)) >> 16);
+    uint16_t* dw = up(w);
+    float* dlog;
+    CK(cudaMalloc(&dlog, (size_t) T * RR * 4));
+    moe::router(dx, dw, T, H, RR, dlog, RR, nullptr);
+    CK(cudaDeviceSynchronize());
+    const auto logits = down_(dlog, (size_t) T * RR);
+    Stat r_stat;
+    double lmax = 0;
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < RR; ++r) {
+            double a = 0;
+            for (int c = 0; c < H; ++c) a += (double) bf16_to_f(w[(size_t) r * H + c]) * x[(size_t) t * H + c];
+            lmax = std::max(lmax, std::fabs(a));
+            r_stat.add(logits[(size_t) t * RR + r], a);
+        }
+    report("router", "double dot", r_stat, 1e-5, lmax);
+    int32_t *dtk; float* dtw;
+    CK(cudaMalloc(&dtk, (size_t) T * K * 4));
+    CK(cudaMalloc(&dtw, (size_t) T * K * 4));
+    moe::top_k(dlog, RR, T, E, K, dtk, dtw, nullptr);
+    CK(cudaDeviceSynchronize());
+    const auto tk = down_(dtk, (size_t) T * K);
+    const auto tw = down_(dtw, (size_t) T * K);
+    Stat k_stat;
+    int wrong_idx = 0;
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> p(E);
+        double mx = -1e30, z = 0;
+        for (int e = 0; e < E; ++e) mx = std::max(mx, (double) logits[(size_t) t * RR + e]);
+        for (int e = 0; e < E; ++e) z += (p[e] = std::exp(logits[(size_t) t * RR + e] - mx));
+        for (double& v : p) v /= z;
+        std::vector<int> ord(E);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int a, int b) { return p[a] > p[b]; });
+        double sum = 0;
+        for (int k = 0; k < K; ++k) sum += p[ord[k]];
+        sum = std::max(sum, 6.103515625e-5);
+        for (int k = 0; k < K; ++k) {
+            wrong_idx += tk[(size_t) t * K + k] != ord[k];
+            k_stat.add(tw[(size_t) t * K + k], p[ord[k]] / sum);
+        }
+    }
+    std::printf("  top_k experts: %d of %d differ from the CPU's\n", wrong_idx, T * K);
+    fails += wrong_idx != 0;
+    report("top_k weights", "double softmax", k_stat, 1e-5, 1.0);
+
+    // ---- combine
+    std::printf("combine (BF16 residual + routed + sigmoid(gate) shared):\n");
+    std::vector<uint16_t> res((size_t) T * H);
+    for (uint16_t& v : res) v = (uint16_t) (f2u(nd(rng)) >> 16);
+    std::vector<float> shared((size_t) T * H);
+    for (float& v : shared) v = 0.5f * nd(rng);
+    uint16_t* dres = up(res);
+    float* dsh = up(shared);
+    moe::combine(dres, dy, dtw, dlog + E, RR, dsh, T, K, H, nullptr);
+    CK(cudaDeviceSynchronize());
+    const auto out = down_(dres, (size_t) T * H);
+    Stat c_stat;
+    int ulp_off = 0;
+    double cmax = 0;
+    for (int t = 0; t < T; ++t) {
+        const double sig = 1.0 / (1.0 + std::exp(-(double) logits[(size_t) t * RR + E]));
+        for (int c = 0; c < H; ++c) {
+            double routed = 0;
+            for (int k = 0; k < K; ++k) routed += (double) tw[(size_t) t * K + k] * y[((size_t) t * K + k) * H + c];
+            const double ref = (double) bf16_to_f(res[(size_t) t * H + c]) + routed + sig * shared[(size_t) t * H + c];
+            const double got = bf16_to_f(out[(size_t) t * H + c]);
+            c_stat.add(got, ref);
+            cmax = std::max(cmax, std::fabs(ref));
+            ulp_off += std::fabs(got - ref) > std::fabs(ref) * 0.00392 + 1e-5;    // half a BF16 step is at most 2^-8 of the value; 1e-5 is the float32 sum's error where terms cancel
+        }
+    }
+    std::printf("  values more than half a BF16 step from the double reference: %d of %d\n", ulp_off, T * H);
+    fails += ulp_off != 0;
+    report("combine", "double, rounded once to BF16", c_stat, 2.0 / 256, cmax);
+
+    // ---- group
+    std::printf("group (pairs by expert):\n");
+    int32_t *db, *dt, *dd, *de;
+    CK(cudaMalloc(&db, (E + 1) * 4)); CK(cudaMalloc(&dt, P * 4)); CK(cudaMalloc(&dd, P * 4)); CK(cudaMalloc(&de, P * 4));
+    moe::group(didx, T, K, E, db, dt, dd, de, nullptr);
+    CK(cudaDeviceSynchronize());
+    const auto bounds = down_(db, E + 1), gt = down_(dt, P), gd = down_(dd, P), ge = down_(de, P);
+    std::vector<int> cnt(E, 0), seen(P, 0);
+    for (int p = 0; p < P; ++p) ++cnt[(size_t) idx[(size_t) p]];
+    int bad = bounds[E] != P;
+    for (int e = 0; e < E; ++e) bad += bounds[e + 1] - bounds[e] != cnt[e];
+    for (int i = 0; i < P; ++i) {
+        bad += gt[i] != gd[i] / K || ge[i] != idx[(size_t) gd[i]];
+        ++seen[(size_t) gd[i]];
+    }
+    for (int p = 0; p < P; ++p) bad += seen[p] != 1;
+    std::printf("  runs, token rows, pairs and experts that disagree with the CPU: %d  %s\n", bad, bad ? "FAIL" : "ok");
+    fails += bad != 0;
+
+    // ---- a token's router rows do not depend on the window's width or its place in it
+    std::printf("window-width invariance (token 5 alone, in 8 rows at row 3, in 12 rows at row 5; bitwise):\n");
+    auto solo_rows = [&](int t0, int n, float* lg_out, int32_t* tk_out, float* tw_out) {
+        float *l2, *w2; int32_t* i2;
+        CK(cudaMalloc(&l2, (size_t) n * RR * 4)); CK(cudaMalloc(&w2, (size_t) n * K * 4)); CK(cudaMalloc(&i2, (size_t) n * K * 4));
+        moe::router(dx + (size_t) t0 * H, dw, n, H, RR, l2, RR, nullptr);
+        moe::top_k(l2, RR, n, E, K, i2, w2, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::memcpy(lg_out, down_(l2, (size_t) n * RR).data(), (size_t) n * RR * 4);
+        std::memcpy(tk_out, down_(i2, (size_t) n * K).data(), (size_t) n * K * 4);
+        std::memcpy(tw_out, down_(w2, (size_t) n * K).data(), (size_t) n * K * 4);
+        cudaFree(l2); cudaFree(w2); cudaFree(i2);
+    };
+    std::vector<float> l1(RR), w1(K);
+    std::vector<int32_t> k1(K);
+    solo_rows(5, 1, l1.data(), k1.data(), w1.data());
+    int variants_bad = 0;
+    for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 12}, {5, 7}}) {
+        std::vector<float> ll((size_t) n * RR), ww((size_t) n * K);
+        std::vector<int32_t> kk((size_t) n * K);
+        solo_rows(t0, n, ll.data(), kk.data(), ww.data());
+        const int row = 5 - t0;
+        const bool same = !std::memcmp(&ll[(size_t) row * RR], l1.data(), RR * 4) && !std::memcmp(&kk[(size_t) row * K], k1.data(), K * 4) &&
+                          !std::memcmp(&ww[(size_t) row * K], w1.data(), K * 4);
+        std::printf("  window of %2d rows, token at row %d: router and top_k rows %s\n", n, row, same ? "bitwise equal" : "DIFFER");
+        variants_bad += !same;
+    }
+    fails += variants_bad != 0;
+
     // ---- the tensor-core forms (W4A16, FP32 accumulation): against double precision, and a pair's rows the same at any width
     std::printf("tile gate_up and down (f16 activations, tensor cores):\n");
     {
@@ -436,6 +600,30 @@ int main() {
         cudaFree(tdst); cudaFree(ttok);
     }
 
+    // ---- microbench: microseconds a call and the weight bytes the pairs read a second
+    std::printf("microbench (RTX power limit as set on the card), per call:\n");
+    auto bench = [&](const char* name, int rows, auto&& fn, double bytes) {
+        for (int i = 0; i < 5; ++i) fn();
+        cudaEvent_t a, b;
+        cudaEventCreate(&a); cudaEventCreate(&b);
+        cudaEventRecord(a);
+        const int it = 200;
+        for (int i = 0; i < it; ++i) fn();
+        cudaEventRecord(b);
+        cudaEventSynchronize(b);
+        float ms;
+        cudaEventElapsedTime(&ms, a, b);
+        const double us = 1000.0 * ms / it;
+        std::printf("  %-10s %2d rows  %8.1f us   %s%7.1f GB/s of expert weights read\n", name, rows, us, bytes > 0 ? "" : "(not weight bound) ", bytes > 0 ? bytes / us * 1e-3 : 0.0);
+    };
+    for (int rows : {1, 8, 32}) {
+        float* l2; int32_t* i2; float* w2;
+        CK(cudaMalloc(&l2, (size_t) rows * RR * 4)); CK(cudaMemset(l2, 0, (size_t) rows * RR * 4));
+        CK(cudaMalloc(&i2, (size_t) rows * K * 4)); CK(cudaMalloc(&w2, (size_t) rows * K * 4));
+        bench("router", rows, [&] { moe::router(dx, dw, rows, H, RR, l2, RR, nullptr); }, 0);
+        bench("top_k", rows, [&] { moe::top_k(l2, RR, rows, E, K, i2, w2, nullptr); }, 0);
+        cudaFree(l2); cudaFree(i2); cudaFree(w2);
+    }
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

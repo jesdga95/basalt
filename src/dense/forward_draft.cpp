@@ -194,7 +194,7 @@ void mtp_upload(Model& m, SessionState& st, int n, int64_t c0, const int32_t* po
 void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, int n, int64_t c0, float* out, float* lp_row,
               cudaStream_t s) {
     const Geometry& g = m.g;
-    const Mtp& d = m.w.mtp;
+    const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     kernels::PdlScope pdl(true, true);   // as a decode window's (its first launch follows the uploads)
@@ -207,7 +207,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         win_ffn(m, d.layer, n, s);
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
         const int64_t nv = mtp_vocab(m);
-        const Linear& hd = m.w.head;
+        const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
         const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, n, g.eps, s);
         if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
             wg::Call c = wcall(hd);
@@ -264,7 +264,7 @@ int stage_mtp_attn(Model& m, const BatchSeg* segs, int S, int ntl, cudaStream_t 
 
 bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string& err) {
     const Geometry& g = m.g;
-    const Mtp& d = m.w.mtp;
+    const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     if (S < 1 || S > kernels::kWindowSegsMax) {
@@ -296,7 +296,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
         batch_attn(m, d.layer, -1, S, total_tiles, ntl, s);
         win_ffn(m, d.layer, S, s);
         const int64_t nv = mtp_vocab(m);
-        const Linear& hd = m.w.head;
+        const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;
         const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, S, g.eps, s);
         if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {
             wg::Call c = wcall(hd);
@@ -322,7 +322,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
 
 bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::string& err) {
     const Geometry& g = m.g;
-    const Mtp& d = m.w.mtp;
+    const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     std::vector<int32_t> p3;

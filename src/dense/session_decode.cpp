@@ -170,7 +170,8 @@ Result Session::decode_window(const model::DecodeRequest& r) {
 // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
 // (no drafts, and a one-row window writes its state in place, so no state commit either)
 int Session::round_rows(int slots) const {
-    return slots >= kOneRowSlots ? slots : kRoundRows;
+    if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
+    return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {

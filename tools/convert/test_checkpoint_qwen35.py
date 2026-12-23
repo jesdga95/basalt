@@ -655,25 +655,6 @@ class Qwen35Fp8HeadTest(unittest.TestCase):
 
 
 class Qwen35RefusalTest(unittest.TestCase):
-
-    def test_release_identity(self):
-        self.assertTrue(Q.unsupported_27b("Qwen3.6-27B NVFP4", []))
-        self.assertTrue(Q.unsupported_27b("custom", ["Qwen/Qwen3.6-27B"]))
-        self.assertFalse(Q.unsupported_27b("Qwen3.8-27B", ["Qwen/Qwen3.6-27B"]))
-        self.assertFalse(Q.unsupported_27b(None, ["Qwen/Qwen3.6-27B", "other"]))
-        self.assertFalse(Q.unsupported_27b("Qwen3.6-27Bigger", []))
-
-    def test_unsupported_expert_checkpoint(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            (d / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe"}))
-            out = d / "out.basalt"
-            r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", tmp, "--out", str(out)],
-                               capture_output=True, text=True)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("unsupported", r.stderr)
-            self.assertFalse(out.exists())
-
     """The plan refuses checkpoints it would convert wrongly; Plan reads headers only, so no conversion runs."""
 
     def plan(self, extra=None, edit=None):

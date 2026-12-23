@@ -5,7 +5,6 @@
 // BASALT_QWEN35_PACK) and two GPUs; exits 77 without them.  Runs with the pack's drafter on and the KV in fp16, and plain
 // with the KV in int8.
 #include "basalt/core/checkpoint_transfer.hpp"
-#include "basalt/core/device.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/qwen35/adapter.hpp"
@@ -73,12 +72,6 @@ basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int cut = 0) {
         k.device = d;
         k.index = d;
         k.label = "GPU " + std::to_string(d);
-        cudaDeviceProp properties{};
-        const auto status = cudaGetDeviceProperties(&properties, d);
-        if (status != cudaSuccess) die("cudaGetDeviceProperties", cudaGetErrorString(status));
-        k.info.cc_major = properties.major;
-        k.info.cc_minor = properties.minor;
-        k.info.mem_gbps = core::device_mem_bytes(d) / 1e9;
         c.cards.push_back(k);
     }
     return c;

@@ -61,8 +61,13 @@ struct Layer {
     // attention: q gives [query | gate] per head
     Linear q, k, v, o;
     const float *q_norm = nullptr, *k_norm = nullptr;
-    // FFN
+    // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
+    // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
+    // blobs (kernels/moe_ffn.hpp)
+    const uint16_t* router = nullptr;
+    const uint8_t* experts = nullptr;
+    const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -97,6 +102,7 @@ struct BlockDrafter {
 
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_ff = 0, n_vocab = 0;
+    int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
@@ -240,13 +246,13 @@ uint64_t position_bytes(const Geometry& g, const Options& o);
 /// What the KV pool leaves free beside the reserve for what the engine allocates later (the batch windows' graphs, the image
 /// encoder's per-request buffers).
 uint64_t pool_spare_bytes(const Options& o);
-/// The bytes of the Q8_0 planes copy the decode windows read of a matrix of `type` (decode_drafter): a
+/// The bytes of the Q8_0 planes copy the decode windows read of a matrix of `type` (decode_planes, decode_drafter): a
 /// Q8_0 matrix whose rows are whole 256-value groups; 0 for any other, which they read as it is.
 uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols);
 /// The rows of the MTP drafter's head (mtp_vocab): the first 65536 tokens of an F8 or NVFP4-planes head, else every row.
 int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
 /// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
-/// workspaces of a full chunk, and the prompt copies of streamed or NVFP4 cells.
+/// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
