@@ -25,7 +25,8 @@ struct ToolForm {
     /// Optional, with call_head and call_join_end (a control token): the first characters of call_open. The guard then
     /// holds a call from its message's start, not from the whole trigger: once a header names a tool of the request, or a
     /// message opens with call_start. A control token of this form is structure to it, never text: not in a parameter's
-    /// value, and not after call_start. The same characters spelled out in ordinary tokens stay text.
+    /// value, and not after call_start. The same characters spelled out in ordinary tokens stay text. Every header names its
+    /// message's recipient (call_head) before it ends: without one a model answers for the tool it meant to call.
     std::string call_start;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
