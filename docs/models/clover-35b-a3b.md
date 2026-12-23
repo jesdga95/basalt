@@ -1,0 +1,39 @@
+# Clover-35B-A3B-Preview
+
+A block-diffusion mixture-of-experts model on the Qwen3.5/3.6 hybrid stack, fine-tuned from Qwen3.6-35B-A3B. It runs as `qwen35moe` on one Blackwell GPU, text only, and drafts with its own weights. Rounding: [precision](../precision/clover-35b-a3b.md).
+
+## Pack
+
+One `.basalt` file (19.8 GiB) built from the BF16 checkpoint ([Diffuspace/Clover-35B-A3B-Preview](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview), Apache-2.0): [model file](../model-file/clover-35b-a3b.md). It has no vision tower and no MTP layer.
+
+## Architecture
+
+[Qwen3.6-35B-A3B](qwen36-35b-a3b.md#architecture)'s layers, plus four small tensors in each gated delta-net layer that only the draft pass reads.
+
+## Drafting
+
+On by default (`--spec` default 8, the most it takes; `--spec 0` turns it off).
+
+- **The draft pass.** One pass of all 40 layers over a block of eight rows, the last token and seven masks. Every row sees the whole block and the conversation before it, and each mask's likeliest token is a draft. The verify window that follows is the ordinary one, so output is the token-for-token output of plain decoding, greedy or sampled.
+- **What differs from a verify window.** Attention sees the whole block. A gated delta-net layer adds a convolution over the rows to the right and replaces the recurrence by a softmax over the block's keys and one entry for the committed state. The block's rows share one reduced set of experts.
+- **State.** The pass never writes the recurrent state. Its attention cells are the ones the verify window writes next, so nothing is rolled back.
+- **Slots.** Up to 8 running requests draft together in one pass. With more, a round takes one row a request and nothing drafts.
+
+## Limits
+
+- One card, with every cell on it: a second GPU or `--kv-resident` is refused while it drafts.
+- Context: `--max-context`, up to 131,072. `--kv` as [Qwen3.6-35B-A3B](qwen36-35b-a3b.md#memory-and-cards).
+- Several long prompts arriving together can finish later with drafting on than with `--spec 0`: drafts for the requests already answering take time from the prompts still being read.
+
+## Speed
+
+`basalt-bench --seed 1` on a GB10 (integrated Blackwell, no power limit reported), `--kv int8`, mean of two runs:
+
+| Test | `--spec 0`, tok/s | Drafting, tok/s | Draft acceptance | Tokens per draft |
+| --- | ---: | ---: | ---: | ---: |
+| Prompt read, 16K tokens | 5,913 | 5,987 | | |
+| Decode, conversation | 63.7 | 72.4 | 64.0% | 3.18 |
+| Decode, structured output | 62.5 | 150.4 | 99.9% | 6.98 |
+| Decode, prose | 63.4 | 73.3 | 57.7% | 3.48 |
+
+The `--spec 0` column is one run.

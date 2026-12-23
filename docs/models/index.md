@@ -35,3 +35,6 @@ answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to
 the engine measured against llama.cpp over the same IQ1_S bytes, and what its expert tier does to the
 reproducibility of any measurement in this table.
+
+Clover-35B-A3B-Preview runs as `qwen35moe`: the Qwen3.6-35B-A3B column holds for it, except that it is text only, its context goes to
+131,072 and it drafts with its own block-diffusion pass for up to 8 requests at once ([page](clover-35b-a3b.md)).
