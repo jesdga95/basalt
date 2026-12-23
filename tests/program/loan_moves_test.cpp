@@ -297,6 +297,15 @@ int main() {
         CHECK(state.landed == 0 && state.published == 0 && failed.queries == 2 && failed.joins == 1);
         CHECK(!state.finish(true, failed, residency, upload) && uploads == 1);
 
+        // The multi-slot window entry waits on its first finish: a failure in the second batch
+        // still joins the worker and publishes only the landed prefix (the engine then fails the turn).
+        begin();
+        FakeLoanEvents failed_wait{{LoanEvent::Landed, LoanEvent::Failed, LoanEvent::Pending}};
+        CHECK(state.finish(true, failed_wait, residency, upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(!state.active() && state.protected_experts.empty() && uploads == 1);
+        CHECK(failed_wait.joins >= 1);
+
         begin();
         FakeLoanEvents partial_submit{{LoanEvent::Pending}, true};
         CHECK(state.finish(false, partial_submit, residency, upload) == kLoanReturnBatch);
