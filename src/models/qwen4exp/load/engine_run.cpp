@@ -542,9 +542,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               (long long) sam, main_link_gbps);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+        basalt::log::warn("basalt generate", "full AVX-512 expert support is unavailable (requires VNNI and VBMI among "
+                          "other extensions). CPU experts default to %s. Some kernels may still use AVX-512",
+                          basalt::kernels::cpu::cpu_avx2_ok() ? "AVX2" : "ggml-cpu vec_dot (no AVX2)");
 
     context.o = &o;
     context.ppl_base = &ppl_base;

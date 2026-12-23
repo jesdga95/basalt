@@ -62,6 +62,32 @@ int main() {
         check(std::strstr(e.what(), "peer copy: ") != nullptr && std::strlen(e.what()) > std::strlen("peer copy: "),
               "peer copy error identifies the operation and the error");
     }
+    {
+        Pack weights;
+        CardCut pair;
+        pair.first = {0, 30};
+        pair.devices = {0, 1};
+        pair.n_layers = 52;
+        const auto stages = [&](KvType kv, SplitStage first, SplitStage second) {
+            return split_stage(weights, pair, 0, kv) == first && split_stage(weights, pair, 30, kv) == second;
+        };
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "both cards can stage long INT8 reads");
+        pair.devices = {1, 0};
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "staging follows the split in either order");
+        for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
+            check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
+        weights.has_stq = true;
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
+        weights.has_stq = false;
+        weights.mx8 = true;
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "MXFP8 has no packed NVFP4 down input");
+        weights.mx8 = false;
+        pair.devices = {0, 0};
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "a repeated device cannot lend the down input");
+        pair.first.push_back(44);
+        pair.devices = {0, 1, 2};
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "other split widths keep their existing attention");
+    }
     Pack p;
     p.geo.n_layers = 4;
     p.geo.n_kv = 2;

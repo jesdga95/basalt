@@ -119,6 +119,7 @@ struct SchemaConverter::Impl {
     std::map<std::string, std::string> rules;
     std::unordered_map<const SchemaNode*, std::string> ref_rule_names;
     std::unordered_set<std::string> reserved_ref_names;
+    std::set<std::pair<const SchemaNode*, size_t>> open_all_of;   // with the number of named $refs on entry
     std::vector<std::string> errors;
     bool skipped_pattern = false;
     std::vector<uint32_t> excl_tag_pts;
