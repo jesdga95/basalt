@@ -65,6 +65,19 @@ endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
 basalt_embed_manifest(basalt)
+if(BASALT_BOLT)
+  target_link_options(basalt PRIVATE LINKER:--emit-relocs,--no-relax)
+  set(_instrumented "$<TARGET_FILE_DIR:basalt>/basalt-instrument")
+  set(_fdata "${CMAKE_BINARY_DIR}/basalt.fdata")
+  add_custom_target(bolt-instrument
+    COMMAND "${BASALT_LLVM_BOLT}" "$<TARGET_FILE:basalt>" --instrument "--instrumentation-file=${_fdata}"
+            "--instrumentation-binpath=${_instrumented}" -o "${_instrumented}"
+    DEPENDS basalt VERBATIM)
+  add_custom_target(bolt-optimize
+    COMMAND "${BASALT_LLVM_BOLT}" "$<TARGET_FILE:basalt>" "--data=${_fdata}" --reorder-blocks=ext-tsp
+            --reorder-functions=cdsort --split-functions --split-all-cold -o "$<TARGET_FILE_DIR:basalt>/basalt-bolt"
+    DEPENDS basalt "${_fdata}" VERBATIM)
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/doctor.cmake)   # `basalt doctor` and its tests
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 
@@ -93,7 +106,8 @@ add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/g
             src/program/grammar/schema.cpp src/program/grammar/schema_tools.cpp src/program/grammar/schema_tool_params.cpp
             src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
-            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_visit.cpp
+            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_charset.cpp
+            src/program/grammar/schema_convert_visit.cpp
             src/program/grammar/guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)

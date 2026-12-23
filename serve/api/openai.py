@@ -155,6 +155,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                      "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))},
                      # the completion tokens spent thinking, as /v1/responses reports them
                      "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens", 0)}}
+            if x.get("reasoning_wrap_up"):              # the server closed the thinking: the budget or a loop
+                usage["completion_tokens_details"]["reasoning_wrap_up"] = x["reasoning_wrap_up"]
             last = chunk({}, finish)
             last["usage"] = None if include_usage else usage
             if x.get("timings"):

@@ -13,6 +13,11 @@ from __future__ import annotations
 OPENAPI = "3.1.0"
 
 
+# Why the server closed the thinking itself; absent when it ended on its own
+_WRAP_UP = {"type": "string", "enum": ["budget", "loop"],
+            "description": "why the server closed the thinking: the token budget, or a repeated token or code block"}
+
+
 def _ref(name: str) -> dict:
     return {"$ref": f"#/components/schemas/{name}"}
 
@@ -39,8 +44,11 @@ def _schemas() -> dict:
             "prompt_tokens": {"type": "integer"}, "completion_tokens": {"type": "integer"},
             "total_tokens": {"type": "integer"},
             "prompt_tokens_details": {"type": "object", "properties": {"cached_tokens": {"type": "integer"}}},
-            "completion_tokens_details": {"type": "object",
-                                          "properties": {"reasoning_tokens": {"type": "integer"}}}}},
+            "completion_tokens_details": {"type": "object", "properties": {"reasoning_tokens": {"type": "integer"},
+                                                                           "reasoning_wrap_up": _WRAP_UP}},
+            # /v1/responses reports the same counts under its own names
+            "output_tokens_details": {"type": "object", "properties": {"reasoning_tokens": {"type": "integer"},
+                                                                       "reasoning_wrap_up": _WRAP_UP}}}},
         "TextPart": text_part,
         "ImagePart": image_part,
         # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
@@ -200,7 +208,7 @@ def _schemas() -> dict:
             "stream": {"type": "boolean", "description": "server-sent events of Anthropic's `message_*` events"},
             "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
             "tools": {"type": "array", "items": {"type": "object"}},
-            "tool_choice": {"type": "object"},
+            "tool_choice": {"type": "object", "description": "`disable_parallel_tool_use: true` limits a reply to one tool call, as `parallel_tool_calls: false` does on Chat Completions; both hold only where the reply has a grammar (the `grammar` setting on, or `strict: true`)"},
             "thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["enabled", "disabled"]},
                                                           "budget_tokens": {"type": "integer"}}},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
@@ -225,7 +233,8 @@ def _schemas() -> dict:
             "stop_reason": {"type": ["string", "null"]},
             "stop_sequence": {"type": ["string", "null"]},
             "usage": {"type": "object", "properties": {"input_tokens": {"type": "integer"},
-                                                       "output_tokens": {"type": "integer"}}}}},
+                                                       "output_tokens": {"type": "integer"},
+                                                       "reasoning_wrap_up": _WRAP_UP}}}},
         "Model": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
             "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
