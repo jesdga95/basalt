@@ -83,7 +83,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if (stop) break;
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (!settled()) return {model::Status::Error, "museglimmer: the prompt failed"};
     stale_ = false;
     return {};
 }
