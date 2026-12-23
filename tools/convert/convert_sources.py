@@ -75,6 +75,10 @@ def from_checkpoint(a) -> None:
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
+        if a.no_checkpoint_mtp:
+            # The dense int8 copy also picks up draft projections directly from the checkpoint.
+            ck.t = {n: t for n, t in ck.t.items() if not n.startswith("mtp.")}
+            ck.order = [n for n in ck.order if n in ck.t]
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
@@ -127,8 +131,10 @@ def from_checkpoint(a) -> None:
     draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
     if vision:
         import checkpoint_qwen35 as Q35
-        if not (ck.dir / "preprocessor_config.json").is_file():
-            die(f"{ck.dir} has a vision tower and no preprocessor_config.json (its image mean and std); --no-vision leaves the tower out")
+        try:
+            Q35.image_processor(ck)
+        except S.ConvertError as e:
+            die(f"{e}; --no-vision leaves the tower out")
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False

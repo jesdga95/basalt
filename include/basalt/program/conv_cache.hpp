@@ -76,6 +76,11 @@ inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, i
     return fit < 2 ? 0 : (size_t) std::min(fit - 1, most);
 }
 
+/// One root per slot can fill the reserved pool, leaving no room for a later turn.
+inline bool pool_only_fits_roots(size_t pool, int64_t slots) {
+    return pool >= 2 && slots > 1 && pool <= (size_t) slots;
+}
+
 /// The checkpoint to drop once the chains hold more than the pool: `chains[c]` are chain c's stamps, its root first.
 /// The least recently used one that is no chain's root; a root (a head other chats share) only when nothing else is
 /// left.  {chains.size(), 0} when every chain is empty.

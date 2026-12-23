@@ -90,6 +90,8 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
                   cache.bytes() <= one * 2 && cache.best(b, {}, true).tokens == 3 &&
                   cache.best(a, {}, true).tokens == 0 && cache.best(std::vector<int64_t>{5, 6, 7}, {}, true).tokens == 2,
               "over the budget the oldest budgeted park leaves first, the idle slot's kept");
+        check(cache.evictions() == 1 && cache.dropped() == 0,
+              "spilling hands the evicted park to the tier below: an eviction, not a loss");
         cache.put_slot(image({7, 7, 7}), 1);
         check(cache.slot_size() == 2 && cache.bytes() <= one * 2 && cache.evictions() == 2,
               "a slot park over the budget sheds the oldest budgeted park, the slot's kept");
