@@ -197,6 +197,15 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     check(rel < 2e-3 && max_err < 2e-2, name);
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
+    if (decode && rows > 4) {
+        // Shift the warp groups by one and leave the last key in the cache, past the new causal boundary.
+        const size_t stride = (size_t) H * HD;
+        a.q = dq + stride, a.gate = dg + stride, a.pos0 = pos0 + 1;
+        attend(rows - 2, again.data());
+        check(std::memcmp(again.data(), out.data() + stride, (rows - 2) * stride * sizeof(float)) == 0,
+              "the same bits after regrouping the interior rows");
+        a.pos0 = pos0;
+    }
     // Recompute the last position alone with the same prefix and ring contents.
     const size_t at = (size_t) (rows - 1) * H * HD;
     a.q = dq + at, a.gate = dg + at, a.pos0 += rows - 1;
@@ -224,6 +233,7 @@ int main() {
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, across 4096 keys", 0, 4160, 4089, 16, 0.25, mg::KvType::I8, true);
+    run("int8 decode, chunk length changes within a group", 0, 16416, 16381, 9, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
