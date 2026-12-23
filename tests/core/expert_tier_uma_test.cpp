@@ -213,7 +213,8 @@ int main() {
             CHECK(tier.lookup(0, ids, n, lk, err));
             CHECK(tier.fetch(0, lk) == n - 1);
             if (n == 2) CHECK(tier.await_fetch(st, err));
-            CHECK(tier.await_reads(err));
+            float input[kDim] = {};
+            CHECK(tier.run_reading_cpu(0, input, lk, nullptr, nullptr, nullptr, h_rows, err));
             CHECK(lk.reading[n - 1] && !lk.dev[n - 1] && !tier.locate(0, ids[n - 1]).dev);
             CHECK(lk.host[n - 1] && !std::memcmp(lk.host[n - 1], data.data() + ids[n - 1] * blob, blob));
         }

@@ -425,7 +425,8 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead, int64_t prompt_end) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
+                   int64_t prompt_end, const std::function<void(size_t)>& progress) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -453,6 +454,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
     for (size_t bi = first; bi < end; ++bi) {
+        if (progress) progress(bi);
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);

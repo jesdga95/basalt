@@ -167,6 +167,11 @@ add_executable(lead_keep_test tests/core/lead_keep_test.cpp)
 target_include_directories(lead_keep_test PRIVATE include)
 basalt_embed_manifest(lead_keep_test)
 basalt_cpu_test(NAME lead_keep_test COMMAND lead_keep_test)
+add_executable(peer_balance_test tests/core/peer_balance_test.cpp)
+target_include_directories(peer_balance_test PRIVATE include)
+target_link_libraries(peer_balance_test PRIVATE warnings)
+basalt_embed_manifest(peer_balance_test)
+basalt_cpu_test(NAME peer_balance_test COMMAND peer_balance_test)
 add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)
 target_include_directories(file_reads_test PRIVATE include)
 target_compile_definitions(file_reads_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -188,6 +193,14 @@ target_link_libraries(memcpy_batch_test PRIVATE ${_gpu_runtime_target})
 basalt_embed_manifest(memcpy_batch_test)
 basalt_gpu_test(NAME memcpy_batch_test COMMAND memcpy_batch_test)
 set_tests_properties(memcpy_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# core::card_link: invalid pairs on CPU, the peer probe kernel and the pair cache on GPUs
+add_executable(card_link_test tests/core/card_link_test.cpp)
+target_include_directories(card_link_test PRIVATE include ${_gpu_include_directories})
+target_link_libraries(card_link_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(card_link_test)
+basalt_cpu_test(NAME card_link_test COMMAND card_link_test)
+basalt_gpu_test(NAME card_link_gpu_test COMMAND card_link_test --gpu)
+set_tests_properties(card_link_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # tiered multi-class v8 main-card homes: partial spill + swaps and full-resident zero-slack sizing (needs a GPU)
 add_executable(expert_tier_v8_homes_test tests/core/expert_tier_v8_homes_test.cpp)
 target_include_directories(expert_tier_v8_homes_test PRIVATE include ${_gpu_include_directories})
@@ -473,6 +486,7 @@ add_executable(grammar_tests
   tests/program/grammar_guard_drafts_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
+  tests/program/grammar_schema_pattern_test.cpp
   tests/program/grammar_llama_parser_test.cpp
   tests/program/grammar_llama_state_test.cpp
   tests/program/grammar_llama_accept_test.cpp
@@ -578,6 +592,12 @@ target_include_directories(ple_reader_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
 basalt_embed_manifest(ple_reader_test)
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+
+add_executable(kv_arena_cow_test tests/models/qwen4exp/kv_arena_cow_test.cpp src/models/qwen4exp/decode/kv_arena.cpp)
+target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
+set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates

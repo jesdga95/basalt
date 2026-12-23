@@ -237,6 +237,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
     uint64_t free_raw = 0, avail = 0;
+    uint64_t usable_phys = 0;   // the same usable RAM without the commit bound (the OS file cache takes no commit charge)
     // A split tier's sibling plans before this one and its spans commit only when the load reads them, so the OS still
     // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
     // planned (0 for the first tier, so a single tier's own reading is unchanged).
@@ -245,6 +246,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         free_raw = ok ? hm.pinnable : 0;
         avail = free_raw > reads.planned_ram_bytes ? free_raw - reads.planned_ram_bytes : 0;
         const uint64_t usable_now = ok ? platform::ram_usable(hm, ram_reserve, true) : 0;
+        const uint64_t phys_now = ok ? platform::ram_usable(hm.physical(), ram_reserve, true) : 0;
+        usable_phys = phys_now > reads.planned_ram_bytes ? phys_now - reads.planned_ram_bytes : 0;
         return usable_now > reads.planned_ram_bytes ? usable_now - reads.planned_ram_bytes : 0;
     };
     uint64_t tier_extra = 0;   // process-local file-cache keep once experts stay in the file
@@ -368,7 +371,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(usable, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, plan_extra, true,
+                core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, main_homes), plan_extra, true,
                                       (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
                 hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
@@ -695,8 +698,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                     (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
         std::fflush(stdout);
     }
-    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,
-                      (double) avail / 1073741824.0);
+    const bool commit = hm.commit_short();   // "free" is then the free commit charge, which bounds the reading
+    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
+                      (double) avail / 1073741824.0, commit ? " commit charge" : "",
+                      commit ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (split_.on())
