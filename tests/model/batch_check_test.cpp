@@ -39,6 +39,7 @@ class Fake;
 
 struct Engine {
     Mode mode = Mode::Sound;
+    int cap = kCap;
     bool last_batch = false;                 // the last window call was decode_batch (not decode_window)
     std::vector<std::pair<Fake*, uint64_t>> pending;   // commits not yet applied: session and its window's digest
     uint64_t card1[kCap] = {};               // the card-1 hand-off buffer of a split pipeline, shared by the calls
@@ -48,7 +49,8 @@ class Fake : public ModelSession {
 public:
     Fake(Engine& e, int id) : e_(e), id_(id) {}
 
-    int batch_rows() const override { return kCap; }
+    int batch_rows() const override { return e_.cap; }
+    int max_verify_window() const override { return 16; }
     bool split_pipeline_capable() const override { return true; }
     bool split_pipeline_overlap_check() const override { return true; }
 
@@ -160,9 +162,10 @@ std::vector<int32_t> make_prompt() {
     return p;
 }
 
-Result run(Mode mode, BatchCheck& out) {
+Result run(Mode mode, BatchCheck& out, int cap = kCap) {
     Engine e;
     e.mode = mode;
+    e.cap = cap;
     std::vector<Fake> sessions;
     sessions.reserve(4);
     for (int i = 0; i < 4; ++i) sessions.emplace_back(e, i);
@@ -175,6 +178,15 @@ bool contains(const std::string& s, const char* what) { return s.find(what) != s
 }  // namespace
 
 int main() {
+    {
+        BatchCheck out;
+        const Result r = run(Mode::Sound, out, 64);
+        check(r.ok(), "64-row: the check runs");
+        const auto wide = out.report.find("total rows:");
+        check(contains(out.report, "total rows: 64") && wide == out.report.rfind("total rows:"),
+              "64-row: only the full-width call reports a row total");
+        check(out.differ == 0 && out.control_differ == 0, "64-row: solo, company and control agree");
+    }
     {
         BatchCheck out;
         const Result r = run(Mode::Sound, out);
