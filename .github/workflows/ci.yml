@@ -204,6 +204,12 @@ jobs:
         if: runner.arch == 'X64'
         run: python tools/check_isa_isolation.py build
 
+      # Linux only for now: the baseline is keyed by demangled names, whose
+      # stability across the MSVC build is unverified (see check_spills.py).
+      - name: Kernel stack frames within baseline
+        if: runner.os == 'Linux'
+        run: python tools/check_spills.py build
+
       - name: CPU tests
         run: |
           mkdir -p build/tmp

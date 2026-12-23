@@ -683,7 +683,8 @@ void test_native_entry(std::mt19937& rng) {
         const size_t ab = q8::act_bytes(tok, k);
         ck(cudaMalloc(&d_h, h.size() * 2), "m"); ck(cudaMalloc(&d_w, w.size() * 4), "m");
         ck(cudaMalloc(&d_a1, ab), "m"); ck(cudaMalloc(&d_a2, ab), "m");
-        ck(cudaMemset(d_a1, 0, ab), "z"); ck(cudaMemset(d_a2, 0, ab), "z");
+        // Distinct sentinels expose any scale padding left untouched by either producer.
+        ck(cudaMemset(d_a1, 0xaa, ab), "poison"); ck(cudaMemset(d_a2, 0xbb, ab), "poison");
         ck(cudaMemcpy(d_h, h.data(), h.size() * 2, cudaMemcpyHostToDevice), "c");
         ck(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "c");
         q8::quantize_h(d_h, bf != 0, tok, k, k, d_a1, nullptr);
@@ -695,12 +696,20 @@ void test_native_entry(std::mt19937& rng) {
         std::vector<uint16_t> hp((size_t) (tok * (k + 1)));
         for (int64_t t = 0; t < tok; ++t) std::memcpy(&hp[(size_t) (t * (k + 1))], &h[(size_t) (t * k)], (size_t) k * 2);
         uint16_t* d_hp = nullptr; void* d_a3 = nullptr;
-        ck(cudaMalloc(&d_hp, hp.size() * 2), "m"); ck(cudaMalloc(&d_a3, ab), "m"); ck(cudaMemset(d_a3, 0, ab), "z");
+        ck(cudaMalloc(&d_hp, hp.size() * 2), "m"); ck(cudaMalloc(&d_a3, ab), "m"); ck(cudaMemset(d_a3, 0xcc, ab), "poison");
         ck(cudaMemcpy(d_hp, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice), "c");
         q8::quantize_h(d_hp, bf != 0, tok, k, k + 1, d_a3, nullptr);
         std::vector<uint8_t> x3(ab);
         ck(cudaMemcpy(x3.data(), d_a3, ab, cudaMemcpyDeviceToHost), "d2h");
         cudaFree(d_hp); cudaFree(d_a3);
+        const int64_t stride = q8::act_scale_ld(tok);
+        for (int64_t b = 0; b < k / 32; ++b) {
+            const auto start = x2.begin() + tok * k + (b * stride + tok) * 4;
+            if (std::any_of(start, start + (stride - tok) * 4, [](uint8_t v) { return v != 0; })) {
+                std::printf("FAIL: nonzero activation scale padding in block %lld\n", (long long) b);
+                std::exit(1);
+            }
+        }
         if (x1 != x2 || x3 != x2) {
             std::printf("FAIL: quantize_h (%s) differs from quantize of the widened rows\n", bf ? "bf16" : "fp16");
             std::exit(1);
@@ -777,6 +786,11 @@ int main(int argc, char** argv) {
     test_i8row_window_invariance(rng);
     test_native_entry(rng);
     test_store_bf16(rng);
+    // Fresh allocations keep unwritten scale padding visible to Compute Sanitizer Initcheck.
+    // Exercise a two-float tail and a final partial K tile, then nearly two rounds of 128x128 tiles.
+    std::mt19937 tails(43);
+    test_case(tails, 126, 128, 192, false);
+    test_case(tails, 1025, std::max(1, 2 * prop.multiProcessorCount / 9) * 128, 512, false);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) run_bench(rng);
         if (std::strcmp(argv[i], "--bench-planes") == 0) run_bench_planes(rng);
