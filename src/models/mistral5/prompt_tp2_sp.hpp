@@ -187,10 +187,10 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
         bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln, st);
         mx8_pf(p, sw.idx_q, w.xln, sn, p.sp_iq, st);
         const float hs = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) g.idx_heads));
-        const size_t p_off = (size_t) r0 * (size_t) kSpIdxPackBytes;
+        const size_t pack_b = (size_t) sp_idx_pack_bytes(g.idx_heads), p_off = (size_t) r0 * pack_b;
         idx_prepare_pack(p.sp_iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, sn, g.idx_heads, hs,
                          p.sp_idx_pack + p_off, st);
-        add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * (size_t) kSpIdxPackBytes);
+        add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * pack_b);
     }
     if (nb.moe.layer >= 0) {
         const bk::RouterArgs ra = router_args(g);
@@ -471,8 +471,8 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
-        prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack, (size_t) w.R * (size_t) kSpIdxPackBytes,
-                              k_panels, q_panels, st);
+        prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack,
+                              (size_t) w.R * (size_t) sp_idx_pack_bytes(H), k_panels, q_panels, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
