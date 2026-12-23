@@ -23,7 +23,7 @@ bool SplitHooks::split_open(const GpuCards& c, std::string& err) {
     }
     devices_.clear();
     for (const GpuCards::Card& card : c.cards) devices_.push_back(c.diag_same ? c.cards[0].device : card.device);
-    n_layers_ = (int) s.layer.size();
+    n_layers_ = s.layers();
     open_ = true;
     return split_place(cut_, devices_, err);
 }
