@@ -639,11 +639,9 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
             kv_store(w.proj + qd, w.proj + qd + g.head_dim, bk_w.sdsa.qkv.rows, w.io, 1, sc, st);
             idx_prepare(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, w.io, 1,
                         g.idx_heads, 0.1f, sc, w.qf, w.qw, st);
-            if (g.idx_heads <= 4) {
-                idx_prepare_pack(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, 1,
-                                 g.idx_heads, 0.1f, reinterpret_cast<uint8_t*>(w.upd), st);
-                idx_prepare_unpack(reinterpret_cast<const uint8_t*>(w.upd), w.io, 1, g.idx_heads, sc, w.qf, w.qw, st);
-            }
+            idx_prepare_pack(w.iq, w.kw, bk_w.sdsa.idx_kw.rows, bk_w.sdsa.k_norm, bk_w.sdsa.k_norm_b, g.idx_eps, 1,
+                             g.idx_heads, 0.1f, reinterpret_cast<uint8_t*>(w.upd), st);
+            idx_prepare_unpack(reinterpret_cast<const uint8_t*>(w.upd), w.io, 1, g.idx_heads, sc, w.qf, w.qw, st);
             idx_scores(w.qf, w.qw, w.io, warm_r, g.idx_heads, g.top_k, sc, warm_kb, d_scores, warm_kb, st);
             idx_topk(d_scores, warm_kb, w.io, warm_r, g.top_k, warm_kb, w.sel, nullptr, st);
             sdsa_attend_rows(w.proj, bk_w.sdsa.qkv.rows, w.io, w.sel, 1, g.n_head, g.top_k, 0.0625f, sc, w.att, st);

@@ -176,7 +176,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
     // cold-expert H2D staging across 2..4 chunks per pass; gracefully step want_p down (4->3->2->1) before shrinking chunk.
     // Sequence-parallel residual (own-row streams, every pass's chunks) on P2P: credit it in the working set it shrinks.
-    const bool sp = m_.tp_link() == bk::TpLink::P2P && g.idx_heads <= 4;
+    const bool sp = m_.tp_link() == bk::TpLink::P2P;
     const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4u;
     auto st_rows = [&](int nr) -> uint64_t { return (uint64_t) (sp ? sp_stream_rows(nr) : nr); };
     auto init_want_p = [&](int r_chunk) -> int {
