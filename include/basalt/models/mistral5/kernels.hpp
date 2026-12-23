@@ -341,13 +341,18 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream);
 /// rms(x[r]) * w (eps) rounded to BF16: x [rows][n] fp32, out [rows][n] BF16 (as uint16_t).
 void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint16_t* out, void* stream);
+/// The rotary table of the vision tower: `positions` grid coordinates (the patch grid is at most 2 cells a side) and
+/// `half` = hd / 2 pairs; table[position][pair] = (cos, sin) of the angle position * f(pair), with f(2i) = theta^(-4i / hd)
+/// for the first half of the pairs (rows) and f(2(i - hd/4) + 1) = theta^(-2(2(i - hd/4)+1) / hd) for the rest (columns).
+void v_rope_table(float* table, int positions, int half, int hd, float theta, void* stream);
 /// The fused q|k|v product [rows][3 * heads * hd] to BF16 q, k, v [rows][heads * hd], q and k rotated by the 2D rotary
-/// table: a row at grid (y, x) of a grid `gx` wide turns pair i (values 2i, 2i + 1) of a head by y * f(2i) when
-/// i < hd / 4, else by x * f(2(i - hd / 4) + 1), f(m) = theta^(-2m / hd).
-void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
-                void* stream);
-/// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities.
-void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
+/// table `rope_table` (see v_rope_table) at their grid (y, x) of a grid `gx` wide.
+void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, const float* rope_table, uint16_t* q, uint16_t* k,
+                uint16_t* v, void* stream);
+/// Full attention (a flash pass) of BF16 q, k, v [rows][heads * 128] in place layout to BF16 out [rows][heads * 128]:
+/// fp32 scores and softmax state, BF16 probabilities on the tensor cores; `scale` is 1 / sqrt(head dim).
+void v_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int rows, int width, int heads,
+                 float scale, void* stream);
 /// silu(gu[r][0..f)) * gu[r][f..2f) to BF16 [rows][f].
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (BF16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's

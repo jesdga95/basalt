@@ -161,11 +161,16 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
-page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
-when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
-gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
-pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+`--vision dynamic` is the one image mode: the encoder runs in the engine. On the main card its weights (3.1 GiB) are staged in
+page-locked RAM and a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded, giving them back
+when the answer starts. With `--vision-gpu N` (another card) the encoder is resident there instead: its weights, stream,
+cuBLAS handle and picture region stay on card N for the life of the server, and an image request encodes on a worker so the
+decode slots on the main card keep running. The tower's attention is one fused BF16 flash pass (fp32 scores and softmax state
+in registers, BF16 probabilities on tensor cores, token-major rows written straight out), its 2D rotary tables are built once
+at load, and the resident card's kernels and cuBLAS are warmed with one picture at load. `--vision cpu` and a GPU number as
+the sidecar are refused; without `--vision` a request with an image gets a 400. A picture is read at its own aspect ratio, up
+to 1,540 pixels a side, one row of the model's width for each 28 x 28 pixel cell, so a 448 x 336 picture is 192 rows plus 12
+line breaks, and a 1,316 x 1,080 one about 1,900.
 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two

@@ -100,7 +100,10 @@ The dry run covers:
 - Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
   layers, weights and cells.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);
-  split is refused. A decode or batch window's pairs for the second cards go from card to card, with no host step, when there are
+  split is refused. `--vision-gpu N` moves the in-engine image encoder to card N, resident there (weights, stream, cuBLAS
+  handle and region) and encoded on a worker beside the decode slots; the RAM expert tier's host VMM mapping still reaches
+  only the model's own cards. A decode or batch window's pairs for the second cards go
+  from card to card, with no host step, when there are
   at most two second cards and each can reach the main card in both directions; otherwise they go through the host. Prompt chunks
   and the drafter always use the host.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;

@@ -8,6 +8,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -498,12 +499,22 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
-    // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
+    // [vision] the encoder's weights in page-locked RAM (an encode borrows its buffers from the expert tier's slots), or
+    // with --vision-gpu on another card: resident in that card's VRAM with its streams, cuBLAS handle and region there.
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
-                          "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+        const int vdev = req.vision_device >= 0 ? req.vision_device : device_;
+        const bool on_main = vdev == device_;
+        const bool resident = !on_main;
+        if (!vis_.stage(pack_, fd_, err, vdev, resident)) return fail("vision: " + err);
+        if (on_main) {
+            basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
+                              "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+        } else {
+            basalt::log::info("basalt mistral5", "image encoder: %.2f GiB resident in VRAM on GPU %d, a picture takes %.2f GiB of that "
+                              "card while it is read; its streams, cuBLAS handle and region are there too",
+                              (double) vis_.weights_bytes() / (double) kGiB, vdev, (double) vis_.region_bytes() / (double) kGiB);
+        }
     }
 
     // the context: what the weights leave, less the card's spare
@@ -710,6 +721,26 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
     (void) req;
+    if (vis_.staged()) {   // the image tokens' rows are ready after placement, for either encoder placement
+        const int64_t E = pack_.geo.n_embd;
+        auto token_row = [&](int64_t id, std::vector<float>& out) -> bool {
+            std::vector<uint16_t> raw((size_t) E);
+            if (embd_host_) {
+                std::copy(embd_host_ + (size_t) id * E, embd_host_ + (size_t) (id + 1) * E, raw.begin());
+            } else if (core::device_copy(raw.data(), embd_dev_ + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
+                       cudaSuccess) {
+                return false;
+            }
+            out.resize((size_t) E);
+            for (int64_t i = 0; i < E; ++i) {
+                const uint32_t u = (uint32_t) raw[(size_t) i] << 16;
+                std::memcpy(&out[(size_t) i], &u, 4);
+            }
+            return true;
+        };
+        if (!token_row(pack_.geo.img_break, img_break_) || !token_row(pack_.geo.img_end, img_end_))
+            return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
+    }
     if (dmap_[0]) {   // the head's rows are on the card now
         kernels::gather_rows(head_[0].w, (int64_t) mx8_bytes(1, head_[0].K), dmap_[0], dhead_[0].rows,
                              const_cast<uint8_t*>(dhead_[0].w), nullptr);

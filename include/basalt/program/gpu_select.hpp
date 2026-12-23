@@ -110,6 +110,14 @@ std::vector<GpuCard> visible_gpus(bool& known);
 /// Narrows this process's CUDA view to `cards` of `visible`, main first; children inherit it. Call before any CUDA call.
 void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& cards);
 
+/// Adds the cards named by offload flags (`--vision-gpu N`) to the process's CUDA view after the model's chosen cards.
+/// `requested` pairs (nvidia-smi number, flag name); `applied` starts as the chosen cards' visible indices. On success
+/// `ordinals[i]` is the CUDA device of requested[i] (duplicates share one card). Empty: ok; else the error naming the
+/// flag and card.
+std::string place_offload_cards(const std::vector<GpuCard>& visible, const std::vector<int>& chosen,
+                                const std::vector<std::pair<int, std::string>>& requested,
+                                std::vector<int>& applied, std::vector<int>& ordinals);
+
 /// The `gpu` value that means "every visible card, in order": what a launcher passes the engine once it narrowed the view.
 std::string gpu_identity(size_t n);
 

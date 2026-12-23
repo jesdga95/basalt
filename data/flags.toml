@@ -165,6 +165,9 @@ no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Ne
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+vision-gpu.flag = {value = "N", type = "int", default = -1, models = ["mistral5"]}
+vision-gpu.help = "with --vision: the card (as --gpu numbers them) of the in-engine image\nencoder (default: the main card)"
+vision-gpu.doc = {binary = "CLI, serve", type = "GPU number", default = "the main card", text = "Mistral 5 Nano: the card the in-engine image encoder runs on (`--vision`); on another card its weights, streams and region stay resident there."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
