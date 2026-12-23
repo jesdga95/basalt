@@ -239,7 +239,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         else:
             self.__dict__["_net_read"] = value
 
-    # The prompt read of the request in progress on this thread (`progress` is the last line of any request):
+    # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
         return dict(getattr(self._tl, "state", None) or {})
@@ -290,9 +290,13 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _start_read(self) -> None:
         """Reset shared progress only once this request owns the prompt read."""
+        self._end_read()
+        self._reset_read()
+
+    def _end_read(self) -> None:
+        """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
         self.progress = None
         self.prefill_tok_s_mean = None
-        self._reset_read()
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):

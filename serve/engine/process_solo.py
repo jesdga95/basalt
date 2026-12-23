@@ -165,6 +165,8 @@ class EngineSolo:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    if self.progress is not None:
+                        self._end_read()
                     clock.token()
                     if cancel.is_set():
                         return
@@ -208,6 +210,7 @@ class EngineSolo:
                     err = line[4:].strip()
                     raise request_err(err, text.explain(err) if text is not None else None)
         finally:
+            self._end_read()
             detach_cancel()
             detach_stop()
             if not done and self._run is run:             # consumer left early: STOP and drain to DONE
