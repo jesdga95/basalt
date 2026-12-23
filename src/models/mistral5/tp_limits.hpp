@@ -136,6 +136,18 @@ inline double tp_ema_dma_ms(double prev_ms, double elapsed_ms, size_t items) {
     return prev_ms > 0.0 ? 0.75 * prev_ms + 0.25 * per : per;
 }
 
+// Per-card async promotion batch limit in homes mode: starts at max_stage/2 until both cards' DMA rates are
+// measured, then scales faster-draining links up to max_stage to match the slower link's batch duration (and lets
+// symmetric fast links run full max_stage batches).
+inline int tp_homes_async_lim(double my_ms, double peer_ms, int max_stage) {
+    if (max_stage <= 1) return std::max(0, max_stage);
+    const int half = max_stage / 2;
+    if (my_ms <= 0.0 || peer_ms <= 0.0) return half;
+    const double ref_ms = std::max(std::max(my_ms, peer_ms) * (double) half, 4.0);
+    const double ratio = std::min(ref_ms / my_ms + 1e-9, (double) max_stage);
+    return std::clamp((int) ratio, half, max_stage);
+}
+
 // Selects the destination card for a promotion when both cards have a valid victim.
 // Empty slots win first, then strictly fewer looks; on equal looks, measured copy-drain time breaks asymmetric
 // ties (within a 15% band, older recency stamp and then shorter queue win).

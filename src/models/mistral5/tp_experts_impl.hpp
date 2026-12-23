@@ -460,10 +460,13 @@ struct TpExpertStore::Impl {
         bool em[2] = {false, false}, has[2] = {false, false};
         bool use_a[2] = {async[0].uses_async(), async[1].uses_async()};
         size_t q_len[2] = {0, 0};
-        const int async_lim = homes_mode ? std::max(1, kAsyncStageSlots / 2) : kAsyncStageSlots;
+        const int alim[2] = {
+            homes_mode ? tp_homes_async_lim(async[0].dma_ms_per_item, async[1].dma_ms_per_item, kAsyncStageSlots) : kAsyncStageSlots,
+            homes_mode ? tp_homes_async_lim(async[1].dma_ms_per_item, async[0].dma_ms_per_item, kAsyncStageSlots) : kAsyncStageSlots,
+        };
         for (int r = 0; r < 2; ++r) {
             q_len[r] = use_a[r] ? async[r].queued.size() : (homes_mode ? pending_swap[r].size() : pending[r].size());
-            const bool room = use_a[r] ? (!async[r].busy && (int) q_len[r] < async_lim) : ((int) q_len[r] < max_per_card);
+            const bool room = use_a[r] ? (!async[r].busy && (int) q_len[r] < alim[r]) : ((int) q_len[r] < max_per_card);
             has[r] = room && victim(r, l, pass0, vs[r], vl[r], vt[r], em[r]);
             if (has[r] && use_a[r] && !em[r] && async[r].free_slots.empty()) has[r] = false;
             if (has[r] && homes_mode && !em[r] && (spare[r][(size_t) l] < 0 || swap_used[r][(size_t) l])) has[r] = false;
