@@ -89,9 +89,9 @@ struct TpExpertStore::Impl {
     std::vector<tp_ex_homes::SwapCopy> pending_swap[2];
     tp_ex_async::AsyncState async[2];
     std::vector<uint8_t> promo_busy;    // [NL * NE] 1 while (l, e) is in async[0/1].queued or .inflight
-    std::vector<std::vector<int>> layer_cand;
+    std::vector<std::pair<int, int>> promo_cand;
     std::vector<int> learn_uniq;
-    int promo_cursor = 0;
+    std::vector<uint8_t> learn_seen;
     tp_ex_homes::LentStore lent;
     tp_ex_homes::PinBounce bounce[2];
     int64_t init_filled_main[2] = {0, 0}, init_filled_mtp[2] = {0, 0};
@@ -520,12 +520,11 @@ struct TpExpertStore::Impl {
         token += (uint64_t) kept_n;
         const uint64_t pass0 = tick + 1;
         const int admit_u = homes_mode ? kHomeAdmitUses : kAdmitUses;
-        if (layer_cand.size() != (size_t) NM) layer_cand.resize((size_t) NM);
+        promo_cand.clear();
+        if ((int) learn_seen.size() < NE) learn_seen.assign((size_t) NE, 0);
         for (int l = 0; l < NM; ++l) {
             const int32_t* ids = h_log[b] + (size_t) l * pairs;
             learn_uniq.clear();
-            auto& cand = layer_cand[(size_t) l];
-            cand.clear();
             for (int r = 0; r < rows; ++r) {
                 if (!kept[b][(size_t) r]) continue;
                 ++tick;
@@ -536,43 +535,32 @@ struct TpExpertStore::Impl {
                     stamp[idx] = tick;
                     lookups.fetch_add(1, std::memory_order_relaxed);
                     (log_on[b][idx] ? hits : offloaded).fetch_add(1, std::memory_order_relaxed);
-                    if (std::find(learn_uniq.begin(), learn_uniq.end(), e) == learn_uniq.end()) learn_uniq.push_back(e);
+                    if (!learn_seen[(size_t) e]) { learn_seen[(size_t) e] = 1; learn_uniq.push_back(e); }
                 }
             }
             for (const int e : learn_uniq) {
+                learn_seen[(size_t) e] = 0;
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
                 const bool in_ram = !homes_mode || ram_idx[idx] >= 0;
                 if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && in_ram && !promo_busy[idx]) {
                     if ((int) uses[idx] < admit_u) ++uses[idx];
-                    if ((int) uses[idx] >= admit_u) cand.push_back(e);
+                    if ((int) uses[idx] >= admit_u) promo_cand.emplace_back(l, e);
                 }
             }
         }
+        // Promote hottest candidates first; clear uses[idx] only once queued so deferred experts retry on the next miss.
+        std::sort(promo_cand.begin(), promo_cand.end(), [&](const auto& a, const auto& b) {
+            const size_t ia = (size_t) a.first * NE + a.second, ib = (size_t) b.first * NE + b.second;
+            return looks[ia] != looks[ib] ? looks[ia] > looks[ib] : stamp[ia] > stamp[ib];
+        });
         int claims = 0;
-        const int cap = std::min(kClaimsPerRow * std::max(kept_n, 1), kPromoteCap);
-        const int per_card = std::max(1, (cap + 1) / 2);
-        const int start = NM > 0 ? promo_cursor % NM : 0;
-        int next_cursor = start;
-        bool advanced = false;
-        bool any = true;
-        for (size_t round = 0; any && claims < cap; ++round) {
-            any = false;
-            for (int off = 0; off < NM && claims < cap; ++off) {
-                const int l = (start + off) % NM;
-                if (round >= layer_cand[(size_t) l].size()) continue;
-                any = true;
-                const int e = layer_cand[(size_t) l][round];
-                const size_t idx = (size_t) l * NE + e;
-                if (owner[idx] == kCpu && !promo_busy[idx] && promote(l, e, pass0, per_card)) {
-                    uses[idx] = 0;  // Clear only once queued so batch-full/margin rejections retry on the next miss.
-                    ++claims;
-                    next_cursor = (l + 1) % NM;
-                    advanced = true;
-                }
-            }
+        const int cap = std::min(kClaimsPerRow * std::max(kept_n, 1), kPromoteCap), per_card = std::max(1, (cap + 1) / 2);
+        for (const auto& [l, e] : promo_cand) {
+            if (claims >= cap) break;
+            const size_t idx = (size_t) l * NE + e;
+            if (owner[idx] == kCpu && !promo_busy[idx] && promote(l, e, pass0, per_card)) { uses[idx] = 0; ++claims; }
         }
-        if (NM > 0 && advanced) promo_cursor = next_cursor;
     }
 
     // The closed windows' logs, oldest first.
