@@ -113,7 +113,7 @@ int Engine::init_verify() {
         for (int st = 1; st < n_stages; ++st) {
             bool ok_s = false;
             if (split_same) {
-                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), o.batch > 1 ? std::min(o.spec, (int) basalt::kernels::kSegMaxT) : std::min(o.spec, (int) basalt::kernels::kVerifySegMaxT));
+                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), basalt::kernels::solo_window_rows(o.batch, o.spec));
             } else {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 const basalt::core::OnDevice on(gs.dev);
@@ -125,7 +125,7 @@ int Engine::init_verify() {
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
                 if (!fixed_experts(vs, gs.dev)) return 1;
-                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), o.batch > 1 ? std::min(o.spec, (int) basalt::kernels::kSegMaxT) : std::min(o.spec, (int) basalt::kernels::kVerifySegMaxT));
+                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), basalt::kernels::solo_window_rows(o.batch, o.spec));
                 if (ok_s && gs.window_arena_planned != 0 && gs.ver.arena_held() != gs.window_arena_planned)
                     basalt::log::warn("basalt serve", "layer split, CUDA%d verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
                                       gs.dev, (double) gs.ver.arena_held() / 1048576.0, (double) gs.window_arena_planned / 1048576.0);
@@ -163,7 +163,7 @@ int Engine::init_verify() {
             vs.slot_off = gs.cache.slot_offsets();
             vs.n_slots = gs.cache.slots();
             if (!fixed_experts(vs, gs.dev)) return 1;
-            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), o.batch > 1 ? std::min(o.spec, (int) basalt::kernels::kSegMaxT) : std::min(o.spec, (int) basalt::kernels::kVerifySegMaxT))) {
+            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), basalt::kernels::solo_window_rows(o.batch, o.spec))) {
                 basalt::log::error("basalt serve", "pipelined windows, stage 2: %s", err.c_str());
                 return 1;
             }
@@ -205,6 +205,12 @@ int Engine::init_verify() {
     // still use the segmented kernels, whose per-slot bound is independent of the solo width.
     const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
     const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
+    // Borrow rows already provisioned for batch decode. Keep the MTP buffers and ordinary windows at --spec.
+    using basalt::program::GpuMode;
+    if (o.serve && o.batch > 1 && mtp_on && !dm_on && !df_on && o.suffix_draft > 0 &&
+        o.spec == basalt::kernels::kGlueMaxT && (o.mtp_max_t == 0 || o.mtp_max_t == o.spec) &&
+        (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
+        ver.enable_series();
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
                   err, segment, single) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
@@ -277,7 +283,7 @@ int Engine::init_verify() {
         basalt::log::info("basalt serve", "dmtp drafter: MTP first token + DFlash2 block, %d proposals, windows of %d rows",
                           1 + dmtp.drafts(), o.spec);
     }
-    if (pipe_batch_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), o.batch > 1 ? std::min(o.spec, (int) basalt::kernels::kSegMaxT) : std::min(o.spec, (int) basalt::kernels::kVerifySegMaxT))) {
+    if (pipe_batch_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), basalt::kernels::solo_window_rows(o.batch, o.spec))) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }

@@ -10,6 +10,15 @@
 
 namespace basalt::core {
 
+/// The address a batched copy takes for `p`. Where a card cannot use the host address of registered memory (cudaHostRegister),
+/// that memory has an address for the card as well. A single copy accepts either one, a batched copy faults on the host's.
+inline void* batched_address(const void* p) {
+    cudaPointerAttributes at{};
+    if (cudaPointerGetAttributes(&at, p) != cudaSuccess) (void) cudaGetLastError();
+    else if (at.type == cudaMemoryTypeHost && at.devicePointer) return at.devicePointer;
+    return const_cast<void*>(p);
+}
+
 /// Queues dsts[i] <- srcs[i], lens[i] bytes each, on `stream` as one batched copy. A call for each copy costs the host
 /// about as long as the link takes to move a layer's worth of them, which leaves the launches of the kernels behind it
 /// waiting; one call for the list does not. The sources are a card's memory or page-locked host memory, the destinations a
@@ -22,7 +31,16 @@ inline bool memcpy_batch_async([[maybe_unused]] const std::vector<void*>& dsts, 
     cudaMemcpyAttributes attrs{};
     attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t attrs_from = 0;
-    if (cudaMemcpyBatchAsync(dsts.data(), srcs.data(), lens.data(), dsts.size(), &attrs, &attrs_from, 1, stream) == cudaSuccess)
+    std::vector<void*> to;
+    std::vector<const void*> from;
+    int card = 0, same = 1;   // 1: the card uses the host address of registered memory
+    if (cudaGetDevice(&card) == cudaSuccess) (void) cudaDeviceGetAttribute(&same, cudaDevAttrCanUseHostPointerForRegisteredMem, card);
+    if (!same) {
+        for (const void* p : dsts) to.push_back(batched_address(p));
+        for (const void* p : srcs) from.push_back(batched_address(p));
+    }
+    if (cudaMemcpyBatchAsync((same ? dsts : to).data(), (same ? srcs : from).data(), lens.data(), dsts.size(), &attrs, &attrs_from, 1,
+                             stream) == cudaSuccess)
         return true;
     (void) cudaGetLastError();
 #endif

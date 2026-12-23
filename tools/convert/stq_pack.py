@@ -36,7 +36,9 @@ import model_sections as S  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 
 PAIR1_TYPE_BASE = 192
-PAIR1_N_MIN = 24
+PAIR1_EXT_TYPE_BASE = 213
+PAIR1_MAIN_N_MIN = 24
+PAIR1_N_MIN = 16
 PAIR1_N_MAX = 64
 PAIR1_HAD = 128
 
@@ -49,7 +51,9 @@ _GGML_BF16 = 30
 def pair1_type_id(n: int) -> int:
     if n < PAIR1_N_MIN or n > PAIR1_N_MAX or n % 2 != 0:
         raise ValueError(f"unsupported PAIR1 rate n={n} (expected even in {PAIR1_N_MIN}..{PAIR1_N_MAX})")
-    return PAIR1_TYPE_BASE + (n - PAIR1_N_MIN) // 2
+    if n >= PAIR1_MAIN_N_MIN:
+        return PAIR1_TYPE_BASE + (n - PAIR1_MAIN_N_MIN) // 2
+    return PAIR1_EXT_TYPE_BASE + (n - PAIR1_N_MIN) // 2
 
 
 def pair1_matrix_bytes(n_in: int, n_out: int, n: int) -> int:
