@@ -18,6 +18,7 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.server import open_when_ready
 from serve.service import Service
+from serve.util.lazy import Lazy
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
@@ -133,6 +134,57 @@ class Loading(unittest.TestCase):
         self.assertTrue(t.is_alive())                    # held, not answered
         self.finish(t, out)
         self.assertTrue(ready.wait(5))
+
+    def test_start_up_and_first_request_share_the_text_factories(self):
+        tok, template = self.svc.tok, self.svc.template
+        making, joined, release = threading.Event(), threading.Event(), threading.Event()
+        made = []
+
+        class Watched(Lazy):
+            def get(self):
+                if making.is_set():
+                    joined.set()
+                return super().get()
+
+        def make_tok():
+            made.append("tok")
+            making.set()
+            release.wait(10)
+            return tok
+
+        self.svc.tok = Watched(make_tok)
+        self.svc.template = Lazy(lambda: made.append("template") or template)
+        start, _ = self.in_thread(self.svc.start_load)
+        try:
+            self.assertTrue(making.wait(5))
+            self.assertTrue(self.engine.entered.wait(5))
+            request, got = self.in_thread(lambda: self.svc.tok)
+            self.assertTrue(joined.wait(5))
+        finally:
+            release.set()
+        start.join(5)
+        request.join(5)
+        self.assertFalse(start.is_alive())
+        self.assertEqual(made, ["tok", "template"])
+        self.assertEqual(got, [tok])
+        self.assertIs(self.svc.template, template)
+        self.assertEqual(made, ["tok", "template"])
+
+    def test_start_up_leaves_a_failed_text_factory_for_the_request_to_retry(self):
+        tok = self.svc.tok
+        calls = []
+
+        def make_tok():
+            calls.append("tok")
+            if len(calls) == 1:
+                raise ValueError("first attempt")
+            return tok
+
+        self.svc.tok = Lazy(make_tok)
+        self.svc.start_load()
+        self.assertEqual(calls, ["tok"])
+        self.assertIs(self.svc.tok, tok)
+        self.assertEqual(calls, ["tok", "tok"])
 
     def test_open_waits_for_the_load_and_fires_once(self):
         opened, ready = [], threading.Event()

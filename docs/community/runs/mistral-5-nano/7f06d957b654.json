@@ -1,0 +1,38 @@
+{
+  "submitter": "vDuB",
+  "date": "2026-12-21",
+  "commit": "eb3cd80dfb",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 7 5700X3D, 8 cores",
+  "ram_gbps": 42.7,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5549.5,
+  "prefill_64k_tps": 2291.2,
+  "decode_tps": 103.3,
+  "decode_conv_tps": 68.8,
+  "decode_struct_tps": 119.3,
+  "decode_prose_tps": 74.3,
+  "accept_conv_pct": 63.0,
+  "accept_struct_pct": 88.8,
+  "accept_prose_pct": 51.9,
+  "draft_len_conv": 0.8,
+  "draft_len_struct": 1.8,
+  "draft_len_prose": 0.7,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

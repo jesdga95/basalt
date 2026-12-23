@@ -132,7 +132,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     ra.k = g_.n_used;
     ra.weight_scale = g_.weight_scale;
     if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
-        ra.held = lossy_->held_tabs(il);
+        ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
         ra.prior = lossy_->route_prior();
     }
 
@@ -140,7 +140,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // graph launch starts the collapse's branch first)
     DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     if (pre_prev) {
-        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
+                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
     } else {
         // Layer 0's Engram, if present, updated x_ before the head. Otherwise cur_ already holds the embeddings.
         if (engram_at(0))
@@ -168,7 +169,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
              hc_ws_, coef_f, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
+                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     // the routed experts' rows go out beside the router; the ids follow both
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));

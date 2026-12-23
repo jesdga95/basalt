@@ -1,6 +1,6 @@
-// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + BW + VL + VNNI + VBMI).
+// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + DQ + BW + VL + VNNI; no VBMI).
 // See include/basalt/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_avx2.cpp for the pure-integer arithmetic.
-// Compiled for AVX-512 only and reached behind cpu_avx512_ok(), so nothing here can fault on an older CPU.
+// Compiled for AVX-512 VNNI without VBMI and reached behind cpu_avx512_novbmi_ok(), so nothing here can fault on an older CPU.
 //
 // 512-bit ZMM pure-integer + AVX-512 VNNI path (bit-exact with stq_pair_avx2.cpp and stq_pair_avx2_vnni.cpp):
 // 1. Both chunks (ch0 in low 256-bit lane, ch1 in high 256-bit lane) of output group g / g + 8 are extracted
@@ -127,7 +127,7 @@ STQ512_FORCEINLINE __m512i extract16_512(__m512i v, __m512i bctl, __m512i bshr) 
 }
 
 // Exact pure-integer decode of 32 FP16 halves from `raw` masked by `mask_abs = mask & 0x0fff0fff`.
-// Every PAIR1 mask (n = 24..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
+// Every PAIR1 mask (n = 16..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
 // equals 1024*e + m (e in 0..3, m in 0..1023) in a single vpandd, and bit 15 of `raw` equals bit 15 of `raw & mask`.
 // Chained saturation: u = x + max(x - 2048, 0); mag = u + max(u - 4096, 0) yields exact {m, 1024+m, 2048+2m, 4096+4m}
 // <= 8188 in 6 ZMM instructions (down from 9), negated wherever bit 15 of `raw` is set (`-0 == 0` matches `vpsignw`).
@@ -140,7 +140,7 @@ STQ512_FORCEINLINE __m512i half_signed_from_raw_512(__m512i raw, __m512i mask_ab
 }
 
 // Pure-integer decode of 16 PAIR1 codewords into 16 packed `(int16_t w0, int16_t w1)` pairs scaled by 4096 (exact).
-// All 21 PAIR1 rates have rot in {3, 19}; pre-swapping `mask1`'s 16-bit halves for rot == 19 collapses all rates to
+// All 25 PAIR1 rates have rot in {3, 19}; pre-swapping `mask1`'s 16-bit halves for rot == 19 collapses all rates to
 // a single `vprold(..., 3)` because both 16-bit halves are summed commutatively.
 STQ512_FORCEINLINE __m512i decode16_int_i16_512(__m512i cw, __m512i v_mult, __m512i v_m0, __m512i v_m1) {
     const __m512i prod = _mm512_mullo_epi32(cw, v_mult);

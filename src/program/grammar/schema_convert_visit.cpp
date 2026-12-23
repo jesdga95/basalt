@@ -75,7 +75,7 @@ std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair
 
     if (any_order) {
         // Tool-call JSON objects without a fixed key order: required keys in any order (up to 4, matching
-        // schema.cpp's top-level parameter rule), with optional and additional keys allowed in any order around
+        // schema_tools.cpp's top-level parameter rule), with optional and additional keys allowed in any order around
         // them. Declared keys still match their typed rules while additional-k excludes prop_names.
         const std::string pre = name + (name.empty() ? "" : "-");
         std::vector<std::string> opt_rules;
@@ -368,7 +368,7 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
 }
 
 std::string SchemaConverter::Impl::visit(const SchemaNode& schema, const std::string& name) {
-    std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
+    std::string rule_name = is_reserved_name(sanitize(name)) ? name + "-" : name.empty() ? "root" : name;
     std::string sub_name = name + (name.empty() ? "" : "-");
 
     switch (schema.kind) {
@@ -376,8 +376,19 @@ std::string SchemaConverter::Impl::visit(const SchemaNode& schema, const std::st
             return add_rule(rule_name, resolve_ref(schema));
         case SchemaNode::AnyOf:
             return add_rule(rule_name, generate_union_rule(name, schema.children));
-        case SchemaNode::AllOf:
-            return visit_all_of(schema, name, rule_name);
+        case SchemaNode::AllOf: {
+            // Merged $ref targets get no rule of their own: the same allOf again, with no $ref named since, never ends.
+            // An error already refuses the schema, so stop there instead of trying every order of its cycles.
+            if (!errors.empty()) return "";
+            const auto open = open_all_of.insert({&schema, ref_rule_names.size()});
+            if (!open.second) {
+                errors.push_back("Cyclic $ref in allOf");
+                return "";
+            }
+            const std::string rule = visit_all_of(schema, name, rule_name);
+            open_all_of.erase(open.first);
+            return rule;
+        }
         case SchemaNode::Const:
             return add_rule(rule_name, generate_constant_rule(schema.values.at(0)));
         case SchemaNode::Enum: {

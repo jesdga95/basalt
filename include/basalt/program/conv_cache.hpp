@@ -50,6 +50,10 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
 /// prompt again.
 constexpr size_t kSlotCheckpoints = 3;
 
+/// The checkpoints inside long prompt parts (ConversationCheckpoint::kPeriodic) a chain keeps beside those, its deepest.
+/// They take only what the pool's other checkpoints leave (pool_most does not count them) and are the first to go.
+constexpr size_t kStrides = 4;
+
 /// The most checkpoints the chains can hold together.  `slots` 0: the solo chain alone, `prompt_cache`.  One slot: the
 /// solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
 /// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, kSlotCheckpoints in
@@ -70,6 +74,11 @@ inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, i
     if (checkpoint_bytes == 0) return (size_t) most;
     const uint64_t fit = pool_bytes / checkpoint_bytes;
     return fit < 2 ? 0 : (size_t) std::min(fit - 1, most);
+}
+
+/// One root per slot can fill the reserved pool, leaving no room for a later turn.
+inline bool pool_only_fits_roots(size_t pool, int64_t slots) {
+    return pool >= 2 && slots > 1 && pool <= (size_t) slots;
 }
 
 /// The checkpoint to drop once the chains hold more than the pool: `chains[c]` are chain c's stamps, its root first.

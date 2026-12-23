@@ -40,7 +40,7 @@ cases = {
 
 
 def parse(pieces, capped=False, **kw):
-    p = Mistral5Parser(**kw)
+    p = Mistral5Parser(tools=[tool], **kw)
     events = []
     for piece in pieces:
         events += p.feed(piece)
@@ -55,6 +55,23 @@ class RenderTests(unittest.TestCase):
             kw = dict(kw)
             with self.subTest(name):
                 self.assertEqual(t.render(kw.pop("messages"), **kw), want)
+
+    def test_fragmented_turn_keeps_one_span_per_text_run(self):
+        t = Mistral5Template()
+        picture = {"type": "image"}
+        parts = [{"type": "text", "text": x} for x in ("a", "", "b")]
+        fragmented = [{"role": "user", "content": parts + [picture] + parts},
+                      {"role": "user", "content": ""},
+                      {"role": "user", "content": "c"},
+                      {"role": "assistant", "content": parts},
+                      {"role": "assistant", "content": "d "},
+                      {"role": "assistant", "reasoning_content": "think", "content": "e"},
+                      {"role": "assistant", "content": "f  "}]
+        joined = [{"role": "user", "content": [{"type": "text", "text": "ab"}, picture,
+                                               {"type": "text", "text": "ab\n\nc"}]},
+                  {"role": "assistant", "content": "ab\n\nd "},
+                  {"role": "assistant", "reasoning_content": "think", "content": "e\n\nf"}]
+        self.assertEqual(t.render_spans(fragmented), t.render_spans(joined))
 
     def test_thinking_of_a_joined_reply_stays_ahead_of_its_own_text(self):
         out = Mistral5Template().render([{"role": "user", "content": "x"},
@@ -164,11 +181,12 @@ class ParserTests(unittest.TestCase):
                         text = head + call[:end]
                         ev = parse([text[i:i + step] for i in range(0, len(text), step)], capped=True, stream_tools=stream)
                         self.assertEqual(content(ev), "Looking.")
-                        self.assertFalse([e for e in ev if e.kind == "tool_call"])
+                        self.assertFalse([e for e in ev if e.kind in ("tool_start", "tool_args", "tool_call")])
         # a call that is whole at the cap is a call, and the calls before a cut one are kept
         whole = parse([head + call], capped=True)
         self.assertEqual([(e.call.name, e.call.arguments) for e in whole if e.kind == "tool_call"], [("get_weather", {"city": "Paris"})])
         two = parse([head + call + '[TOOL_CALLS]f[ARGS]{"a": '], capped=True)
+        self.assertEqual([e.kind for e in two if e.kind.startswith("tool_")], ["tool_start", "tool_args", "tool_call"])
         self.assertEqual(([e.call.name for e in two if e.kind == "tool_call"], content(two)), (["get_weather"], "Looking."))
         # at a stop the arguments that do not parse are still the model's own text
         self.assertEqual(content(parse([head + call[:-3]])), 'Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Pari')
