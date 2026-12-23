@@ -179,8 +179,7 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
 request's tools, or from a message that opens with `<atem`, so a tag cannot break off into `<|message|>` or lose its colon, a value's
 closing tag included, and a framing token cannot stand in a parameter's value. With tools offered every message names its recipient, as in training: the
-model may leave it out, and then tends to make up a tool's result in place of the call. The parser reads a call without an address, and with `--no-grammar` one
-with a lost colon, invoke line or end tag, as the call it is; what stands in a parameter's value stays as the model wrote it. The schema of a `json_schema` response format is stated in the system message, as the template
+model may leave it out, and then tends to make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
