@@ -114,6 +114,8 @@ void unit_tests() {
         check(propose(input, R"([{"id":17,"name":"Amy"},{"id":42,"name":"Ada"},{"id":13,"name":"Roe"},{"id":91,"name":"Ted"},)", 15)
               == std::string(R"({"id":54,"name":"Kay"},)").substr(0, 15), "compact records can have fixed field names");
         check(propose(input + input, reply).empty(), "two matching input runs are ambiguous");
+        check(propose(input + "42 Ada\n13 Roe\n91 Ted", reply).empty(),
+              "a matching final row without a line ending still counts");
         const std::string duplicate = "42 Ada 42\n13 Roe 13\n91 Ted 91\n54 Kay 54\n";
         check(propose(duplicate, reply).empty() && propose(input + duplicate, reply).empty(),
               "an ambiguous input column rules out the mapping even with another matching run");

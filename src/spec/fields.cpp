@@ -66,10 +66,9 @@ bool continue_rows(View source, const Row (&ex)[3], View partial, std::string& t
     const Row& e = ex[2];
     while (!source.empty()) {
         const size_t pos = source.find('\n');
-        if (pos == View::npos) break;
         Row& row = last[n % 3];
         const bool parsed = row.parse(source.substr(0, pos));
-        source.remove_prefix(pos + 1);
+        source.remove_prefix(pos == View::npos ? source.size() : pos + 1);
         if (!parsed) { n = 0; continue; }
         if (++n < 3 || !row.same(last[n % 3]) || !row.same(last[(n + 1) % 3])) continue;
         int candidate[Row::limit];
