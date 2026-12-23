@@ -84,7 +84,8 @@ private:
         std::string err;
         if (path.empty() || !file.open(path, err) || !file.load_meta(err)) return false;
         const core::Json* t = file.meta().get("tensors");
-        return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
+        return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr ||
+                                t->get("blk.0.ssm_bd_conv_right.weight") != nullptr);
     }
     bool moe_;
 };

@@ -15,6 +15,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/block_draft.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -58,6 +59,7 @@ struct Layer {
     Linear qkv, z, out;
     const uint16_t* w_ab = nullptr;     ///< bf16 [2 v_heads][n_embd]: the alpha rows, then the beta rows
     const float *dt = nullptr, *ssm_a = nullptr, *conv = nullptr, *gamma = nullptr;
+    kernels::GdnBlockWeights block;     ///< a block-diffusion model's draft pass (Drafter::Self)
     // attention: q gives [query | gate] per head
     Linear q, k, v, o;
     const float *q_norm = nullptr, *k_norm = nullptr;
@@ -100,6 +102,13 @@ struct BlockDrafter {
     const float *sel_u_scale = nullptr, *sel_c_scale = nullptr;          // optional fp32 [block - 1] depth scales (UBTree)
 };
 
+/// A model trained for block diffusion drafts for itself: one pass of its own layers over [anchor, mask, ...], every row
+/// seeing the whole block, on the committed state (kernels/block_draft.hpp).
+struct SelfDrafter {
+    int block = 0, mask_id = -1;        ///< the rows of a draft pass, the anchor's among them
+    float coreset_top_p = 0.0f;         ///< the routed experts' block-wide coreset (0: none)
+};
+
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_ff = 0, n_vocab = 0;
     int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
@@ -125,10 +134,11 @@ struct Weights {
     Linear head;
     Mtp mtp;
     BlockDrafter dflash;
+    SelfDrafter self;
 };
 
 /// Which drafter a model's sessions run.
-enum class Drafter { None, Mtp, Block };
+enum class Drafter { None, Mtp, Block, Self };
 
 struct Options {
     int64_t max_context = 0;            ///< cells each session holds

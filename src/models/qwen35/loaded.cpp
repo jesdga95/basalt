@@ -79,7 +79,8 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.sessions = sessions;
     o.spec = spec;
     o.draft = draft;
-    o.drafter = block ? dense::Drafter::Block : mtp ? dense::Drafter::Mtp : dense::Drafter::None;
+    const bool self = draft && !block && !mtp && has("blk.0.ssm_bd_conv_right.weight");
+    o.drafter = block ? dense::Drafter::Block : mtp ? dense::Drafter::Mtp : self ? dense::Drafter::Self : dense::Drafter::None;
     o.vision = vision;
     o.kv_int8 = kv == "int8" || kv == "nvfp4";
     o.kv_fp4 = kv == "nvfp4";
@@ -238,6 +239,20 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
     dense::Weights w;
     const int H = g.n_embd;
+    if (o.drafter == dense::Drafter::Self) {
+        if (req.gpus.cards.size() > 1 || o.kv_resident != 0) {
+            err = "qwen35: the pack's block-diffusion drafter runs on one card with every cell on it (--spec 0 turns it off)";
+            return false;
+        }
+        const MetaValue *mask = gg.get("qwen35.block_draft.mask_token_id"), *p = gg.get("qwen35.block_draft.coreset_top_p");
+        w.self.block = 8;   // the anchor and seven drafts: the default window of a routed-expert model
+        w.self.mask_id = mask ? (int) mask->u : -1;
+        w.self.coreset_top_p = p ? (float) p->num() : 0.0f;
+        if (w.self.mask_id < 0 || w.self.mask_id >= g.n_vocab) {
+            err = "qwen35: the pack's block-diffusion drafter has no mask token";
+            return false;
+        }
+    }
     // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
     // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
     const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
@@ -568,6 +583,13 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
         L.conv = floats(gg, p + "ssm_conv1d.weight", (int64_t) C * g.gdn_conv, err);
         L.gamma = floats(gg, p + "ssm_norm.weight", g.gdn_state, err);
         if (!L.w_ab || !L.dt || !L.ssm_a || !L.conv || !L.gamma) return false;
+        if (tensors_.count(p + "ssm_bd_conv_right.weight")) {   // a block-diffusion model's draft pass
+            L.block.conv_right = floats(gg, p + "ssm_bd_conv_right.weight", (int64_t) C * (g.gdn_conv - 1), err);
+            L.block.logit_scale = floats(gg, p + "ssm_bd_logit_scale", HV, err);
+            L.block.history_bias = floats(gg, p + "ssm_bd_history_bias", HV, err);
+            L.block.history_c = floats(gg, p + "ssm_bd_history_c", HV, err);
+            if (!L.block.conv_right || !L.block.logit_scale || !L.block.history_bias || !L.block.history_c) return false;
+        }
     } else {
         if (!linear(gg, p + "attn_q", 2 * AQ, H, L.q, err) || !linear(gg, p + "attn_k", KV, H, L.k, err) ||
             !linear(gg, p + "attn_v", KV, H, L.v, err) || !linear(gg, p + "attn_output", H, AQ, L.o, err))

@@ -187,6 +187,11 @@ void drop_graphs(SessionState& st) {
                 cudaGraphExecDestroy(e);
                 e = nullptr;
             }
+    for (cudaGraphExec_t& e : st.self_wg)
+        if (e) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
     for (cudaGraphExec_t& e : st.bd_wg)
         if (e) {
             cudaGraphExecDestroy(e);
@@ -221,6 +226,7 @@ Session::~Session() {
 bool Session::init(std::string& err) {
     drafter_ = m_.o.drafter == Drafter::Mtp;
     block_ = m_.o.drafter == Drafter::Block;
+    self_ = m_.o.drafter == Drafter::Self;
     draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {
         void* v = nullptr;
         if (cudaMalloc(&v, bytes) != cudaSuccess) return nullptr;
@@ -229,6 +235,18 @@ bool Session::init(std::string& err) {
     });
     if (!init_state(m_, st_, err)) return false;
     if (m_.split && !split_session(m_, st_, err)) return false;
+    if (self_) {
+        const size_t B = (size_t) m_.w.self.block, lp = B * kernels::kLogprobStride * sizeof(float);
+        void* v = nullptr;
+        if (B < 2 || B > (size_t) kernels::kBlockDraftMaxT || cudaMalloc(&v, lp + B * sizeof(int32_t)) != cudaSuccess) {
+            err = m_.o.arch + ": the self-drafter's block of " + std::to_string(B) + " rows does not run";
+            return false;
+        }
+        owned_.emplace_back(v);
+        cudaMemset(v, 0, lp + B * sizeof(int32_t));
+        st_.self_lp = (float*) v;
+        st_.self_tok = (int32_t*) ((char*) v + lp);
+    }
     if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
         err = "out of page-locked memory";
         return false;

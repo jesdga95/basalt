@@ -32,6 +32,16 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         n_draft_ = std::min(width - 1, max_window() - 1);
         return {};
     }
+    if (self_) {   // one pass gives the whole block's drafts whatever was asked: the policy cuts the window
+        const int B = m_.w.self.block;
+        if (max_window() < 2 || pos < 1 || pos + B > m_.o.max_context) return {};
+        if (Result b = kv_back(pos + B); !b.ok()) return b.status == Status::Refused ? Result{} : b;
+        if (Result s = settle(pos); !s.ok()) return s;
+        std::string err;
+        if (!self_draft(m_, st_, anchor, pos, err)) return fail(err);
+        n_draft_ = max_window() - 1;
+        return {};
+    }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     if (Result s = settle(pos); !s.ok()) return s;
     if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
@@ -153,6 +163,50 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
     return {};
 }
 
+// The self-drafter for several sessions, as many blocks a pass as the window scratch holds: each session settled on its own
+// stream, a pass on its first session's stream, the others waiting for it before their draft_end reads.
+Result Session::draft_batch_self(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, int count) {
+    const int B = m_.w.self.block;
+    std::vector<Session*> act;
+    std::vector<SessionState*> sts;
+    std::vector<int32_t> anchor;
+    std::vector<int64_t> at;
+    for (int i = 0; i < count; ++i) {
+        Session* s = dynamic_cast<Session*>(peers[i]);
+        if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": a draft batch of sessions of another model");
+        s->n_draft_ = 0;
+        if (s->max_window() < 2 || pos[i] < 1 || pos[i] + B > m_.o.max_context) continue;
+        if (Result b = s->kv_back(pos[i] + B); !b.ok()) {
+            if (b.status != Status::Refused) return b;
+            continue;
+        }
+        if (Result r = s->settle(pos[i]); !r.ok()) return r;
+        if (!s->done_ && cudaEventCreateWithFlags(&s->done_, cudaEventDisableTiming) != cudaSuccess) return fail(m_.o.arch + ": no event");
+        act.push_back(s);
+        sts.push_back(&s->st_);
+        anchor.push_back(anchors[i]);
+        at.push_back(pos[i]);
+    }
+    std::string err;
+    const size_t most = (size_t) std::min({m_.rows / B, kRoundRows / B, kernels::kWindowSegsMax});   // the rows the window gemm's workspace takes of every product
+    for (size_t a = 0; a < act.size(); a += most) {
+        const size_t n = std::min(most, act.size() - a);
+        const cudaStream_t s0 = sts[a]->stream;
+        for (size_t i = a + 1; i < a + n; ++i) {
+            cudaEventRecord(act[i]->done_, sts[i]->stream);
+            cudaStreamWaitEvent(s0, act[i]->done_, 0);
+        }
+        if (n == 1 ? !self_draft(m_, *sts[a], anchor[a], at[a], err) : !self_draft_batch(m_, &sts[a], &anchor[a], &at[a], (int) n, err))
+            return fail(err);
+        cudaEventRecord(act[a]->done_, s0);
+        for (size_t i = a; i < a + n; ++i) {
+            if (i > a) cudaStreamWaitEvent(sts[i]->stream, act[a]->done_, 0);
+            act[i]->n_draft_ = max_window() - 1;
+        }
+    }
+    return {};
+}
+
 // The block drafter for several sessions in passes of as many blocks as a batch window holds: each session is settled
 // on its own stream (m_.ws_done orders shared scratch uses on the GPU), the passes run on the first active session's
 // stream, and the others' streams wait for them before their draft_end reads.
@@ -161,6 +215,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     if (count <= 0) return {};
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
     if (drafter_) return draft_batch_mtp(peers, anchors, pos, n, count);
+    if (self_) return draft_batch_self(peers, anchors, pos, count);
     if (!block_ || 2 * m_.w.dflash.block > m_.rows) return ModelSession::draft_batch(peers, anchors, pos, n, count);
     std::vector<Session*> ss((size_t) count);
     for (int i = 0; i < count; ++i) {
@@ -278,14 +333,15 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
             return fail(m_.o.arch + ": the block drafter failed");
         return {};
     }
-    if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
+    if (!drafter_ && !self_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     float h[kWindow * kernels::kLogprobStride];
     n = std::min(n_draft_, max_n);
     if (n <= 0) {
         n = 0;
         return {};
     }
-    if (cudaMemcpyAsync(h, st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
+    // the self-drafter's row j drafts the token at j: row 0 is the anchor's own
+    if (cudaMemcpyAsync(h, self_ ? st_.self_lp + kernels::kLogprobStride : st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
                         st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
         return fail(m_.o.arch + ": the drafter failed");
     for (int k = 0; k < n; ++k) {

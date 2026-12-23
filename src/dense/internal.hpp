@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -212,6 +213,9 @@ public:
     size_t commit_n = 0;
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;
+    std::map<int, core::CapturedGraph> self_graphs;   // the self-drafter's pass over that many sessions' blocks
+    float* self_lp = nullptr;                    // its picks [rows][kLogprobStride] and row_logprobs' ids [rows], zeros
+    int32_t* self_tok = nullptr;
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
     Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
@@ -281,6 +285,9 @@ struct SessionState {
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
     cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
     cudaGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
+    cudaGraphExec_t self_wg[2] = {};             // the self-drafter's pass, per state buffer as wg
+    float* self_lp = nullptr;                    // its picks [block][kLogprobStride], and the ids row_logprobs reads beside them
+    int32_t* self_tok = nullptr;
     cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
     cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
     cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run
@@ -386,6 +393,10 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
 bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::string& err);
 /// The block drafter's pass after `anchor` at `pos`: its picks for slots 1 .. block-1 into st.dids / st.dconf.
 /// The block is `width` rows (the drafter's block or wider, up to kWindow: one anchor, then mask tokens).
+/// The self-drafter's pass after `anchor` at `pos`: row j's likeliest token (st.self_lp) is the draft for pos + 1 + j.
+bool self_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, std::string& err);
+/// self_draft of S sessions in one pass on sts[0]'s stream (S * block <= Model::rows): every session's picks as alone.
+bool self_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchors, const int64_t* pos, int S, std::string& err);
 bool block_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, int width, std::string& err);
 /// The same pass for S sessions at once (session k's block of widths[k] rows, at least the drafter's block, at most Model::rows
 /// in all), on `stream` (null: the first session's).
