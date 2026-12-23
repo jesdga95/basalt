@@ -184,6 +184,8 @@ private:
     bool read_pictures_ = false;      ///< prefill_from: the request brings pictures, which keep it there too
     /// Engine::read_beside_ok for this slot's read; else `why`.
     bool beside_ok(std::string& why) const;
+    /// A chunk of this slot's read on the read's worker, beside the windows (Engine::slot_read_beside).
+    basalt::model::Result prefill_beside(const basalt::model::PrefillRequest& r);
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;

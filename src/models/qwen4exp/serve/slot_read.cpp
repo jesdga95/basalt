@@ -321,6 +321,15 @@ bool Session::beside_ok(std::string& why) const {
     return e_.read_beside_ok(why, b_, read_from_);
 }
 
+basalt::model::Result Session::prefill_beside(const basalt::model::PrefillRequest& r) {
+    const bool first = !reading_;
+    reading_ = true;
+    std::string err;
+    const int64_t stopped = e_.slot_read_beside(b_, r, first, err);
+    if (stopped == 0) return {};
+    return {stopped == 2 ? basalt::model::Status::Refused : basalt::model::Status::Error, err};
+}
+
 int Session::prefill_beside_rows() const {
     std::string why;
     return beside_ok(why) ? 1 : std::numeric_limits<int>::max();
