@@ -42,6 +42,60 @@ int run_conv_cache_test() {
     std::printf("conv_cache_test\n");
     {
         using namespace basalt::core;
+        using basalt::program::serve::keep_parked_document;
+        const auto document = [](size_t length, size_t tail) {
+            SavedConversation image;
+            image.live.ids = {1, 3};
+            image.live.ids.resize(length + tail, 7);
+            image.checkpoints.emplace_back().ids.assign(image.live.ids.begin(), image.live.ids.begin() + length);
+            return image;
+        };
+        ConversationCache cache(0, 1);
+        cache.put_slot(document(65536, 4096), 1);
+        const size_t bytes = cache.bytes();
+        std::vector<int32_t> prompt{1, 3, 4}, live{1, 3, 5};
+        std::vector<ConversationCheckpoint> checks(1);
+        const auto keep = [&] { return keep_parked_document(cache, prompt, live, checks, 3, true); };
+        checks[0].source = ConversationCheckpoint::kRoot;
+        check(!keep(), "a short history with its own root keeps the normal replacement order");
+        checks[0].source = ConversationCheckpoint::kTurnEnd;
+        checks.emplace_back();
+        check(!keep(), "a competing document keeps its checkpoints");
+        checks.pop_back();
+        prompt[0] = 2;
+        check(!keep(), "different system prompts do not defer replacement");
+        prompt[0] = 1;
+        live.push_back(3);
+        check(!keep(), "a multi-turn chat keeps the usual parking order");
+        live.pop_back();
+        prompt.resize(4097, 4);
+        check(!keep(), "the saved prefix must be at least sixteen times the longer short history");
+        prompt.pop_back();
+        check(keep() && keep() && keep() && !keep() && cache.bytes() == bytes && cache.size() == 1,
+              "one parked image survives three eligible replacements without a new allocation");
+        auto next = document(65536, 1).live.ids;
+        next.back() = 6;
+        check(cache.best(next, {}, true).tokens == 65536 && !cache.best(next, {}, false).tokens,
+              "the document resumes only with the same control vector");
+        next[65535] = 8;
+        check(!cache.best(next, {}, true).tokens, "an edit to the final saved token still misses");
+        check(cache.drop_untiered_park() && !keep(), "ordinary eviction can release the retained image");
+        cache.put_slot(document(65535, 1), 1);
+        prompt.resize(3);
+        check(!keep(), "a shorter saved prefix does not qualify");
+        cache.put_slot(document(65536, 4097), 1);
+        check(!keep(), "a checkpoint too far from the saved end does not qualify");
+        cache.put_slot(document(65536, 1), 1);
+        check(keep(), "a new image gets its own deferral budget");
+        cache.set_spill(true);
+        check(!keep(), "disk-backed slots keep normal replacement");
+        ConversationCache tier(4u << 20, 1);
+        tier.put_slot(document(65536, 1), 1);
+        check(tier.slot_size() == 1 && !keep_parked_document(tier, prompt, live, checks, 3, true),
+              "a budgeted RAM cache keeps normal replacement");
+    }
+    {
+        using namespace basalt::core;
         using basalt::program::serve::can_handoff_checkpoints;
         using basalt::program::serve::handoff_checkpoints;
         using basalt::program::serve::park_checkpoint_bytes;

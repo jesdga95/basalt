@@ -9,6 +9,33 @@
 
 namespace basalt::program::serve {
 
+// On a miss between two short, independent questions prefer the expensive document already parked.
+// Only replacement changes. Returning to the document still requires an exact prefix match.
+inline bool keep_parked_document(core::ConversationCache& cache, const std::vector<int32_t>& prompt,
+                                 const std::vector<int32_t>& live, const std::vector<core::ConversationCheckpoint>& checks,
+                                 int64_t marker, bool cvec) {
+    if (marker < 0 || prompt.size() > 8192 || live.size() > 8192 || checks.size() > 1 ||
+        (!checks.empty() && checks.front().source != core::ConversationCheckpoint::kTurnEnd)) return false;
+    const auto first = std::find(prompt.begin(), prompt.end(), marker);
+    if (first == prompt.end() || first - prompt.begin() >= 256) return false;
+    const auto prefix = first + 1 - prompt.begin();
+    const auto one_turn = [&](const auto& ids) {
+        return (int64_t) ids.size() > prefix && std::equal(prompt.begin(), first + 1, ids.begin()) &&
+               std::find(ids.begin() + prefix, ids.end(), marker) == ids.end();
+    };
+    if (!one_turn(prompt) || !one_turn(live)) return false;
+    const size_t minimum = std::max<size_t>(65536, 16 * std::max(prompt.size(), live.size()));
+    return cache.defer_untiered_park(3, [&](const core::SavedConversation& image) {
+        const size_t n = image.live.ids.size();
+        if (image.cvec != cvec || !image.live.imgs.empty() || !image.stage_images.empty() ||
+            n < minimum || !one_turn(image.live.ids)) return false;
+        for (const auto& c : image.checkpoints)
+            if (c.source == core::ConversationCheckpoint::kTurnEnd && c.imgs.empty() &&
+                c.ids.size() >= minimum && c.ids.size() <= n && n - c.ids.size() <= 4096) return true;
+        return false;
+    });
+}
+
 // Only a full switch abandons the outgoing chain. A tightly sized text
 // checkpoint has the same cache charge after a move as after a fresh copy.
 inline bool can_handoff_checkpoints(const std::vector<core::ConversationCheckpoint>& checks, int64_t kept) {

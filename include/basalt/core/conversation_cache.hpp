@@ -406,6 +406,7 @@ struct SavedConversation {
     /// budget like every other park, but kept past the budgeted-park count limit while the budget has room
     bool from_slot = false;
     bool recycle_segments = false; // an untiered park with an interchangeable fresh-capture layout
+    uint8_t park_deferrals = 0; // replacements skipped for this untiered image
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
@@ -686,6 +687,16 @@ public:
         return out;
     }
 
+    // Charge a skipped replacement to this image only. Eviction for memory pressure is unconditional.
+    template <class Keep>
+    bool defer_untiered_park(uint8_t limit, Keep keep) {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
+        auto& image = entries_.front();
+        if (image.park_deferrals >= limit || !keep(std::as_const(image))) return false;
+        ++image.park_deferrals;
+        return true;
+    }
+
     // Release the old one-slot park before allocating its replacement.
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
@@ -738,13 +749,8 @@ public:
         return !enabled() || holds(incoming, 0, warm_credit);
     }
 
-    /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots when the cache is disabled (the caller
-    /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
-    /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
-    /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
-    /// With the cache enabled every slot park counts toward the global budget: over it, the oldest parked
-    /// conversation leaves first across both kinds (budgeted before slots'), to the tier below when spilling.
-    /// What the park's page-lock got, nothing when the image went straight to the tier below.
+    /// Park an idle slot outside VRAM. Keep up to `keep` already admitted slots without a RAM tier,
+    /// or `max(keep, slots_)` within its budget. Return the page-lock figures for the new image.
     LockFigures put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
@@ -760,15 +766,9 @@ public:
             if (spill_) spilled_.push_back(std::move(image));
             return {};
         }
-        // Over the count limit the idle slots' own oldest leaves; over the global budget once this park is added,
-        // the oldest parked conversation leaves, the budgeted ones before the slots', to the tier below when spilling.
-        // Admission and eviction speak the same currency (accounted_bytes(), retained K/V included): the retained
-        // buffers are dropped - never spilled - to make room, and a single image larger than the budget is refused
-        // rather than inserted over it, so the budget stays a true bound (both reviewers' cases).
+        // At the slot limit evict the oldest slot, spilling to disk when enabled.
         while (slot_count_ >= limit && evict_oldest(true, recycle_limit)) {}
-        // Retained K/V is optional active storage: dropped FIRST, before any parked conversation (the RAM-shed
-        // contract). Eviction then runs on accounted_bytes() - the same currency admission uses - so a slot whose
-        // K/V was accounted at admission is counted when making room for this park.
+        // Admission and eviction both count retained K/V. Drop it first, then budgeted parks, then slots.
         const size_t room = enabled() ? budget_ - n - prefault_bytes() : 0;
         if (enabled() && accounted_bytes() > room) drop_reuse();
         while (enabled() && accounted_bytes() > room) {
