@@ -22,6 +22,7 @@ from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens, _clean_log_token
+from serve.handler_body import request_path
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
@@ -29,6 +30,41 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 
 class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
+
+    def _response_scope(self):
+        auth = self.headers.get("Authorization", "")
+        credential = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+        return (credential, self.headers.get("Origin", ""), self._session_id({}) or "")
+
+    def _stored_response(self, path, delete=False):
+        store = self._response_store()
+        if store is None or not path.startswith("/v1/responses/"):
+            return False
+        if not self._authorized() or self._foreign_page():
+            return True
+        rid = path[len("/v1/responses/"):]
+        try:
+            if "/" in rid or not rid.startswith("resp_"):
+                raise ResponsesError("response not found", code="not_found", status=404)
+            result = store.delete(self._response_scope(), rid) if delete else store.get(self._response_scope(), rid)["response"]
+            self._json(200, result)
+        except ResponsesError as e:
+            self._json(e.status, e.body())
+        return True
+
+    def _stream_error(self, obj) -> None:
+        """An error after the stream's headers went out (a request that waited for a swap), in the API's own form."""
+        path = request_path(self.path)
+        err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
+        if path == "/v1/messages":
+            data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
+        elif path == "/v1/responses":
+            data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
+                                                        ensure_ascii=False).encode() + b"\n\n"
+        else:
+            data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
+        self.wfile.write(data)
+        self.wfile.flush()
 
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
@@ -49,7 +85,7 @@ class ChatRoutes:
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
-        self._take_turn(bool(req.get("stream")), messages=messages)
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
@@ -262,7 +298,7 @@ class ChatRoutes:
         except ValueError as e:
             raise ResponsesError(str(e), "stop") from None
         self._open_live(responses_api.new_id("resp"), req)
-        self._take_turn(bool(req.get("stream")), messages=messages)
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         try:
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
@@ -296,7 +332,7 @@ class ChatRoutes:
         req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("msg_" + uuid.uuid4().hex[:24], req)
-        self._take_turn(bool(req.get("stream")), messages=messages)
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())

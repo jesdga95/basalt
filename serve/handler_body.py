@@ -12,6 +12,15 @@ import time
 from serve.engine.process import WakeEvent
 
 
+V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
+
+
+def request_path(target: str) -> str:
+    """The route of a request target: no query, no trailing slash, and a doubled /v1 of the two Anthropic paths undone."""
+    path = target.split("?")[0].rstrip("/")
+    return V1_V1_ALIASES.get(path, path)
+
+
 def _client_gone(sock) -> bool:
     if sock.recv(1, socket.MSG_PEEK) == b"":
         return True

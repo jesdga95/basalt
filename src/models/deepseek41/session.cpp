@@ -1,4 +1,5 @@
 // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
+#include "basalt/core/card_link.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -77,9 +78,8 @@ bool Session::init(std::string& err) {
     cs_[(size_t) 0].dev = m_.card_device(0);
     if (split_) {
         cs_[(size_t) 1].dev = m_.card_device(1);
-        int can = 0;
-        cudaDeviceCanAccessPeer(&can, cs_[(size_t) 0].dev, cs_[(size_t) 1].dev);
-        peer_ = can != 0;
+        peer_ = core::can_access_peer(cs_[(size_t) 0].dev, cs_[(size_t) 1].dev) &&
+                core::can_access_peer(cs_[(size_t) 1].dev, cs_[(size_t) 0].dev);
     }
     dump_dir_ = m_.diag_dump();
     const EngramInfo& en = m_.pack().engram;

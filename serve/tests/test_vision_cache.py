@@ -214,6 +214,20 @@ class VisionCache(BothPaths):
                 finally:
                     shutil.rmtree(v.dir, ignore_errors=True)
 
+    def test_video_reuse_obeys_encoder_budget(self):
+        for v in self.each_path():
+            def encode(video, out, words):
+                out.write_bytes(SVE)
+                return "OK 3 3 2 12 0.3,1.5,2.4"
+            v._encv = mock.Mock(side_effect=encode)
+            v.cache_limit = len(SVE)
+            for budget, calls in ((len(SVE), 1), (0, 1), (0, 2)):
+                v.cache_limit = budget
+                path, _ = v.encode_media([("video", b"clip", {})])
+                self.assertEqual(carried(path), [SVE])
+                self.assertEqual(v._encv.call_count, calls)
+                self.assertLessEqual(v.cache_bytes, budget)
+
     def test_a_request_with_more_images_than_fit(self):
         for v in self.each_path():
             images = [f"a{i}" for i in range(80)]
@@ -684,6 +698,28 @@ if __name__ == "__main__":
     unittest.main()
 
 class VideoDiskCache(unittest.TestCase):
+    def test_video_budget_preserves_the_configured_image_and_resident_limits(self):
+        for name, make in PATHS.items():
+            with self.subTest(path=name):
+                v = make()
+                self.addCleanup(shutil.rmtree, v.dir, True)
+                v.cache_limit, v.video_cache_bytes = 4, 24
+                v.media_cache, v._verified_blobs = True, {}
+
+                def encode(src, out, words):
+                    out.write_bytes(b'x' * 12)
+                    return 'OK 1 2 2 0 0.0'
+
+                v._encv = encode
+                v.encode_media([('video', b'clip', {})])
+                self.assertEqual(v.cache_bytes, 12)
+                self.assertLessEqual(sum(map(len, v._verified_blobs.values())), 4)
+                v.encode(blobs(['a']))
+                v.encode(blobs(['b']))
+                image_bytes = sum(entry[2] for key, entry in v.cache.items() if key not in v.videos)
+                self.assertLessEqual(image_bytes, 4)
+                self.assertEqual(len(v.videos), 1)
+
     def test_large_video_reuses_encoding_without_retaining_large_memory_blob(self):
         for name, make in PATHS.items():
             with self.subTest(path=name):
