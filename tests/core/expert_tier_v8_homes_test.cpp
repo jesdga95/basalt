@@ -153,6 +153,7 @@ int main() {
         if (ok4) {
             CHECK(tier4.spill().experts == (int64_t) kLayers * c.file);
             CHECK(tier4.ram_bytes() == c.ram_bytes);
+            CHECK(plan4.planned_ram_bytes == c.ram_bytes);
             const uint64_t uniform_h = (uint64_t) kLayers * 24ull * a_xl;
             const uint64_t actual_h = tier4.slots_by_card()[0].bytes;
             CHECK(actual_h < uniform_h);
@@ -278,6 +279,38 @@ int main() {
                         (unsigned long long) actual_all, (unsigned long long) exact_all,
                         (unsigned long long) uniform_all);
         }
+    }
+
+    // 3. A v8 pack with a uniform layer, which has a free RAM place whether or not the v8 layers do: the plan counts it.
+    {
+        core::ExpertTierSpec s6;
+        s6.area = "basalt test";
+        s6.name = "test-v8-homes-mixed";
+        s6.n_layers = kLayers;
+        s6.n_expert = kExperts;
+        s6.top_k = 4;
+        s6.n_embd = kDim;
+        s6.n_ff = kDim;
+        s6.layers = layers;
+        core::ExpertTierSpec::Layer uniform;
+        uniform.gu_type = kQ8_0;
+        uniform.d_type = kQ8_0;
+        uniform.blob_bytes = l_xl.bytes;
+        s6.layers[0] = uniform;
+        s6.path = path;
+        s6.fd = fd;
+        s6.range = core::FileRange(path, 0, data.size());
+        s6.diag_tier_vram = 24;
+        s6.diag_tier_ram = 24;
+        s6.diag_tier_frozen = true;
+        s6.keep_homes = true;
+        auto tier6 = std::make_unique<core::ExpertTier>(s6);
+        core::LoadPlan plan6;
+        core::ExpertTier::Reserve res6;
+        std::string err;
+        const bool ok6 = tier6->open(res6, h_rows, plan6, err);
+        if (!ok6) std::fprintf(stderr, "v8 mixed homes: %s\n", err.c_str());
+        CHECK(ok6 && tier6->ram_bytes() > 0 && plan6.planned_ram_bytes == tier6->ram_bytes());
     }
 
     cudaFreeHost(h_rows);
