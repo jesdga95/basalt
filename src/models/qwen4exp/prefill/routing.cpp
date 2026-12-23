@@ -110,54 +110,29 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         cands.reserve((size_t) m.g->n_expert);
         const bool ahead_ok = ahead_n > 0 && m.ahead_layer[l & 1] == l;
         const bool peer_excl = m.ring_peer != nullptr && m.ring_peer->exclusive();
-        const bool cpu_on = cpu_maybe && m.cpu_share_now > 0.0;
-        PeerCpuOffload cpu_offload;
-        if (cpu_on) {
-            cpu_offload.share = m.cpu_share_now;
-            cpu_offload.ram_cands.reserve((size_t) m.g->n_expert);
-        }
-        auto cpu_host_copy = [&](int32_t e, int32_t c) -> bool {
-            if (c > basalt::kernels::cpu::MAXT) return false;
-            int fd = -1;
-            uint64_t fo = 0;
-            return m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo);
-        };
+        const double cpu_share = (cpu_maybe && m.cpu_share_now > 0.0) ? m.cpu_share_now : 0.0;
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
             if (c == 0) continue;
             const bool on_main = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
-            const bool in_cache = m.cache && m.cache->slot_of(l, e) >= 0;
-            const bool excl_on_peer = peer_excl && m.ring_peer->has(l, e);
             if (on_main) {
                 ++n_main_exp;
                 main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
-                // Adaptive promotions update host_res independently of cache->slot_of(); match cpu_select()'s table.
-                if (cpu_on && !in_cache && !excl_on_peer) {
-                    ++cpu_offload.ram_stream_n;
-                    if (cpu_host_copy(e, c)) cpu_offload.ram_cands.push_back(CpuRamCand{e, c, 0ull});
-                }
                 continue;
             }
             const uint64_t eb = (uint64_t) lay.blob_size(l, e);
             if (ppc->peer && ppc->peer->has(l, e)) {
-                const bool cs = cpu_on && !excl_on_peer && !in_cache;
-                const bool ce = cs && cpu_host_copy(e, c);
-                cands.push_back(PeerCand{e, c, eb, cs, ce});
+                cands.push_back(PeerCand{e, c, eb});
             } else {
                 const bool in_ahead = ahead_ok && m.ahead_slot[l & 1][(size_t) e] >= 0;
-                const uint64_t sb = in_ahead ? 0ull : eb;
                 ++n_main_exp;
                 main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
-                ram_bytes += sb;
-                if (cpu_on && !in_cache && !excl_on_peer) {
-                    ++cpu_offload.ram_stream_n;
-                    if (cpu_host_copy(e, c)) cpu_offload.ram_cands.push_back(CpuRamCand{e, c, sb});
-                }
+                if (!in_ahead) ram_bytes += eb;
             }
         }
         const PeerDecision dec = balance_peer_layer(
             ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
-            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_on ? &cpu_offload : nullptr);
+            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share);
         for (int i = 0; i < dec.take; ++i) {
             on_peer[(size_t) cands[(size_t) i].expert] = 1;
             rows_peer += cands[(size_t) i].rows;

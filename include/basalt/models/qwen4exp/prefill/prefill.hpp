@@ -70,7 +70,7 @@ struct TpPleShare {
 struct PeerOptions {
     double main_link_gbps = 0.0;   ///< measured main card H2D bandwidth in GB/s (0: derive from device_rates)
     double peer_link_gbps = 0.0;   ///< measured peer card H2D bandwidth in GB/s (0: derive from device_rates)
-    bool calibrate = true;         ///< false under --reproducible: skip startup kernel probe, use analytical rates
+    bool measured_links = true;    ///< false under --reproducible: derive links from driver facts only
 };
 
 class Prefill {
@@ -217,8 +217,8 @@ public:
     bool route_hist_take(std::vector<uint32_t>& out, int64_t& tokens);
 
     /// multi-GPU: the experts the peer GPU holds are computed THERE for routed-only prompt chunks, balanced per layer
-    /// between the peer and main cards using startup-calibrated (or analytical, when `opts.calibrate` is false)
-    /// throughput rates.  Allocates the peer's buffers for routed-only chunks.
+    /// between the peer and main cards from hardware throughput rates and host link bandwidths.  Allocates the peer's
+    /// buffers for routed-only chunks.
     bool set_peer(core::PeerExperts* peer, std::string& err, PeerOptions opts = {});
     /// The bytes `set_peer` needs on both cards (including the host-memory mappings), and in pinned host memory.
     struct PeerMemory { uint64_t main = 0, peer = 0, host = 0; };

@@ -204,7 +204,7 @@ main card that holds every expert a peer holds copies only.
   GLM-5.3-Flash give each peer a contiguous block of layers, sized to its room - for one GLM peer that is the whole model, holding as
   many experts of every layer as its VRAM pays for (`expert homes of 288 per layer: main card 0, second card 49, RAM 239`).
 - **Prompt rows.** A peer also computes its experts' share of each prompt chunk: Flash-Next balances each routed-only layer
-  (below `kStreamAllMinPeer`) between the peer and main card using startup-calibrated rates (analytical under `--reproducible`).
+  (below `kStreamAllMinPeer`) between the peer and main card from hardware throughput rates and host links (driver-only under `--reproducible`).
   A model whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that
   model, and it asks for no prompt-staging buffers at all. Inkling prices each layer's take with the shared `peer_take` price. At
   load, an estimated row distribution decides which layers the peer prefill arena holds host copies of (filled at load); at prompt

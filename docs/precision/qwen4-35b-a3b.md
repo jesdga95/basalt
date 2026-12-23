@@ -177,21 +177,21 @@ with 8-bit activations (q8_1), the main card with FP4 activations (W4A4). Below 
 expert that moves to the other card can then change only the rounding. Decode does not change.
 
 The published NVFP4 pack over the whole quality suite (417 conversations, 205,459 assistant rows), `--kv fp16`, `--prefill 2048`,
-RTX 5090 with an RTX 4090 peer, half of the experts on each card. The baseline (`88f646f57`) gives the peer all of its experts in
-chunks of up to 767 tokens and none in larger chunks. The balanced build is `55c3bc0c3`:
+RTX 5090 with an RTX 4090 peer, half of the experts on each card. The baseline (`62a3710b7`) gives the peer all of its experts in
+chunks of up to 767 tokens and none in larger chunks. The balanced build uses hardware-derived analytical rates:
 
 | Prompt rows on the peer | KLD mean | Top-1 | PPL ratio |
 | --- | ---: | ---: | ---: |
 | fixed limit, 767 tokens | 0.07188 ± 0.00364 | 93.625 ± 0.243% | 1.04716 ± 0.00259 |
-| balanced per layer | 0.07177 ± 0.00362 | 93.612 ± 0.248% | 1.04763 ± 0.00263 |
+| balanced per layer | 0.07159 ± 0.00364 | 93.642 ± 0.249% | 1.04761 ± 0.00263 |
 
-Paired on the same rows, the balanced build changes KLD by -0.00011 ± 0.00025 and top-1 by -0.013 ± 0.033 points: no measurable
-difference. Only the 7 long conversations (4,011 rows) have prompts of 1,024 tokens or more, where the precision can change. On
-those, KLD changes by -0.0006 ± 0.0029 and top-1 by -0.12 ± 0.49 points, so the suite cannot show a small effect there.
+Paired on the same rows (2,000 conversation-bootstrap resamples, 1 SE), the balanced build changes KLD by -0.00029 ± 0.00025 and
+top-1 by +0.017 ± 0.034 points: no measurable difference. Only the 7 long conversations (4,011 rows) have prompts of 1,024 tokens
+or more, where the precision can change. On those, KLD changes by -0.00336 ± 0.00195 and top-1 by +0.025 ± 0.410 points (4 lower
+and 3 higher, within the 95% interval), so the suite cannot show a small effect there.
 
-The balancer measures the two cards at each start, so the experts that the peer takes can change between starts, and the score
-with them. Each build ran once; the paired errors cover the choice of conversations, not this change between starts. With
-`--reproducible` it uses fixed rates and the split is the same each time.
+Rates are derived from hardware properties and startup host-link measurements (driver-only link facts under `--reproducible`),
+with no startup kernel micro-probing, so the per-layer split is deterministic across starts.
 
 ```sh
 basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0

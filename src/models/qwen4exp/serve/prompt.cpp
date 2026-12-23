@@ -354,7 +354,7 @@ int Engine::init_prompt() {
         basalt::prefill::PeerOptions po;
         po.main_link_gbps = main_link_gbps;
         po.peer_link_gbps = peer_link_gbps;
-        po.calibrate = !o.reproducible;
+        po.measured_links = !o.reproducible;
         if (!sp.set_peer(&peer, err, po)) {
             basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
