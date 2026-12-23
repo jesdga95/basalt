@@ -22,6 +22,11 @@ struct ToolForm {
     std::string call_join, call_join_end;
     /// Prefix before NAME + call_join_end on the first call when ToolGrammarOptions::include_head enforces a forced opening.
     std::string call_head;
+    /// Optional, with call_head and call_join_end (a control token): the first characters of call_open. The guard then
+    /// holds a call from its message's start, not from the whole trigger: once a header names a tool of the request, or a
+    /// message opens with call_start. A control token of this form is structure to it, never text: not in a parameter's
+    /// value, and not after call_start. The same characters spelled out in ordinary tokens stay text.
+    std::string call_start;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the

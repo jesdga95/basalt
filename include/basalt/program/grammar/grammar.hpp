@@ -163,6 +163,9 @@ public:
     /// Advances over a token's bytes. False, with the state unchanged, if the bytes leave the language. `token_id`
     /// is checked against the trigger tokens while inactive, and against <[id]> references while active.
     bool accept(std::string_view bytes, int32_t token_id = -1);
+    /// Starts a state that waits for its trigger, at the root and with `text` already written. False, with the state
+    /// unchanged, if it is active already or the grammar does not take the text.
+    bool start(std::string_view text);
     /// Whether accept(bytes, token_id) would succeed; the state is not changed.
     bool allows(std::string_view bytes, int32_t token_id = -1) const;
     /// Whether an end token is allowed now.

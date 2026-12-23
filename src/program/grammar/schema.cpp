@@ -81,6 +81,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             ToolGrammarOptions opt;
             opt.answer_schema = schema;
             opt.multiple_calls = parallel_calls(req);
+            opt.take_head = !tool_form().call_start.empty();
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
         } else {
             gbnf = json_schema_to_gbnf(schema, err, reply_form().answer_header);
@@ -135,6 +136,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         ToolGrammarOptions opt;
         opt.multiple_calls = parallel_calls(req);
         opt.include_head = out.must_call && !out.think && !tool_form().call_head.empty();
+        opt.take_head = !tool_form().call_start.empty();
         gbnf = tool_call_gbnf(list.dump(), opt, err);
         if (!opt.include_head) {
             if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
