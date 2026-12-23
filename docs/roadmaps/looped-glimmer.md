@@ -183,3 +183,48 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
 - 2026-12-23 (later): loop tests 3/5 pass (schedule, checkpoint 71/71, kernels parity); baseline run in the 5090
   window: stock Glimmer NVFP4 KLD 0.04925 / top-1 93.09% (matches docs), Amuse-Glummer KLD 0.5161 / top-1 77.90%; :8011
   restarted 14:46 EST. Dispatch lanes repointed from dead :8892 to the DeepSeek :8000 serve.
+
+## Design inputs — pending PRs
+
+Reviewed 2026-12-23 via `gh pr view` / `gh pr diff` on `jesdga95/basalt` (PRs #1219, #2497, #1161, #1427).
+Baseline for comparison: PR #2534, already merged into `loop/shared-core` — generic visit schedule, v3
+checkpoint reader (core LoRAs, optional coda LoRAs, per-pass gates), fixed-order row kernels, LoopCD kernel;
+it refuses `loop_cd_omega != 0` in the shared reader, has no adaptive gate or 1x cache, and does not adopt
+Strata's schema.
+
+- **#1219 — qwen4exp loop adapter, v4 checkpoints (open).** Beyond #2534: v4 `delta_rms_match` (tanh
+  gates + per-stream RMS-matched low-rank delta combine) and sparse `HCCrossPassMixer`; a built-in
+  per-token LoopCD-Hidden schedule (omega holds through early thinking, decays linearly over 6000..14000
+  generated tokens, zeroes at `</think>`; staged per row as `h_cd_omega_`/`m_cd_omega_`); conversation-cache
+  identity hashing adapter file + pass/core/coda/CD settings; DFlash 2 taps gated across passes; refuses
+  `--gpu-mode split`. *Dense Glimmer:* the per-token LoopCD decay/shutoff schedule is model-agnostic and
+  reusable for any LoopCD exit; v4 checkpoint support is compatibility only. MoE/GDN/QSA plumbing does not
+  apply; cache isolation is our existing `disk_identity_extra` follow-up.
+- **#2497 — adaptive gate + 1x cache (open, stacked on #2534).** Beyond #2534: per-token early exit from
+  the 4-stream Hyper-Connection syndrome after passes 0/1 with `--loop-tau-p1` / `--loop-tau-p2`
+  (defaults 2.536153 / 2.607781; prompt path always full passes); `--loop-cache-1x` snapshots/restores the
+  pass-0 GDN/QSA slots so later passes reuse them and keep pass-0 recurrent state; `--loop-cal-dump` /
+  `--loop-stats`; reader accepts zero-LoRA sidecars and `[passes, hc, n_embd]` gate tensors. *Dense
+  Glimmer:* early exit is the idea worth porting, but the syndrome is defined on Hyper-Connection streams
+  and museglimmer is a plain dense residual stack with shared KV — we need an equivalent confidence signal
+  (e.g. residual change between passes or a learned gate) and thresholds calibrated on our pack. 1x cache
+  is mostly redundant: the prompt runs once and passes reuse the KV frames, so per-pass state is small;
+  keep only if state growth is measured.
+- **#1161 — draft loop adapter for Qwen3.8 (open, superseded by #1219).** Per-pass gate formula
+  `1 + pass_delta[slot(p-1)] + rem_delta[slot(T-1-p)]`, `--loop-cd-ref prev|first` (chooses the first-pass
+  anchor vs the previous pass as LoopCD reference), one extra GDN/QSA ring per visit, version-3-only reader,
+  refuses layer split and batch windows, no batched prompt extra passes. *Dense Glimmer:* `cd_ref` is a
+  free LoopCD design knob; the rest is subsumed by #1219/#2534.
+- **#1427 — DeepSeek-V4.1-Flash loop adapter (closed, self-contained, not on shared core).** Strict
+  `sushi-dsv41-loop-v1` loader (refuses `delta_rms_match=true`, unknown `lora_round`, passes above
+  `trained_passes`); grouped 8-group `wo_a` LoRA kernel; per-pass SWA KV rings in pooled memory counted in
+  `kv_floor_bytes` and turn checkpoints; `ModelDesc::state_identity` hashing adapter fingerprint + passes +
+  core/coda + `cd_omega`; tier layer-slot weights composed multiplicatively with passes; prefill skip depth
+  scaled by effective depth; CUDA-graph headroom reserve with eager fallback. Same `--loop-cd-omega` decay
+  schedule as #1219. *Dense Glimmer:* state-identity hashing and depth-scaled prefill/tiering are useful
+  patterns; per-pass KV rings should not be needed because Glimmer passes share frames.
+- **Strata dual coda / per-token cd_omega.** None of the four diffs implements `strata_dual_coda_loop_v1`
+  or a dual coda; #2534's description names it as a 15-target schema with per-token `cd_omega` that the
+  shared core does not adopt (and #2534 rejects `loop_cd_omega != 0`). Per-token omega here is only the
+  fixed decay schedule (#1219/#1427) or per-row staging (#1219). Learned per-token omega or dual coda
+  would be new local work, not an upstream lift.
