@@ -7,10 +7,10 @@ page. With `--web-port`, the console and the Requests page answer on the page's 
 
 ## The top bar
 
-From the left: the model control, the two pages (Console and Requests, with a count of the requests running), Chat, Share,
-the cogwheel and the `...` menu.
+From the left: the version, the two pages (Console and Requests, with a count of the requests running), the model control, then
+the icons: Chat, Share, the cogwheel and the `...` menu.
 
-- **The model control** names the model and its state; its menu lists every configured model with a power icon (load or
+- **The model control** names the model, with its state as the colour of its outline; its menu lists every configured model with a power icon (load or
   unload) and a sleep icon ([start-up](running.md#start-up)). Each row has a facts line, the context, the cards and an icon
   for image or video input, with the KV type and slots in its tooltip; click the name to copy it. Unload and Sleep are off, with
   the reason, while the model has a request running or queued. With several loaded, the control counts them.
