@@ -24,17 +24,14 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions) +
                                   ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey) +
                                   park_checkpoint_bytes(cks, false).image;
-        // Over the writer's queue cap, short on RAM, or --conversation-cache-park-mode stream: written from the
-        // session, with no image of it in RAM; the writer's queue holds none of it, so its cap does not apply
-        // (write_streamed asks the disk tier whether it takes it)
-        if (chosen_park_route(session().streams_cells(), snapshot > disk_queue_cap(), capture_admit(snapshot, floor)) ==
-            basalt::program::serve::ParkRoute::Stream) {
+        const uint64_t cap = disk_queue_cap();
+        const auto write_from_session = [&](bool* refused_out) {
             const auto t0 = Clock::now();
             std::string se;
             bool refused_before = false;
             const bool stored = write_streamed(ids, imgs, cks, cvec, guard_park_floor(),
                                                "disk write", se, true, nullptr, &refused_before);
-            if (!stored && !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
+            if (refused_out != nullptr) *refused_out = refused_before;
             if (stored) {
                 // between requests the caller goes on while one was written: only what it will not find to write again
                 if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
@@ -42,12 +39,23 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
                     basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
                                       "(written from the session in %.0f ms)", ids.size(),
                                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                return;
             }
+            return stored;
+        };
+        // Over the writer's queue cap, short on RAM, or --conversation-cache-park-mode stream: written from the
+        // session, with no image of it in RAM; the writer's queue holds none of it, so its cap does not apply
+        // (write_streamed asks the disk tier whether it takes it)
+        const bool stream_tried = chosen_park_route(session().streams_cells(), snapshot > cap,
+                                                    capture_admit(snapshot, floor)) ==
+                                  basalt::program::serve::ParkRoute::Stream;
+        if (stream_tried) {
+            bool refused_before = false;
+            const bool stored = write_from_session(&refused_before);
+            if (stored || !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
             // refused before it began: the image route below is the one the routes of auto would have offered
         }
-        if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
-        if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
+        if (!disk.fits(snapshot, cap)) return;   // no copy the writer drops
+        if (!disk.takes(snapshot, cap)) return;   // nor one its queue refuses now (the next idle spell asks again)
         if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
         basalt::core::SavedConversation image;
         std::string se;
@@ -55,7 +63,13 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
             return;
         }
-        if (disk.put(std::move(image), disk_queue_cap())) ++written;
+        if (basalt::program::serve::spill_streams_after_capture(
+                park_mode_route(), session().streams_cells(), stream_tried, image.bytes(), cap)) {
+            image = {};
+            write_from_session(nullptr);
+            return;
+        }
+        if (disk.put(std::move(image), cap)) ++written;
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
