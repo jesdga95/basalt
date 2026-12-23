@@ -6,6 +6,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -127,6 +128,7 @@ int main() {
                 CHECK(n_res == expect_slots);
             };
             verify_vram(full_slots);
+            CHECK(!tier.keep_for_prompt(0, tier.free_floor()));
             Lcg ru{2026};
             for (int t = 0; t < 200; ++t) {
                 tier.begin_token(4);
@@ -187,6 +189,68 @@ int main() {
                         (long long) full_slots, (long long) shrunk_slots, (long long) tier.slots(),
                         (long long) tier.offloaded(), (long long) tier.file_lookups());
         }
+    }
+
+    // Keep an extension larger than the staging ring. Give up its tail, then check every visible
+    // blob during the prompt, after remapping, and after a retry that needs the rest of the arena.
+    {
+        auto spec = s;
+        spec.keep_direct = true;
+        spec.lend_segment = 2ull << 20;
+        spec.diag_tier_vram = 36;
+        auto p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *p;
+        uint64_t free_b = 0, total_b = 0;
+        std::string err;
+        CHECK(core::device_memory(-1, free_b, total_b, err));
+        core::ExpertTier::Reserve reserve;
+        const uint64_t base = kLayers * kSlots * ((blob + 255) / 256 * 256);
+        if (free_b > platform::ram_reserve() + base) reserve.homes = free_b - platform::ram_reserve() - base;
+        core::LoadPlan plan;
+        core::Loader loader;
+        if (!tier.open(reserve, h_rows, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "direct extension setup: %s\n", err.c_str());
+            return 1;
+        }
+        const int64_t full = tier.slots();
+        const uint64_t floor = tier.free_floor();
+        std::vector<uint8_t> back(blob);
+        auto resident = [&]() {
+            std::vector<int> ids;
+            for (int l = 0; l < kLayers; ++l) {
+                for (int e = 0; e < kExperts; ++e) {
+                    const auto src = tier.locate(l, e);
+                    if (!src.dev) continue;
+                    const int id = l * kExperts + e;
+                    ids.push_back(id);
+                    CHECK(cudaMemcpy(back.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(std::memcmp(back.data(), data.data() + id * blob, blob) == 0);
+                }
+            }
+            return ids;
+        };
+        const auto all = resident();
+        CHECK((int64_t) all.size() == full);
+        CHECK(!tier.keep_for_prompt(UINT64_MAX, floor));
+        CHECK(tier.keep_for_prompt(0, floor));
+        const int64_t homes = tier.slots();
+        CHECK(homes < full && resident() == all);
+        tier.grow();
+        CHECK(!tier.keeping_for_prompt() && resident() == all);
+        const uint64_t mapped = tier.slots_by_card().front().bytes;
+        if (core::vmm::supported() && core::vmm::granularity() <= spec.lend_segment) {
+            CHECK(tier.keep_for_prompt(1, floor));
+            const auto part = resident();
+            CHECK((int64_t) part.size() > homes && (int64_t) part.size() < full);
+            CHECK(tier.slots_by_card().front().bytes < mapped);
+            tier.grow();
+            CHECK(tier.slots_by_card().front().bytes == mapped && resident() == all);
+        }
+        CHECK(tier.keep_for_prompt(0, floor));
+        tier.lend_all();
+        CHECK(!tier.keeping_for_prompt() && (int64_t) resident().size() == homes);
+        tier.grow();
+        CHECK(resident() == all);
     }
 
     // First use stays on the CPU. A repeat can replace an untouched slot alongside another CPU read.
@@ -334,6 +398,7 @@ int main() {
         if (v8_fd >= 0) {
             core::ExpertTierSpec sv = s;
             sv.name = "test-uma-direct-v8";
+            sv.keep_direct = true;
             sv.layers = v8_layers;
             sv.path = v8_path;
             sv.fd = v8_fd;
@@ -399,6 +464,10 @@ int main() {
                 }
                 CHECK(cudaStreamSynchronize(st) == cudaSuccess);
                 tier.settle();
+                verify_v8();
+                CHECK(tier.keep_for_prompt(0, tier.free_floor()));
+                verify_v8();
+                tier.grow();
                 verify_v8();
                 tier.shrink();
                 verify_v8();

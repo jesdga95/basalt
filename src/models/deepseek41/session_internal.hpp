@@ -268,7 +268,7 @@ private:
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
-    void open_prompt_path(int n_tokens);
+    bool open_prompt_path(int n_tokens);
     void settle_tier();
     void forget_tier_use();
     void release_short_prompt();

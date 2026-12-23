@@ -141,9 +141,12 @@ modes it runs.
 ## Long prompts
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
-- A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
+- A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
   order; if the card can no longer hold them, that is an error, not a smaller tier.
+- On one integrated GPU with all-STQ experts spilling directly to SSD, the read keeps the extra experts that fit beside
+  its workspace, KV growth and memory reserve. With virtual memory it can release just the tail of that allocation.
+  Returning to decode reuses the weights in compatible slots and reads the remaining experts from disk.
 - With a peer card, each layer of a chunk splits its experts: the card holding that layer computes its own and a share of the
   RAM ones, read over its own PCIe link, while the main card computes the rest; the share is priced from each card's link and SM
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized.
