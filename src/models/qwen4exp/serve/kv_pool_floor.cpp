@@ -8,6 +8,7 @@
 #include "pool_floor_room.hpp"
 
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -62,8 +63,9 @@ bool Engine::hold_pool_floor(std::string& e) {
         // and its draft K/V rides with it, so it maps differently from the others); what the side's other sessions keep
         // backed beside them (a layer split's solo sessions) is held with the floor's first conversation
         const basalt::core::SessionState* own = k == 0 ? &ss : &stages[(size_t) k - 1]->ss;   // the side's own session (owns the rope table)
+        std::unordered_set<unsigned long long> seen;
         uint64_t held = 0;
-        for (int b = 0; b < n; ++b) held += basalt::core::session_kv_mapped_bytes(stage_state((size_t) k, b));
+        for (int b = 0; b < n; ++b) held += basalt::core::session_kv_unique_mapped_bytes(stage_state((size_t) k, b), seen);
         const uint64_t out = kv_pools[(size_t) k]->reservoir.owned_bytes(), beside = out > held ? out - held : 0;
         // a conversation's pages from the geometry, as --gpu-plan counts them: slot b's session (session_kv_floor_bytes) and,
         // on CUDA0, its draft K/V store and, for the card's own session, the main sequence's or the drafter's working K/V

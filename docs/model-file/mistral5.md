@@ -35,7 +35,7 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
 | Sparse attention projections, indexer queries | MXFP8 under the release's own block-32 scales |
 | Shared experts, dense MLPs, MTP input projection | MXFP8 under the release's own block-32 scales |
 | DeltaProduct mixer projections | MXFP8, the smallest power-of-two scale per 32 values |
-| Output head | MXFP8, the smallest power-of-two scale per 32 values (the drafter screens with a 2-bit copy of it made at load; the main model verifies) |
+| Output head | MXFP8, the smallest power-of-two scale per 32 values (the drafter screens with a 2-bit copy of its rows made at load; the main model verifies, in one-request windows through a 2-bit copy of the whole head where the card has room) |
 | Token embedding, routers, latent projections, decay and beta projections, indexer keys and head weights | BF16, as stored |
 | Norms, short convolutions, decay terms, residual streams' read, write and retain logits, router biases | F32 |
 | Vision tower, merger and adapter | BF16, as stored |
