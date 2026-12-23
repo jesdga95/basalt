@@ -138,7 +138,7 @@ public:
                         const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(size_t held, int64_t kept) override;
-    bool park_untiered();
+    bool park_untiered(bool handoff);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
@@ -146,6 +146,10 @@ public:
     bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
     bool slot_copy_possible(int b, int64_t positions) override {
         return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+    }
+    bool checkpoint_copies(int b, int64_t positions) const override {
+        return bs.size() > 1 && !bs[(size_t) b].swapped &&
+               sessions_[b == 0 ? 1 : 0]->can_copy_cells_from(*sessions_[(size_t) b], positions);
     }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
@@ -163,6 +167,9 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
+    bool pool_trim_partials(int b);
+    bool release_partials(int b);
+    basalt::model::Result pool_admit(int b, int64_t positions);
     basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;
@@ -355,6 +362,9 @@ public:
 
 private:
     Flow prepare_image() override;
+    void shift_media(int64_t delta) override {
+        for (Block& b : blocks_) b.at += delta;
+    }
     int64_t held_tokens();
     std::string rows_needed(int64_t from) const;
     Flow admit_room() override;
@@ -380,6 +390,7 @@ private:
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
+    int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
     DoneCounts done_counts() override;
     void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
     void progress_line(const char* tag, int64_t at_pos);

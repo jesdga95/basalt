@@ -192,6 +192,8 @@ struct AttnPrompt {
     void* stage_k = nullptr;
     void* stage_v = nullptr;
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
+    void* stage_state = nullptr;        ///< global INT8 across stages, four (max, sum) float pairs per row and head
+    size_t stage_state_bytes = 0;
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
@@ -202,6 +204,10 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 /// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm = true);
+/// embed_rows over an MXFP8 table [n_rows][width] (132 bytes per 128 values, width a multiple of 128): the E4M3 code
+/// times the UE8M0 scale of its 32 values.
+void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                    bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed

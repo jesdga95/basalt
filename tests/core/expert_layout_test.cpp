@@ -191,7 +191,7 @@ void per_expert() {
     bad_max.replace(bad_max.find(needle), needle.size(), repl);
     check(!load(bad_max, 2, 3, err), "v8 layer max_blob mismatch is refused");
 
-    // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 21 rates
+    // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 25 rates
     err.clear();
     const int t38 = c::kStqPairTypeBase + (38 - 24) / 2;
     const int t42 = c::kStqPairTypeBase + (42 - 24) / 2;
@@ -217,8 +217,8 @@ void per_expert() {
     bool desc_ok = true;
     for (int gn = c::kStqPairMinN; gn <= c::kStqPairMaxN; gn += 2) {
         const int dn = (gn + 2 <= c::kStqPairMaxN) ? gn + 2 : gn;
-        const int gt = c::kStqPairTypeBase + (gn - 24) / 2;
-        const int dt = c::kStqPairTypeBase + (dn - 24) / 2;
+        const int gt = c::stq_pair_type_from_n(gn);
+        const int dt = c::stq_pair_type_from_n(dn);
         const auto lay = basalt::kernels::exl3_expert_layout(gt, dt, 2048, 512);
         const auto desc = basalt::kernels::exl3_expert_desc_pair1(gt, dt, 2048, 512);
         desc_ok = desc_ok && desc.gu_n == gn && desc.d_n == dn && desc.up_off == lay.up_off &&
@@ -226,7 +226,7 @@ void per_expert() {
                   desc.vec_off == lay.bytes - c::exl3_vec_bytes(2048, 512) && desc.gu_mult != 0 &&
                   desc.d_mult != 0;
     }
-    check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 21 PAIR1 rates (2048x512)");
+    check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 25 PAIR1 rates (2048x512)");
 }
 }  // namespace
 
