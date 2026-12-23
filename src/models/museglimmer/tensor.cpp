@@ -71,6 +71,10 @@ bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& er
         err = "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
         return false;
     }
+    if (pack_.mx8) {
+        err = "gpu-mode tensor: 8-bit (MXFP8) packs run on one card or split mode";
+        return false;
+    }
     if (cards.cards.size() != kTensorCards) {
         err = "gpu-mode tensor: requires 2 GPUs";
         return false;
@@ -318,6 +322,10 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
     const Geometry& g = pack.geo;
     if (pack.has_stq) {
         p.why = "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
+        return;
+    }
+    if (pack.mx8) {
+        p.why = "gpu-mode tensor: 8-bit (MXFP8) packs run on one card or split mode";
         return;
     }
     std::string fit_err;
