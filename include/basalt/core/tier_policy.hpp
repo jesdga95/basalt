@@ -613,6 +613,10 @@ inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, ui
     return slots_beside(free_bytes, room + floor, one_each, limit - per_layer);
 }
 
+/// What a prompt's staging (`staging` bytes) needs free on the card while the copies beside the homes are open: they close
+/// before the staging opens and leave it their bytes (`beside`).
+inline uint64_t staging_room(uint64_t staging, uint64_t beside) { return staging > beside ? staging - beside : 0; }
+
 /// The bytes of a KV floor held before the tier opens that an arrangement counts free: the floor (`floor_bytes`), at most
 /// one whole-context conversation (`one_conv`) and the caches' share of the room the arrangement leaves (`caches`), never
 /// the kernel modules' part of that room (`beside` less `modules`). Prompt workspaces cannot live in a floor's pages, so

@@ -564,8 +564,10 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
     // an expert tier's prompt stages up to stage_experts of a layer's experts in two buffers (core::ExpertStaging): that
-    // room must be free before the pool takes it
-    const uint64_t staging = m.o.tier ? 2 * (uint64_t) m.o.stage_experts * m.o.stage_slot + 4096 : 0;
+    // room must be free before the pool takes it, less what the tier's copies beside the homes give back for it
+    const uint64_t staging = m.o.tier ? core::policy::staging_room(2 * (uint64_t) m.o.stage_experts * m.o.stage_slot + 4096,
+                                                                   m.o.tier->beside_bytes())
+                                      : 0;
     const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g)) + staging;
     return free_b > spare ? free_b - spare : 0;
 }
