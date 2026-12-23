@@ -2,17 +2,25 @@
 with the tool offered is the call. The parsers whose dialects have their own test of this are not repeated here."""
 import unittest
 
-from serve.models import ernie55, glm5next
+from serve.models import deepseek41, ernie55, glm5next
+from serve.models.deepseek41 import DeepSeek41
 from serve.models.ernie55 import Ernie55
 from serve.models.glm5next import Glm5Next
+from serve.models.hy4flash import Hy4Flash
 from serve.models.qwen import Qwen
 
 TOOL = {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+HY4 = Hy4Flash()
+T = HY4.tags
 DIALECTS = {
     "qwen": (Qwen(), "</think>", "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"),
     "glm": (Glm5Next(), glm5next.THINK_END, "<tool_call>read<arg_key>path</arg_key><arg_value>a.py</arg_value></tool_call>"),
     "ernie": (Ernie55(), ernie55.THINK_END, '<ernie:tool_call>\n<invoke name="read"><parameter name="path">a.py</parameter>'
                                             "</invoke>\n</ernie:tool_call>"),
+    "hy4": (HY4, T.think_end, f"{T.calls}{T.call}read{T.key}path{T.key_end}{T.value}a.py{T.value_end}{T.call_end}{T.calls_end}"),
+    "deepseek": (DeepSeek41(), deepseek41.THINK_END,
+                 '<｜DSML｜ calls>\n<｜DSML｜ invoke name="read">\n<｜DSML｜ parameter name="path" string="true">a.py'
+                 "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
 }
 
 
@@ -55,6 +63,9 @@ class CallsWithoutTools(unittest.TestCase):
         self.check_text("plan\nCALL", "Answer.", thinking=True)
         self.check_text("plan\nCALL\nmore", "Look:\nCALL", thinking=True)
         self.check_text("plan\nCALL", "", thinking=True, closed=False)
+
+    def test_a_call_after_an_empty_thinking_is_the_answers(self):
+        self.check_text("", "CALL\n\nAfter", thinking=True)
 
     def test_the_offered_tool_is_called(self):
         def want(events, call):
