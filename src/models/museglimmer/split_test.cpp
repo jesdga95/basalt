@@ -69,21 +69,25 @@ int main() {
         pair.first = {0, 30};
         pair.devices = {0, 1};
         pair.n_layers = 52;
-        check(stage_first_int8(weights, pair, 0, KvType::I8) && !stage_first_int8(weights, pair, 30, KvType::I8),
-              "only the first card can stage in the spare NVFP4 buffers");
+        const auto stages = [&](KvType kv, SplitStage first, SplitStage second) {
+            return split_stage(weights, pair, 0, kv) == first && split_stage(weights, pair, 30, kv) == second;
+        };
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "both cards can stage long INT8 reads");
+        pair.devices = {1, 0};
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "staging follows the split in either order");
         for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
-            check(!stage_first_int8(weights, pair, 0, kv), "split staging is limited to INT8 cells");
+            check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
         weights.has_stq = true;
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "STQ keeps its prompt workspace");
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
         weights.has_stq = false;
         weights.mx8 = true;
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "MXFP8 has no packed NVFP4 down input");
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "MXFP8 has no packed NVFP4 down input");
         weights.mx8 = false;
-        pair.devices[1] = 0;
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "a repeated device is excluded");
+        pair.devices = {0, 0};
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "a repeated device cannot lend the down input");
         pair.first.push_back(44);
         pair.devices = {0, 1, 2};
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "other split widths keep their existing attention");
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "other split widths keep their existing attention");
     }
     Pack p;
     p.geo.n_layers = 4;

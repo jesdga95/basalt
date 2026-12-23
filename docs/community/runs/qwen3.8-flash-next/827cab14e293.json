@@ -1,0 +1,47 @@
+{
+  "submitter": "jayrodge",
+  "date": "2026-12-23",
+  "commit": "f570e799e3",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 24.4,
+      "sm_mhz": 2932,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 6000 Ada Generation",
+      "vram_gib": 48,
+      "power_w": 300,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 12.2,
+      "sm_mhz": 2835,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "Intel Core i9-14900K, 24 cores",
+  "ram_gbps": 58.7,
+  "os": "Linux",
+  "quant": "IQ2_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 5219.4,
+  "prefill_64k_tps": 8634.7,
+  "decode_tps": 553.0,
+  "decode_conv_tps": 380.8,
+  "decode_struct_tps": 674.5,
+  "decode_prose_tps": 315.6,
+  "accept_conv_pct": 70.3,
+  "accept_struct_pct": 93.8,
+  "accept_prose_pct": 63.3,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}
