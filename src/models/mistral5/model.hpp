@@ -379,9 +379,6 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(const Geometry& g, std::vector<int32_t>& ids, std::string& path, std::string& note);
-/// What of the pack --gpu-mode tensor does not compute (the router's bias on the logits, a floor on the decay, a drafter
-/// routing after its mixer), or empty when it runs the pack.
-std::string tensor_unsupported(const Pack& p);
 /// Tensor mode's exchange pairs, floats a slot of their FP32 inboxes: the decode pair a verify window's rows of
 /// [residual | latent] and at least 65536 (which gives it the head's top-k inbox), the side stream's pair a window's
 /// latents, the drafter's pair one row of both.

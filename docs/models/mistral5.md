@@ -249,8 +249,7 @@ the other (the hot ones, half the drafter's layer on each), every expert stays i
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`). It runs
-Nano only: a Flash pack (the router's bias on the logits, the decay floor, a drafter routing after its mixer) is refused, and
-`--gpu-mode peer` runs it.
+Nano and Flash; Flash's drafter routes after its attention, which takes three of the cards' sums a draft step instead of two.
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
