@@ -10,17 +10,29 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
+
+struct LiveTick {
+    const model::PrefillCallbacks* callbacks;
+    int rows;
+};
+
+void CUDART_CB report_live(void* arg) {
+    const auto& tick = *static_cast<const LiveTick*>(arg);
+    tick.callbacks->live(tick.rows);
+}
 }
 
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
-bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
+bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                           const model::PrefillCallbacks& callbacks, int base) {
     const int E = g_.n_embd;
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
@@ -52,9 +64,26 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        // The next block starts after every chunk of the previous block. Count it once,
+        // when the stream gets there, rather than when the host enqueues the work.
+        const size_t blocks = m_.blocks().size();
+        std::vector<LiveTick> ticks(callbacks.live ? blocks : 0);
+        struct Drain {
+            cudaStream_t stream;
+            bool queued = false;
+            ~Drain() { if (queued) cudaStreamSynchronize(stream); }
+        } drain{stream_};   // the callbacks borrow ticks, including on an error path
+        const auto progress = [&](size_t bi) {
+            if (ticks.empty() || !bi || bi % kStopEvery) return;
+            ticks[bi] = {&callbacks, base + (int) ((int64_t) rows * bi / blocks)};
+            if (cudaLaunchHostFunc(stream_, report_live, &ticks[bi]) != cudaSuccess)
+                throw std::runtime_error("cannot enqueue prompt progress");
+            drain.queued = true;
+        };
+        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, progress);
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
+            progress(bi);
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
             // passes does: nothing continues from it.
@@ -174,7 +203,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -257,7 +286,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
-                                          const model::PrefillCallbacks&) {
+                                          const model::PrefillCallbacks& callbacks) {
     if (m_.tp2()) return {model::Status::NotImplemented, "mistral5: --gpu-mode tensor reads no picture rows"};
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
@@ -273,10 +302,14 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
+        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err, callbacks, t0))
             return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
+        if (callbacks.progress && (n > kRows || t0 == n_rows)) {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
+            callbacks.progress(t0);
+        }
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
