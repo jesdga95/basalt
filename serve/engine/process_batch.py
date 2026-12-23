@@ -24,7 +24,6 @@ class EngineBatch:
         goes to the engine once, as a text it tokenizes or as ids, and every run of the request names it by handle."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        self.progress = None
         self._reset_read()
         self._reset_windows()
         handle, n = self._hold_prompt(ids, embeddings)
@@ -163,7 +162,7 @@ class EngineBatch:
                             f"SGEN {solo_slot} {left}{gen_keys()}"
                     else:
                         head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
-                    self._reset_read()
+                    self._start_read()
                     resume_synced = False
                     self._send(f"{head} {ref()}")
                     if stamps is not None:                  # a solo run reads the prompt at once
@@ -332,7 +331,7 @@ class EngineBatch:
                             more = " more=1" if self.waiting or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
-                        self._reset_read()
+                        self._start_read()
                         resume_synced = False
                         admit0 = len(out)
                         self._send(f"{head} {ref()}")
@@ -506,6 +505,10 @@ class EngineBatch:
                             break
                         return
         finally:
+            # A closed stream can leave _control suspended. Clear before giving up control,
+            # never from a decoding slot while another request could be reading.
+            if phase in ("solo", "admit"):
+                self._end_read()
             # consumer left early or errored: keep engine and server in step
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):

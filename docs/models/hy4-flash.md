@@ -169,6 +169,7 @@ positions are masked.
 - **Tools:** the model writes
   `<tool_calls><tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call></tool_calls>`. Each value is read by the
   request's schema for that parameter (text where a string is allowed, JSON otherwise); several calls per turn are supported.
+  When the request offers no tools, a call stays in the thinking or answer as text.
 - **Sampling:** the pack's defaults are temperature 0.9, top_p 1.0 and no top_k; a request's fields win.
 
 ## Lossy flags

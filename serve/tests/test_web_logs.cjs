@@ -158,18 +158,20 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     if (pane) assert.ok(getEl(pane).innerHTML.length > 100, `${tabName}: the pane was not drawn`);
     if (tabName === "slots") {
       assert.doesNotMatch(getEl(pane).innerHTML, /class="reps"/);
-      // The same offloaded share on two cards, first as peers and then as independent replicas with their own slots.
+      // The same offloaded share on two cards: a peer card's own experts, then, on independent replicas, a bus copy.
       const moe = { ...snapshot, engine: { expert_slots: 8, expert_total: 16 }, hardware: { gpus: [{ index: 0 }, { index: 1 }] },
         requests: [{ ...req, hit_rate: .9, pcie_share: .019 }],
-        slots: [{ ...slot(0, true), hit: { vram: .883, peer: .019, cpu: .098 } }, slot(1, false)] };
+        slots: [{ ...slot(0, true), hit: { vram: .883, peer: .019, bus: 0, cpu: .098 } }, slot(1, false)] };
       pageCtx.BTViews.console.state(moe);
       finishDraw();
       assert.match(getEl("#exp-leg").innerHTML, /Peer card <b>1\.9%/);
       assert.match(getEl(pane).innerHTML, /Peer card<\/dt><dd>1\.9%/);
-      pageCtx.BTViews.console.state({ ...moe, replicas: [
-        { gpu: 0, state: "generating", tok_s: 41.2, slots: { total: 2, active: 1, queue_depth: 0 } },
-        { gpu: 1, state: "idle", tok_s: null, slots: { total: 2, active: 0, queue_depth: 0 } },
-      ] });
+      assert.match(getEl(pane).innerHTML, />PCIe<\/dt><dd>0\.0%/);
+      pageCtx.BTViews.console.state({ ...moe, slots: [{ ...slot(0, true), hit: { vram: .883, peer: 0, bus: .019, cpu: .098 } }, slot(1, false)],
+        replicas: [
+          { gpu: 0, state: "generating", tok_s: 41.2, slots: { total: 2, active: 1, queue_depth: 0 } },
+          { gpu: 1, state: "idle", tok_s: null, slots: { total: 2, active: 0, queue_depth: 0 } },
+        ] });
       assert.match(getEl("#exp-leg").innerHTML, /Over PCIe <b>1\.9%/);
       assert.doesNotMatch(getEl(pane).innerHTML, /Peer card/);
       assert.match(getEl(pane).innerHTML, /PCIe<\/dt><dd>1\.9%/);

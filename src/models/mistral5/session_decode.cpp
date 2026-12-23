@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -213,7 +214,8 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 std::string Session::info_words() const {
     if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8") +
+           (can_resize() ? " vram_elastic=1" : "");
 }
 
 Session::ExpertCounts Session::expert_counts() const {
@@ -222,7 +224,7 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 
@@ -230,6 +232,62 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     core::ExpertTier* const t = m_.tier();
     return core::tier_cards({&t, 1});
+}
+
+bool Session::can_resize() const {
+    const auto* t = m_.tier();
+    return m_.slots() == 1 && t && t->partial_lend() && !t->frozen();
+}
+
+// Between requests: finish any staging loan, settle pending promotions and refresh the tables used by the graphs.
+bool Session::sync_experts(std::string& err) {
+    if (cudaStreamSynchronize(stream_) == cudaSuccess && prompt_end(err) && m_.experts()->prompt_begin(stream_, err) &&
+        cudaStreamSynchronize(stream_) == cudaSuccess)
+        return true;
+    if (err.empty()) err = "the session stream failed";
+    return false;
+}
+
+model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
+    if (!can_resize())
+        return {model::Status::NotImplemented, "mistral5: VRAM needs one slot and a segmented, unfrozen expert cache"};
+    auto* t = m_.tier();
+    const int64_t before = (int64_t) (t->free_floor() >> 20);
+    const int64_t target = mib < 0 ? m_.reserve_mib() : mib;
+    std::string err;
+    if (!sync_experts(err)) return {model::Status::Error, "mistral5: " + err};
+    const int64_t positions = backed_;
+    if (target > before) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
+            return {model::Status::Error, "mistral5: cannot query free VRAM"};
+        if ((uint64_t) target > (total_b >> 20))
+            return {model::Status::Refused, "mistral5: reserve exceeds the card's capacity"};
+        // Back this slot before lending. A longer turn must not have to allocate pages from the external grant.
+        if (target > m_.reserve_mib() && !m_.vram_loan()) {
+            if (auto r = ensured(m_.context()); !r.ok()) return r;
+        }
+    }
+    t->settle();
+    t->set_free_floor(target);
+    const bool refused = target > before && !t->lend(0);
+    if (refused) {
+        t->set_free_floor(before);
+        if (backed_ > positions) kv_trim(positions);
+    }
+    if (refused || target < before || (target == before && !m_.vram_loan())) {
+        if (!t->reclaim(err, true)) {
+            t->set_free_floor(before);
+            std::string sync_err;
+            if (!sync_experts(sync_err)) err += " (" + sync_err + ")";
+            return {model::Status::Error, "mistral5: " + err};
+        }
+        if (!m_.vram_loan()) t->grow();
+    }
+    if (!sync_experts(err)) return {model::Status::Error, "mistral5: " + err};
+    expert_slots = t->gpu_slots();
+    if (refused) return {model::Status::Refused, "mistral5: reserve exceeds the lendable expert cache"};
+    return {};
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -252,15 +310,12 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
     std::string e;
     core::ExpertTier* t = m_.tier();
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
-    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: " + e};
+    if (!sync_experts(e)) return {model::Status::Error, "mistral5: " + e};
     if (low) {
         t->lend_all();
     } else {
         if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
-        t->grow();
+        if (!m_.vram_loan()) t->grow();
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
