@@ -37,6 +37,15 @@ def test_npz_with_blocks(tmp_path):
     np.testing.assert_allclose(change(got, "blk.2.ffn_latent_up"), -1.5 * Q[:, :1] @ Q[:, :1].T)
 
 
+def test_npz_with_a_row_a_layer(tmp_path):
+    np.savez(tmp_path / "e.npz", Q=Q, scales=np.float32([[0.5, 0], [0, 2]]))
+    deepseek = {"arch": "deepseek41", "gguf_kv": {"deepseek41.block_count": 2}}
+    assert edit_to_gguf.convert(tmp_path / "e.npz", deepseek, tmp_path / "e.gguf") == 2
+    got = steps(tmp_path / "e.gguf")
+    np.testing.assert_allclose(change(got, "blk.0.attn_output_b"), -0.5 * Q @ Q.T)
+    np.testing.assert_allclose(change(got, "blk.1.ffn_down_shexp"), -2 * Q @ Q.T)
+
+
 def test_safetensors_by_layer(tmp_path):
     parts = {"B.1": Q, "s.1": np.float32([1, 2])}
     head, body = {}, b""

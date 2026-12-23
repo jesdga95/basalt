@@ -379,7 +379,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
-    d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
+    d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
 }
@@ -700,6 +700,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
     path_ = req.paths.front();
+    if (!req.adapters.empty()) {   // read before any weight moves
+        if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+        pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
+    }
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
     desc_.arch = "deepseek41";
@@ -774,6 +778,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
+        core::OnDevice here(card_device(c));
+        if (!bank_.upload(err)) return {model::Status::Error, "deepseek41: " + err};
+    }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

@@ -454,14 +454,14 @@ endif()
 endif()
 
 if(BASALT_MODEL_DEEPSEEK41)
-add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
+add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp src/models/deepseek41/places.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_moe.cu src/models/deepseek41/dspark_markov.cu)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
+target_link_libraries(model_deepseek41 PUBLIC adapter_bank model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
@@ -671,6 +671,14 @@ if(BUILD_TESTING)
   target_link_libraries(ds41_dspark_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
   basalt_gpu_test(NAME ds41_dspark_parity COMMAND ds41_dspark_parity)
   # the layer loop's copy kernels across the bus against the source bytes (GPU)
+  add_executable(ds41_places_test tests/models/deepseek41/places_test.cpp)   # the places an adapter may change (CPU)
+  target_link_libraries(ds41_places_test PRIVATE model_deepseek41 ${_gpu_runtime_target})
+  basalt_cpu_test(NAME ds41_places COMMAND ds41_places_test)
+  # an adapter beside a synthetic layer's weights against the layer with it merged in, windows and prompts (GPU)
+  add_executable(ds41_adapter_parity src/models/deepseek41/adapter_parity.cpp)
+  target_include_directories(ds41_adapter_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ds41_adapter_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME ds41_adapter_parity COMMAND ds41_adapter_parity)
   add_executable(ds41_ops_parity src/models/deepseek41/ops_parity.cpp)
   target_include_directories(ds41_ops_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(ds41_ops_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})

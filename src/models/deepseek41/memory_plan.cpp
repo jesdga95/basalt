@@ -37,6 +37,14 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     DsModel m;
     m.pack_ = read.pack;
     std::string err;
+    adapter::Cost adapters;
+    if (!req.adapters.empty()) {
+        if (!adapter::cost(m.places(), req.adapters, adapters, err)) {
+            p.why = "--adapter: " + err;
+            return;
+        }
+        m.pack_.geo.adapter_rank = std::max(1, adapters.rank);
+    }
     const Geometry& g = m.pack_.geo;
     CacheFormat fmt = CacheFormat::Fp8;
     if (!ask.kv.empty() && !ctxp::cache_format(ask.kv, fmt)) {
@@ -66,6 +74,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
     for (const auto& [name, t] : m.pack_.tensors) c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
+    c.weights += adapters.dense;
     if (req.ple_io == "ram" && m.pack_.engram.present) p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;

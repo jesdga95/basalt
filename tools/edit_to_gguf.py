@@ -34,6 +34,8 @@ def writers(meta: dict) -> tuple[str, list[dict[str, list[str]]]]:
         # a layer is a mixer (M or *) and the MLP or the experts behind it
         return "nemochonk", [{"mix": ["attn_output"], "ffn": after.get(layer[1:], [])}
                              for layer in re.findall(r"[M*][-E]?", meta["gguf_kv"]["mistral5.layer_pattern"])]
+    if meta["arch"] == "deepseek41":
+        return "deepseek41", [{"mix": ["attn_output_b"], "ffn": ["ffn_down_shexp"]}] * int(meta["gguf_kv"]["deepseek41.block_count"])
     raise SystemExit(f"{meta['arch']}: this model takes no such edit")
 
 
