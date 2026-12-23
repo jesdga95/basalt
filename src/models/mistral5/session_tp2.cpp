@@ -71,6 +71,10 @@ template <class A>
 void lay_tp_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);
+    d.draw_meta = (bk::MxScreenDraw*) a(sizeof(bk::MxScreenDraw));
+    d.cands = (bk::MxScreenCands*) a(sizeof(bk::MxScreenCands));
+    d.q_ids = (int32_t*) a((size_t) kMaxDrafts * bk::kMxScreenQMax * sizeof(int32_t));
+    d.q_p = (float*) a((size_t) kMaxDrafts * bk::kMxScreenQMax * sizeof(float));
 }
 
 uint64_t tp_fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -204,13 +208,17 @@ bool Session::init_tp2(std::string& err) {
     *keep_h_ = 0;
 
     if (mtp) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocPortable) != cudaSuccess) {
+        const size_t base_bytes = 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4;
+        const size_t meta_off = (base_bytes + 63) & ~(size_t) 63;
+        if (cudaHostAlloc(&h, meta_off + sizeof(bk::MxScreenDraw), cudaHostAllocPortable) != cudaSuccess) {
             err = "cannot pin tensor-mode portable drafter staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+        ds_.draw_meta_h = (bk::MxScreenDraw*) ((uint8_t*) h + meta_off);
+        *ds_.draw_meta_h = bk::MxScreenDraw{};
     }
 
     if (m_.tp_link() == bk::TpLink::Host) {
@@ -345,6 +353,7 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
+    if (positions == 0) { ds_.drawn_active = false; ds_.drawn_n = 0; }
     if (positions >= backed_) return;
     m_.tp_worker().run_pair(
         [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
