@@ -114,6 +114,12 @@ void serving_session_edges() {
         fixture.options.prompt_cache = 0;
         check(fixture.runtime->prefix_min() == 0 && fixture.runtime->shared_prompt_cuts(leader).empty(),
               "disabled checkpoints advertise no coalescing");
+        Fixture no_copy(false, 0);
+        check(no_copy.runtime->prefix_min() == 0 && no_copy.runtime->shared_prompt_cuts(leader).empty(),
+              "adapters without direct slot copy or RAM tier advertise no coalescing");
+        Fixture ram_copy(false, 16 << 20);
+        check(ram_copy.runtime->prefix_min() > 0,
+              "enabling the RAM tier advertises coalescing when direct slot copy is absent");
     }
     {
         Fixture fixture(true);

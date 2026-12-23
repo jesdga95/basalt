@@ -249,6 +249,7 @@ int run(int argc, char** argv) {
     request.draft = spec > 1;
     request.vision = image;
     request.profile_dir = BASALT_TEST_PROFILE_DIR;
+    request.diag_tier_frozen = true;
     if (argc > 3 && std::string(argv[3]) != "default") request.kv = argv[3];
     require(program::parse_gpu_mode(mode == "one" ? "" : mode, request.gpus.mode, err), err);
     program::GpuChoice choice;

@@ -35,10 +35,10 @@ is still blocked when shutdown stops waiting, the last reader closes the streams
 
 ## Shared prompt admission
 
-An engine with several slots and at least two prompt checkpoints advertises `INFO prefix_min=N`.
+An engine with several slots, at least two prompt checkpoints, and a transferable slot-copy path (either direct adapter `copies_cells()` or an enabled RAM tier via `--conversation-cache-mib`) advertises `INFO prefix_min=N`; otherwise it advertises `INFO prefix_min=0` so followers do not wait.
 The minimum is the larger of the configured root boundary and its default. Shorter prompts retain ordinary admission.
 `PHEAD` compares immutable held token arrays on the input thread, independently of the model's control lines.
-`PFREE` also runs there: freeing a handle precedes the next hold even while the model reads a prompt.
+`PFREE` also frees the held prompt handle there so freeing precedes the next hold even while the model reads a prompt; slot partial-owner release still runs on the main loop.
 
 The Python scheduler records pending prefixes in handle order. A request waits only for an earlier compatible request
 with a longer reusable prefix than any already ready one. Compatibility includes the session and pinning boundary,
@@ -52,10 +52,8 @@ Held-prompt permits use the engine's existing handle-table bound. They last unti
 including retries and restarts. A request waiting for a permit remains cancellable without holding control or a slot.
 
 Long prompt reads keep the exact common boundaries of other prompts already held when the read starts, leaving lone requests
-unsplit so ordinary prompt chunking stays unchanged. These consume the existing checkpoint count and pool; the final turn keeps a place. A declared
-system root remains pinned even when a sharing anchor precedes it. With three slot checkpoints, a distinct anchor
-uses the previous turn's place; without one, the root and latest two turns remain. A two-checkpoint request budget
-prioritizes the system root and latest turn. Boundaries never split an
+unsplit so ordinary prompt chunking stays unchanged. Periodic sharing cuts use the stride checkpoint budget without displacing a declared system root or turn ends.
+Folded tails restored from a shared prefix stay within `round_rows(1)` when that width is below `batch_rows()`. Boundaries never split an
 image. A late arrival may therefore reuse a shorter checkpoint than its full common prefix, but never an approximate
 token or media match. Checkpoint eviction and insufficient memory remain ordinary cache misses.
 
@@ -70,9 +68,9 @@ checkpoint, greedy picks, full float logits and native logprob bits. Outputs are
 shared head buffers. The report names both cases and the maximum logprob difference; an unavailable native logprob hook
 fails this phase. A mode without positional copies reports that the phase did not run.
 
-If a source cannot copy directly, the enabled RAM tier can capture its active checkpoint once and share that image.
+Adapters implementing `copies_cells()` share prefixes directly across slots with no extra flag. For adapters or modes that cannot copy directly (for example host-streamed cells or models without direct slot copy), enabling `--conversation-cache-mib` lets the RAM tier capture an active checkpoint once and share that image.
 Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
-byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
+global byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
 Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.
 Borrowed buffers never become a receiver's retained capture buffers. A sole slot keeps its existing
 exchange policy. Disk readers retain their existing ownership and lifetime, and incompatible running-state layouts are
