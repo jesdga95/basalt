@@ -4,6 +4,7 @@
 // dequantize_row_q6_K, MXFP8 blocks against their definition, and IQ4_NL rows equal to the block dequantizer they
 // always took. No GPU.
 #include "models/deepseek41/engram_rows.hpp"
+#include "models/deepseek41/engram_external.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -81,6 +82,12 @@ void ref_dequantize_row_q6_K(const uint8_t* x, float* y) {
 }  // namespace
 
 int main() {
+    const std::vector<uint64_t> offsets{0, 3, 8, 13}, primes{3, 5, 5, 7};
+    if (!external_layer_span(0, 8, offsets, primes, 0, 2) ||
+        !external_layer_span(8, 12, offsets, primes, 1, 2) ||
+        external_layer_span(0, 10, offsets, primes, 0, 2) ||
+        external_layer_span(10, 10, offsets, primes, 1, 2) ||
+        external_layer_span(0, 8, {0, 4}, {3, 5}, 0, 2)) return 1;
     int bad = 0;
     const float e2m1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
     std::mt19937 rng(3);
