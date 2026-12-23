@@ -368,7 +368,7 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
 }
 
 std::string SchemaConverter::Impl::visit(const SchemaNode& schema, const std::string& name) {
-    std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
+    std::string rule_name = is_reserved_name(sanitize(name)) ? name + "-" : name.empty() ? "root" : name;
     std::string sub_name = name + (name.empty() ? "" : "-");
 
     switch (schema.kind) {
