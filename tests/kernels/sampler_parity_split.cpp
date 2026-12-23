@@ -299,6 +299,75 @@ int split_parity(bool bench) {
     std::printf("split parity: %d cases x 2 one-launch splits and the wide path, %d mismatches; kept lists vs the host "
                 "chain: %d rows, %d mismatches\n", ncase, nfail, nref, nref_fail);
     bad += nfail + nref_fail;
+    {   // sample_rows_sorted parity across mixed top_k (<= 32 and 33..64), greedy skip, history penalties,
+        // 16 repeated counters, and cross-kernel consistency (top_k <= 32 row in sort32 vs mixed sort64 batch).
+        const int NV = 248320, R = max_t;
+        std::normal_distribution<float> g(0.0f, 3.0f);
+        std::vector<float> l((size_t) R * NV);
+        for (auto& v : l) v = g(rng);
+        for (int i = 0; i < NV; i += 7) l[(size_t) 2 * NV + i] = std::round(l[(size_t) 2 * NV + i] * 4.0f) / 4.0f;
+        check(cudaMemcpy(d_l, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "rows logits");
+        std::vector<int> hist((size_t) R * H, -1);
+        for (auto& v : hist) v = (int) (rng() % 6000u) - 3;
+        check(cudaMemcpy(d_h, hist.data(), hist.size() * 4, cudaMemcpyHostToDevice), "rows history");
+        const int r_tk[8] = {20, 32, 64, 50, 1, 64, 33, 48};
+        int rows_bad = 0;
+        for (int with_hist = 0; with_hist < 2; ++with_hist) {
+            for (int rep = 0; rep < 16; ++rep) {
+                std::vector<SamplerParams> hp((size_t) R);
+                for (int t = 0; t < R; ++t) {
+                    hp[(size_t) t].top_k = r_tk[t % 8];
+                    hp[(size_t) t].top_p = (t % 3 == 0) ? 0.95f : 1.0f;
+                    hp[(size_t) t].min_p = (t % 2 == 1) ? 0.05f : 0.0f;
+                    if (t == 3) hp[(size_t) t].typical_p = 0.85f;
+                    if (t == 7) { hp[(size_t) t].xtc_prob = 0.5f; hp[(size_t) t].xtc_thresh = 0.1f; }
+                    hp[(size_t) t].temperature = (t == 4) ? 0.0f : (0.6f + 0.1f * (float) t);
+                    hp[(size_t) t].greedy = (t == 4);
+                    hp[(size_t) t].seed = 9000 + (uint64_t) t;
+                    hp[(size_t) t].counter = 100 + (uint64_t) rep * 37 + (uint64_t) t * 17;
+                    if (with_hist) {
+                        hp[(size_t) t].penalty_last_n = 64;
+                        hp[(size_t) t].penalty_repeat = 1.1f;
+                        hp[(size_t) t].penalty_freq = 0.05f;
+                        hp[(size_t) t].penalty_present = 0.3f;
+                    }
+                }
+                if (!sample_rows_supported(hp.data(), R, NV, s)) {
+                    ++rows_bad;
+                    continue;
+                }
+                check(cudaMemset(d_o[2], 0x55, (size_t) R * sizeof(int)), "rows fill");
+                sample_rows_sorted(d_l, R, NV, with_hist ? d_h : nullptr, with_hist ? H : 0, hp.data(), d_o[2], s);
+                check(cudaStreamSynchronize(s), "rows sync");
+                std::vector<int> got((size_t) R);
+                check(cudaMemcpy(got.data(), d_o[2], (size_t) R * sizeof(int), cudaMemcpyDeviceToHost), "rows out");
+                for (int t = 0; t < R; ++t) {
+                    if (hp[(size_t) t].greedy) {
+                        if (got[(size_t) t] != 0x55555555) ++rows_bad;
+                        continue;
+                    }
+                    int ref = -1;
+                    sample_tokens_split(0, d_l + (size_t) t * NV, 1, NV, with_hist ? d_h + (size_t) t * H : nullptr,
+                                        with_hist ? H : 0, hp[(size_t) t], d_o[0], nullptr, 0, nullptr, s);
+                    check(cudaStreamSynchronize(s), "rows ref sync");
+                    check(cudaMemcpy(&ref, d_o[0], sizeof(int), cudaMemcpyDeviceToHost), "rows ref out");
+                    if (got[(size_t) t] != ref) ++rows_bad;
+                }
+                // Cross-kernel consistency: top_k <= 32 rows in an all-<=32 batch (sort32) must match the mixed batch (sort64).
+                if (rep < 8 && !with_hist) {
+                    std::vector<SamplerParams> small_p{hp[0], hp[1]};
+                    sample_rows_sorted(d_l, 2, NV, nullptr, 0, small_p.data(), d_o[1], s);
+                    check(cudaStreamSynchronize(s), "rows small sync");
+                    int sm[2] = {};
+                    check(cudaMemcpy(sm, d_o[1], 2 * sizeof(int), cudaMemcpyDeviceToHost), "rows small out");
+                    if (sm[0] != got[0] || sm[1] != got[1]) ++rows_bad;
+                }
+            }
+        }
+        std::printf("sample_rows_sorted mixed top_k<=64 + filters (top_p/min_p/typical_p/xtc/history): %d sampled draws + %d greedy skips, %d mismatches\n",
+                    (R - 1) * 32, 32, rows_bad);
+        bad += rows_bad;
+    }
     if (bench) {
         const int NV = 248320;
         std::normal_distribution<float> g(0.0f, 3.0f);
@@ -311,45 +380,91 @@ int split_parity(bool bench) {
         check(cudaEventCreate(&e0), "event");
         check(cudaEventCreate(&e1), "event");
         const char* names[] = {"two launches", "one launch rounds", "one launch sorted"};
-        for (int T : {1, 2, 3, 4, 7}) {
-            for (int v = 0; v < 3; ++v) {
-                SamplerParams p;
-                p.top_k = 20; p.top_p = 0.95f; p.temperature = 0.6f; p.seed = 3;
-                const int iters = 400;
-                for (int w = 0; w < 10; ++w) sample_tokens_split(v, d_l, T, NV, nullptr, 0, p, d_o[v], d_q, T - 1, d_p[v], s);
-                check(cudaStreamSynchronize(s), "warmup");
-                check(cudaEventRecord(e0, s), "record");
-                for (int it = 0; it < iters; ++it) {
-                    p.counter = (uint64_t) it;
-                    sample_tokens_split(v, d_l, T, NV, nullptr, 0, p, d_o[v], d_q, T - 1, d_p[v], s);
+        for (int top_k : {20, 64}) {
+            for (int T : {1, 2, 3, 4, 7}) {
+                for (int v = 0; v < 3; ++v) {
+                    SamplerParams p;
+                    p.top_k = top_k; p.top_p = 0.95f; p.temperature = 0.6f; p.seed = 3;
+                    const int iters = 400;
+                    for (int w = 0; w < 10; ++w) sample_tokens_split(v, d_l, T, NV, nullptr, 0, p, d_o[v], d_q, T - 1, d_p[v], s);
+                    check(cudaStreamSynchronize(s), "warmup");
+                    check(cudaEventRecord(e0, s), "record");
+                    for (int it = 0; it < iters; ++it) {
+                        p.counter = (uint64_t) it;
+                        sample_tokens_split(v, d_l, T, NV, nullptr, 0, p, d_o[v], d_q, T - 1, d_p[v], s);
+                    }
+                    check(cudaEventRecord(e1, s), "record");
+                    check(cudaEventSynchronize(e1), "sync");
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                    const double us = 1000.0 * (double) ms / iters;
+                    const double gbps = ((double) T * NV * sizeof(float)) / (us * 1e3);
+                    std::printf("  bench: split n_vocab %d rows %d top_k %2d top_p 0.95 probe %-16s %7.2f us/call (%6.1f GB/s)\n",
+                                NV, T, top_k, names[v], us, gbps);
                 }
-                check(cudaEventRecord(e1, s), "record");
-                check(cudaEventSynchronize(e1), "sync");
-                float ms = 0.0f;
-                check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-                std::printf("  bench: split n_vocab %d rows %d top_k 20 top_p 0.95 probe %-16s %7.2f us per call\n", NV, T,
-                            names[v], 1000.0 * (double) ms / iters);
-            }
-            {   // the engine's split with the kept lists out
-                SamplerParams p;
-                p.top_k = 20; p.top_p = 0.95f; p.temperature = 0.6f; p.seed = 3;
-                p.top_ids = d_top[2]; p.n_top = NTOP;
-                const int iters = 400;
-                for (int w = 0; w < 10; ++w)
-                    sample_tokens_split(2, d_l, T, NV, nullptr, 0, p, d_o[2], d_q, T - 1, d_p[2], s);
-                check(cudaStreamSynchronize(s), "warmup");
-                check(cudaEventRecord(e0, s), "record");
-                for (int it = 0; it < iters; ++it) {
-                    p.counter = (uint64_t) it;
-                    sample_tokens_split(2, d_l, T, NV, nullptr, 0, p, d_o[2], d_q, T - 1, d_p[2], s);
+                if (top_k == 20) {
+                    SamplerParams p;
+                    p.top_k = top_k; p.top_p = 0.95f; p.temperature = 0.6f; p.seed = 3;
+                    p.top_ids = d_top[2]; p.n_top = NTOP;
+                    const int iters = 400;
+                    for (int w = 0; w < 10; ++w) sample_tokens_split(2, d_l, T, NV, nullptr, 0, p, d_o[2], d_q, T - 1, d_p[2], s);
+                    check(cudaStreamSynchronize(s), "warmup");
+                    check(cudaEventRecord(e0, s), "record");
+                    for (int it = 0; it < iters; ++it) {
+                        p.counter = (uint64_t) it;
+                        sample_tokens_split(2, d_l, T, NV, nullptr, 0, p, d_o[2], d_q, T - 1, d_p[2], s);
+                    }
+                    check(cudaEventRecord(e1, s), "record");
+                    check(cudaEventSynchronize(e1), "sync");
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                    const double us = 1000.0 * (double) ms / iters;
+                    const double gbps = ((double) T * NV * sizeof(float)) / (us * 1e3);
+                    std::printf("  bench: split n_vocab %d rows %d top_k %2d top_p 0.95 probe %-16s %7.2f us/call (%6.1f GB/s)\n",
+                                NV, T, top_k, "sorted + kept", us, gbps);
                 }
-                check(cudaEventRecord(e1, s), "record");
-                check(cudaEventSynchronize(e1), "sync");
-                float ms = 0.0f;
-                check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-                std::printf("  bench: split n_vocab %d rows %d top_k 20 top_p 0.95 probe %-16s %7.2f us per call\n", NV,
-                            T, "sorted + kept", 1000.0 * (double) ms / iters);
             }
+        }
+        // Batched sample_rows_sorted vs per-row sample_tokens (homogeneous top_k=64 and mixed top_k=20/64)
+        for (int mixed = 0; mixed < 2; ++mixed) {
+            std::vector<SamplerParams> hp((size_t) max_t);
+            for (int t = 0; t < max_t; ++t) {
+                hp[(size_t) t].top_k = (mixed && (t & 1)) ? 20 : 64;
+                hp[(size_t) t].top_p = 0.95f;
+                hp[(size_t) t].temperature = 0.8f;
+                hp[(size_t) t].seed = 100 + (uint64_t) t;
+            }
+            const int iters = 200;
+            for (int w = 0; w < 10; ++w) sample_rows_sorted(d_l, max_t, NV, nullptr, 0, hp.data(), d_o[2], s);
+            check(cudaStreamSynchronize(s), "warmup rows");
+            check(cudaEventRecord(e0, s), "record");
+            for (int it = 0; it < iters; ++it) {
+                for (int t = 0; t < max_t; ++t) hp[(size_t) t].counter = (uint64_t) it;
+                sample_rows_sorted(d_l, max_t, NV, nullptr, 0, hp.data(), d_o[2], s);
+            }
+            check(cudaEventRecord(e1, s), "record");
+            check(cudaEventSynchronize(e1), "sync");
+            float ms_b = 0.0f;
+            check(cudaEventElapsedTime(&ms_b, e0, e1), "elapsed");
+            for (int w = 0; w < 10; ++w)
+                for (int t = 0; t < max_t; ++t)
+                    sample_tokens(d_l + (size_t) t * NV, 1, NV, nullptr, 0, hp[(size_t) t], d_o[0] + t, s);
+            check(cudaStreamSynchronize(s), "warmup per-row");
+            check(cudaEventRecord(e0, s), "record");
+            for (int it = 0; it < iters; ++it) {
+                for (int t = 0; t < max_t; ++t) {
+                    hp[(size_t) t].counter = (uint64_t) it;
+                    sample_tokens(d_l + (size_t) t * NV, 1, NV, nullptr, 0, hp[(size_t) t], d_o[0] + t, s);
+                }
+            }
+            check(cudaEventRecord(e1, s), "record");
+            check(cudaEventSynchronize(e1), "sync");
+            float ms_s = 0.0f;
+            check(cudaEventElapsedTime(&ms_s, e0, e1), "elapsed");
+            const double us_b = 1000.0 * (double) ms_b / iters, us_s = 1000.0 * (double) ms_s / iters;
+            const double gbps_b = ((double) max_t * NV * sizeof(float)) / (us_b * 1e3);
+            std::printf("  bench: sample_rows_sorted rows %d %-10s: %7.2f us/call (%6.1f GB/s) vs %dx sample_tokens %7.2f us/call\n",
+                        max_t, mixed ? "mixed20/64" : "all_top64", us_b, gbps_b, max_t, us_s);
         }
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);

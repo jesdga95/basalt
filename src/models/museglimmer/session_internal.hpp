@@ -70,6 +70,8 @@ struct Shared {
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
+    bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
+    bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
