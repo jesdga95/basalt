@@ -155,7 +155,7 @@ class SourceModel:
                               "but is not interpreted by the converter", UserWarning, stacklevel=2)
                 warned_meta_prefixes.add(prefix)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
-        self._maps: dict[pathlib.Path, np.ndarray] = {}
+        self._handles: dict[pathlib.Path, object] = {}   # one raw read handle per shard, opened on first read
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
@@ -175,12 +175,32 @@ class SourceModel:
         return self.bytes_len(name, self.size_of(name, self.where[name][1]))
 
     def bytes_len(self, name: str, n: int) -> np.ndarray:
-        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry)."""
+        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry).
+        Reads the range into a fresh buffer through one cached raw handle per shard: a process-lifetime
+        memmap keeps the pages it faults charged to the process, while a read through a raw handle leaves
+        them in the file cache, which the OS counts as available. Call sites are single-threaded."""
         g, t, p = self.where[name]
-        if p not in self._maps:
-            self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
-        a = g.data_start + t.offset
-        return self._maps[p][a:a + n]
+        h = self._handles.get(p)
+        if h is None:
+            h = self._handles[p] = open(p, "rb", buffering=0)
+        buf = bytearray(n)
+        mv = memoryview(buf)
+        h.seek(g.data_start + t.offset)
+        at = 0
+        while at < n:
+            r = h.readinto(mv[at:])
+            if not r:
+                raise ConvertError(f"{p.name}: ends at {at} of {n} bytes for {name}")
+            at += r
+        out = np.frombuffer(buf, dtype=np.uint8)
+        out.setflags(write=False)
+        return out
+
+    def close(self) -> None:
+        """Release the shard handles (idempotent)."""
+        for h in self._handles.values():
+            h.close()
+        self._handles.clear()
 
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""

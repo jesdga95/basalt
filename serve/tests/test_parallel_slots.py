@@ -925,3 +925,23 @@ class SlotHint(unittest.TestCase):
         meet = [0, 90, 0]                           # the unrelated prompt shares 90 tokens with slot 1's conversation
         self.assertEqual(e.pick_slot(meet, 110, prefer=e.slot_hint(second)), 2)   # still the least recently used
         self.assertEqual(e.pick_slot(meet, 110, prefer=e.slot_hint(first)), 1)
+
+    def test_another_sessions_empty_slot_before_displacing_an_idle_conversation(self):
+        e = self.engine(4)
+        for b, owner in enumerate(("old", "old", "live", "live")):
+            e.claim_slot(b, owner)
+        e.slot_busy[3] = True
+        e.slot_held = [0, 0, 200000, 150000]
+        e.slot_used = [2, 1, 3, 4]
+        meet = [0, 0, 7000, 7000]
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 1)
+        self.assertEqual(e.slot_owner[1], "old")
+        self.assertEqual(e.pick_slot(meet, 30000, "live", prefer=2), 2)
+        self.assertEqual(e.pick_slot([0, 0, 200000, 0], 200100, "live"), 2)
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 0)
+        e.slot_held[0] = 16000
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_busy[3] = False
+        e.slot_held[0] = e.slot_held[3] = 0
+        self.assertEqual(e.pick_slot([0, 0, 7000, 0], 30000, "live"), 3)
