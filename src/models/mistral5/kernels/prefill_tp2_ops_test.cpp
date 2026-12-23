@@ -662,9 +662,11 @@ void test_gdp_scan_tc_tp2() {
             double scos = 0, srel = 0, ocos = 0, orel = 0;
             check_rel(sr, stc, scos, srel);
             check_rel(oor, oot, ocos, orel);
-            // the scan keeps the state in BF16: its largest error is about 1.5 BF16 units (2^-8) of the largest value
+            // the scan keeps the state in BF16: at 20 heads its largest error reaches about 1.5 BF16 units (2^-8) of the
+            // largest value; the narrower head counts keep the 5e-3 bound they always met
+            const double bound = heads == 20 ? 6e-3 : 5e-3;
             const bool ok = !any_nonfinite(stc) && !any_nonfinite(oot) && scos >= 0.9999 && ocos >= 0.9999 &&
-                            srel <= 6e-3 && orel <= 6e-3;
+                            srel <= bound && orel <= bound;
             expect(ok, "gdp_scan_tc_tp2 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads, rows, ocos,
                    orel, scos, srel);
             if ((heads == 12 && rows == 100) || (heads == 20 && rows == 4096)) {   // direct CPU FP64 reference check
@@ -696,7 +698,7 @@ void test_gdp_scan_tc_tp2() {
                 std::vector<float> fcs(cs.begin(), cs.end()), fco(co.begin(), co.end());
                 double c_sc = 0, c_sr = 0, c_oc = 0, c_or = 0;
                 check_rel(fcs, stc, c_sc, c_sr); check_rel(fco, oot, c_oc, c_or);
-                expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= 6e-3 && c_or <= 6e-3,
+                expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= bound && c_or <= bound,
                        "gdp_scan_tc_tp2 vs CPU FP64 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads,
                        rows, c_oc, c_or, c_sc, c_sr);
             }
