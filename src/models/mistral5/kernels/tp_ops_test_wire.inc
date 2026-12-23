@@ -228,17 +228,17 @@ void test_ar_step_recovery(Ranks& rk) {
     test_ar_step_chain(rk, 4, " after the recovery");
 }
 
-// One rank\x27s step while the peer\x27s values do not come: none of them or, over P2P, all but a few words of the middle row
-// (the test writes the word inbox in the peer\x27s place). The wait ends by the abort word or by its own timeout. A row that
-// misses a value, and every row past the step\x27s, keeps each output byte; a row that has all of its values stores the
-// single-GPU step\x27s; the device reports the failure; and after the reset both ranks\x27 step is right again.
+// One rank's step while the peer's values do not come: none of them or, over P2P, all but a few words of the middle row
+// (the test writes the word inbox in the peer's place). The wait ends by the abort word or by its own timeout. A row that
+// misses a value, and every row past the step's, keeps each output byte; a row that has all of its values stores the
+// single-GPU step's; the device reports the failure; and after the reset both ranks' step is right again.
 void test_ar_step_failed_wait(Ranks& rk) {
     constexpr int W = 3072, V = W / 4, kRows = 3, kS = m5::kStreams;
     constexpr size_t nu = (size_t) (kRows + 1) * W, ns = nu * kS, qb = (W / 32) * 36, nq = (kRows + 1) * qb;
     const bool words = rk.sync[0].link == bk::TpLink::P2P;
     struct Miss { const char* what; int lo, hi; };   // the words [lo, hi) of the middle row; hi == 0: everything
     std::vector<Miss> misses = {{"everything", 0, 0}};
-    if (words) misses.insert(misses.end(), {{"word 0", 0, 1}, {"the last word", V - 1, V}, {"one warp\x27s words", 416, 448}});
+    if (words) misses.insert(misses.end(), {{"word 0", 0, 1}, {"the last word", V - 1, V}, {"one warp's words", 416, 448}});
     Rng rng{0xfa11ull};
     std::vector<float> s0(ns), u[2] = {std::vector<float>(nu), std::vector<float>(nu)}, sum(nu), norm(W);
     for (float& x : s0) x = rng.uni(0.25f, 1.f);
@@ -330,7 +330,7 @@ void test_ar_step_failed_wait(Ranks& rk) {
     test_ar_step_chain(rk, 4, " after the failed waits");
 }
 
-// The drafter\x27s fused all-reduce on one rank alone: it reports the failure and leaves both outputs as they were.
+// The drafter's fused all-reduce on one rank alone: it reports the failure and leaves both outputs as they were.
 void test_mtp_ffn_failed_wait(Ranks& rk) {
     constexpr int W = 3072;
     int n_case = 0;

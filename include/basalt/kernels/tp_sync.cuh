@@ -39,14 +39,14 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
 }
 
 // A wait that times out or sees the abort word: the timeout word marks the pair as failed (the host fails the window
-// and resets the pair, tp_sync_recover) and the abort word ends every other wait of the pair on both cards at once.
+// and resets the pair, tp_sync_recover) and the abort word ends every other wait of the pair on both cards at once.  The
+// wait returns false: what it waited for is not there, and nothing made of it may be stored.
 __device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* timeout_flag) {
     *reinterpret_cast<volatile uint32_t*>(timeout_flag) = 1u;
     atomicExch_system(const_cast<uint32_t*>(abort_flag), 1u);
     __threadfence_system();
 }
 
-// The waits below return false when they gave up: what they waited for is not there, and nothing made of it may be stored.
 __device__ __forceinline__ bool spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
                                                   const uint32_t* abort_flag, uint32_t* timeout_flag) {
     const uint64_t t0 = global_ns();

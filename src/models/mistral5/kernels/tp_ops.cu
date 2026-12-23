@@ -172,7 +172,7 @@ __device__ __forceinline__ bool exchange_wait(uint64_t ep, uint32_t arrived, uin
                                               const uint32_t* abort_flag, uint32_t* timeout_flag) {
     if constexpr (!kMulti || kP2P) {
         return spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-    } else if (arrived == (uint32_t) gridDim.x) {
+    } else if (arrived == gridDim.x) {
         if (!spin_wait_sig(my_sig, ep, abort_flag, timeout_flag)) return false;
         st_release_gpu_u64(local_ready, ep);
     } else {
