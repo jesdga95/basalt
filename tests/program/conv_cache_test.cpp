@@ -25,6 +25,7 @@ using basalt::program::conv_cache::eviction_victim;
 using basalt::program::conv_cache::pool_checkpoints;
 using basalt::program::conv_cache::pool_most;
 using basalt::program::conv_cache::pool_victim;
+using basalt::program::conv_cache::pool_only_fits_roots;
 
 namespace {
 int g_fail = 0;
@@ -88,6 +89,17 @@ int run_conv_cache_test() {
         check(r.first == 2 && r.second == 0, "only roots left: the least recently used root");
         const auto e = pool_victim({{}, {}});
         check(e.first == 2, "every chain empty: none");
+    }
+    {
+        const uint64_t mib = 1ull << 20;
+        const size_t pool = pool_checkpoints(4096 * mib, 800 * mib, 6, 4);
+        check(pool == 4 && pool_only_fits_roots(pool, 4), "one root per slot can fill the reserved pool");
+        const auto v = pool_victim({{1}, {2}, {3}, {4, 5}});
+        check(v.first == 3 && v.second == 1, "four roots leave the newest turn as the only victim");
+        const size_t room = pool_checkpoints(4800 * mib, 800 * mib, 6, 4);
+        check(room == 5 && !pool_only_fits_roots(room, 4), "one turn fits past the roots and the save block");
+        check(pool_only_fits_roots(3, 4) && !pool_only_fits_roots(2, 1) && !pool_only_fits_roots(0, 4),
+              "a smaller active pool can fill with roots; solo and disabled pools stay quiet");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

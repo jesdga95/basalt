@@ -29,13 +29,29 @@ class Lines(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 9/10,5/9,1/4"),
                          (2, {"windows": 10, "tokens": 25, "hits": 80, "lookups": 100, "offloaded": 20, "files": 3,
-                              "accept": [(9, 10), (5, 9), (1, 4)]}))
+                              "peer": 0, "accept": [(9, 10), (5, 9), (1, 4)]}))
+        self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 9/10 6")[1]["peer"], 6)
+        self.assertEqual(parse_xslot("XSLOT 2 10 25 80 100 20 3 - 6")[1]["peer"], 6)
         self.assertEqual(parse_xslot("XSLOT 0 3 3 0 0 0 0 -")[1]["accept"], [])
         self.assertIsNone(parse_xslot("XSLOT 0 x"))
         self.assertEqual(parse_xmap("XMAP experts 20480 0123 4,0,1,2"), ("experts", 20480, [0, 1, 2, 3], [4, 0, 1, 2]))
         self.assertIsNone(parse_xmap("XMAP experts 20480 012 4,0"))
         self.assertEqual(parse_xmap("XMAP weights 900 0012 0,0,0,0"), ("weights", 900, [0, 0, 1, 2], [0, 0, 0, 0]))
         self.assertIsNone(parse_xmap("XMAP 20480 0123 4,0,1,2"))             # no kind: not a line of this engine                 # one count per sampled expert
+
+    def test_peer_hits_are_not_bus_offloads(self):
+        clk = Clock()
+        c = ConsoleLines(clock=clk)
+        c.feed("XSLOT 0 10 30 60 90 10 0 8/10 4")
+        clk.t += 1.0
+        c.feed("XSLOT 0 20 60 120 180 20 0 16/20 12")
+        hit = c.slot(0)["hit"]
+        self.assertEqual((hit["peer"], hit["bus"]), (0.06, 0.04))       # of 200 routed: 12 peer, 8 bus
+        self.assertEqual((hit["peer_s"], hit["bus_s"]), (8, 2))         # a second's delta: 8 peer, 2 bus of 10 offloaded
+        self.assertEqual(c.prom_totals()["expert_lookups"], {"vram": 120, "peer": 12, "bus": 8, "ram": 60, "ssd": 0})
+        # an engine's peer count never exceeds what it offloaded
+        c.feed("XSLOT 1 1 1 5 5 2 0 - 9")
+        self.assertEqual(c.slot(1)["hit"]["bus"], 0.0)
 
     def test_a_slots_acceptance_split_and_rates(self):
         clk = Clock()
@@ -47,7 +63,8 @@ class Lines(unittest.TestCase):
         c.feed("XSLOT 0 20 60 120 180 20 0 16/20,8/16")
         v = c.slot(0)
         self.assertEqual(v["accept_pos"], [0.8, 0.5])
-        self.assertEqual(v["hit"], {"vram": 0.6, "peer": 0.1, "cpu": 0.3, "lookups_s": 100, "peer_s": 10, "ram_s": 30})
+        self.assertEqual(v["hit"], {"vram": 0.6, "peer": 0.0, "bus": 0.1, "cpu": 0.3,
+                                    "lookups_s": 100, "peer_s": 0, "bus_s": 10, "ram_s": 30})
         self.assertEqual(v["accept_hist"][-1], 3.0)                           # 30 tokens over 10 windows this second
         self.assertEqual(len(v["accept_hist"]), 60)
         clk.t += 5.0                                                          # its windows stopped: no rate

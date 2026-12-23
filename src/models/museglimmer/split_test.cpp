@@ -1,12 +1,13 @@
 // src/models/museglimmer/split_test.cpp - the split's sizing on the CPU: each layer's bytes from the pack's blk.N tensors and
 // its cells (a global layer's at the context, a window layer's ring), the main card's fixed part, the rooms past the
-// reserve and margin, the cut model::split_cut takes from them, and which card runs a layer.
+// reserve and margin, the cut model::split_cut takes from them, KV pool budget/position caps, and which card runs a layer.
+#include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/split_run.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
-#include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
 
 #include <cuda_runtime.h>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -29,6 +31,10 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kGiB = 1ull << 30;
+    constexpr uint64_t kCardSlack = 256 * kMiB;
+
     // Fail each hand-off in turn. No consumer may run after a failed launch or wait.
     for (int n = 2; n <= kSplitCards; ++n) {
         bool ordered = true;
@@ -75,17 +81,296 @@ int main() {
     head.name = "output";
     head.bytes = 7777;
     p.tensors[head.name] = head;
+
+    const uint64_t reserve = 1024 * kMiB;
     basalt::model::GpuCards c;
     c.mode = basalt::program::GpuMode::Split;
     c.cards.resize(2);
-    c.cards[0].free = 2 * kSplitMargin + 100000;
+    c.cards[0].label = "GPU 0";
+    c.cards[1].label = "GPU 1";
+    c.cards[0].free = reserve + 100000;
     c.cards[1].free = kSplitMargin + 50000;
-    const uint64_t cell = (uint64_t) kv_cell_bytes(KvType::F16, 2, 64);
-    const basalt::model::SplitSpec s = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, kSplitMargin);
-    check(s.layer.size() == 4 && s.layer[0] == 1500 + 2 * cell * 2208, "a window layer: its tensors and its ring (128 + 2048, whole 96s)");
-    check(s.layer[3] == 1500 + 2 * cell * 4096, "a global layer: its tensors and its cells at the context");
+    const uint64_t cell = ((uint64_t) kv_cell_bytes(KvType::F16, 2, 64) + 15) & ~(uint64_t) 15;
+    const uint64_t layer_alloc = basalt::core::cuda_malloc_bytes(1000) + basalt::core::cuda_malloc_bytes(500);
+    const basalt::model::SplitSpec s = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, reserve);
+    check(s.layer.size() == 4 && s.layer[0] == layer_alloc + 2 * cell * 2208,
+          "a window layer: its allocated tensors and its ring (128 + 2048, whole 96s)");
+    check(s.layer[3] == layer_alloc + 2 * cell * 4096, "a global layer: its allocated tensors and its cells at the context");
     check(s.fixed.size() == 2 && s.fixed[0] == 3200 && s.fixed[1] == 200, "the main card's fixed part and each card's own");
-    check(s.room[0] == 100000 && s.room[1] == 50000, "rooms past the reserve and the margin");
+    check(s.room[0] == 100000 && s.room[1] == 50000, "card 0 keeps reserve only (no extra kSplitMargin) and card 1 keeps kSplitMargin");
+
+    // BF16 layer norms widen to fp32 and ffn_up.input_scale is skipped.
+    {
+        Pack np = p;
+        TensorRef norm_t;
+        norm_t.name = "blk.0.attn_norm.weight";
+        norm_t.type = 30;
+        norm_t.bytes = 6656 * 2;
+        np.tensors[norm_t.name] = norm_t;
+        TensorRef up_scale;
+        up_scale.name = "blk.0.ffn_up.input_scale";
+        up_scale.type = 0;
+        up_scale.bytes = 4;
+        np.tensors[up_scale.name] = up_scale;
+        const basalt::model::SplitSpec ns = split_spec_of(np, 4096, KvType::F16, c, 3000, 200, reserve);
+        check(ns.layer[0] == s.layer[0] + basalt::core::cuda_malloc_bytes(norm_t.bytes * 2),
+              "BF16 norm widens to fp32 and ffn_up.input_scale is skipped");
+    }
+
+    // Zero reserve still leaves card 1's kSplitMargin intact and gives card 0 its full free bytes.
+    basalt::model::GpuCards c0 = c;
+    c0.cards[0].free = 100000;
+    const basalt::model::SplitSpec s0 = split_spec_of(p, 4096, KvType::F16, c0, 3000, 200, 0);
+    check(s0.room[0] == 100000 && s0.room[1] == 50000, "zero reserve keeps card 0 room exact while card 1 keeps kSplitMargin");
+
+    // 2x 16 GiB cards: verify split_spec_of matches split_fit across growing context and zero reserve,
+    // and fits more layers on card 0 than double-reserving kSplitMargin + reserve.
+    Pack big;
+    big.geo.n_layers = 48;
+    big.geo.n_embd = 4096;
+    big.geo.n_vocab = 65536;
+    big.geo.n_kv = 4;
+    big.geo.hd = 128;
+    big.geo.window = 1024;
+    big.geo.swa.assign(48, true);
+    for (int l = 7; l < 48; l += 8) big.geo.swa[(size_t) l] = false;
+    constexpr uint64_t kLayerW = 400 * kMiB;
+    for (int l = 0; l < 48; ++l) {
+        TensorRef t;
+        t.name = "blk." + std::to_string(l) + ".weights";
+        t.bytes = kLayerW;
+        big.tensors[t.name] = t;
+    }
+    const uint64_t embd_head_w = 512 * kMiB;
+    const uint64_t rope_w = 16 * kMiB;
+    const uint64_t later_scratch = 256 * kMiB;
+    const uint64_t attach_scratch = 384 * kMiB;   // includes per-session lay_own
+    const uint64_t pool_fixed = pool_fixed_bytes(big.geo, false);
+    const uint64_t card_fixed = later_scratch + rope_w + kCardSlack + kSessionGraphs;
+    const uint64_t main_fixed = embd_head_w + (attach_scratch - later_scratch) + pool_fixed;
+
+    basalt::model::GpuCards dual;
+    dual.mode = basalt::program::GpuMode::Split;
+    dual.main_first = true;
+    dual.cards.resize(2);
+    dual.cards[0].label = "GPU 0";
+    dual.cards[1].label = "GPU 1";
+    dual.cards[0].free = 15 * kGiB + 512 * kMiB;
+    dual.cards[1].free = 15 * kGiB + 512 * kMiB;
+
+    auto check_fit = [&](int64_t ctx, uint64_t res, const char* label) {
+        const basalt::model::SplitSpec sp = split_spec_of(big, ctx, KvType::F8, dual, main_fixed, card_fixed, res);
+        const basalt::model::SplitCut cut = basalt::model::split_cut(dual, sp);
+        bool ok = cut.error.empty() && cut.first.size() == 2 && cut.first[1] > 0 && cut.first[1] < 48;
+        if (ok) {
+            const uint64_t w0 = embd_head_w + rope_w + (uint64_t) cut.first[1] * kLayerW;
+            const uint64_t w1 = rope_w + (uint64_t) (48 - cut.first[1]) * kLayerW;
+            const uint64_t free0 = dual.cards[0].free - w0;
+            const uint64_t free1 = dual.cards[1].free - w1;
+            const auto sh0 = kv_floor_shape(big, KvType::F8, ctx, 1, false, kRows, 0, 0, cut.first[1], true);
+            const auto sh1 = kv_floor_shape(big, KvType::F8, ctx, 1, false, kRows, 0, cut.first[1], 48, false);
+            const uint64_t fit_need0 = (attach_scratch + kCardSlack) + res + sh0.plan.conv(ctx);
+            const uint64_t fit_need1 = (later_scratch + kCardSlack) + kSplitMargin + sh1.plan.conv(ctx);
+            const uint64_t attach_need0 = fit_need0 + kSessionGraphs;
+            const uint64_t attach_need1 = fit_need1 + kSessionGraphs;
+            ok = fit_need0 <= free0 && fit_need1 <= free1 && attach_need0 <= free0 && attach_need1 <= free1;
+        }
+        check(ok, label);
+        return cut;
+    };
+
+    const auto cut_8k = check_fit(8192, reserve, "2x 16 GiB split_spec_of matches split_fit and attach at 8k context");
+    const auto cut_128k = check_fit(131072, reserve, "2x 16 GiB split_spec_of matches split_fit and attach at 128k context");
+    const auto cut_256k = check_fit(262144, reserve, "2x 16 GiB split_spec_of matches split_fit and attach at 256k context");
+    const auto cut_zero_res = check_fit(262144, 0, "2x 16 GiB split_spec_of matches split_fit and attach at reserve 0");
+    // Without the extra 512 MiB double margin on card 0, card 0 fits strictly more layers than with reserve + kSplitMargin.
+    const auto sp_old = split_spec_of(big, 8192, KvType::F8, dual, main_fixed, card_fixed, reserve + kSplitMargin);
+    const auto cut_old = basalt::model::split_cut(dual, sp_old);
+    check(cut_old.error.empty() && cut_8k.first[1] > cut_old.first[1], "removing card 0 double margin fits more layers on card 0");
+    check(cut_zero_res.first[1] > cut_256k.first[1] && cut_8k.first[1] >= cut_128k.first[1] && cut_128k.first[1] >= cut_256k.first[1],
+          "card 0 layer count responds monotonically to reserve and context");
+
+    // Multi-tensor 52-layer NVFP4 split sizing with cudaMalloc rounding, BF16 norm widening and VMM page rounding,
+    // plus automatic-cut fallback retry when post-load split_fit hits a runtime shortfall.
+    {
+        namespace cm = basalt::core;
+        constexpr uint64_t kGran = 2 * kMiB;
+        constexpr int64_t kCtx = 1048576;
+        constexpr int64_t E = 6656, F = 19968, qd = 32 * 128, kd = 2 * 128, Vr = 202112;
+        const auto nvfp4_b = [](int64_t rows, int64_t K) -> uint64_t { return (uint64_t) rows * (uint64_t) K / 64 * 36; };
+
+        Pack mp;
+        mp.geo.n_layers = 52;
+        mp.geo.n_embd = (int) E;
+        mp.geo.n_ff = (int) F;
+        mp.geo.n_head = 32;
+        mp.geo.n_kv = 2;
+        mp.geo.hd = 128;
+        mp.geo.window = 2048;
+        mp.geo.n_vocab = 202048;
+        mp.geo.swa.assign(52, true);
+        for (int l = 3; l < 52; l += 4) mp.geo.swa[(size_t) l] = false;
+        auto add_t = [&](const std::string& name, int type, uint64_t bytes) {
+            TensorRef t;
+            t.name = name;
+            t.type = type;
+            t.bytes = bytes;
+            mp.tensors[name] = t;
+        };
+        add_t("token_embd.weight", 45, nvfp4_b(Vr, E));
+        add_t("token_embd.scale", 0, 4);
+        add_t("output.weight", 45, nvfp4_b(Vr, E));
+        add_t("output.scale", 0, 4);
+        uint64_t layer_raw_w = 0, layer_alloc_w = 0;
+        for (int l = 0; l < 52; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const std::pair<const char*, uint64_t> projs[] = {
+                {"attn_qgkv", nvfp4_b(2 * qd + 2 * kd, E)}, {"attn_output", nvfp4_b(E, qd)},
+                {"ffn_gate", nvfp4_b(F, E)},                {"ffn_up", nvfp4_b(F, E)},
+                {"ffn_down", nvfp4_b(E, F)},
+            };
+            for (const auto& [pname, bytes] : projs) {
+                add_t(b + pname + ".weight", 45, bytes);
+                add_t(b + pname + ".scale", 0, 4);
+                if (l == 0) {
+                    layer_raw_w += bytes + 4;
+                    layer_alloc_w += cm::cuda_malloc_bytes(bytes) + cm::cuda_malloc_bytes(4);
+                }
+            }
+            for (const char* nname : {"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"}) {
+                add_t(b + nname, 30, (uint64_t) E * 2);
+                if (l == 0) {
+                    layer_raw_w += (uint64_t) E * 2;
+                    layer_alloc_w += cm::cuda_malloc_bytes((uint64_t) E * 4);
+                }
+            }
+            add_t(b + "ffn_gate.input_scale", 0, 4);
+            add_t(b + "ffn_up.input_scale", 0, 4);
+            add_t(b + "ffn_down.input_scale", 0, 4);
+            if (l == 0) {
+                layer_raw_w += 12;
+                layer_alloc_w += 2 * cm::cuda_malloc_bytes(4);
+            }
+        }
+        check(layer_alloc_w > layer_raw_w + 4 * kMiB, "NVFP4 layer cudaMalloc rounding and BF16 norm widening exceed raw bytes");
+
+        const uint64_t main_w = cm::cuda_malloc_bytes(nvfp4_b(Vr, E)) * 2 + 2 * cm::cuda_malloc_bytes(4) +
+                                cm::cuda_malloc_bytes((uint64_t) E * 4);
+        const uint64_t rope_alloc = cm::cuda_malloc_bytes((uint64_t) rope_lo_floats(128) * 4) +
+                                    cm::cuda_malloc_bytes((uint64_t) rope_hi_floats(128, kCtx) * 4);
+        const uint64_t later_scr = 256 * kMiB;
+        const uint64_t attach_scr = 384 * kMiB;
+        const uint64_t mf = main_w + (attach_scr - later_scr) + cm::kv_pages(pool_fixed_bytes(mp.geo, false), kGran);
+        const uint64_t cf = later_scr + rope_alloc + kCardSlack + kSessionGraphs + 2 * kGran;
+
+        basalt::model::GpuCards g2;
+        g2.mode = basalt::program::GpuMode::Split;
+        g2.main_first = true;
+        g2.cards.resize(2);
+        g2.cards[0].label = "GPU 0";
+        g2.cards[1].label = "GPU 1";
+        g2.cards[0].free = 15 * kGiB + 512 * kMiB;
+        g2.cards[1].free = 15 * kGiB + 512 * kMiB;
+
+        const auto fit_card = [&](int c_idx, int l0, int l1, uint64_t extra_drop, uint64_t& need_out, uint64_t& free_out) {
+            const uint64_t fixed_w = (c_idx == 0 ? main_w : 0) + rope_alloc;
+            const uint64_t layers_w = (uint64_t) (l1 - l0) * layer_alloc_w;
+            const uint64_t taken = fixed_w + layers_w + (c_idx == 0 ? extra_drop : 0);
+            free_out = g2.cards[(size_t) c_idx].free > taken ? g2.cards[(size_t) c_idx].free - taken : 0;
+            const auto sh = kv_floor_shape(mp, KvType::I8, kCtx, 1, false, kRows, kGran, l0, l1, c_idx == 0);
+            const uint64_t floor_need = sh.plan.conv(kCtx);
+            const uint64_t floor_floor = c_idx == 0 ? pool_fixed_bytes(mp.geo, false) : 0;
+            if (floor_need <= floor_floor) {
+                check(false, c_idx == 0 ? "card 0 KV floor exceeds its fixed region" : "card 1 KV floor is positive");
+                return false;
+            }
+            const uint64_t own = (c_idx == 0 ? attach_scr : later_scr) + kCardSlack;
+            const uint64_t spare = c_idx == 0 ? reserve : kSplitMargin;
+            need_out = own + spare + sh.plan.conv(kCtx);
+            return need_out <= free_out;
+        };
+
+        const auto sp_nv = split_spec_of(mp, kCtx, KvType::I8, g2, mf, cf, reserve);
+        const auto cut_nv = basalt::model::split_cut(g2, sp_nv);
+        uint64_t n0 = 0, f0 = 0, n1 = 0, f1 = 0;
+        const bool ok_nv = cut_nv.error.empty() && cut_nv.first.size() == 2 &&
+                           fit_card(0, 0, cut_nv.first[1], 0, n0, f0) &&
+                           fit_card(1, cut_nv.first[1], 52, 0, n1, f1) &&
+                           n0 + kSessionGraphs <= f0 && n1 + kSessionGraphs <= f1;
+        check(ok_nv, "52-layer NVFP4 1M INT8 auto-split satisfies post-load split_fit and attach on both cards");
+
+        check(split_auto_cut(g2), "split_auto_cut accepts automatic split");
+        auto g_share = g2;
+        g_share.given = {0.5, 0.5};
+        check(!split_auto_cut(g_share), "split_auto_cut rejects explicit gpu-share");
+        auto g_diag = g2;
+        g_diag.diag_cut = 24;
+        check(!split_auto_cut(g_diag), "split_auto_cut rejects --diag-gpu-cut");
+        auto g_same = g2;
+        g_same.diag_same = true;
+        check(!split_auto_cut(g_same), "split_auto_cut rejects --diag-gpu-same");
+
+        // Simulate an unmodeled runtime VRAM drop on card 0 that misses post-load split_fit while card 1 has room.
+        const uint64_t drop0 = (f0 > n0 ? f0 - n0 : 0) + 41 * kMiB;
+        basalt::model::GpuCards retry_cards = g2;
+        basalt::model::SplitCut retry_cut = cut_nv;
+        bool retried = false, recovered = false;
+        for (int attempt = 0; attempt < 52; ++attempt) {
+            uint64_t rn0 = 0, rf0 = 0, rn1 = 0, rf1 = 0;
+            const bool c0_ok = fit_card(0, 0, retry_cut.first[1], drop0, rn0, rf0);
+            const bool c1_ok = fit_card(1, retry_cut.first[1], 52, drop0, rn1, rf1);
+            if (c0_ok && c1_ok) {
+                recovered = true;
+                break;
+            }
+            const int miss_c = !c0_ok ? 0 : 1;
+            const uint64_t miss_b = !c0_ok ? rn0 - rf0 : rn1 - rf1;
+            const auto prev_first = retry_cut.first;
+            if (!tighten_split_cards(retry_cards, retry_cut, reserve, miss_c, miss_b)) break;
+            const auto next_spec = split_spec_of(mp, kCtx, KvType::I8, retry_cards, mf, cf, reserve);
+            retry_cut = basalt::model::split_cut(retry_cards, next_spec);
+            if (!retry_cut.error.empty() || retry_cut.first == prev_first) break;
+            retried = true;
+        }
+        check(retried && recovered && retry_cut.first[1] < cut_nv.first[1],
+              "auto-split retries nearby cut on post-load floor miss while moving layers off card 0");
+        const auto sh0_cap = kv_floor_shape(mp, KvType::I8, kCtx, 1, false, kRows, kGran, 0, retry_cut.first[1], true);
+        const uint64_t max_need0 = sh0_cap.plan.conv(kCtx) + kSessionGraphs;
+        check(cap_kv_pool_budget(max_need0 + 512 * kMiB, max_need0) == max_need0 &&
+                  cap_kv_pool_positions(1652404, 1, kCtx) == kCtx,
+              "retried auto-split keeps KV pool budget and logged positions capped to max-context");
+
+        // Impossible shortfall terminates cleanly without looping.
+        basalt::model::GpuCards tight_cards = g2;
+        tight_cards.cards[0].free = reserve + mf + layer_alloc_w;
+        tight_cards.cards[1].free = kSplitMargin + cf + 51 * layer_alloc_w;
+        const auto tight_spec = split_spec_of(mp, kCtx, KvType::I8, tight_cards, mf, cf, reserve);
+        const auto tight_cut = basalt::model::split_cut(tight_cards, tight_spec);
+        bool halted = false;
+        if (tight_cut.error.empty()) {
+            const bool t_ok = tighten_split_cards(tight_cards, tight_cut, reserve, 0, 500 * kMiB);
+            const auto next_tight = basalt::model::split_cut(tight_cards, split_spec_of(mp, kCtx, KvType::I8, tight_cards, mf, cf, reserve));
+            halted = !t_ok || !next_tight.error.empty();
+        } else {
+            halted = true;
+        }
+        check(halted, "auto-split retry terminates cleanly when no feasible cut exists");
+    }
+    check(cap_kv_pool_budget(10 * kGiB, 4 * kGiB) == 4 * kGiB, "cap_kv_pool_budget caps room above max_need");
+    check(cap_kv_pool_budget(2 * kGiB, 4 * kGiB) == 2 * kGiB, "cap_kv_pool_budget leaves room below max_need untouched");
+    check(cap_kv_pool_budget(4 * kGiB, 4 * kGiB) == 4 * kGiB, "cap_kv_pool_budget keeps equal room");
+    check(cap_kv_pool_budget(0, 4 * kGiB) == 0, "cap_kv_pool_budget keeps zero room");
+
+    check(cap_kv_pool_positions(752147, 1, 462144) == 462144, "cap_kv_pool_positions caps single-slot positions to max-context");
+    check(cap_kv_pool_positions(300000, 1, 462144) == 300000, "cap_kv_pool_positions leaves positions below cap untouched");
+    check(cap_kv_pool_positions(1000000, 2, 462144) == 924288, "cap_kv_pool_positions scales cap by active slots");
+    check(cap_kv_pool_positions(500000, 0, 462144) == 462144, "cap_kv_pool_positions clamps non-positive sessions to one slot");
+    check(cap_kv_pool_positions(0, 1, 462144) == 0 && cap_kv_pool_positions(-1, 1, 462144) == 0 &&
+              cap_kv_pool_positions(100, 1, 0) == 0,
+          "cap_kv_pool_positions handles zero and negative inputs");
+    const int64_t big_pos = std::numeric_limits<int64_t>::max() - 1;
+    check(cap_kv_pool_positions(big_pos, 10000000000LL, 10000000000LL) == big_pos, "cap_kv_pool_positions avoids signed overflow");
+
     CardCut cut;
     cut.first = {0, 3};
     cut.devices = {0, 1};
@@ -94,6 +379,29 @@ int main() {
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
+
+    Pack pack;
+    pack.geo.n_embd = 6656;
+    cut.n_layers = 52;
+    check(split_ahead(pack, cut, true), "four later taps fit the projection and activation buffers");
+    cut.first[1] = 1;
+    check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
+    cut.first[1] = 26;
+    check(split_ahead(pack, cut, true), "two later taps fit");
+    cut.first[1] = 50;
+    check(split_ahead(pack, cut, true), "no later taps");
+    pack.has_stq = true;
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
+    pack.has_stq = false;
+    pack.mx8 = true;
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");
+    pack.mx8 = false;
+    check(!split_ahead(pack, one, false), "no overlap on one card");
+    cut.devices[1] = 0;
+    check(!split_ahead(pack, cut, false), "no overlap on a repeated device");
+    cut.devices = {0, 1, 2};
+    cut.first = {0, 17, 34};
+    check(!split_ahead(pack, cut, true), "no overlap on three cards");
 
     // STQ dense split & scratch sizing checks (CPU only).
     {
@@ -124,10 +432,12 @@ int main() {
             add("ffn_up", 19968, 6656, 48);
             add("ffn_down", 6656, 19968, 48);
         }
-        const uint64_t expected_layer = stq_pair_blob_bytes(8704, 6656, 56) + stq_pair_blob_bytes(6656, 4096, 56) +
-                                        2 * stq_pair_blob_bytes(19968, 6656, 48) + stq_pair_blob_bytes(6656, 19968, 48);
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(8704, 6656, 56)) +
+                                        basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(6656, 4096, 56)) +
+                                        2 * basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(19968, 6656, 48)) +
+                                        basalt::core::cuda_malloc_bytes(stq_pair_blob_bytes(6656, 19968, 48));
         const basalt::model::SplitSpec ss = split_spec_of(ps, 8192, KvType::I8, c, 0, 0, kSplitMargin);
-        const uint64_t gcell = (uint64_t) kv_cell_bytes(KvType::I8, 2, 128);
+        const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes include all 5 STQ blobs + KV");
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
         check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
@@ -188,9 +498,12 @@ int main() {
             add("ffn_gate_up", 2 * 19968, 6656);
             add("ffn_down", 6656, 19968);
         }
-        const uint64_t expected_layer = mx8_bytes(8704, 6656) + mx8_bytes(6656, 4096) + mx8_bytes(2 * 19968, 6656) + mx8_bytes(6656, 19968);
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
+                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
+                                        basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
+                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 19968));
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
-        const uint64_t gcell = (uint64_t) kv_cell_bytes(KvType::I8, 2, 128);
+        const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");

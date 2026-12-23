@@ -7,11 +7,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
+#include "bf16_split.cuh"
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 
 #include <stdexcept>
@@ -96,13 +96,6 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
         y[i] = v * v;
-    }
-}
-
-__global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float hi = __uint_as_float((uint32_t) hl[i] << 16);
-        hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
     }
 }
 
@@ -788,6 +781,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
     bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
+}
+
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_split_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);
+    check("bf16_split");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {

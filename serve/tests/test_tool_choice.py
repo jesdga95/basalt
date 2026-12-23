@@ -198,6 +198,18 @@ class OpenAI(Base):
                     self.assertNotIn("<tool_call>", self.tok.decode(later[len(first):]))
                 self.assertEqual(self.offered(), extra.get("tool_choice") != "none")
 
+    def test_a_call_written_under_none_is_the_answers_text(self):
+        self.engine.ANSWER = call = self.opening("search") + ARGS
+        for extra in ({}, self.NO_THINKING):
+            for choice, finish, content in (("none", "stop", call), ("auto", "tool_calls", None)):
+                with self.subTest(extra=extra, choice=choice):
+                    code, b = self.chat(tool_choice=choice, **extra)
+                    self.assertEqual(code, 200, b)
+                    reply = b["choices"][0]
+                    self.assertEqual((reply["finish_reason"], reply["message"]["content"]), (finish, content))
+                    streamed = self.call_of(*self.chat(tool_choice=choice, stream=True, **extra), True)
+                    self.assertEqual(streamed[:2], (finish, [("search", {"q": "2+2"})] if choice == "auto" else []))
+
     def test_flat_shape_names_a_function(self):
         finish, calls, _ = self.call_of(*self.chat(tool_choice={"type": "function", "name": "search"}), False)
         self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))

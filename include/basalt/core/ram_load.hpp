@@ -202,6 +202,41 @@ inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, u
     return keep < short_bytes ? keep : short_bytes;
 }
 
+/// The same keep for a tier that must fit two readings: `avail`, bounded by the commit charge where the OS has one (what
+/// every allocation of the tier takes), and `avail_physical`, the RAM alone (what the OS file cache and the tier's pages
+/// both take; the cache takes no commit charge).  The tier is sized beside `avail`, so the result is the part of the keep
+/// that the commit-bounded room must give up: the keep less the RAM left above the commit-bounded room.  A reading
+/// without a commit limit (`avail_physical` at or below `avail`, or 0) is file_cache_keep above, number for number.
+inline uint64_t file_cache_keep(uint64_t avail, uint64_t avail_physical, uint64_t reserve, bool pinned, uint64_t want_bytes,
+                                const FileCache& c) {
+    if (avail_physical <= avail) return file_cache_keep(avail, reserve, pinned, want_bytes, c);
+    const uint64_t bare = ram_tier_room(avail, reserve, pinned);
+    if (want_bytes <= bare) return 0;
+    // room(k): what fits both the commit-bounded room and the physical room less a keep of k
+    const auto room_with = [&](uint64_t k) {
+        const uint64_t phys = avail_physical > k ? avail_physical - k : 0;
+        return ram_tier_room(phys < avail ? phys : avail, reserve, pinned);
+    };
+    uint64_t file = want_bytes, keep = 0;
+    for (int i = 0; i < 16; ++i) {
+        keep = file_cache_floor(file, want_bytes, c);
+        const uint64_t room = room_with(keep);
+        file = want_bytes - (room < want_bytes ? room : want_bytes);
+    }
+    const uint64_t phys = avail_physical > keep ? avail_physical - keep : 0;
+    const uint64_t bite = avail - (phys < avail ? phys : avail);
+    const uint64_t short_bytes = want_bytes - bare;
+    return bite < short_bytes ? bite : short_bytes;
+}
+
+/// The keep of a tier read from `m` (see the overload above): the commit-bounded and the physical reading of the same
+/// host, each with its own deductions (`reserve`, then `extra`); `extra` is what the tier takes besides the reserve.
+inline uint64_t file_cache_keep(const platform::HostMemory& m, uint64_t reserve, bool pinned, uint64_t extra,
+                                uint64_t want_bytes, const FileCache& c) {
+    return file_cache_keep(platform::ram_usable(m, reserve, pinned), platform::ram_usable(m.physical(), reserve, pinned),
+                           extra, pinned, want_bytes, c);
+}
+
 /// The part of a file-cache keep (file_cache_keep) a pinned tier leaves free beside it: the page cache can also sit in
 /// the `unpinnable` RAM (available less pinnable, the CMA pageblocks), so only the rest comes out of the pinnable RAM.
 inline uint64_t pinned_cache_keep(uint64_t keep, uint64_t unpinnable) {

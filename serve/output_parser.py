@@ -328,6 +328,7 @@ class OutputParser(CodeTracker):
         self.think_open = False      # a call ended the thinking before its `</think>`
         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
         self.schemas = {t.get("name"): t for t in tools or []}
+        self.openers = (self.call_open,) if self.schemas else ()    # no tools offered: a call is text as written
         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
         self.stream_tools = stream_tools
         self._reset_track()          # code fence, current line, backtick runs, indented-block state, double quotes
@@ -684,7 +685,7 @@ class OutputParser(CodeTracker):
                         return out
                     self.buf, self.lead = stripped, False
                 i = self.buf.find(self.think_close)
-                c = self.buf.find(self.call_open)
+                c = self.buf.find(self.call_open) if self.openers else -1
                 if 0 <= c and (i < 0 or c < i):
                     # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
                     # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
@@ -707,7 +708,7 @@ class OutputParser(CodeTracker):
                     self._open_call(c)
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (self.think_close, self.call_open))
+                    keep = self._hold(self.buf, (self.think_close, *self.openers))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -738,10 +739,10 @@ class OutputParser(CodeTracker):
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
-                i = self.buf.find(self.call_open)
+                i = self.buf.find(self.call_open) if self.openers else -1
                 if i < 0:
                     # hold a partial tag and the newlines before it: a following tool call drops them
-                    j = len(self.buf) - self._hold(self.buf, (self.call_open,))
+                    j = len(self.buf) - self._hold(self.buf, self.openers)
                     while self.trim_newlines and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:

@@ -71,9 +71,8 @@ What he does not do: apply a change, load or unload a model, read the console lo
 you apply.
 
 He gets a fixed number of rounds of tool calls per question, and calls several tools in a round when he can. After the last
-round the request offers no tools and asks him to answer from what he has; one that still calls a tool ends with "Salty stopped
-after too many tool calls". His tool calls fold into a Worked row above the answer, each with its argument and, opened, its
-result.
+round the request offers no tools and asks him to answer from what he has; a call he still writes is shown as text. His tool
+calls fold into a Worked row above the answer, each with its argument and, opened, its result.
 
 With Salty on, the header reads `Salty on · ~N tokens`: what his prompt and tools add to every request. He needs the `docs/`
 folder the server ships beside `serve/`; without it his toggle is off and says why. With Salty on and the chat empty, he
