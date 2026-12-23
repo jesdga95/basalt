@@ -171,7 +171,13 @@ void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest re
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
-    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    bool tensor = false;   // --tensor: the lookup windows alone, on two cards in tensor mode
+    std::string pack;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--tensor") == 0) tensor = true;
+        else pack = argv[i];
+    }
+    if (pack.empty() && env) pack = env;
     int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
@@ -198,9 +204,30 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
+    if (tensor) {
+        if (devices < 2 || is_stq) {
+            std::printf("skip: --tensor needs two CUDA devices and an NVFP4 pack\n");
+            return 77;
+        }
+        req.gpus.mode = program::GpuMode::Tensor;
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) return 1;
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) return 1;
+    }
     if (!is_stq) {
         check_lookup(*a, req);
         check_multi_slot_lookup(*a, req);
+    }
+    if (tensor) {
+        std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+        return g_failures ? 1 : 0;
     }
     model::Started started;
     need(a->start(req, started), "start");

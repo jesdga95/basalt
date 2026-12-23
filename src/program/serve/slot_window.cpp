@@ -58,7 +58,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained);
+        const int copied = lone_round ? sl.copied : 0;
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained, copied);
         const int extra = lone_round && greedy && !constrained
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
         const int rows = extra > lookup && extra <= available ? extra : lookup;
@@ -77,7 +78,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
                                                                : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
                 if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
-                    w.T = std::min(pk.t, lookup);
+                    w.T = basalt::spec::SuffixDrafter::copy_rows(std::min(pk.t, lookup), k, lookup, copied);
                     w.from_sfx = true;
                 }
             }
@@ -281,6 +282,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     ++sl.windows;
     // A short tail after a shared round cannot amortize a new solo graph.
     sl.solo_windows = lone_round ? sl.solo_windows + 1 : 0;
+    sl.copied = w.from_sfx && a + 1 == T ? T : 0;
     std::string line = emit_a >= 0 ? ("BT " + std::to_string(b)) : std::string();
     const char* fin = nullptr;
     const int64_t sent0 = sl.produced;
@@ -324,10 +326,11 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf.data());
         const int m = sl.sfx->last_match();
-        // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
-        // what leaves the neural drafts behind them
+        // under a grammar only when it takes every proposal: refine_drafts prunes what it refuses, and the launch is what
+        // leaves the neural drafts behind them
         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
-        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
+        const bool refused = grammar_window && !sl.guard->takes(sl.sbuf.data(), k);
+        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, refused)) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;

@@ -52,7 +52,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
     const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
-        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
+        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()), copied_);
     if (most < 2) return;
     if (most > neural) {
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
@@ -70,7 +70,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
     if (pk.lookup) {
-        T = std::min(pk.t, most);
+        T = basalt::spec::SuffixDrafter::copy_rows(std::min(pk.t, most), k, most, copied_);
         from_sfx = true;
     }
 }
@@ -78,6 +78,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
     for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
     own_drafts_ = !from_sfx;
+    from_sfx_ = from_sfx;
     grammar_mutated_ = false;
 }
 

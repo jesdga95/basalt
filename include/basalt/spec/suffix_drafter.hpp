@@ -29,11 +29,19 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
-    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
-    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
-        if (!greedy || constrained || room <= neural) return neural;
+    /// The rows a copy may take. A greedy one takes the lookup's from the start; a sampled continuation tends to diverge
+    /// early and a grammar may refuse the copy, so those keep the regular window until a whole one came out as proposed
+    /// (`copied`: the rows of the window before when it was a copy taken to its end, else 0). Past `kPolicyRows` the policy
+    /// has no measured cost: a copy takes the lookup's rows once a window that wide was taken whole.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained, int copied = 0) {
+        if (((!greedy || constrained) && (neural < 2 || copied < neural)) || room <= neural) return neural;
         return room < lookup ? (int) room : lookup;
+    }
+    static constexpr int kPolicyRows = 32;   ///< DraftPolicy::kMaxT
+    /// The window for a copy of `k` proposals the policy gave `t` rows: the lookup's whole width, once a copy as wide as the
+    /// policy goes was taken to its end and the proposals fill it.
+    static constexpr int copy_rows(int t, int k, int lookup, int copied) {
+        return t >= kPolicyRows && copied >= kPolicyRows && k + 1 >= lookup && lookup > t ? lookup : t;
     }
 
     /// The proposals that let a lookup window replace a drafter's launch: the window's own room (window - 1 tokens) up

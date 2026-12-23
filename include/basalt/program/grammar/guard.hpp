@@ -95,6 +95,8 @@ public:
     /// row-budget sizing that may rerun for the same window.
     DraftRefinement refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append = true,
                                   bool allow_extend = true, bool record_stats = true, int max_extend_kept = -1);
+    /// Whether the grammar takes every one of drafts[0..n) from here (nothing changes).
+    bool takes(const int32_t* drafts, int n);
 
     /// Tokenizes uniquely forced grammar continuations from the current state into out[0..max_k) without mutating
     /// *this; returns the number of tokens written.

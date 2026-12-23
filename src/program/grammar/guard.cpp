@@ -465,6 +465,11 @@ int Guard::propose_drafts(int max_k, int32_t* out) const {
     return propose_from(cur, max_k, out);
 }
 
+bool Guard::takes(const int32_t* drafts, int n) {
+    std::vector<int32_t> t(drafts, drafts + std::max(n, 0));
+    return refine_drafts(t.data(), n, 0, false, false, false).kept == n;
+}
+
 Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append,
                                             bool allow_extend, bool record_stats, int max_extend_kept) {
     if (n_in < 0) n_in = 0;

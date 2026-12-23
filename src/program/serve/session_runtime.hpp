@@ -270,6 +270,7 @@ public:
     template <class After>
     bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
+        copied_ = from_sfx_ && e0 == 0 && a + 1 == T ? T : 0;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
@@ -283,7 +284,8 @@ public:
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
-                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+                                         rt_.policy->lookup_rate(pre_match) >= 0.90,
+                                         grammar_window && !gguard->takes(sbuf_.data(), pre_k))) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 }
@@ -399,6 +401,8 @@ private:
     uint64_t draws_ = 0;
     int forced_ = 0;   // the window's forced prompt rows before its emitted row
     bool own_drafts_ = false;
+    bool from_sfx_ = false;   ///< the last window's drafts were a prompt lookup's
+    int copied_ = 0;          ///< its rows when that copy was taken to its end, else 0
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;

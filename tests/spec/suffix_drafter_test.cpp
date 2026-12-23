@@ -492,6 +492,16 @@ void unit_tests() {
         check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
         check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
         check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
+        // a copy that was taken to its end goes on wide, sampled or under a grammar too
+        check(S::lookup_rows(16, 64, 100, false, false, 16) == 64, "a sampled copy widens once a whole window was taken");
+        check(S::lookup_rows(16, 64, 100, true, true, 16) == 64, "so does one under a grammar");
+        check(S::lookup_rows(16, 64, 100, true, true, 15) == 16, "a window cut short does not prove the copy");
+        check(S::lookup_rows(16, 64, 40, false, true, 64) == 40, "a proven copy respects the remaining room");
+        check(S::lookup_rows(1, 64, 100, false, false, 64) == 1, "a proven copy leaves disabled drafting disabled");
+        check(S::copy_rows(32, 63, 64, 32) == 64, "past the policy's widths a copy takes the whole lookup window");
+        check(S::copy_rows(32, 62, 64, 32) == 32, "only if the proposals fill it");
+        check(S::copy_rows(32, 63, 64, 16) == 32 && S::copy_rows(24, 63, 64, 64) == 24, "and only after a whole window that wide");
+        check(S::copy_rows(16, 15, 16, 16) == 16, "a lookup no wider than the policy's keeps its rows");
         SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
         check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
@@ -500,7 +510,7 @@ void unit_tests() {
         check(d.replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
         check(!d.replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
         check(!d.replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
-        check(!d.replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
+        check(!d.replaces_launch(16, 7, 8, true, true), "a grammar that refuses the copy never skips: its prune needs the neural drafts");
         check(!d.replaces_launch(16, 0, 1, true, false) && !d.replaces_launch(16, 0, 0, true, false),
               "a window of one or none never skips: it carries no proposal");
         // the raised cap (a model with a per-token side table): the window's whole room at every width

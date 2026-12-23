@@ -296,6 +296,11 @@ int run_draft_policy_test() {
         const double cost = full.cost_ms(DraftPolicy::kMaxT);
         full.observe(true, 64, 63, 0, 100.0);
         check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
+        full.observe(true, 64, 63, 40, 100.0);
+        check(full.cost_ms(DraftPolicy::kMaxT) == cost, "so does a wider copy");
+        const double whole = full.lookup_rate(40);
+        full.observe(true, 64, 40, 40, 100.0);
+        check(full.lookup_rate(40) < whole, "a wider copy cut short lowers the rate of its match length");
         full.observe_cost(17, 40.0);
         bool finite_after = true;
         for (int t = 1; t <= DraftPolicy::kMaxT; ++t)

@@ -62,6 +62,17 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
             const int32_t free_tok[] = {15};
             CHECK(g.scan(free_tok, 1, 0) == -1);
         }
+        // 1b) takes(): whether the grammar lets a whole proposal through, with the state and the counts as they were
+        {
+            Guard g(dpv);
+            CHECK(g.begin(two_tools, nullptr, 0, err));
+            const int32_t opened[] = {0, 2, 3, 4};   // <tool_call>\n<function=get_
+            CHECK(g.scan(opened, 4, 0) == -1);
+            const int32_t good[] = {5}, bad[] = {5, 15};   // weather, then hello
+            CHECK(g.takes(good, 1) && !g.takes(bad, 2) && g.takes(bad, 1) && g.takes(bad, 0));
+            CHECK(g.drafts_pruned() == 0 && g.drafts_proposed() == 0);
+            CHECK(g.scan(good, 1, 0) == -1);
+        }
         // 2) Pre-verify pruning + forced completion; allow_append=false prunes only; allow_extend=false preserves valid drafts
         {
             Guard g(dpv);

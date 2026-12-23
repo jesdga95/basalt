@@ -269,13 +269,14 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
+    const int rows = t;
     t = std::clamp(t, 1, kMaxT);
-    observe_cost(t, round_ms);
+    if (!lookup || rows <= kMaxT) observe_cost(t, round_ms);   // (nor does a longer copy)
     if (lookup) {
         if (!match) return;   // a series has no suffix match to train
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
-        bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
+        bad_[b] = kDecay * bad_[b] + (accepted < rows - 1 ? 1.0 : 0.0);
     } else {
         const double got = accepted + 1.0;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
