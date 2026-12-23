@@ -28,6 +28,7 @@ int main() {
     // The byte budget for two largest blobs fits three of the ranked pairs.
     check(blobs_within(mixed, 2 * 2560) == 3, "auto takes all three that fit");
     check(blobs_within(mixed, 2 * 2560, 2) == 2, "an explicit count stops at two");
+    check(blobs_within(mixed, 2 * 2560, 3) == 3, "a smaller byte budget can still hold all three requested pairs");
     check(blobs_within(mixed, 1024 + 2560 - 1, 2) == 1, "a short fit still triggers the exact-count refusal");
 
     // an exact count against the room: the room holds fewer than asked, so the start is refused and the text says why
