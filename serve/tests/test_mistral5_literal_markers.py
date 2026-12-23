@@ -8,7 +8,7 @@ from serve.tests.test_mistral5_calls import TOOLS, Base
 
 
 def parse(text, chunk):
-    p = Mistral5Parser()
+    p = Mistral5Parser(tools=TOOLS)
     evs = []
     for i in range(0, len(text), chunk):
         evs += p.feed(text[i:i + chunk])
@@ -41,7 +41,7 @@ class LiteralMarkers(unittest.TestCase):
 
     def test_a_marker_split_across_chunks_inside_a_string(self):
         text = CALL + "f" + ARGS + '{"a": "x[TOOL_C'
-        p = Mistral5Parser()
+        p = Mistral5Parser(tools=TOOLS)
         evs = p.feed(text) + p.feed('ALLS]y"}') + p.finish()
         self.assertEqual(calls(evs), [("f", {"a": "x[TOOL_CALLS]y"})])
 

@@ -9,7 +9,7 @@
 "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
 "  --ple-io direct|ram  n-gram table reads. direct (default): 4 KiB SSD\n"
 "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start\n"
-"  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
+"  --ple-row-cache N    bounded cache of fetched n-gram rows (default 1048576; 0 = off)\n"
 "  --ple-inflight N     outstanding SSD reads (default 256)\n"
 "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
 "  --kv fp16|int8       KV storage: int8 codes + fp16 scale per 64 values, half the\n"

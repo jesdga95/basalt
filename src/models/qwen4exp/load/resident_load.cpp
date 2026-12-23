@@ -79,13 +79,13 @@ int resident_load(Context& context) {
             basalt::platform::HostMemory hm;
             const bool have_hm = basalt::platform::host_available_memory(hm);
             const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
-            const uint64_t usable = have_hm ? basalt::platform::ram_usable(hm, ram_res, o.resident_pin) : 0;
             const uint64_t base_extra = resident_headroom > ram_res ? resident_headroom - ram_res : 0;
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t phys_host = total > 0 ? total : (have_hm ? hm.host_available : avail);
             const basalt::platform::HostMemory total_hm = hm.capacity(phys_host);
+            // the file cache takes RAM but no commit charge: the keep bites only as far as the physical RAM is short
             uint64_t cache_keep =
-                basalt::core::file_cache_keep(usable, base_extra, o.resident_pin, complement, *context.file_cache);
+                basalt::core::file_cache_keep(hm, ram_res, o.resident_pin, base_extra, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
             const uint64_t extra = base_extra + cache_keep;
@@ -106,10 +106,13 @@ int resident_load(Context& context) {
             }
             if (avail > 0) {
                 constexpr double kGiB = 1073741824.0;
-                basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
-                                     "experts on SSD, RAM copy target %.1f GiB",
+                // where the commit charge bounds the reading, "free" is the free commit charge, not RAM
+                const bool commit = have_hm && hm.commit_short();
+                basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free%s, %.1f GiB "
+                                     "experts on SSD, RAM copy target %.1f GiB%s",
                                   (double) (avail - room_avail) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
-                                  (double) file_bytes / kGiB, (double) copy / kGiB);
+                                  commit ? " commit charge" : "", (double) file_bytes / kGiB, (double) copy / kGiB,
+                                  commit ? (basalt::platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
             }
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
