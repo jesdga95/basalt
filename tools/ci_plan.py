@@ -58,9 +58,11 @@ NO_BUILD_SUFFIXES = (".md",)
 NO_BUILD_TOOL_SUFFIXES = (".py", ".sh", ".allow", ".json", ".txt", ".toml")
 
 # Tools the CPU tests run: a change builds and tests like shared code.
-# check_isa_isolation.py is run by the build job itself.
+# check_isa_isolation.py and check_spills.py are run by the build job itself, and
+# spill_baseline.txt is the data check_spills.py gates on: a change to any of them
+# must exercise the build job's gate steps, so all three are shared.
 TOOLS_RUN_BY_CPU_TESTS = ("tools/tokenizer.py", "tools/check_benchmarks.py", "tools/iq_fixture.py",
-                          "tools/check_isa_isolation.py")
+                          "tools/check_isa_isolation.py", "tools/check_spills.py", "tools/spill_baseline.txt")
 # Under these, a file CMake names exactly (a test's input image, a check script a test runs) takes its owner from CMake.
 CMAKE_NAMED_PREFIXES = ("assets/", "tools/")
 
