@@ -113,7 +113,7 @@ class EngineBatch:
                     self.last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
                     self.last["effective_prompt"] = eff_prompt
-        ok = yield from self._take_control(cancel, self._to_read(size()))
+        ok = yield from self._take_control(cancel, self._to_read(size(), ids))
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -131,7 +131,7 @@ class EngineBatch:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, self._to_read(size()))
+                    ok = yield from self._take_control(cancel, self._to_read(size(), ids))
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -170,7 +170,7 @@ class EngineBatch:
                         stamps.setdefault("admitted", time.time())
                     run0, run_size, yield_sent = len(out), size(), False
                     if solo_slot is not None:
-                        self._hold(solo_slot, 0)                # the run overwrites what the slot held
+                        self._overwrite(solo_slot, ids, solo_meets[solo_slot])   # the run overwrites what the slot held
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -279,14 +279,14 @@ class EngineBatch:
                                         return
                             if refresh:
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, self._to_read(size()))
+                                    ok = yield from self._take_control(cancel, self._to_read(size(), ids))
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, self._to_read(size()))
+                            ok = yield from self._take_control(cancel, max(1, size() - meets()[slot]))
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -340,7 +340,7 @@ class EngineBatch:
                         stamped = stamps is not None and "admitted" not in stamps
                         if stamped:
                             stamps["admitted"] = time.time()
-                        self._hold(slot, 0)                     # admission overwrites the slot
+                        self._overwrite(slot, ids, meets()[slot])   # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                         self._ctl_erred = False
