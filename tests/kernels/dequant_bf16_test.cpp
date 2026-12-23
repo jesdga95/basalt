@@ -41,8 +41,8 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     case 20: dequantize_iq4_nl(b, out); return true;
     case 23: dequantize_iq4_xs(b, out); return true;
     case 42: dequantize_q2_0(b, out); return true;
-    case 30:   // BF16: the block is 32 raw BF16 values
-        for (int j = 0; j < 32; ++j) out[j] = bf16_to_f32((uint16_t) (b[2 * j] | (b[2 * j + 1] << 8)));
+    case 30:   // GGUF counts one BF16 value per block, even though the kernel processes 32 at a time.
+        out[0] = bf16_to_f32((uint16_t) (b[0] | (b[1] << 8)));
         return true;
     default: return false;
     }

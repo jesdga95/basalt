@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> blk((size_t) (rows * row_bytes));
         for (auto& x : blk) x = (uint8_t) rng();
         // a normal scale in every block (random bytes make NaN/inf scales that the comparison cannot order)
-        for (int64_t b = 0; b < rows * cols / t.be; ++b) {
+        for (int64_t b = 0; t.type != 30 && b < rows * cols / t.be; ++b) {
             uint8_t* p = blk.data() + (size_t) b * t.bb;
             const int off = (t.type == 14) ? 208 : 0;
             const __half h = __float2half(0.001f + (float) (rng() % 1000) * 1e-4f);
@@ -87,6 +87,11 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < t.be; ++k) {
                     const float v = ref[(size_t) k];
                     const __half hv = __ushort_as_half(h[(size_t) (r * cols + b * t.be + k)]);
+                    if (t.type == 30) {
+                        // BF16 has no scale and can exceed the FP16 range. Check the rounded bits, including overflow.
+                        if (__half_as_ushort(hv) != __half_as_ushort(__float2half_rn(v))) ++bad_cpu;
+                        continue;
+                    }
                     const double e = std::fabs((double) __half2float(hv) - v);
                     if (e > 1e-3 * std::fabs((double) v) + 1e-6) ++bad_cpu;
                 }
