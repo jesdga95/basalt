@@ -34,9 +34,14 @@ struct CardCut {
     int device_of(int card) const { return devices[(size_t) card]; }
 };
 
-/// On the first card of a two-card NVFP4 split the packed down input is idle during attention.
-inline bool stage_first_int8(const Pack& pack, const CardCut& cut, int l0, KvType kv) {
-    return l0 == 0 && kv == KvType::I8 && !pack.has_stq && !pack.mx8 && cut.cards() == 2 && cut.device_of(0) != cut.device_of(1);
+/// Both cards can keep a global INT8 read across staging planes in the unused packed down input.
+/// Without that space, a later card can still expand a cache that fits in one pair of planes.
+enum class SplitStage { None, Whole, Slabs };
+
+inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvType kv) {
+    if (cut.cards() != 2 || pack.has_stq || kv != KvType::I8) return SplitStage::None;
+    if (!pack.mx8 && cut.device_of(0) != cut.device_of(1)) return SplitStage::Slabs;
+    return l0 == 0 ? SplitStage::None : SplitStage::Whole;
 }
 
 /// What a split divides (model::SplitSpec) for `cards`: per layer its device-allocated pack bytes (every blk.N tensor,

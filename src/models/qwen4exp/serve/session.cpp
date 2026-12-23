@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "slot_read.hpp"
 #include "../load/window_rows.hpp"
 #include <utility>
 #include <vector>
@@ -902,7 +903,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0) { if (const Result zr = e_.zero_slot(b_, std::max<int64_t>(r.n_tokens, r.total_tokens)); !zr.ok()) return zr; }
+    if (r.pos == 0) { if (const Result zr = e_.zero_slot(b_, read_positions(0, r.n_tokens, r.total_tokens)); !zr.ok()) return zr; }
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);

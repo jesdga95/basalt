@@ -13,6 +13,35 @@ int Engine::mtp_store_for_slot(int b) const {
     return prompt_store(batch_spec, b, mtp.main_store());
 }
 
+// Slot b holds cells for `positions` on every stage before a prompt read writes them.
+bool Engine::read_back(int b, int64_t positions, std::string& e) {
+    kv_short = false;
+    if (!slot_kv_usable_all(b, e)) return false;
+    if (kv_floor <= 0) return true;
+    bool lent = false;
+    for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
+    return read_backed(positions, lent,
+        [&](int64_t want) {
+            for (size_t k = 0; k <= stages.size(); ++k) {
+                const basalt::core::SessionState& u = stage_state(k, b);
+                if (basalt::core::session_kv_cells(u) < cells_needed(u, want)) return false;
+            }
+            return true;
+        },
+        [&] {
+            kv_short = false;
+            return read_release({}, false, e);
+        },
+        [&](int64_t want) {
+            const basalt::model::Result r = slot_kv_back(b, want);
+            if (!r.ok()) {
+                kv_short = r.status == basalt::model::Status::Refused;
+                e = r.message;
+            }
+            return r.ok();
+        });
+}
+
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
@@ -28,10 +57,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         e = pr.message;
         return pr.status == basalt::model::Status::Refused ? 2 : 1;
     }
-    if (const auto br = ensure_slot_backed(b, r.pos + r.n_tokens); !br.ok()) {
-        e = br.message;
-        return br.status == basalt::model::Status::Refused ? 2 : 1;
-    }
+    if (!read_back(b, read_positions(r.pos, r.n_tokens, r.total_tokens), e)) return kv_short ? 2 : 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
