@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
@@ -595,9 +596,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
-    // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
-    // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    // outlives the process - which could leave the GPU in a lost state.  The wait is a spin-then-sleep query loop
+    // (sync_yield.hpp): a pause-paced spin catches a window that is about to finish without a park
+    // or a wake, and past SpinWait's budget the loop sleeps between its checks - the core is free for the expert
+    // workers and every other runnable thread, and a prompt sleep notices the GPU's finish within a few microseconds.
+    const cudaError_t se = basalt::core::sync_yield::stream_sync(cs_);
     gm.mark(-1);
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);

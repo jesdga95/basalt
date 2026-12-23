@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -78,10 +79,11 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // Widen before the routing sync so both the CPU copy and the GPU products see the same FP32 rows.
     if (cpu_maybe) m.mixed32(T, m.cs);
     // a stall here is the GPU (this layer's attention and router, or the previous layer's
-    // work), not the host: the watchdog's report says so (only its text changes)
+    // work), not the host: the watchdog's report says so (only its text changes).  The spin-then-sleep wait
+    // (sync_yield.hpp) catches a short wait without a park, and frees the core on a long one.
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+    if (const cudaError_t synced = basalt::core::sync_yield::stream_sync(m.cs); synced != cudaSuccess) {
         err = "prefill: waiting for expert routing failed";
         return false;
     }

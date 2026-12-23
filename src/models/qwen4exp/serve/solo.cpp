@@ -6,6 +6,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/system.hpp"
 #include "session.hpp"
@@ -413,7 +414,7 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     if (done) cudaStreamWaitEvent(s, done, 0);   // the block reads the MTP's outputs
     if (!dmtp.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
     // Queue the block first. While it runs, append T1 to the anchor prefix. Verify rechecks the row keys.
-    if (issue && done && cudaEventSynchronize(done) == cudaSuccess) {
+    if (issue && done && basalt::core::sync_yield::event_sync(done) == cudaSuccess) {
         int32_t ids[basalt::core::kMtpChainMax]{};
         if (mtp.draft_more(0, ids, nullptr) > 0) {
             int32_t prev[2] = {state->ple_prev[1], anchor};

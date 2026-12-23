@@ -3,6 +3,7 @@
 #include "diagnostics.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -352,7 +353,8 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     const bool tail_sample = le_ >= g.n_layers;
     if (tail_sample && !sample_rows(R, err, false)) return false;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    // spin-then-sleep wait (sync_yield.hpp): the batch window's terminal drain, as in solo Verifier::run_end.
+    const cudaError_t se = basalt::core::sync_yield::stream_sync(cs_);
     ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
@@ -437,7 +439,8 @@ bool Verifier::commit_slots_end(std::string& err) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
         if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        // the GDN commit join is a per-window drain too: guarded like the window's terminal wait so it does not park
+        const cudaError_t se = basalt::core::sync_yield::stream_sync(cs_);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }
     if (tp_peer_ != nullptr && !tp_peer_->commit_slots_end(err)) return false;
