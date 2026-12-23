@@ -687,7 +687,8 @@ def main() -> int:
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
+                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
+                    auto_change_model=a.auto_change_model)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"

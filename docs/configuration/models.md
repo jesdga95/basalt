@@ -154,6 +154,20 @@ Later requests can use other free slots, but cannot take that turn's place betwe
 `POST /v1/load` with `{"model": NAME}` swaps ahead of a request. `/health` and `/metrics` show the swap's progress. The console prints
 `[server] swap: Flash-Next -> DeepSeek, 2 waiting`.
 
+## Manual model switching (`auto-change-model`)
+
+`auto-change-model` (server section or command line, on by default) decides whether a request naming a model that is not
+loaded swaps it in. On, the request loads its model as [above](#several-models-loaded-at-once). Off (`"auto-change-model":
+false`, `--no-auto-change-model`), a request for a model that is not loaded (or is being unloaded) is refused at once
+with a `409` and error type `model_not_loaded`; it is not queued, and the loaded model is left alone. A request for a
+loaded model runs as usual, and with `max-loaded-models` above 1 any loaded model answers.
+
+Models change only through an explicit load: `POST /v1/load` with `{"model": NAME}` (or `/load`, the console's model
+menu, `/models/load`) swaps without restarting the server. Starting with `lazy` loads nothing; the first `/v1/load` picks
+the serving model. `POST /v1/unload` leaves none loaded, and requests are refused until a `/v1/load`. An idle sleep keeps
+the model loaded and its next request wakes it; an idle unload ends it, and the next request is refused. An unknown model
+name is still a `404`.
+
 ## Parking models in RAM
 
 `model-cache-mib` (server section or command line, off by default) keeps a model the router switches away from in RAM. Its engine is

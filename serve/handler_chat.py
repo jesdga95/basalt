@@ -9,7 +9,7 @@ from contextlib import closing
 from serve.api import responses as responses_api
 from serve.api.responses import error_body as responses_error_body
 from serve.api.anthropic import anthropic_collect, anthropic_events
-from serve.engine.errors import EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
+from serve.engine.errors import EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, ModelChangeRefused
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -90,6 +90,8 @@ class ChatRoutes:
             return self._json(e.status, e.body())
         except ModelBusy as e:
             return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
+        except ModelChangeRefused as e:
+            return self._json(409, responses_error_body(str(e), "invalid_request_error", code="model_not_loaded"))
         except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
             return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
         cancel = self._client_cancel()
