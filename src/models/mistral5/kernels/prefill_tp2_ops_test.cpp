@@ -411,11 +411,14 @@ void test_gdp_conv_prep_gram_prompt() {
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
     Rng rng{0xabcdef0123456789ull};
-    for (int heads : {8, 12}) {
+    // 20 heads: a card's half of the 40-head release, which floors the log decay (wider gates so the floor is reached)
+    for (int heads : {8, 12, 20}) {
         m5::GdpShape s{};
         s.heads = heads;
         s.n = 3;
         s.conv = 4;
+        const bool floored = heads == 20;
+        if (floored) s.decay_lower_bound = -20.0f;
         const int cols = s.conv_cols();
         const int64_t ld = cols + 768; // ld > conv_cols, 16B aligned
         const int64_t ld_ab = (int64_t) heads * (1 + s.n + s.rec_n());
@@ -423,8 +426,8 @@ void test_gdp_conv_prep_gram_prompt() {
         for (float& v : h_w) v = rng.uni(-0.5f, 0.5f);
         for (float& v : h_st) v = rng.uni(-0.5f, 0.5f);
         for (int h = 0; h < heads; ++h) {
-            h_alog[h] = rng.uni(-2.0f, 0.3f);
-            h_dt[h] = rng.uni(-0.5f, 0.5f);
+            h_alog[h] = rng.uni(-2.0f, floored ? 3.0f : 0.3f);
+            h_dt[h] = rng.uni(-0.5f, floored ? 2.0f : 0.5f);
         }
         DBuf<float> d_w(0, h_w.size()), d_st(0, h_st.size()), d_alog(0, heads), d_dt(0, heads);
         d_w.up(h_w);
@@ -435,7 +438,7 @@ void test_gdp_conv_prep_gram_prompt() {
             std::vector<float> h_proj((size_t) rows * ld), h_ab((size_t) rows * ld_ab, 0.f);
             for (float& v : h_proj) v = rng.uni(-0.8f, 0.8f);
             for (int r = 0; r < rows; ++r) {
-                for (int h = 0; h < heads; ++h) h_ab[(size_t) r * ld_ab + h] = rng.uni(-1.5f, 1.5f);
+                for (int h = 0; h < heads; ++h) h_ab[(size_t) r * ld_ab + h] = rng.uni(-1.5f, floored ? 6.0f : 1.5f);
                 for (int j = 0; j < heads * 3; ++j) h_ab[(size_t) r * ld_ab + heads + j] = rng.uni(-1.0f, 1.0f);
             }
             DBuf<float> d_proj(0, h_proj.size()), d_out_r(0, (size_t) rows * cols), d_out_f(0, (size_t) rows * cols);
@@ -457,9 +460,9 @@ void test_gdp_conv_prep_gram_prompt() {
                 const double da = max_abs_diff(d_ab_r.down(), d_ab_f.down());
                 const double di = use_inc ? max_abs_diff(d_inc_r.down(), d_inc_f.down()) : 0.0;
                 const bool ok = do_ < 1e-5 && da < 1e-5 && di < 1e-5;
-                if (!ok || (heads == 12 && (rows == 16 || rows == 4096) && use_inc == 1))
-                    expect(ok, "gdp_conv_prep_gram_prompt H=%d R=%d inc=%d (out=%.2e ab=%.2e inc=%.2e)", heads, rows,
-                           use_inc, do_, da, di);
+                if (!ok || (heads != 8 && (rows == 16 || rows == 4096) && use_inc == 1))
+                    expect(ok, "gdp_conv_prep_gram_prompt H=%d floor %g R=%d inc=%d (out=%.2e ab=%.2e inc=%.2e)", heads,
+                           (double) s.decay_lower_bound, rows, use_inc, do_, da, di);
                 else
                     ++g_pass;
             }

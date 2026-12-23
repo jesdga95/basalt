@@ -50,12 +50,12 @@ void test_gdp_scan_tc_tp2() {
         }
         for (float& v : h_st) v = rng.uni(-0.1f, 0.1f);
     };
-    for (int heads : {8, 12}) {
+    for (int heads : {8, 12, 20}) {   // 20: a card's half of the 40-head release
         m5::GdpShape s{heads, 3, 4};
         const int64_t ld_ab = (int64_t) heads * (1 + 3 + s.rec_n());
         const size_t st_sz = (size_t) heads * m5::kGdpV * m5::kGdpK;
         for (int rows : {1, 15, 16, 17, 64, 100, 1024, 4096, 16384}) {
-            if (heads == 8 && rows == 16384) continue;
+            if ((heads != 12 && rows == 16384) || (heads == 20 && rows == 4096)) continue;
             std::vector<float> h_conv, h_ab, h_st;
             make_inputs(heads, rows, 0.85f, 0.999f, h_conv, h_ab, h_st, ld_ab);
             const size_t out_sz = (size_t) rows * s.out_cols();
@@ -86,7 +86,7 @@ void test_gdp_scan_tc_tp2() {
                             srel <= 5e-3 && orel <= 5e-3;
             expect(ok, "gdp_scan_tc_tp2 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads, rows, ocos,
                    orel, scos, srel);
-            if (heads == 12 && rows == 100) {   // direct CPU FP64 reference check
+            if ((heads == 12 && rows == 100) || (heads == 20 && rows == 1024)) {   // direct CPU FP64 reference check
                 std::vector<double> cs(h_st.begin(), h_st.end()), co(out_sz, 0.0);
                 const int qc = s.q_cols(), kc = s.k_cols(), cols = s.conv_cols(), K = m5::kGdpK, V = m5::kGdpV;
                 const double qsc = 1.0 / std::sqrt((double) K);
@@ -116,8 +116,8 @@ void test_gdp_scan_tc_tp2() {
                 double c_sc = 0, c_sr = 0, c_oc = 0, c_or = 0;
                 check_rel(fcs, stc, c_sc, c_sr); check_rel(fco, oot, c_oc, c_or);
                 expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= 5e-3 && c_or <= 5e-3,
-                       "gdp_scan_tc_tp2 vs CPU FP64 H=12 R=100 (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)",
-                       c_oc, c_or, c_sc, c_sr);
+                       "gdp_scan_tc_tp2 vs CPU FP64 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads,
+                       rows, c_oc, c_or, c_sc, c_sr);
             }
         }
         // In-place state_out == state, out == nullptr, and extreme small-decay stability (g_t = 0.01)
