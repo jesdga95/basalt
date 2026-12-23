@@ -294,9 +294,18 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     const int32_t* pos = x.io + x.R;
     constexpr int64_t kWarmKeys = 8192;
 
+    // half a matrix has few tiles for the card's blocks: they go out in whole rounds
+    const auto half = [&](const Mat& m, float* y, int64_t ld_y, const void* act) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4, c.rounds = true;
+        c.K = m.K;
+        c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
+        wg::gemm(c, act, rows, x.ws, st);
+    };
+
     const LayerWeights& w = m_.layer(l, rank);
     const LayerShape& s = w.sh;
-    product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+    half(w.qgkv, x.qg, QG, x.act);
     Prep p;
     p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
     p.pos = pos;
@@ -318,12 +327,12 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     a.tree = p.tree;
     attn_rows(a, qd, rows, st);
 
-    product(x, w.o, x.tmp, E, rows, x.act, st);
+    half(w.o, x.tmp, E, x.act);
     tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st);
 
     {
         wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
+        c.fmt = wg::Format::Nvfp4, c.rounds = true;
         c.K = E;
         c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, w.gate.rows};
         c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, w.up.rows};
@@ -332,7 +341,7 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         c.act_out = x.act_h;
         wg::gemm(c, x.act, rows, x.ws, st);
     }
-    product(x, w.down, x.mlp, E, rows, x.act_h, st);
+    half(w.down, x.mlp, E, x.act_h);
 
     FfnEnd fe;
     fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;

@@ -26,6 +26,8 @@
 
 namespace {
 
+bool rounds = false;   // the NVFP4 calls of parity, parity_swiglu and bench_call plan as Call::rounds
+
 void parity(const Shape& sh) {
     const Mat m = make_mat(sh.fmt, sh.rows, sh.K);
     const auto x = make_x(sh.K);
@@ -39,6 +41,7 @@ void parity(const Shape& sh) {
     d_sc = up(std::vector<float>{0.03f});
     wg::Call c;
     c.fmt = sh.fmt;
+    c.rounds = rounds;
     c.K = sh.K;
     c.m[0] = {d_w, sh.rows, d_sc, d_y, sh.rows};
     need(c);
@@ -115,6 +118,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
     wg::pack(d_x, K, K, R, act, nullptr);
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
+    c.rounds = rounds;
     c.K = K;
     c.n = 2;
     c.epi = wg::Epilogue::SwiGLU;
@@ -654,6 +658,7 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
     wg::pack(d_x, K, K, R, act, nullptr);
     wg::Call c;
     c.fmt = fmt;
+    c.rounds = rounds;
     c.K = K;
     if (swiglu) {
         c.n = 2;
@@ -869,13 +874,17 @@ int main(int argc, char** argv) {
         bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0);
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights, a solo window
+    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights
         const int reps = argc > 2 ? std::atoi(argv[2]) : 1;
         for (int i = 0; i < reps; ++i) {
-            bench_call("FP4 qgkv 8704x6656", wg::Format::Nvfp4, 8704, 6656, false, true, {8, 16});
-            bench_call("FP4 o 6656x4096", wg::Format::Nvfp4, 6656, 4096, false, true, {8, 16});
-            bench_call("FP4 gate+up 19968x6656", wg::Format::Nvfp4, 19968, 6656, true, true, {8, 16});
-            bench_call("FP4 down 6656x19968", wg::Format::Nvfp4, 6656, 19968, false, true, {8, 16});
+            for (const int h : {1, 2, -2}) {   // the whole layer's, then a tensor card's half, without rounds and with
+                rounds = h < 0;
+                const int64_t d = std::abs(h);
+                bench_call("FP4 qgkv", wg::Format::Nvfp4, 8704 / d, 6656, false, true, {8, 16, 32, 64});
+                bench_call("FP4 o", wg::Format::Nvfp4, 6656, 4096 / d, false, true, {8, 16, 32, 64});
+                bench_call("FP4 gate+up", wg::Format::Nvfp4, 19968 / d, 6656, true, true, {8, 16, 32, 64});
+                bench_call("FP4 down", wg::Format::Nvfp4, 6656, 19968 / d, false, true, {8, 16, 32, 64});
+            }
         }
         return 0;
     }
@@ -913,6 +922,12 @@ int main(int argc, char** argv) {
     parity_packs();
     parity_multi(wg::Format::Nvfp4);
     parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
+    rounds = true;   // the halves of Muse Glimmer's layer a tensor card runs
+    for (const Shape& sh : {Shape{wg::Format::Nvfp4, 4352, 6656, "FP4 half qgkv 4352x6656"}, {wg::Format::Nvfp4, 6656, 2048, "FP4 half o 6656x2048"},
+                            {wg::Format::Nvfp4, 6656, 9984, "FP4 half down 6656x9984"}, {wg::Format::Nvfp4, 1024, 6656, "FP4 few 1024x6656"}})
+        parity(sh);
+    parity_swiglu(9984, 6656);
+    parity_swiglu(1024, 6656);
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

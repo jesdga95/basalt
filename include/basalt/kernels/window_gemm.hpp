@@ -77,6 +77,9 @@ struct Call {
     int n = 1;
     Epilogue epi = Epilogue::Store;
     void* act_out = nullptr;   // SwiGLU: h also as bf16 rows for the next product ([16][rows], act_bytes(rows)); m[0].y may be null
+    // NVFP4: the 128-row tiles that fill whole rounds of the card's blocks go over the whole K each and only the rest is cut into
+    // slices; without it every tile is cut alike. Faster for a matrix of few tiles, the sums in another order.
+    bool rounds = false;
 };
 
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card
