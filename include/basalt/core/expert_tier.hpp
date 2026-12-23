@@ -285,6 +285,11 @@ public:
     const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
     uint64_t lent_bytes() const { return lent_bytes_; }
     uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
+    /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
+    /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
+    int64_t mapped_base() const { return cache_.mapped_bytes(); }
+    bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    bool reclaim_to(int64_t boundary, std::string& err);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);
@@ -466,6 +471,8 @@ public:
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
     int64_t offloaded() const { return fetched_ + peer_hits_; }
+    /// Of `offloaded`, the lookups whose expert a second card held; the rest are bus copies.
+    int64_t peer_lookups() const { return peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
     /// True when every expert of every layer in this tier currently resides on the main card.
@@ -604,9 +611,14 @@ private:
     uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
     /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
-    /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
-    /// lookups before the main card's oldest.
+    /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
+    int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const;
+    /// Moves (layer, e) into the second card when peer promotion beats the main card by age, bandwidth, and load.
     bool move_to_peer(int layer, int e, const uint8_t* src);
+    /// Background swap of one hot expert across main and peer when `layer` has sustained load skew.
+    void rebalance_peer(int layer, const int32_t* ids, int k);
+    /// Memory bandwidth (GB/s) of the main card and the peer owning `layer` (0 when unknown).
+    void peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const;
 
     const ExpertTierSpec s_;
     core::ExpertCache cache_;
@@ -672,6 +684,9 @@ private:
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
+    std::vector<float> ema_main_;           ///< [layer] smoothed main-card hits per window (non-empty with peers)
+    std::vector<float> ema_peer_;           ///< [layer] smoothed peer-card hits per window (non-empty with peers)
+    std::vector<uint32_t> ema_obs_;         ///< [layer] lookup observations since start / prompt reset
     std::vector<cudaEvent_t> events_;       ///< [event] behind a copy's last piece in
     std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
     std::vector<int> free_events_;

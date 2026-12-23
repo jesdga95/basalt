@@ -222,13 +222,13 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
 }
 
 bool file_size(const std::string& path, uint64_t& out) {
-    WIN32_FILE_ATTRIBUTE_DATA d{};
-    if (!GetFileAttributesExW(to_wide_path(path).c_str(), GetFileExInfoStandard, &d)) return false;
-    if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;   // stat's S_ISREG, in the form Windows gives
-    ULARGE_INTEGER sz;
-    sz.HighPart = d.nFileSizeHigh;
-    sz.LowPart = d.nFileSizeLow;
-    out = sz.QuadPart;
+    // Both calls follow a symbolic link, as the opens do; file attributes describe the link itself.
+    const std::filesystem::path p(to_wide_path(path));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) return false;   // file_size alone also answers for a directory
+    const uint64_t bytes = std::filesystem::file_size(p, ec);
+    if (ec) return false;
+    out = bytes;
     return true;
 }
 
