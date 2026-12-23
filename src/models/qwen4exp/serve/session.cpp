@@ -905,8 +905,9 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     if (r.beside) {   // on the read's worker beside the windows (Engine::slot_read_beside)
         const bool first = !reading_;
         reading_ = true;
-        if (e_.slot_read_beside(b_, r, first, err) == 0) return {};
-        return {Status::Error, err};
+        const int64_t stopped = e_.slot_read_beside(b_, r, first, err);
+        if (stopped == 0) return {};
+        return {stopped == 2 ? Status::Refused : Status::Error, err};
     }
     if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at

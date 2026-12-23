@@ -941,10 +941,12 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
     basalt::core::SessionState& view = rviews[(size_t) b];
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;
-    bool ok = true, claimed = false;
+    bool ok = true, claimed = false, viewed = false, no_room = false;
     mail_.run([&] {
         note_beside({});
-        if (r.pos == 0 && !zero_slot(b, e)) { ok = false; return; }
+        // a slot that gives up shared prefix pages backs cells again for the whole prompt: its later chunks back none
+        kv_short = false;
+        if (r.pos == 0 && !zero_slot(b, e, last + 1)) { ok = false; no_room = kv_short; return; }
         // the pictures this read replaces (read_beside_ok let none before it through): the slot's text rotates as without them
         if (!mrope_host.empty() && !vis_slot[(size_t) b].imgs.empty() && !vis_set(b, {}, false, e)) { ok = false; return; }
         if (first_part && !drive.d.usage.empty()) sp.route_hist_reset();
@@ -953,11 +955,14 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         solo_leave(e);
         claimed = reading_claims.claim(b);
         if (!finish_loan_return(true, e)) { ok = false; return; }
+        // the cells the chunk writes are the slot's own before its layers start (slot_read)
+        if (!privatize_slot(b, r.pos, e)) { ok = false; no_room = kv_short; return; }
         (void) cudaGetLastError();
         apply_pending(true);
         if (!xq_drain()) { e = "an adaptive refill failed"; ok = false; return; }
         read_no_split_ = false;
         make_view(view, b);
+        viewed = true;
         sp.set_session(view);
         read_ids_.resize((size_t) last + 1);
         for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
@@ -976,9 +981,11 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
     }
     mail_.run([&] {
         loan_part_complete_ = ok;
-        slot.ple_prev[0] = view.ple_prev[0];
-        slot.ple_prev[1] = view.ple_prev[1];
-        slot.ple_token = view.ple_token;
+        if (viewed) {   // else the view is an earlier read's
+            slot.ple_prev[0] = view.ple_prev[0];
+            slot.ple_prev[1] = view.ple_prev[1];
+            slot.ple_token = view.ple_token;
+        }
         sp.set_warm(true);
         read_others_ = false;
         if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
@@ -987,7 +994,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
         if (ok && lent && !read_pause(e)) ok = false;
     });
-    return ok ? 0 : 1;
+    return ok ? 0 : no_room ? 2 : 1;
 }
 
 }  // namespace basalt::models::qwen4exp::serve
