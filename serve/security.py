@@ -298,6 +298,11 @@ def may_save(client_address, headers, api_key: str) -> bool:
     return own_page(headers) and (bool(api_key) or not _elsewhere(client_address, headers))
 
 
+def on_this_machine(client_address, headers) -> bool:
+    """Whether a request is from the server's own page in a browser on this machine, key or not."""
+    return own_page(headers) and not _elsewhere(client_address, headers)
+
+
 def origins_of(value, key: str, wildcard: bool) -> list[str]:
     """An origin or list of origins (scheme://host[:port], no path); "*" only when `wildcard`; a bad entry raises."""
     if value is None or value == "" or value == []:

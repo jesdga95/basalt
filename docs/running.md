@@ -190,7 +190,8 @@ Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|sta
 - Stats: tokens per request, the last request, the best since the server started, the conversation cache (`conversation`:
   `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`), including when counting began. Saved totals can span previous runs.
 - Slots: a card per slot with its current request, or for an idle slot its last one, its context and its drafting; past four
-  slots, compact rows. With no model loaded the cards stay, empty.
+  slots, compact rows. In `gpu-mode pool` a row per replica above them gives its GPU, live state, slots busy and decode rate.
+  With no model loaded the cards stay, empty.
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and
   uptime.
 - Logs: the console lines, all or warnings only. The engine's long cache lines are shown short (`cache: restored 187k tokens in
@@ -243,12 +244,12 @@ moment the machine needs room: the resident expert copy is page-locked through t
 its device copies, so parked K/V was the one large host region here that reclaim was free to take. On a 59 GiB box serving one
 220k-token chat beside a 24 GiB resident expert copy, 8.63 of the engine's own 10.64 GiB in swap were parked K/V, and each conversation
 switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k pages/s), with memory pressure `full` at up to 33 %
-and the audio daemons faulting beside it. Parked K/V is now page-locked for as long as it stays parked, up to the tier's own size less
+and the audio daemons faulting beside it. By default, parked K/V is page-locked for as long as it stays parked, up to the tier's own size less
 whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
 locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
 pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
 total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
-more; what stops hurting is the switch.
+more. Use `--conversation-cache-page-lock off` to leave parked K/V pageable without disabling the RAM cache.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
