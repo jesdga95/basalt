@@ -226,10 +226,13 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // so it cannot drown out the next prompt. Peer promotion uses an absolute margin in routed
     // entries (kPromoteMargin), and a saved routing profile also counts every row.
     const bool series_weight = r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty();
-    if (series_weight)
+    std::vector<float> saved_usage_weight;
+    if (series_weight) {
+        saved_usage_weight.swap(drive.d.usage_weight);
         drive.d.usage_weight.assign((size_t) g.n_layers, (float) ver.solo_max_t() / (float) r.n_tokens);
+    }
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
-    if (series_weight) drive.d.usage_weight.clear();
+    if (series_weight) drive.d.usage_weight.swap(saved_usage_weight);
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
