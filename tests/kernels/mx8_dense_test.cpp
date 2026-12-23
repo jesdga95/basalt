@@ -55,6 +55,12 @@ const std::vector<Shape> kShapes = {
     {"idx q", 3072, {512}},
     {"K512", 512, {3072}},
     {"5 outputs", 2048, {2048, 512, 512, 1024, 256}},
+    // Mistral 5 Flash's: gdp in, sdsa qkv, sdsa out, gdp out, indexer q
+    {"fl gdp in", 5632, {30720}},
+    {"fl qkv", 5632, {8704}},
+    {"fl out", 8192, {5632}},
+    {"fl gdp out", 2560, {5632}},
+    {"fl idx q", 5632, {1024}},
 };
 
 void fill_blocks(std::vector<uint8_t>& b, std::mt19937& rng) {
@@ -463,7 +469,7 @@ int run_relu2_tests(bool bench_full) {
         const char* name;
         int64_t N, K;
     };
-    const R2Shape shapes[] = {{"sh_up", 2048, 3072}, {"mlp.up", 6144, 3072}};
+    const R2Shape shapes[] = {{"sh_up", 2048, 3072}, {"mlp.up", 6144, 3072}, {"fl sh_up", 7168, 5632}, {"fl mlp.up", 22528, 5632}};
     const std::vector<int64_t> parity_m = {1, 17, 192, 2048, 4096};
     const std::vector<int64_t> bench_m = {2048, 16384};
     constexpr int64_t Tmax = 16384;
