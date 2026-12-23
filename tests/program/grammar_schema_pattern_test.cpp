@@ -85,6 +85,18 @@ void test_pattern_shorthand_classes() {
     CHECK(one && ok(one, "\"\\\"\"") && ok(one, "\"a\"") && !ok(one, "\"ab\"") && !ok(one, "\"\"") &&
           !ok(one, "\"\\n\""));
 
+    // a literal backslash matches as the JSON escape \\ (two backslash bytes): the valid encoding is
+    // accepted and a lone raw backslash (malformed JSON) is rejected, in every escape spelling
+    auto bs = build(R"({"type":"string","pattern":"^\\\\$"})");
+    CHECK(bs && ok(bs, "\"\\\\\"") && !ok(bs, "\"\\\""));
+    auto bsx = build(R"({"type":"string","pattern":"^\\x5C$"})");
+    CHECK(bsx && ok(bsx, "\"\\\\\"") && !ok(bsx, "\"\\\""));
+    auto bsu = build(R"({"type":"string","pattern":"^\\u005C$"})");
+    CHECK(bsu && ok(bsu, "\"\\\\\"") && !ok(bsu, "\"\\\""));
+    // backslash followed by n is two decoded characters, not the JSON escape for a newline
+    auto bsn = build(R"({"type":"string","pattern":"^\\\\n$"})");
+    CHECK(bsn && ok(bsn, "\"\\\\n\"") && !ok(bsn, "\"\\n\""));
+
     // a word boundary is unsupported: the field degrades to any string rather than fail
     auto wb = build(R"({"type":"string","pattern":"^\\bfoo\\b$"})");
     CHECK(wb && ok(wb, "\"anything\"") && ok(wb, "\"foo\"") && ok(wb, "\"bar\""));
