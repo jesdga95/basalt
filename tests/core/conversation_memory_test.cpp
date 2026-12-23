@@ -72,6 +72,10 @@ int main() {
         check(shortage.check == AdmitCheck::Short && shortage.available == 8000 * MiB &&
               conversation_refusal(shortage) == "host free 8000 MiB < required 10588 MiB (need 6492 MiB + floor 4096 MiB)",
               "short of need plus floor names the free RAM and the required");
+        Admission commit = shortage;
+        commit.commit = true;
+        check(conversation_refusal(commit) == "commit charge (RAM plus page file) free 8000 MiB < required 10588 MiB (need "
+                                              "6492 MiB + floor 4096 MiB)", "short of commit charge names that, not the RAM");
         check((bool) conversation_admission(true, 4096 * MiB, 10588 * MiB, 6492 * MiB, 4096 * MiB), "exactly enough admits");
         check(!none.may_admit_after_reclaim(UINT64_MAX), "unknown telemetry cannot justify shedding");
         check(!guard.may_admit_after_reclaim(1196 * MiB - 1) && guard.may_admit_after_reclaim(1196 * MiB),

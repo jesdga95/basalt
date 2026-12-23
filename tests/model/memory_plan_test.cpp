@@ -619,7 +619,7 @@ int main() {
         t.host_total = 16 * kGiB;
         t.host_available = 4 * kGiB;   // reserve (2 GiB) + kPostPlanHostBytes (2 GiB): no RAM places left
         TierFit f = plan_tier(t);
-        CHECK(f.ram == 0 && f.file == 64);
+        CHECK(f.ram == 0 && f.main == 38 && f.file == 26);   // no place free now: the homes keep what they hold off the file
         t.host_available = 7 * kGiB;   // 3 GiB past plan_reserve(2 GiB): holds all 64 experts (2.56 GiB) + spare
         f = plan_tier(t);
         CHECK(f.ram == 64 && f.file == 0);

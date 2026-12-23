@@ -172,7 +172,7 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget > 0 ? 0 : (1ull << 30));
+        if (o.serve && o.resident_budget == 0) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
