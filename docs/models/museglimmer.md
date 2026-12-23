@@ -175,7 +175,8 @@ and its cached KV survive midnight. A request with no session identity uses the 
 explicit `"chat_template_kwargs": {"current_date": "2026-01-02"}` wins over the pin and becomes the pin for later
 requests without one; an omitted or null date uses the pinned or current date. A supplied date must be a calendar
 date in `YYYY-MM-DD` form. Pins are held in memory only (at most 1024 sessions): a restart or an eviction costs one
-re-read, and separate server processes may pin different dates around midnight. `/apply-template` and
+re-read, and separate server processes may pin different dates around midnight. A request that never gets an
+answer pins nothing: a refusal, or an engine that died before it answered. `/apply-template` and
 `/v1/messages/count_tokens` show the pinned date when the session has one but never create a pin. If the
 conversation crosses midnight, include the new date in a later message when the answer depends on it.
 

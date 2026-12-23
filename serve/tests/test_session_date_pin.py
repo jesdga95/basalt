@@ -11,7 +11,9 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from serve.engine.errors import EngineDied
 from serve.engine.mock import MockEngine
+from serve.engine.process import request_err
 from serve.handler import serve
 from serve.models.museglimmer import EOT, IMAGE_END, IMAGE_START, OWN_TOKENS, VID_END, VID_SEP, VID_START, MuseGlimmer
 from serve.service import Service
@@ -25,6 +27,20 @@ OVER_CONTEXT_TURN = [{"role": "user", "content": "x" * 8192}]
 # Two turns the prompt refuses: a picture with no vision on the server, and a prompt over the context.
 # Each pins nothing when it is the first turn, and moves nothing when it is an override.
 REJECTIONS = (("an image with no vision", PICTURE_TURN), ("a prompt over the context", OVER_CONTEXT_TURN))
+# The three chat routes and the request each takes, and the tool part of a forced call on it — the same tool in
+# each route's shape, and a choice that makes the reply call it — for the tests that walk all of them.
+SCHEMA = {"type": "object", "properties": {"where": {"type": "string"}}}
+ROUTES = {"chat": ("/v1/chat/completions", {"messages": USER, "max_tokens": 20},
+                   {"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": SCHEMA}}],
+                    "tool_choice": "required"}),
+          "responses": ("/v1/responses", {"input": "hi", "max_output_tokens": 20},
+                        {"tools": [{"type": "function", "name": "get_weather", "parameters": SCHEMA}],
+                         "tool_choice": "required"}),
+          "messages": ("/v1/messages", {"messages": USER, "max_tokens": 20},
+                       {"tools": [{"name": "get_weather", "input_schema": SCHEMA}],
+                        "tool_choice": {"type": "any"}})}
+DIED = "the engine stopped unexpectedly (exit code -9)"
+CTX = 4096
 DAY_ONE, DAY_TWO = datetime(2026, 1, 2), datetime(2026, 1, 3)
 
 
@@ -34,11 +50,47 @@ class Tok(ByteTokenizer):
 
 def glimmer_service():
     tok = Tok()
-    engine = MockEngine(tok, "x", max_context=4096)
+    engine = MockEngine(tok, "x", max_context=CTX)
     engine.scripts = [tok.encode(" to=user<|message|>answer" + EOT, parse_special=True)]
     engine.script = engine.scripts[0]
     dialect = MuseGlimmer()
     return Service(engine, tok, dialect.template(TEMPLATE), model_name="glimmer", dialect=dialect)
+
+
+def counted(ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
+    """The production engine counts a text prompt in generate: `prepare` renders it and returns it, and the context
+    refusal arrives while the reply is primed. `MockEngine` has no `takes_text`, so without this the over-context
+    case would be refused in `prepare` and never reach that later refusal."""
+    ids.settle(len(ids.ids()), max_new, CTX)
+    yield 0
+
+
+def dies(ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
+    """An engine that ends before it has answered: `primed` holds the death until the reply is replayed."""
+    raise EngineDied(DIED)
+    yield 0                                     # a generator, so the failure lands on its first read
+
+
+def dies_after_answering(ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
+    """An engine that answers and then ends: it had the prompt when it spoke."""
+    yield 0
+    raise EngineDied(DIED)
+
+
+def heartbeat_then_dies(ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
+    """A heartbeat, then the engine ends: a `None` says the engine is alive, not that it took the prompt."""
+    yield None
+    raise EngineDied(DIED)
+
+
+def pt_then_room(ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
+    """The engine's PT line — a progress line, `None` — and then the KV pool refusing the prompt: the line goes out
+    before the admission it asks for, so the count is known on a request that ends refused."""
+    n = len(ids.ids())
+    ids.settle(n, max_new, CTX)
+    yield None
+    raise request_err(f"context_kv_room prompt={n}: prompt ({n} tokens) exceeds the context the KV pool has room "
+                      "for (mock)")
 
 
 @contextmanager
@@ -58,7 +110,7 @@ class SessionDatePin(unittest.TestCase):
         self.addCleanup(self.svc.stop)
         self.port = self.httpd.server_address[1]
 
-    def post(self, path, body, session=None):
+    def post(self, path, body, session=None, raw=False):
         headers = {"Content-Type": "application/json"}
         if session is not None:
             headers["x-opencode-session-id"] = session
@@ -66,7 +118,8 @@ class SessionDatePin(unittest.TestCase):
         try:
             c.request("POST", path, json.dumps(body), headers)
             r = c.getresponse()
-            return r.status, json.loads(r.read())
+            out = r.read()
+            return r.status, out.decode() if raw else json.loads(out)   # raw: a stream's events, not one JSON body
         finally:
             c.close()
 
@@ -154,21 +207,16 @@ class SessionDatePin(unittest.TestCase):
                     self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
 
     @contextmanager
-    def counting(self):
-        """The production engine counts a text prompt in generate: `prepare` renders it and returns it, and the
-        context refusal arrives while the reply is primed. `MockEngine` has no `takes_text`, so without this the
-        over-context case would be refused in `prepare` and never reach that later refusal."""
-        def counted(ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
-            ids.settle(len(ids.ids()), max_new, self.svc.engine.max_context)
-            yield 0
-
-        with patch.object(self.svc.engine, "takes_text", True, create=True), \
-             patch.object(self.svc.engine, "generate", counted):
+    def engine(self, generate, *, takes_text=True):
+        """The engine with `generate` in place of its own, and `takes_text` as given: a text prompt is the engine's
+        to count, and without it `prepare` sends ids the engine never tokenizes."""
+        with patch.object(self.svc.engine, "takes_text", takes_text, create=True), \
+             patch.object(self.svc.engine, "generate", generate):
             yield
 
     def test_a_rejected_first_turn_leaves_no_pin_on_the_text_path(self):
         for stream, session in ((False, "s1"), (True, "s2")):
-            with self.subTest(stream=stream), clock_at(DAY_TWO), self.counting():
+            with self.subTest(stream=stream), clock_at(DAY_TWO), self.engine(counted):
                 body = {"model": "glimmer", "messages": OVER_CONTEXT_TURN, "max_tokens": 20, "stream": stream}
                 self.assertEqual(self.post("/v1/chat/completions", body, session)[0], 400)
                 self.assertIsNone(self.pinned(session))
@@ -182,7 +230,7 @@ class SessionDatePin(unittest.TestCase):
             with self.subTest(stream=stream), clock_at(DAY_ONE):
                 self.assertEqual(self.chat(session=session)[0], 200)
                 self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
-                with clock_at(DAY_TWO), self.counting():
+                with clock_at(DAY_TWO), self.engine(counted):
                     body = {"model": "glimmer", "messages": OVER_CONTEXT_TURN, "max_tokens": 20, "stream": stream,
                             "chat_template_kwargs": {"current_date": "2026-01-04"}}
                     self.assertEqual(self.post("/v1/chat/completions", body, session)[0], 400)
@@ -191,13 +239,124 @@ class SessionDatePin(unittest.TestCase):
                     self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
 
     def test_responses_and_messages_refuse_a_text_prompt_without_pinning(self):
-        with clock_at(DAY_TWO), self.counting():
+        with clock_at(DAY_TWO), self.engine(counted):
             self.assertEqual(self.post("/v1/responses", {"model": "glimmer", "input": "x" * 8192,
                                                          "max_output_tokens": 20}, "resp")[0], 400)
             self.assertEqual(self.post("/v1/messages", {"model": "glimmer", "messages": OVER_CONTEXT_TURN,
                                                         "max_tokens": 20}, "anth")[0], 400)
         self.assertIsNone(self.pinned("resp"))
         self.assertIsNone(self.pinned("anth"))
+
+    def test_a_dead_engine_before_the_count_pins_nothing(self):
+        for name, (path, ask, forced) in ROUTES.items():
+            for stream in (False, True):
+                session = f"new-{name}-{int(stream)}"
+                with self.subTest(route=name, stream=stream), clock_at(DAY_TWO), self.engine(dies):
+                    status, out = self.post(path, {**ask, "stream": stream}, session, raw=True)
+                    self.assertEqual(status, 200 if stream else 503)   # a stream carries the failure in-band
+                    self.assertIn(DIED, out)
+                self.assertIsNone(self.pinned(session))
+        with clock_at(DAY_TWO):
+            self.assertEqual(self.chat(session="new-chat-0")[0], 200)   # the first turn that answers pins today
+            self.assertIn("Current date: 2026-01-03.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+
+    def test_a_dead_engine_before_the_count_keeps_the_prior_pin(self):
+        for name, (path, ask, forced) in ROUTES.items():
+            for stream in (False, True):
+                session = f"pinned-{name}-{int(stream)}"
+                with self.subTest(route=name, stream=stream), clock_at(DAY_ONE):
+                    self.assertEqual(self.post(path, ask, session)[0], 200)
+                    self.assertEqual(self.pinned(session), "2026-01-02")
+                with clock_at(DAY_TWO), self.engine(dies):
+                    _, out = self.post(path, {**ask, "stream": stream,
+                                              "chat_template_kwargs": {"current_date": "2026-01-04"}},
+                                       session, raw=True)
+                    self.assertIn(DIED, out)
+                    self.assertEqual(self.pinned(session), "2026-01-02")   # the failed override moved nothing
+
+    def forced(self, path, ask, forced, session=None, *, stream=False, date=None):
+        """A forced tool call with thinking off: the forced opening ends the prompt, and on the text path the server
+        resolves it into ids itself before the engine is called."""
+        kw = {"enable_thinking": False}
+        if date is not None:
+            kw["current_date"] = date
+        return self.post(path, {**ask, **forced, "stream": stream, "chat_template_kwargs": kw}, session, raw=True)
+
+    def test_a_forced_call_the_engine_never_answered_pins_nothing(self):
+        for name, (path, ask, forced) in ROUTES.items():
+            for stream in (False, True):
+                session = f"forced-{name}-{int(stream)}"
+                with self.subTest(route=name, stream=stream), clock_at(DAY_TWO), self.engine(dies):
+                    status, out = self.forced(path, ask, forced, session, stream=stream)
+                    self.assertEqual(status, 200 if stream else 503)
+                    self.assertIn(DIED, out)
+                self.assertIsNone(self.pinned(session))
+
+    def test_a_forced_call_that_dies_keeps_the_prior_pin(self):
+        for name, (path, ask, forced) in ROUTES.items():
+            for stream in (False, True):
+                session = f"forced-old-{name}-{int(stream)}"
+                with self.subTest(route=name, stream=stream), clock_at(DAY_ONE):
+                    self.assertEqual(self.chat(session=session)[0], 200)        # an ordinary turn pins today
+                    self.assertEqual(self.pinned(session), "2026-01-02")
+                with clock_at(DAY_TWO), self.engine(dies):
+                    _, out = self.forced(path, ask, forced, session, stream=stream, date="2026-01-04")
+                    self.assertIn(DIED, out)
+                    self.assertEqual(self.pinned(session), "2026-01-02")       # the failed override moved nothing
+
+    def test_a_successful_forced_call_pins_the_date(self):
+        for name, (path, ask, forced) in ROUTES.items():
+            session = f"forced-ok-{name}"
+            # the engine tokenizes: the text path, whose forced opening the server resolves into ids
+            with self.subTest(route=name), clock_at(DAY_ONE), \
+                 patch.object(self.svc.engine, "takes_text", True, create=True):
+                self.assertEqual(self.forced(path, ask, forced, session)[0], 200)
+                self.assertEqual(self.pinned(session), "2026-01-02")
+            with clock_at(DAY_TWO):
+                self.assertEqual(self.chat(session=session)[0], 200)    # the next turn keeps the pinned date
+                self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+
+    def test_an_id_prompt_the_engine_never_answered_pins_nothing(self):
+        for stream, session in ((False, "ids-new"), (True, "ids-stream")):
+            with self.subTest(stream=stream), clock_at(DAY_TWO), self.engine(dies, takes_text=False):
+                status, out = self.post("/v1/chat/completions",
+                                        {"model": "glimmer", "messages": USER, "max_tokens": 20, "stream": stream},
+                                        session, raw=True)
+                self.assertEqual(status, 200 if stream else 503)
+                self.assertIn(DIED, out)
+            self.assertIsNone(self.pinned(session))
+
+    def test_an_engine_that_answered_before_it_died_pins_the_date(self):
+        for stream, session in ((False, "half"), (True, "half-stream")):
+            with self.subTest(stream=stream), clock_at(DAY_TWO), self.engine(dies_after_answering):
+                status, _ = self.post("/v1/chat/completions",
+                                      {"model": "glimmer", "messages": USER, "max_tokens": 20, "stream": stream},
+                                      session, raw=True)
+                self.assertEqual(status, 200 if stream else 503)   # the answer started, then the engine ended
+                self.assertEqual(self.pinned(session), "2026-01-03")
+
+    def test_a_heartbeat_before_the_engine_died_pins_nothing(self):
+        for name, (path, ask, _forced) in ROUTES.items():
+            for stream in (False, True):
+                session = f"beat-{name}-{int(stream)}"
+                with self.subTest(route=name, stream=stream), clock_at(DAY_TWO), self.engine(heartbeat_then_dies):
+                    status, out = self.post(path, {**ask, "stream": stream}, session, raw=True)
+                    self.assertEqual(status, 200 if stream else 503)   # a stream carries the failure in-band
+                    self.assertIn(DIED, out)
+                self.assertIsNone(self.pinned(session))
+
+    def test_a_prompt_the_kv_pool_refused_pins_nothing(self):
+        for name, (path, ask, _forced) in ROUTES.items():
+            for stream in (False, True):
+                session = f"kv-{name}-{int(stream)}"
+                with self.subTest(route=name, stream=stream), clock_at(DAY_TWO), self.engine(pt_then_room):
+                    status, out = self.post(path, {**ask, "stream": stream}, session, raw=True)
+                    self.assertEqual(status, 200 if stream else 400)
+                    self.assertIn("exceeds the context the KV pool has room for", out)
+                self.assertIsNone(self.pinned(session))
+        with clock_at(DAY_TWO):
+            self.assertEqual(self.chat(session="kv-chat-0")[0], 200)   # the first turn that answers pins today
+            self.assertIn("Current date: 2026-01-03.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
 
     def test_apply_template_honors_the_pin_but_creates_none(self):
         with clock_at(DAY_ONE):

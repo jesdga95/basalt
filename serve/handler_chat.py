@@ -61,9 +61,7 @@ class ChatRoutes:
         chunks = primed(self.svc.monitor.capture(
             openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                           session=session, live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session()), "openai"), ids)
-        if commit_date is not None:
-            commit_date()                   # the engine has counted the prompt: the date is this request's
+                          pin_session=self._pin_session(), on_taken=commit_date), "openai"), ids)
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()
@@ -105,7 +103,7 @@ class ChatRoutes:
             done = None
             with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                       session=session, live=self.live,
-                                      pin_session=self._pin_session())) as inference:
+                                      pin_session=self._pin_session(), on_taken=commit)) as inference:
                 for kind, x in inference:
                     if kind == "ping":
                         yield None
@@ -126,8 +124,6 @@ class ChatRoutes:
         except ValueError as e:                          # too long for the context: found when the engine counted
             err = ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None)
             return self._json(err.status, err.body())
-        if commit is not None:
-            commit()                            # the engine has counted the prompt: the date is this request's
         if not req.get("stream"):
             try:
                 result = responses_api.collect(items)
@@ -298,9 +294,7 @@ class ChatRoutes:
         events = primed(self.svc.monitor.capture(
             anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                               session=session, live=self.live,
-                              pin_session=self._pin_session()), "anthropic"), ids)
-        if commit_date is not None:
-            commit_date()                   # the engine has counted the prompt: the date is this request's
+                              pin_session=self._pin_session(), on_taken=commit_date), "anthropic"), ids)
         if not req.get("stream"):
             return self._json(200, anthropic_collect(events))
         self._sse()
