@@ -779,7 +779,10 @@ def main() -> int:
                     replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
                 if tp and multi:
-                    tp = totals_path_for_model(tp, s.model)
+                    try:
+                        tp = totals_path_for_model(tp, s.model)
+                    except ValueError as e:
+                        raise ModelError(str(e)) from None
                     if tp in totals_owner:
                         raise ModelError(f"models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
                                          "rename one of them")
