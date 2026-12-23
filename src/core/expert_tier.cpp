@@ -13,7 +13,6 @@
 #include "basalt/core/pin_calibration.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
-#include "basalt/core/vmm.hpp"
 #include <cstdio>
 #include <optional>
 
@@ -297,17 +296,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     //  - otherwise, if GPU homes take the hottest `dev_homes` experts and the remaining cold experts fit
     //    compactly in RAM, report `n_expert_ - dev_homes` so
     //    plan_homes assigns zero file spill while keeping GPU homes pinned in place.
-    auto cold_ram_bytes = [&](int homed) -> uint64_t {
-        uint64_t sum = 0;
-        for (int l = 0; l < n_layers_; ++l) {
-            if (has_per_expert(l)) {
-                for (int r = homed; r < n_expert_; ++r) sum += blob_bytes_at(l, ranked(l, r));
-            } else {
-                sum += (uint64_t) std::max(0, n_expert_ - homed) * s_.layers[(size_t) l].blob_bytes;
-            }
-        }
-        return sum;
-    };
     auto places_in = [&](uint64_t bytes, int dev_homes, uint64_t cold_ram_total) {
         const uint64_t room = core::ram_tier_room(bytes, plan_extra + tier_extra, true);
         if (any_per_expert && room >= compact_ram_total) return (uint64_t) n_expert_;
@@ -319,57 +307,19 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     uint64_t resident_budget = s_.resident_budget;
     const bool auto_budget = pin_calibration.auto_budget && pin_calibration.calibrated;
     const bool ram_given = auto_budget || resident_budget > 0 || s_.diag_tier_ram >= 0;
-    uint64_t auto_target = 0, auto_room = 0, auto_spill = 0, usable_pin = 0;
+    AutoRamBudget budget{};
     auto ram_in = [&] {
         const int dev_homes = std::min(n_expert_, main_homes + peer_slots);
         const uint64_t cold_ram_total = (any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
         const uint64_t ram_avail = ram_avail_for(usable, main_homes);
         int slots = (int) std::min<uint64_t>(places_in(ram_avail, dev_homes, cold_ram_total), (uint64_t) n_expert_);
         if (auto_budget) {
-            const auto& pin = pin_calibration;
-            const uint64_t pin_reserve = std::max(pin.reserve, PinCalibration::minimum_headroom);
-            usable_pin = pin.peak > pin_reserve ? pin.peak - pin_reserve : 0;
-            const uint64_t physical = platform::total_physical_memory();
-            const uint64_t unit = std::max<uint64_t>(1, vmm::host_granularity());
-            // Each noncompact layer also holds a swap spare. Round each span separately as the driver does.
-            auto span_bytes = [&](uint64_t count) {
-                uint64_t bytes = 0;
-                for (const auto& layer : s_.layers) {
-                    const uint64_t span = layer.blob_bytes * (count + 1);
-                    bytes += (span + unit - 1) / unit * unit;
-                }
-                return bytes;
-            };
-            // Size against the uncapped placement, recalculating after file staging takes its share.
-            auto_room = core::ram_tier_room(ram_avail, plan_extra + tier_extra, true);
-            const int remaining = n_expert_ - dev_homes;
-            const uint64_t required = any_per_expert ? (dev_homes ? cold_ram_total : compact_ram_total)
-                                                     : (remaining ? span_bytes(remaining) : 0);
-            auto_spill = required > auto_room ? required - auto_room : 0;
-            if (slots >= remaining) {
-                // Keep the existing full fit, including main-card copies when RAM holds their originals.
-                const auto fit = core::policy::plan_homes(n_expert_, main_homes, peer_slots, slots,
-                                                          (unified || s_.keep_homes) ? 0 : -1);
-                auto_target = any_per_expert ? cold_ram_bytes(fit.main + fit.peer)
-                                              : (fit.ram ? (uint64_t) (fit.ram + 1) * one_each_ram : 0);
-                auto_spill = 0;
-            } else {
-                // Keep the large-spill target independent of transient free RAM. Round half
-                // of visible physical RAM to the nearest GiB, like a user-supplied budget.
-                constexpr uint64_t gib = 1ull << 30;
-                const uint64_t half = ((physical / 2 + gib / 2) / gib) * gib;
-                const uint64_t target = std::min(auto_room, std::max(usable_pin, half));
-                // Smoothly reduce residency until the shortfall reaches a quarter of RAM.
-                const double x = physical ? std::min(1.0, 4.0 * (double) auto_spill / (double) physical) : 1.0;
-                const double weight = x * x * (3.0 - 2.0 * x);
-                auto_target = target + (uint64_t) ((double) (auto_room - target) * (1.0 - weight));
-                // Like a numeric budget, count expert weights. places_in already reserves
-                // the swap spare. At the pin limit check the full rounded spans as well.
-                slots = (int) std::min<uint64_t>(slots, auto_target / one_each_ram);
-                if (auto_target <= usable_pin)
-                    while (slots > 0 && span_bytes(slots) > usable_pin) --slots;
-            }
-            resident_budget = std::max<uint64_t>(1, auto_target);
+            // Recompute after file staging takes its share of the available RAM.
+            const uint64_t room = core::ram_tier_room(ram_avail, plan_extra + tier_extra, true);
+            budget = plan_auto_ram(room, slots, main_homes, peer_slots, unified || s_.keep_homes,
+                                   one_each_ram, any_per_expert, dev_homes ? cold_ram_total : compact_ram_total);
+            slots = budget.slots;
+            resident_budget = std::max<uint64_t>(1, budget.target);
         } else if (resident_budget > 0) {
             uint64_t b_slots = resident_budget / one_each_ram;
             if (any_per_expert && resident_budget >= compact_ram_total) b_slots = (uint64_t) n_expert_;
@@ -486,8 +436,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (auto_budget)
         basalt::log::info("basalt memory", "Automatic expert RAM budget: %.2f GiB (usable pinned %.2f GiB, "
                           "available %.2f GiB, estimated minimum spill %.2f GiB)",
-                          auto_target / 1073741824., usable_pin / 1073741824.,
-                          auto_room / 1073741824., auto_spill / 1073741824.);
+                          budget.target / 1073741824., budget.usable_pin / 1073741824.,
+                          budget.room / 1073741824., budget.spill / 1073741824.);
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)

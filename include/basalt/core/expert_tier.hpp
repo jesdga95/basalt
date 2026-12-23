@@ -514,6 +514,13 @@ private:
     void apply(const PeerMove& m);
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
     bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
+    uint64_t cold_ram_bytes(int homed) const;
+    struct AutoRamBudget {
+        int slots;
+        uint64_t room, target, spill, usable_pin;
+    };
+    AutoRamBudget plan_auto_ram(uint64_t room, int slots, int main_homes, int peer_slots, bool keep_homes,
+                                uint64_t one_each_ram, bool any_per_expert, uint64_t compact_bytes) const;
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
