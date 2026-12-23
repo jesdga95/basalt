@@ -7,6 +7,7 @@
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -358,6 +359,14 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(const Geometry& g, std::vector<int32_t>& ids, std::string& path, std::string& note);
+/// The routed experts' router: sigmoid scores, the top k ranked on the scores plus the bias, or on the logits plus the bias
+/// when the pack puts it there.
+inline kernels::RouterArgs router_args(const Geometry& g) {
+    kernels::RouterArgs ra;
+    ra.n_expert = g.n_expert, ra.n_embd = g.n_embd, ra.k = g.n_used, ra.weight_scale = g.routed_scale;
+    ra.gate = g.router_bias_logit ? kernels::RouterGate::SigmoidLogitBias : kernels::RouterGate::Sigmoid;
+    return ra;
+}
 /// What of the pack --gpu-mode tensor does not compute (the router's bias on the logits, a floor on the decay, a drafter
 /// routing after its mixer), or empty when it runs the pack.
 std::string tensor_unsupported(const Pack& p);

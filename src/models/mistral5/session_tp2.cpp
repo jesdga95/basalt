@@ -662,12 +662,10 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             continue;
         }
         if (b.moe.layer >= 0) {
-            bk::RouterArgs ra;
-            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
-            ra.gate = bk::RouterGate::Sigmoid;
+            const bk::RouterArgs ra = router_args(g_);
             const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
-            if ((rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
-                !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
+            if ((rows == 16 || rows == 32) && ra.gate == bk::RouterGate::Sigmoid && k == 10 && LT == 768 && E == 3072 &&
+                g_.n_expert == 512 && !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
                 // Wide windows: mmvf_multi(router) + fused router_select_latent matches mmvf_pair bits so 16/32-row
                 // verify stays bit-exact with 1-row decode while fusing top-10 selection with lat_down.
                 bk::bf16_gemv_fp32_mmvf_multi(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, E, g_.n_expert, rows, st);
