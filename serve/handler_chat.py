@@ -76,13 +76,9 @@ class ChatRoutes:
             cancel.set()                                 # client left: stop the engine
             chunks.close()
         except EngineDied as e:                          # mid-stream
-            err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
-            err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self._json(500, {"error": {"type": "server_error", "message": str(e)}})
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -169,9 +165,9 @@ class ChatRoutes:
         except OSError:
             cancel.set()                                 # client left: stop the engine
         except EngineDied as e:                          # mid-stream: response.failed
-            self._responses_failed(asm, self._died(e), "server_error", send)
+            self._responses_failed(asm, 503, self._died(e), "server_error", send)
         except ValueError as e:                          # engine ERR after the stream started
-            self._responses_failed(asm, str(e), "server_error", send)
+            self._responses_failed(asm, 500, str(e), "server_error", send)
         finally:
             try:
                 items.close()
@@ -179,8 +175,9 @@ class ChatRoutes:
                 # A primed replay may never have started if writing the headers failed.
                 generation.close()
 
-    def _responses_failed(self, asm, message, code, send):
+    def _responses_failed(self, asm, status, message, code, send):
         e = asm.failed(message, code)
+        self.svc.monitor.json(status, e["response"])     # not _json: this API's own failure event goes out
         try:
             send(e)
             self.wfile.flush()
@@ -307,11 +304,7 @@ class ChatRoutes:
             cancel.set()
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
-            err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+            self._json(503, {"type": "error", "error": {"type": "api_error", "message": self._died(e)}})
         except ValueError as e:                          # engine ERR after the stream started
             message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
-            err = {"type": "error", "error": {"type": "api_error", "message": message}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+            self._json(500, {"type": "error", "error": {"type": "api_error", "message": message}})
