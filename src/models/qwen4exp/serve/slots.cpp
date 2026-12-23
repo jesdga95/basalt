@@ -209,8 +209,12 @@ uint64_t Engine::kv_ram_mapped() {
 
 uint64_t Engine::kv_ram_room() {
     const uint64_t budget = (uint64_t) o.kv_ram_pool_mib << 20, held = kv_ram_mapped();
+    // the RAM as it is: what the pool may still take is its own claim
+    basalt::platform::HostMemory hm;
     const uint64_t avail = basalt::platform::available_memory(), keep = basalt::platform::ram_reserve();
-    return std::min(budget - std::min(budget, held), avail - std::min(avail, keep));
+    const uint64_t room = basalt::platform::unclaimed_host_memory(hm) ? basalt::platform::ram_usable(hm, keep, false)
+                                                                      : avail - std::min(avail, keep);
+    return std::min(budget - std::min(budget, held), room);
 }
 
 void Engine::kv_ram_claim_note() {

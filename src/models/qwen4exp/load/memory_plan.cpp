@@ -729,7 +729,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the RAM pool's refusals, in the start's order (options.cpp, then sessions.cpp after the experts' RAM)
     if (p.why.empty() && o.kv_ram_pool_mib > 0 && o.serve && o.kv_resident > 0) {
         platform::HostMemory hm;
-        const uint64_t keep = core::plan_reserve(platform::ram_reserve());
+        const uint64_t reserve = platform::ram_reserve(), keep = core::plan_reserve(reserve);
         if (ask.kv == "k8v5") {
             p.why = "--kv-ram-pool-mib does not support --kv k8v5";
         } else if (kv_ram_pool) {   // a context --kv-resident holds whole streams nothing: the pool is not counted there
@@ -737,7 +737,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 p.why = "--kv-ram-pool-mib runs on one GPU";
             else if (core::vmm::host_granularity() == 0)
                 p.why = "--kv-ram-pool-mib needs a driver that maps pinned RAM piece by piece (host VMM)";
-            else if (platform::host_available_memory(hm) && hm.pinnable < kv_ram_budget + keep)
+            else if (platform::host_available_memory(hm) &&
+                     platform::ram_usable(hm, reserve) < kv_ram_budget + (keep - reserve))
                 p.why = "--kv-ram-pool-mib " + std::to_string(o.kv_ram_pool_mib) + ": " + std::to_string(hm.pinnable >> 20) +
                         " MiB of RAM can be pinned and " + std::to_string(keep >> 20) + " MiB stay free; lower the pool";
             else if (kv_ram_held > kv_ram_budget)

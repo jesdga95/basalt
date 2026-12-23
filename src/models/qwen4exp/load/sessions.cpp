@@ -274,8 +274,9 @@ int sessions(Context& context) {
             return 2;
         }
         basalt::platform::HostMemory hm;
-        const uint64_t keep = basalt::core::plan_reserve(basalt::platform::ram_reserve());
-        if (!basalt::platform::host_available_memory(hm) || hm.pinnable < kv_ram_budget + keep) {
+        const uint64_t reserve = basalt::platform::ram_reserve(), keep = basalt::core::plan_reserve(reserve);
+        if (!basalt::platform::host_available_memory(hm) ||
+            basalt::platform::ram_usable(hm, reserve) < kv_ram_budget + (keep - reserve)) {
             basalt::log::error("basalt generate", "--kv-ram-pool-mib %lld: %llu MiB of RAM can be pinned and %llu MiB stay free; "
                                  "lower the pool", (long long) o.kv_ram_pool_mib, (unsigned long long) (hm.pinnable >> 20),
                                  (unsigned long long) (keep >> 20));

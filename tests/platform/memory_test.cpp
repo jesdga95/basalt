@@ -190,6 +190,11 @@ int cgroup_reserve_cases() {
                    ram_usable(m.capacity(gib(128)), gib(32)) == gib(capacity);
         };
         check(v1 ? "v1 leaf" : "v2 leaf", probe(0, 72, 58, 2, 70));
+        // a pool's claim comes out of whichever limit binds; capacity ignores it as it ignores current usage
+        set_ram_claim(gib(4));
+        check(v1 ? "v1 leaf, 4 GiB claimed" : "v2 leaf, 4 GiB claimed", probe(0, 72, 54, 2, 70));
+        check(v1 ? "v1 ancestor, 4 GiB claimed" : "v2 ancestor, 4 GiB claimed", probe(72, 0, 24, 32, 40));
+        set_ram_claim(0);
         check(v1 ? "v1 parent" : "v2 parent", probe(72, 0, 28, 32, 40));
         // The leaf is tighter before the reserve, but the parent binds once the full reserve is deducted.
         check(v1 ? "v1 both" : "v2 both", probe(80, 72, 36, 32, 48));

@@ -7,7 +7,6 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
@@ -153,7 +152,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
     if (o.kv_ram_pool_mib > 0 && (!o.serve || o.max_context <= std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()) ||
                                   o.kv_resident == 0)) {
         basalt::log::error("basalt generate", "--kv-ram-pool-mib backs the K/V that --kv-resident streams while serving: it needs "
-                           "--kv-resident below --max-context");
+                           "--kv-resident, and a --max-context above it and above the %lld cells this run's verify windows keep in VRAM",
+                           (long long) basalt::core::qsa_kv_resident_min());
         return 2;
     }
     if (o.kv_ram_pool_mib > 0 && o.kv == "k8v5") {
