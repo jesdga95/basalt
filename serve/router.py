@@ -722,10 +722,8 @@ class Router(RouterStatus):
                 # Rotate a local sequence so unseen sessions alternate across equal replicas.
                 cursor = self.pool_session_cursors[turn.svc] % len(pool)
                 replicas = pool[cursor:] + pool[:cursor]
-            # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one prompt
-            # at a time, so a turn sent to a reading card waits for that read whatever slots are free), then by how
-            # full it is (requests over slots, or over the pool weight when set: weights steer the share while slots
-            # bound running requests, so a full replica never wins over a free one; ties go to the larger denominator.
+            # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one
+            # prompt at a time), then by how full it is (requests over slots, or pool weight when set).
             any_free = any(self.in_flight[x] < self._replica_slots(x) for x in replicas)
             def _denom(r):
                 w = getattr(r, "pool_weight", None) if any_free else None
