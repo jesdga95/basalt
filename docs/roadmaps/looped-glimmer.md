@@ -127,6 +127,20 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
       Built and passing 2026-12-23: `loop_schedule_test` (ok), `loop_checkpoint_test` (71 checks, 0 failed),
       `loop_kernels_parity` (ok). Remaining: `qwen4exp_loop_session_test`, `dec_commit_parity_loop`
       (task-f3dc38ea builds them) + `basalt-bench` smoke.
+      **2026-12-23 build fix (`0490be54a` on `loop/glimmer`, pushed to fork):** the merge `3bf8d15b7` had
+      committed unresolved conflict markers in 4 files (`include/basalt/models/qwen4exp/decode/verify.hpp`,
+      `expert_dispatch.hpp`, `src/models/qwen4exp/decode/expert_dispatch.cpp`,
+      `src/models/qwen4exp/decode/verify/record_inputs.cpp`), so `libmodel_qwen4exp_engine.a` /
+      `qwen4exp_loop_session_test` / `dec_commit_parity` could not compile; `usage_weight` was also still the
+      scalar main API in `serve/solo.cpp` and `tests/core/expert_dispatch_test.cpp` while the loop side had
+      made it per-layer `std::vector<float>`. Resolved as the per-layer vector (loop side), both `verify_types.hpp`
+      and `loop_hooks.hpp` included, `slots_arena_bytes(..., qsa_extra = 0)`, `gdn_commit_finish(..., max(solo_max_t, T), "gdn_commit_finish@window_graph")`;
+      `serve/solo.cpp` series weight and `expert_dispatch_test.cpp` weight checks adapted to the vector.
+      **5-test result (workspace clone build of `0490be54a`, `ctest -R 'loop|dec_commit_parity'`):**
+      `loop_schedule_test` PASS, `loop_checkpoint_test` PASS (71/71), `qwen4exp_loop_session_test` PASS,
+      `loop_kernels_parity` SKIPPED (`no CUDA device` — exit 77), `dec_commit_parity_loop` FAILED to start
+      (`no CUDA-capable device is detected`; the GPU test could not run because this dsh sandbox exposes no
+      `/dev/nvidia*`). All 5 binaries build; the 3 CPU tests pass, the 2 GPU tests need a run on robert2's 5090.
 - [x] **Baseline (2026-12-23, 5090 maintenance window: basalt-muse.service stopped 14:24-14:46 EST, restarted after).**
       Quality suite v2, assistant rows, `--kv int8 --spec 0 --quality-max-context 36864 --quality-boot 2000`,
       ref `~/basalt/quality-refs/muse-glimmer-1.5-30b/ref_glimmer15_bf16_assistant.safetensors`
