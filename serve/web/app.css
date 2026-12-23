@@ -576,7 +576,7 @@ a.tot { color: inherit; text-decoration: none; }
   .top { flex-wrap: wrap; height: auto; padding-top: 10px; padding-bottom: 6px; gap: 6px 12px; }
   .top .brand { order: 1; }
   .top .grow { order: 2; }
-  .top > .btn, .top .dd:last-of-type { order: 3; }
+  .top > .btn, .top .dd.cog, .top .dd:last-of-type { order: 3; }
   .top .dd:first-of-type { order: 4; flex: 1 0 100%; }
   .top .nav { order: 5; flex: 1 0 100%; }
   .top .sep { display: none; }

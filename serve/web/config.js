@@ -416,7 +416,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
 
   /* ---- the dialog: over the console, and beside the chat where the window has room for both ---- */
   const page = () => document.querySelectorAll("#top, main, .tail");
-  // from the menu, or with `m` from Show in file on a card, which then shows its lines
+  // from the top bar, or with `m` from Show in file on a card, which then shows its lines
   function open(m) {
     if (m) { want = m; seen.delete(m); if (!salty || salty.m !== m) salty = null; }
     else if (!shown) { want = null; salty = null; if (BTChat.card()) seen.add(BTChat.card()); }
@@ -445,7 +445,7 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     clearInterval(timer); clearTimeout(checking);
     shown = false; host.hidden = true;
     document.body.classList.remove("cfg-on"); page().forEach(el => { el.inert = false; });
-    if (reopen) BTChat.toggle(); else document.querySelector('#top [data-k="more"]')?.focus();
+    if (reopen) BTChat.toggle(); else document.querySelector('#top [data-k="config"]')?.focus();
   }
   return { cards, open };
 })();
