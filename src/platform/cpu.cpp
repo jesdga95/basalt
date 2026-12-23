@@ -119,7 +119,10 @@ CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capaci
     CoreClasses classes;
     classes.listed = !core.empty() && !atom.empty();
     if (classes.listed)
-        for (size_t i = 0; i < cpus.size(); ++i) capacity[i] = has(core, cpus[i]) ? 1024 : has(atom, cpus[i]) ? 512 : 0;
+        for (size_t i = 0; i < cpus.size(); ++i)
+            capacity[i] = has(core, cpus[i])   ? CoreClasses::kPerformance
+                          : has(atom, cpus[i]) ? CoreClasses::kEfficient
+                                               : CoreClasses::kLowPower;
     long hi = 0, lo = 1000000;
     for (long c : capacity) {
         if (c <= 0) continue;
@@ -450,7 +453,7 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
                 if (!cl.is_sibling) topo.p_cores++;
                 topo.p_threads++;
             } else if (!cl.is_sibling) {
-                (classes.listed && cl.cap == 0 ? topo.low_power_cores : topo.e_cores)++;
+                (classes.listed && cl.cap == detail::CoreClasses::kLowPower ? topo.low_power_cores : topo.e_cores)++;
             }
         }
     } else {

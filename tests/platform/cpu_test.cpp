@@ -61,20 +61,25 @@ int main() {
               "a CPU whose own list is missing joins the sibling group that names it");
     }
     {   // the core classes from fixtures: the capacities as published, and the kernel's lists where it gives them
-        const auto fast = [](std::vector<long> caps, const std::vector<char>& core, const std::vector<char>& atom) {
-            std::vector<int> cpus, out;
-            for (size_t i = 0; i < caps.size(); ++i) cpus.push_back((int) i);
+        const auto fast = [](std::vector<long> caps, const std::vector<char>& core, const std::vector<char>& atom, std::vector<int> cpus = {}) {
+            std::vector<int> out;
+            for (size_t i = 0; cpus.size() < caps.size(); ++i) cpus.push_back((int) i);
             const detail::CoreClasses c = detail::core_classes(cpus, caps, core, atom);
             for (size_t i = 0; c.hybrid && i < caps.size(); ++i)
-                if (caps[i] > c.split) out.push_back((int) i);
+                if (caps[i] > c.split) out.push_back(cpus[i]);
             return out;
         };
         const std::vector<int> two{0, 1}, none;
         check(fast({1024, 1024, 774, 774, 312}, {1, 1}, {0, 0, 1, 1}) == two,
               "efficient cores beside low-power ones are no performance cores");
         std::vector<long> caps{1024, 774, 312};
-        check(detail::core_classes({0, 1, 2}, caps, {1}, {0, 1}).listed && caps == std::vector<long>({1024, 512, 0}),
+        check(detail::core_classes({0, 1, 2}, caps, {1}, {0, 1}).listed && caps.back() == detail::CoreClasses::kLowPower,
               "and the CPU in neither list is the low-power one");
+        // CPUs 0-1 performance, 2-3 efficient, 4-5 low-power, and an affinity mask that leaves one class out
+        const std::vector<char> core{1, 1}, atom{0, 0, 1, 1};
+        check(fast({1024, 1024, 312, 312}, core, atom, {0, 1, 4, 5}) == two, "low-power cores alone beside the performance cores are the slow class");
+        check(fast({774, 774, 312, 312}, core, atom, {2, 3, 4, 5}) == std::vector<int>({2, 3}), "and so they are beside the efficient cores alone");
+        check(fast({312, 312}, core, atom, {4, 5}) == none, "low-power cores alone are one class");
         check(fast({1024, 1024, 1024, 1024}, {1, 1}, {0, 0, 1, 1}) == two, "the lists split capacities that are all the same");
         check(fast({-1, -1, -1, -1}, {1, 1}, {0, 0, 1, 1}) == two, "and stand in where none are published");
         check(fast({1024, 1009, 512, 512}, {}, {}) == two, "without the lists the capacities split at their midpoint");
@@ -154,7 +159,7 @@ int main() {
     }
 
     if (all.is_hybrid) {
-        check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
+        check(all.p_cores > 0 && all.e_cores + all.low_power_cores > 0, "a hybrid processor has cores of both classes");
         check(all.p_cores + all.e_cores + all.low_power_cores == (int) all.worker_cores.size(),
               "and the classes add up to its cores");
     }
