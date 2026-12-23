@@ -43,5 +43,6 @@
   "draft_len_conv": 2.6,
   "draft_len_struct": 14.5,
   "draft_len_prose": 2.9,
-  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "Patched NVIDIA driver: GPU-to-GPU P2P enabled both directions (nvidia-smi topo -p2p r: OK/OK; engine: peer access 2/2), PCIe 3.0 x8."
 }
