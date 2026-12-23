@@ -96,9 +96,11 @@ void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1);
 // ---- STQ-Trellis (PAIR1) -----------------------------------------------------------------------------------------
 //
 // PAIR1 is the same trellis architecture with two differences: one codeword decodes to a PAIR of weights (the odd
-// weight's 16-bit window), and the tiles are stored pair-major, [OT/2][IT][2][n], so an output pair's whole K range
-// is one run.  The rate is the halfword count n (even, 16 .. 64) and a type id is kStqPairTypeBase + (n - 24) / 2 for
-// n >= 24, or kStqPairExtTypeBase + (n - 16) / 2 for n < 24 (appended, so 192 .. 212 keep their meaning).
+// weight's window), and the tiles are stored pair-major, [OT/2][IT][2][n], so an output pair's whole K range
+// is one run.  The rate is the halfword count n (even, 16 .. 64): W16 type ids are kStqPairTypeBase + (n - 24) / 2
+// for n >= 24 (192 .. 212) and kStqPairExtTypeBase + (n - 16) / 2 for n < 24 (213 .. 216); W18 type ids are
+// kStqPairW18TypeBase + (n - 44) / 2 (217 .. 227, n 44 .. 64).  Both windows use the same PAIR1_ROWS table; only
+// the codeword extraction widens (the bit window ending at ((2j + 2) n) >> 4 masked to `window` bits).
 //
 // decodePair(cw, row): product = cw * mult (uint32 wrap); w0 = halfSum(product & mask0); w1 = halfSum(rotl(product,
 // rot) & mask1); halfSum(h) = f16(f16(h & 0xffff) + f16(h >> 16)), then * 4096 and one more f16 rounding.  The
@@ -108,12 +110,21 @@ inline constexpr int kStqPairMinN = 16;
 inline constexpr int kStqPairMaxN = 64;
 inline constexpr int kStqPairExtTypeBase = 213;
 inline constexpr int kStqPairExtCount = 4;
+inline constexpr int kStqPairWindow = 16;
+inline constexpr int kStqPairW18TypeBase = 217;
+inline constexpr int kStqPairW18MinN = 44;
+inline constexpr int kStqPairW18MaxN = 64;
+inline constexpr int kStqPairW18Window = 18;
 
-/// Types kStqPairTypeBase + (n - 24) / 2 for even n in 24 .. 64, and kStqPairExtTypeBase + (n - 16) / 2 for
-/// even n in 16 .. 22.
+/// Whether `type` is a W18 PAIR1 id (217..227).
+inline bool stq_pair_is_w18(int type) noexcept {
+    return type >= kStqPairW18TypeBase && type <= kStqPairW18TypeBase + (kStqPairW18MaxN - kStqPairW18MinN) / 2;
+}
+/// Types 192..212 (W16 n24..64), 213..216 (W16 n16..22) and 217..227 (W18 n44..64).
 inline bool stq_pair_supported(int type) noexcept {
     if (type >= kStqPairTypeBase && type <= kStqPairTypeBase + (kStqPairMaxN - 24) / 2) return true;
-    return type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount;
+    if (type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount) return true;
+    return stq_pair_is_w18(type);
 }
 /// The halfword count n of a PAIR1 type; 0 for any other type.
 inline int stq_pair_n(int type) noexcept {
@@ -121,12 +132,20 @@ inline int stq_pair_n(int type) noexcept {
         return 24 + 2 * (type - kStqPairTypeBase);
     if (type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount)
         return kStqPairMinN + 2 * (type - kStqPairExtTypeBase);
+    if (stq_pair_is_w18(type)) return kStqPairW18MinN + 2 * (type - kStqPairW18TypeBase);
     return 0;
 }
-/// The type id of an even PAIR1 rate n in 16 .. 64; 0 for any other n.
+/// The type id of an even W16 PAIR1 rate n in 16 .. 64; 0 for any other n.
 inline int stq_pair_type_from_n(int n) noexcept {
     if (n < kStqPairMinN || n > kStqPairMaxN || n % 2) return 0;
     return n < 24 ? kStqPairExtTypeBase + (n - kStqPairMinN) / 2 : kStqPairTypeBase + (n - 24) / 2;
+}
+/// The codeword window width of a PAIR1 type: 16 or 18; 0 for any other type.
+inline int stq_pair_window(int type) noexcept {
+    if (type >= kStqPairTypeBase && type <= kStqPairTypeBase + (kStqPairMaxN - 24) / 2) return kStqPairWindow;
+    if (type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount) return kStqPairWindow;
+    if (stq_pair_is_w18(type)) return kStqPairW18Window;
+    return 0;
 }
 /// Bytes of a matrix's pair-major trellis: (n_in/16) * (n_out/16) tiles of 2*n bytes = n_in * n_out * n / 128.
 inline size_t stq_pair_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept {
@@ -143,10 +162,12 @@ struct StqPair {
 };
 /// The row of rate n; aborts on an odd or out-of-range rate (a caller bug: the type ids are even by construction).
 const StqPair& stq_pair_row(int n);
-/// The two fp16 bits of a codeword, as the reference computes them.
-void stq_decode_pair(uint16_t codeword, const StqPair& p, uint16_t& w0, uint16_t& w1) noexcept;
-/// The 128 codewords of a pair-major tile (the odd weight's window of each pair), tail-biting.
+/// The two fp16 bits of a codeword (16 or 18 bits), as the reference computes them.
+void stq_decode_pair(uint32_t codeword, const StqPair& p, uint16_t& w0, uint16_t& w1) noexcept;
+/// The 128 W16 codewords of a pair-major tile (the odd weight's window of each pair), tail-biting.
 void stq_tile_codewords(const uint8_t* tile, int n, uint16_t cw[128]) noexcept;
+/// The 128 codewords of a pair-major tile at window width `window` (16 or 18), tail-biting.
+void stq_tile_codewords(const uint8_t* tile, int n, int window, uint32_t cw[128]) noexcept;
 /// The reference: a pair-major trellis decoded to its inner matrix, out[r * n_in + k] (row r = output).
 void stq_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* out);
 /// The PAIR1 rows: out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the pair-major trellis.
@@ -224,12 +245,15 @@ void prep_stq_neon(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3A
 void prep_exl3_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void rows_neon(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void finish_neon(float* v, const uint8_t* svh_f16, int r0, int r1);
-// the PAIR1 rows (stq_rows), n the halfword count; the same floats as the scalar kernel
-void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
+// the PAIR1 rows (stq_rows), n the halfword count and window 16 / 18; the same floats as the scalar kernel
+void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                   int r1, int window = kStqPairWindow);
 void stq_rows_avx2_vnni(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
-                        int r1);
-void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
-void stq_rows_neon(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
+                        int r1, int window = kStqPairWindow);
+void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                     int r1, int window = kStqPairWindow);
+void stq_rows_neon(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                   int r1, int window = kStqPairWindow);
 }  // namespace exl3_detail
 
 }  // namespace basalt::kernels::cpu

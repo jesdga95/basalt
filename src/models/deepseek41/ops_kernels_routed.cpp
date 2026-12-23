@@ -145,7 +145,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (ng == 0) return true;
         gstart[ng] = ne;
         int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
-        constexpr int kMaxRateBuckets = 32;
+        constexpr int kMaxRateBuckets = 36;
         kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
         int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
         bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};

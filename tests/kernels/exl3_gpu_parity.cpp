@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -88,22 +89,29 @@ bool fmt_of(int k2, cpu::NativeFmt& f, int dk2 = 0) {
     return true;
 }
 
-// a PAIR1 type id from its rate n
-inline int pair_type(int n) { return cpu::stq_pair_type_from_n(n); }
-inline std::string pair_lab(int n) {
-    char b[24];
-    std::snprintf(b, sizeof b, "PAIR1 n%d", n);
+// a PAIR1 type id from its rate n and codeword window (16 or 18)
+inline int pair_type(int n, int window = 16) {
+    return window == cpu::kStqPairW18Window ? cpu::kStqPairW18TypeBase + (n - cpu::kStqPairW18MinN) / 2
+                                             : cpu::stq_pair_type_from_n(n);
+}
+inline std::string pair_lab(int n, int window = 16) {
+    char b[32];
+    std::snprintf(b, sizeof b, "PAIR1 %sn%d", window == 18 ? "W18 " : "", n);
     return b;
 }
-bool fmt_pair_of(int n, cpu::NativeFmt& f, int dn = 0) {
+bool fmt_pair_of_w(int n, int window, cpu::NativeFmt& f, int dn = 0, int dwindow = 16) {
     std::string err;
-    if (dn == 0) dn = n;
-    if (!cpu::native_fmt(pair_type(n), pair_type(dn), H, FF, f, err)) {
-        std::printf("%s: %s\n", pair_lab(n).c_str(), err.c_str());
+    if (dn == 0) {
+        dn = n;
+        dwindow = window;
+    }
+    if (!cpu::native_fmt(pair_type(n, window), pair_type(dn, dwindow), H, FF, f, err)) {
+        std::printf("%s/%s: %s\n", pair_lab(n, window).c_str(), pair_lab(dn, dwindow).c_str(), err.c_str());
         return false;
     }
     return true;
 }
+bool fmt_pair_of(int n, cpu::NativeFmt& f, int dn = 0) { return fmt_pair_of_w(n, 16, f, dn, 16); }
 
 using Plan = std::vector<std::pair<int, std::vector<int>>>;   // (blob index, its entries' tokens); entry i writes row i
 
@@ -222,60 +230,66 @@ int pair_reference_checks() {
     int failures = 0;
     const double scale = 4096.0;
     std::mt19937 rng(11);
-    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) {
-        const int n_in = 32, n_out = 32, it = n_in / 16, ot = n_out / 16;
-        const size_t tile = (size_t) 2 * n;
-        std::vector<uint8_t> w((size_t) (ot / 2) * it * 2 * tile);
-        for (auto& b : w) b = (uint8_t) rng();
-        std::vector<float> got((size_t) n_in * n_out), want(got.size());
-        cpu::stq_dequant_inner(pair_type(n), w.data(), n_in, n_out, got.data());
-        const cpu::StqPair& p = cpu::stq_pair_row(n);
-        auto bit = [&](const uint8_t* tb, int i) {   // MSB first, word 0 earliest, words little-endian
-            i %= 16 * n;   // one tile is 2*n bytes = 16*n bits
-            uint32_t word;
-            std::memcpy(&word, tb + 4 * (i / 32), 4);
-            return (word >> (31 - i % 32)) & 1u;
-        };
-        for (int nt = 0; nt < ot; ++nt)
-            for (int kt = 0; kt < it; ++kt) {
-                const uint8_t* tb = w.data() + ((size_t) ((nt / 2) * it + kt) * 2 + (nt % 2)) * tile;
-                for (int j = 0; j < 128; ++j) {
-                    const int e = ((2 * j + 2) * n) >> 4;
-                    uint32_t cw = 0;
-                    for (int i = e - 16; i < e; ++i) cw = (cw << 1) | bit(tb, i + 16 * n);
-                    const uint32_t product = cw * p.mult;
-                    auto half_sum = [&](uint32_t h) {
-                        const float lo = k::f32_from_f16((uint16_t) (h & 0xffffu));
-                        const float hi = k::f32_from_f16((uint16_t) (h >> 16));
-                        const uint16_t sum = k::f16_from_f32(lo + hi);
-                        return k::f32_from_f16(k::f16_from_f32((float) (k::f32_from_f16(sum) * scale)));
-                    };
-                    const float w0 = half_sum(product & p.mask0);
-                    const uint32_t rot = (product << p.rot) | (product >> (32 - p.rot));
-                    const float w1 = half_sum(rot & p.mask1);
-                    const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
-                    want[(size_t) (16 * nt + out) * n_in + 16 * kt + in] = w0;
-                    want[(size_t) (16 * nt + out) * n_in + 16 * kt + in + 1] = w1;
+    for (const int window : {16, 18}) {
+        const int n_lo = window == 18 ? cpu::kStqPairW18MinN : cpu::kStqPairMinN;
+        for (int n = n_lo; n <= cpu::kStqPairMaxN; n += 2) {
+            const int n_in = 32, n_out = 32, it = n_in / 16, ot = n_out / 16;
+            const size_t tile = (size_t) 2 * n;
+            std::vector<uint8_t> w((size_t) (ot / 2) * it * 2 * tile);
+            for (auto& b : w) b = (uint8_t) rng();
+            std::vector<float> got((size_t) n_in * n_out), want(got.size());
+            cpu::stq_dequant_inner(pair_type(n, window), w.data(), n_in, n_out, got.data());
+            const cpu::StqPair& p = cpu::stq_pair_row(n);
+            auto bit = [&](const uint8_t* tb, int i) {   // MSB first, word 0 earliest, words little-endian
+                i %= 16 * n;   // one tile is 2*n bytes = 16*n bits
+                uint32_t word;
+                std::memcpy(&word, tb + 4 * (i / 32), 4);
+                return (word >> (31 - i % 32)) & 1u;
+            };
+            for (int nt = 0; nt < ot; ++nt)
+                for (int kt = 0; kt < it; ++kt) {
+                    const uint8_t* tb = w.data() + ((size_t) ((nt / 2) * it + kt) * 2 + (nt % 2)) * tile;
+                    for (int j = 0; j < 128; ++j) {
+                        const int e = ((2 * j + 2) * n) >> 4;
+                        uint32_t cw = 0;
+                        for (int i = e - window; i < e; ++i) cw = (cw << 1) | bit(tb, i + 16 * n);
+                        const uint32_t product = cw * p.mult;
+                        auto half_sum = [&](uint32_t h) {
+                            const float lo = k::f32_from_f16((uint16_t) (h & 0xffffu));
+                            const float hi = k::f32_from_f16((uint16_t) (h >> 16));
+                            const uint16_t sum = k::f16_from_f32(lo + hi);
+                            return k::f32_from_f16(k::f16_from_f32((float) (k::f32_from_f16(sum) * scale)));
+                        };
+                        const float w0 = half_sum(product & p.mask0);
+                        const uint32_t rot = (product << p.rot) | (product >> (32 - p.rot));
+                        const float w1 = half_sum(rot & p.mask1);
+                        const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
+                        want[(size_t) (16 * nt + out) * n_in + 16 * kt + in] = w0;
+                        want[(size_t) (16 * nt + out) * n_in + 16 * kt + in + 1] = w1;
+                    }
                 }
+            if (std::memcmp(got.data(), want.data(), got.size() * 4) != 0) {
+                std::printf("  PAIR1 W%d n%d: the reference decoder differs from the independent decode\n", window, n);
+                ++failures;
             }
-        if (std::memcmp(got.data(), want.data(), got.size() * 4) != 0) {
-            std::printf("  PAIR1 n%d: the reference decoder differs from the independent decode\n", n);
-            ++failures;
         }
     }
-    std::printf("PAIR1 reference decoder vs an independent bit-ring decode (25 rates): %s\n", failures ? "DIFFER" : "equal");
+    std::printf("PAIR1 reference decoder vs an independent bit-ring decode (25 W16 rates + 11 W18 rates): %s\n",
+                failures ? "DIFFER" : "equal");
     return failures;
 }
 
-// k2 / dk2: the mul1 bitrates; pair_n / pair_dn: the PAIR1 rates (0: the mul1 codebook)
-int gpu_parity(int k2, int dk2, cudaStream_t s, int pair_n = 0, int pair_dn = 0) {
+// k2 / dk2: the mul1 bitrates; pair_n / pair_dn: the PAIR1 rates (0: the mul1 codebook), with their windows.
+int gpu_parity(int k2, int dk2, cudaStream_t s, int pair_n = 0, int pair_dn = 0, int pair_w = 16, int pair_dw = 16) {
     cpu::NativeFmt f;
     if (pair_n) {
-        if (!fmt_pair_of(pair_n, f, pair_dn)) return 1;
+        if (!fmt_pair_of_w(pair_n, pair_w, f, pair_dn, pair_dw)) return 1;
     } else if (!fmt_of(k2, f, dk2)) {
         return 1;
     }
-    const std::string lab = pair_n ? pair_lab(pair_n) + (pair_dn != pair_n ? "/" + pair_lab(pair_dn) : "")
+    const std::string lab = pair_n ? pair_lab(pair_n, pair_w) +
+                                         (pair_dn != pair_n || pair_dw != pair_w ? "/" + pair_lab(pair_dn, pair_dw)
+                                                                                 : "")
                                    : bpw(k2) + (dk2 != k2 ? "/" + bpw(dk2) : "");   // gate+up / down
     int failures = 0;
     // (d) the layout, support and sizes the engine reads
@@ -593,6 +607,9 @@ int pair_v8_grouped_check(cudaStream_t s) {
     constexpr int kG = 8, kT = 6;
     constexpr int kGuN[kG] = {24, 26, 40, 42, 44, 50, 56, 64};
     constexpr int kDnN[kG] = {26, 24, 42, 40, 56, 44, 64, 50};   // mixed KIND=1/KIND=2 and cross-paired gu/down rates
+    // g0..3 W16 low rates and g4..7 W18 high rates: a mixed W16/W18 batch in one v8 launch
+    constexpr int kGuW[kG] = {16, 16, 16, 16, 18, 18, 18, 18};
+    constexpr int kDnW[kG] = {16, 16, 16, 16, 18, 18, 18, 18};
     constexpr float kLim = 10.0f;
     std::mt19937 rng(777);
     std::vector<float> x;
@@ -604,7 +621,7 @@ int pair_v8_grouped_check(cudaStream_t s) {
     std::vector<std::vector<uint8_t>> h_blobs(kG);
     std::vector<uint8_t*> d_blobs(kG, nullptr);
     for (int g = 0; g < kG; ++g) {
-        if (!fmt_pair_of(kGuN[g], fmts[g], kDnN[g])) return 1;
+        if (!fmt_pair_of_w(kGuN[g], kGuW[g], fmts[g], kDnN[g], kDnW[g])) return 1;
         lays[g] = k::exl3_expert_layout(fmts[g].gu_type, fmts[g].d_type, H, FF);
         h_blobs[g].resize(fmts[g].bytes);
         random_blob(fmts[g], h_blobs[g].data(), rng);
@@ -712,13 +729,19 @@ int pair_v8_grouped_check(cudaStream_t s) {
                 kG, gu_b.size(), d_b.size(), exact ? "BIT-EXACT ok" : "DIFFER FAIL");
 
     // Band-pair cp.async (>= 512 blocks) and small-grid rows fallback (< 512 blocks on BOTH gu & down):
-    // covers all 25 PAIR1 rates (static + dynamic, KIND=1/2), nc=1..10 (NARROW/WIDE/multi-chunk), and NWARP=4/5/8.
+    // covers all 25 W16 PAIR1 rates (static + dynamic, KIND=1/2), nc=1..10 (NARROW/WIDE/multi-chunk), and NWARP=4/5/8,
+    // plus mixed W16/W18 and all-W18 batches that stay on the optimized band-pair W18 path.
     bool exact_bp = true;
-    const int cases[4][3] = {{H, FF, 25}, {1024, 384, 25}, {H, FF, 4}, {1024, 384, 4}};
+    const int cases[6][4] = {{H, FF, 25, 0}, {1024, 384, 25, 0}, {H, FF, 4, 0}, {1024, 384, 4, 0},
+                             {H, FF, 25, 1}, {H, FF, 25, 2}};
     constexpr int kNR = (cpu::kStqPairMaxN - cpu::kStqPairMinN) / 2 + 1;
+    constexpr int kNR18 = (cpu::kStqPairW18MaxN - cpu::kStqPairW18MinN) / 2 + 1;
     constexpr int kSmGu[4] = {24, 40, 48, 64}, kSmDn[4] = {64, 48, 40, 24}, kSmCnt[4] = {3, 6, 8, 9};
-    for (int ci = 0; ci < 4; ++ci) {
+    for (int ci = 0; ci < 6; ++ci) {
         const int gH = cases[ci][0], gFF = cases[ci][1], kBGN = cases[ci][2];
+        const int wmode = cases[ci][3];   // 0 W16, 1 mixed W16/W18 per rate, 2 all W18
+        const bool mix_w18 = wmode == 1;
+        const bool all_w18 = wmode == 2;
         std::vector<k::NativeExpertLayout> blays(kBGN);
         std::vector<uint8_t*> bblobs(kBGN, nullptr);
         std::vector<unsigned long long> bptr(kBGN);
@@ -729,9 +752,15 @@ int pair_v8_grouped_check(cudaStream_t s) {
         int bne = 0;
         for (int g = 0; g < kBGN; ++g) {
             cpu::NativeFmt bf;
-            const int gn = kBGN == 4 ? kSmGu[g] : cpu::kStqPairMinN + 2 * (g % kNR);
-            const int dn = kBGN == 4 ? kSmDn[g] : cpu::kStqPairMinN + 2 * ((g + 5) % kNR);
-            if (!fmt_pair_of(gn, bf, dn)) return 1;
+            const int gn = kBGN == 4 ? kSmGu[g]
+                                     : (all_w18 ? cpu::kStqPairW18MinN + 2 * (g % kNR18)
+                                                : cpu::kStqPairMinN + 2 * (g % kNR));
+            const int dn = kBGN == 4 ? kSmDn[g]
+                                     : (all_w18 ? cpu::kStqPairW18MinN + 2 * ((g + 5) % kNR18)
+                                                : cpu::kStqPairMinN + 2 * ((g + 5) % kNR));
+            const int gw = all_w18 ? 18 : (mix_w18 ? (gn >= 48 ? 18 : 16) : 16);
+            const int dw = all_w18 ? 18 : (mix_w18 ? (dn >= 48 ? 18 : 16) : 16);
+            if (!fmt_pair_of_w(gn, gw, bf, dn, dw)) return 1;
             blays[g] = k::exl3_expert_layout(bf.gu_type, bf.d_type, gH, gFF);
             bgu_t[g] = bf.gu_type; bd_t[g] = bf.d_type;
             std::vector<uint8_t> hb(blays[g].bytes);
@@ -800,8 +829,10 @@ int pair_v8_grouped_check(cudaStream_t s) {
         const bool ok_b = std::memcmp(hbr.data(), hbv.data(), hbr.size() * 4) == 0;
         exact_bp = exact_bp && ok_b;
         std::printf("PAIR1 v8 %s (%dx%d, %d grp, gu %d / dn %d blks, %zu/%zu bkt) vs separate: %s\n",
-                    kBGN == 4 ? "rows fallback" : "band-pair cp.async", gH, gFF, kBGN,
-                    2 * (gFF / 32) * kBGN, (gH / 32) * kBGN, bgub.size(), bdb.size(), ok_b ? "BIT-EXACT ok" : "DIFFER FAIL");
+                    all_w18 ? "all-W18 band-pair"
+                            : (mix_w18 ? "mixed W16/W18 band-pair" : (kBGN == 4 ? "rows fallback" : "band-pair cp.async")),
+                    gH, gFF, kBGN, 2 * (gFF / 32) * kBGN, (gH / 32) * kBGN, bgub.size(), bdb.size(),
+                    ok_b ? "BIT-EXACT ok" : "DIFFER FAIL");
         for (auto* p : bblobs) cudaFree(p);
         cudaFree(bd_x); cudaFree(bd_ref); cudaFree(bd_v8); cudaFree(bd_scr); cudaFree(bd_ptr); cudaFree(bd_st);
         cudaFree(bd_ng); cudaFree(bd_dst); cudaFree(bd_tok); cudaFree(bd_vo); cudaFree(bd_do); cudaFree(bd_gui); cudaFree(bd_di);
@@ -845,8 +876,10 @@ int pair_v8_grouped_check(cudaStream_t s) {
 
 // Mixed-rate device-planned v8 decode benchmark (`exl3_expert_grouped_v8_dev` with PDL):
 // spans KIND=1 (N<=42) and KIND=2 (N>=44) around ~3.00 bpw avg at geometry `h x ff`.
-void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
-    constexpr int kMixN[5] = {40, 44, 48, 52, 56};   // mean N=48 (3.00 bpw), mixes KIND=1 and KIND=2
+void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s, int window = 16) {
+    constexpr int kMixN16[5] = {40, 44, 48, 52, 56};   // mean N=48 (3.00 bpw), mixes KIND=1 and KIND=2
+    constexpr int kMixN18[5] = {44, 48, 52, 56, 60};   // W18 window mix
+    const int* kMixN = window == 18 ? kMixN18 : kMixN16;
     const int ne = groups * per;
     std::vector<cpu::NativeFmt> fmts((size_t) groups);
     std::vector<k::Exl3ExpertDesc> h_descs((size_t) groups);
@@ -854,7 +887,7 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
     std::string err;
     for (int g = 0; g < groups; ++g) {
         const int n = kMixN[g % 5];
-        const int pt = pair_type(n);
+        const int pt = pair_type(n, window);
         if (!cpu::native_fmt(pt, pt, h, ff, fmts[(size_t) g], err)) {
             std::printf("bench PAIR1 v8_dev (%dx%d): %s\n", h, ff, err.c_str());
             return;
@@ -952,13 +985,235 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s) {
     };
     const double warm = time(1, 200), cold = time(rot, 200);
     const double mb = (double) set_bytes / 1e6;
-    std::printf("bench PAIR1 v8_dev (%dx%d, mix ~3.00 bpw): %2d experts x %d token%s: warm %.1f us per call (%.0f GB/s), "
+    std::printf("bench PAIR1 v8_dev %s (%dx%d, mix ~3.00 bpw): %2d experts x %d token%s: warm %.1f us per call (%.0f GB/s), "
                 "cold over %.0f MB %.1f us (%.0f GB/s) of %.1f MB weights\n",
-                h, ff, groups, per, per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot, cold, mb / cold * 1e3, mb);
+                window == 18 ? "W18" : "W16", h, ff, groups, per, per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot,
+                cold, mb / cold * 1e3, mb);
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_scr); cudaFree(d_out); cudaFree(d_descs);
     cudaFree(d_tabs); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok); cudaFree(d_eids);
+}
+
+// W16 vs W18 GPU rows (single-type exl3_expert_grouped) and band-pair (exl3_expert_grouped_v8 with >= 512-block
+// grid) throughput for one rate at the DeepSeek-V4.1 geometry (5120 x 2304), groups experts x per tokens.
+void gpu_bench_w16_w18(int h, int ff, int groups, int per, cudaStream_t s) {
+    size_t free_b = 0, total_b = 0;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t approx = (size_t) groups * (size_t) ((double) h * ff * 64.0 / 128.0 * 3.0 + 1e5);
+    if (free_b < approx + ((size_t) 64 << 20)) {
+        std::printf("bench PAIR1 W16/W18 (%dx%d): skipped, %zu MiB free of %zu MiB\n", h, ff, free_b >> 20,
+                    total_b >> 20);
+        return;
+    }
+    const int cap = groups * per;
+    std::printf("bench PAIR1 W16 vs W18 rows vs band-pair (%dx%d, %d experts x %d token%s, median of 50 runs)\n", h, ff,
+                groups, per, per > 1 ? "s" : "");
+    for (const int n : {36, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64}) {
+        for (const int window : {16, 18}) {
+            if (window == 18 && n < 44) continue;
+            cpu::NativeFmt f;
+            if (!fmt_pair_of_w(n, window, f)) return;
+            const k::NativeExpertLayout L = k::exl3_expert_layout(f.gu_type, f.d_type, h, ff);
+            const size_t vec_b = cpu::exl3_vec_bytes(h, ff);
+            const size_t trellis_b = L.bytes - vec_b;
+            uint8_t* d_blobs = nullptr;
+            float *d_x = nullptr, *d_out = nullptr;
+            void* d_scr = nullptr;
+            unsigned long long* d_ptr = nullptr;
+            int32_t *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr, *d_gu = nullptr,
+                    *d_dn = nullptr;
+            uint32_t *d_vo = nullptr, *d_do = nullptr;
+            CK(cudaMalloc(&d_blobs, L.bytes * (size_t) groups));
+            CK(cudaMalloc(&d_x, (size_t) per * (size_t) h * 4));
+            CK(cudaMalloc(&d_out, (size_t) cap * (size_t) h * 4));
+            CK(cudaMalloc(&d_scr, k::exl3_expert_scratch_bytes(cap, h, ff)));
+            CK(cudaMalloc(&d_ptr, (size_t) groups * sizeof(unsigned long long)));
+            CK(cudaMalloc(&d_start, (size_t) (groups + 1) * 4));
+            CK(cudaMalloc(&d_ng, 4));
+            CK(cudaMalloc(&d_dst, (size_t) cap * 4));
+            CK(cudaMalloc(&d_tok, (size_t) cap * 4));
+            CK(cudaMalloc(&d_gu, (size_t) groups * 4));
+            CK(cudaMalloc(&d_dn, (size_t) groups * 4));
+            CK(cudaMalloc(&d_vo, (size_t) groups * 4));
+            CK(cudaMalloc(&d_do, (size_t) groups * 4));
+            std::mt19937 rng(31 + (unsigned) n + (unsigned) window);
+            std::vector<uint8_t> blob(L.bytes);
+            for (size_t i = 0; i < trellis_b; ++i) blob[i] = (uint8_t) rng();
+            for (size_t i = trellis_b; i < L.bytes; i += 2) {
+                const uint16_t half = (uint16_t) (rng() | 1u);
+                std::memcpy(blob.data() + i, &half, 2);
+            }
+            for (int g = 0; g < groups; ++g)
+                CK(cudaMemcpy(d_blobs + L.bytes * (size_t) g, blob.data(), L.bytes, cudaMemcpyHostToDevice));
+            std::vector<float> hx((size_t) per * (size_t) h);
+            for (float& v : hx) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+            CK(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<unsigned long long> ptr((size_t) groups);
+            std::vector<int32_t> start((size_t) groups + 1), dst((size_t) cap), tok((size_t) cap), idx((size_t) groups);
+            std::vector<uint32_t> vo((size_t) groups, (uint32_t) (L.bytes - vec_b)),
+                down_off((size_t) groups, (uint32_t) L.down_off);
+            for (int g = 0; g < groups; ++g) {
+                ptr[(size_t) g] = (unsigned long long) (d_blobs + L.bytes * (size_t) g);
+                start[(size_t) g] = g * per;
+                idx[(size_t) g] = g;
+                for (int j = 0; j < per; ++j) {
+                    dst[(size_t) (g * per + j)] = g * per + j;
+                    tok[(size_t) (g * per + j)] = j;
+                }
+            }
+            start[(size_t) groups] = cap;
+            const int32_t ng = groups;
+            CK(cudaMemcpy(d_ptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_start, start.data(), start.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_dst, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_tok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_gu, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_dn, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_vo, vo.data(), vo.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_do, down_off.data(), down_off.size() * 4, cudaMemcpyHostToDevice));
+            const k::Exl3RateBucket gu_b{f.gu_type, 0, groups, L.up_off};
+            const k::Exl3RateBucket d_b{f.d_type, 0, groups, 0};
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0));
+            CK(cudaEventCreate(&e1));
+            auto time = [&](auto&& fn) {
+                for (int i = 0; i < 10; ++i) fn();
+                CK(cudaEventRecord(e0, s));
+                for (int i = 0; i < 50; ++i) fn();
+                CK(cudaEventRecord(e1, s));
+                CK(cudaEventSynchronize(e1));
+                float ms = 0;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                return 1e3 * ms / 50.0;
+            };
+            const double us_rows = time([&] {
+                k::exl3_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, groups, cap, d_x, d_scr, d_out, s,
+                                       groups, 10.f);
+            });
+            const double us_bp = time([&] {
+                k::exl3_expert_grouped_v8(h, ff, d_ptr, d_start, d_ng, d_dst, d_tok, d_vo, d_do, d_gu, &gu_b, 1, d_dn,
+                                         &d_b, 1, cap, d_x, d_scr, d_out, s, 10.f);
+            });
+            const double bytes = (double) groups * (double) trellis_b;
+            std::printf("  n=%d W%d: rows %7.1f us (%5.2f GB/s)  band-pair %7.1f us (%5.2f GB/s)\n", n, window,
+                        us_rows, bytes / (us_rows * 1e3), us_bp, bytes / (us_bp * 1e3));
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            for (void* p : {(void*) d_blobs, (void*) d_x, (void*) d_out, d_scr, (void*) d_ptr, (void*) d_start,
+                            (void*) d_ng, (void*) d_dst, (void*) d_tok, (void*) d_gu, (void*) d_dn, (void*) d_vo,
+                            (void*) d_do})
+                cudaFree(p);
+        }
+    }
+}
+
+// Mixed W16/W18 decode-window dispatch benchmark: `groups` experts, one token each, bucketed by gu/down type as the
+// engine does. Times the full exl3_expert_grouped_v8 call (in/mid/out plus its per-window band-pair launches).
+void gpu_bench_mixed_v8(const char* name, const int* gu_n, const int* gu_w, const int* dn_n, const int* dn_w, int groups,
+                        cudaStream_t s) {
+    constexpr int h = 5120, ff = 2304, kT = 1;
+    std::mt19937 rng(91);
+    std::vector<float> x;
+    inputs(x, kT, rng);
+    const size_t vec_b = cpu::exl3_vec_bytes(h, ff);
+    std::vector<cpu::NativeFmt> fmts(groups);
+    std::vector<k::NativeExpertLayout> lays(groups);
+    std::vector<uint8_t*> d_blobs(groups, nullptr);
+    double total_bytes = 0;
+    for (int g = 0; g < groups; ++g) {
+        std::string err;
+        if (!cpu::native_fmt(pair_type(gu_n[g], gu_w[g]), pair_type(dn_n[g], dn_w[g]), h, ff, fmts[g], err)) {
+            std::printf("mixed bench fmt: %s\n", err.c_str());
+            return;
+        }
+        lays[g] = k::exl3_expert_layout(fmts[g].gu_type, fmts[g].d_type, h, ff);
+        std::vector<uint8_t> hb(fmts[g].bytes);
+        random_blob(fmts[g], hb.data(), rng);
+        CK(cudaMalloc(&d_blobs[g], fmts[g].bytes));
+        CK(cudaMemcpy(d_blobs[g], hb.data(), fmts[g].bytes, cudaMemcpyHostToDevice));
+        total_bytes += (double) (lays[g].bytes - vec_b);
+    }
+    std::vector<unsigned long long> ptr(groups);
+    std::vector<int32_t> start(groups + 1), dst(groups), tok(groups, 0), gu_idx, d_idx;
+    std::vector<uint32_t> vo(groups), down_off(groups);
+    std::vector<k::Exl3RateBucket> gu_b, d_b;
+    std::vector<bool> gdone(groups, false), ddone(groups, false);
+    for (int g = 0; g < groups; ++g) {
+        ptr[g] = (unsigned long long) d_blobs[g];
+        start[g] = g;
+        dst[g] = g;
+        vo[g] = (uint32_t) (lays[g].bytes - vec_b);
+        down_off[g] = (uint32_t) lays[g].down_off;
+    }
+    start[groups] = groups;
+    for (int g0 = 0; g0 < groups; ++g0) {
+        if (!gdone[g0]) {
+            const int off = (int) gu_idx.size();
+            for (int g = g0; g < groups; ++g)
+                if (!gdone[g] && fmts[g].gu_type == fmts[g0].gu_type) { gdone[g] = true; gu_idx.push_back(g); }
+            gu_b.push_back({fmts[g0].gu_type, off, (int) gu_idx.size() - off, lays[g0].up_off});
+        }
+        if (!ddone[g0]) {
+            const int off = (int) d_idx.size();
+            for (int g = g0; g < groups; ++g)
+                if (!ddone[g] && fmts[g].d_type == fmts[g0].d_type) { ddone[g] = true; d_idx.push_back(g); }
+            d_b.push_back({fmts[g0].d_type, off, (int) d_idx.size() - off, 0});
+        }
+    }
+    float *d_x = nullptr, *d_out = nullptr;
+    void* d_scr = nullptr;
+    unsigned long long* d_ptr = nullptr;
+    int32_t *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr, *d_gui = nullptr, *d_di = nullptr;
+    uint32_t *d_vo = nullptr, *d_do = nullptr;
+    CK(cudaMalloc(&d_x, (size_t) kT * h * 4));
+    CK(cudaMalloc(&d_out, (size_t) groups * h * 4));
+    CK(cudaMalloc(&d_scr, k::exl3_expert_scratch_bytes(groups, h, ff)));
+    CK(cudaMalloc(&d_ptr, (size_t) groups * 8));
+    CK(cudaMalloc(&d_start, (size_t) (groups + 1) * 4));
+    CK(cudaMalloc(&d_ng, 4));
+    CK(cudaMalloc(&d_dst, (size_t) groups * 4));
+    CK(cudaMalloc(&d_tok, (size_t) groups * 4));
+    CK(cudaMalloc(&d_vo, (size_t) groups * 4));
+    CK(cudaMalloc(&d_do, (size_t) groups * 4));
+    CK(cudaMalloc(&d_gui, (size_t) gu_idx.size() * 4));
+    CK(cudaMalloc(&d_di, (size_t) d_idx.size() * 4));
+    CK(cudaMemcpy(d_x, x.data(), (size_t) kT * h * 4, cudaMemcpyHostToDevice));
+    const int32_t ng = groups;
+    CK(cudaMemcpy(d_ptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_start, start.data(), start.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_dst, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_vo, vo.data(), vo.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_do, down_off.data(), down_off.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_gui, gu_idx.data(), gu_idx.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_di, d_idx.data(), d_idx.size() * 4, cudaMemcpyHostToDevice));
+    auto call = [&] {
+        k::exl3_expert_grouped_v8(h, ff, d_ptr, d_start, d_ng, d_dst, d_tok, d_vo, d_do, d_gui, gu_b.data(),
+                                  (int) gu_b.size(), d_di, d_b.data(), (int) d_b.size(), groups, d_x, d_scr, d_out, s,
+                                  10.f);
+    };
+    for (int i = 0; i < 10; ++i) call();
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    CK(cudaEventRecord(e0, s));
+    for (int i = 0; i < 50; ++i) call();
+    CK(cudaEventRecord(e1, s));
+    CK(cudaEventSynchronize(e1));
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, e0, e1));
+    const double us = 1e3 * ms / 50.0;
+    std::printf("  %-34s %d experts, %zu gu / %zu dn bkt: %7.1f us/call (%5.2f GB/s trellis)\n", name, groups,
+                gu_b.size(), d_b.size(), us, total_bytes / (us * 1e3));
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    for (int g = 0; g < groups; ++g) cudaFree(d_blobs[g]);
+    for (void* p : {(void*) d_x, (void*) d_out, d_scr, (void*) d_ptr, (void*) d_start, (void*) d_ng, (void*) d_dst,
+                    (void*) d_tok, (void*) d_vo, (void*) d_do, (void*) d_gui, (void*) d_di})
+        cudaFree(p);
 }
 
 }  // namespace
@@ -978,6 +1233,38 @@ int main(int argc, char** argv) {
             gpu_bench_pair_v8_dev(2048, 512, groups, per, s);
         return 0;
     }
+    if (argc > 1 && std::string(argv[1]) == "--bench-w18") {
+        cudaDeviceProp p;
+        CK(cudaGetDeviceProperties(&p, 0));
+        std::printf("device %s, L2 %d MB (state the power limit with the numbers)\n", p.name, p.l2CacheSize >> 20);
+        for (const auto& [groups, per] : {std::pair<int, int>{8, 1}, {8, 4}, {8, 8}})
+            gpu_bench_w16_w18(5120, 2304, groups, per, s);
+        for (const auto& [groups, per] : {std::pair<int, int>{8, 1}, {8, 4}})
+            gpu_bench_pair_v8_dev(2048, 512, groups, per, s, 18);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench-mixed") {
+        cudaDeviceProp p;
+        CK(cudaGetDeviceProperties(&p, 0));
+        std::printf("device %s, L2 %d MB (state the power limit with the numbers)\n", p.name, p.l2CacheSize >> 20);
+        const int ref_n[8] = {40, 40, 40, 40, 48, 48, 48, 48};
+        const int ref_w[8] = {16, 16, 16, 16, 16, 16, 16, 16};
+        const int mix_w[8] = {16, 16, 16, 16, 18, 18, 18, 18};
+        gpu_bench_mixed_v8("W16 ref low4(40)+high4(48)", ref_n, ref_w, ref_n, ref_w, 8, s);
+        gpu_bench_mixed_v8("mixed low4(40) + W18 high4(48)", ref_n, mix_w, ref_n, mix_w, 8, s);
+        const int ref2_n[8] = {40, 40, 44, 44, 48, 48, 48, 48};
+        const int ref2_w[8] = {16, 16, 16, 16, 16, 16, 16, 16};
+        const int mix2_w[8] = {16, 16, 16, 16, 18, 18, 18, 18};
+        gpu_bench_mixed_v8("W16 ref low2/h16 2/h4(48)", ref2_n, ref2_w, ref2_n, ref2_w, 8, s);
+        gpu_bench_mixed_v8("mixed low2/h16 2/W18 h4(48)", ref2_n, mix2_w, ref2_n, mix2_w, 8, s);
+        const int ms48_n[8] = {48, 48, 48, 48, 48, 48, 48, 48};
+        const int ms56_n[8] = {56, 56, 56, 56, 56, 56, 56, 56};
+        const int w18_all[8] = {18, 18, 18, 18, 18, 18, 18, 18};
+        const int w16_all[8] = {16, 16, 16, 16, 16, 16, 16, 16};
+        gpu_bench_mixed_v8("W16 ref n48_d56", ms48_n, w16_all, ms56_n, w16_all, 8, s);
+        gpu_bench_mixed_v8("W18 n48_d56 MoonShards", ms48_n, w18_all, ms56_n, w18_all, 8, s);
+        return 0;
+    }
     int failures = reference_checks();
     failures += pair_reference_checks();
     failures += pair_clamped_gpu_check(s);
@@ -986,10 +1273,16 @@ int main(int argc, char** argv) {
     // gate/up and down at different bitrates (a down matrix decoded at the gate's rate would be wrong)
     for (const auto& [gk, dk] : {std::pair<int, int>{6, 7}, {7, 6}, {3, 8}, {8, 3}, {4, 10}, {14, 2}, {5, 12}})
         failures += gpu_parity(gk, dk, s);
-    // STQ-Trellis (PAIR1) at every rate, and gate/up and down at different rates
+    // STQ-Trellis (PAIR1) at every W16 rate, gate/up and down at different rates, and the W18 window (all 11 rates
+    // and mixed W16/W18 gate/up-down pairs)
     for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) failures += gpu_parity(0, 0, s, n);
     for (const auto& [gn, dn] : {std::pair<int, int>{64, 56}, {56, 64}, {24, 64}, {64, 24}, {40, 48}})
         failures += gpu_parity(0, 0, s, gn, dn);
+    for (int n = cpu::kStqPairW18MinN; n <= cpu::kStqPairW18MaxN; n += 2)
+        failures += gpu_parity(0, 0, s, n, n, 18, 18);
+    for (const auto& [gn, dn, gw, dw] : {std::array<int, 4>{46, 48, 16, 18}, {48, 46, 18, 16}, {50, 44, 18, 16},
+                                         {44, 64, 18, 18}, {64, 44, 18, 18}})
+        failures += gpu_parity(0, 0, s, gn, dn, gw, dw);
     std::printf("worst grouped error over every case: max abs %.3e, rel %.3e, element rel %.3e (tolerances %.0e, %.0e)\n",
                 g_worst.abs, g_worst.rel, g_worst.max_rel, kRelTol, kMaxRelTol);
     std::printf("%s\n", failures ? "FAILED" : "PASS");

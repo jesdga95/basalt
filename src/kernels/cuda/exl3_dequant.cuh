@@ -60,7 +60,7 @@ __device__ __forceinline__ void dq_bfly(float* v, int step = 1) {
             }
 }
 
-template<int K2, int N>
+template<int K2, int N, int W = 16>
 __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     const uint32_t* __restrict__ w = M.w;
     const __half* __restrict__ suh = M.suh;
@@ -77,7 +77,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             const int kt = j & 7, n8 = j >> 3;
             const uint32_t* tp = w + band_words<K2, N>(8 * nb + n8, kt_n) + (size_t) (8 * kb + kt) * tile_stride<K2, N>();
             uint32_t st[8];
-            states8<K2, N>(tp, lane, st);
+            states8<K2, N, W>(tp, lane, st);
             float* o = sm + (16 * n8 + (lane >> 2)) * kDqRow + 16 * kt + r0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -152,24 +152,24 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     }
 }
 
-template<int K2, int N>
+template<int K2, int N, int W = 16>
 __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
     int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
     while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
     const DqMat& M = a.m[i];
     const int idx = (int) blockIdx.x - M.base;
-    exl3_dequant_stage<K2, N>(M, idx % M.nkb, idx / M.nkb);
+    exl3_dequant_stage<K2, N, W>(M, idx % M.nkb, idx / M.nkb);
 }
 
 // the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory (per device)
-template<int K2, int N>
+template<int K2, int N, int W = 16>
 void set_smem() {
     int dev = 0;
     (void) cudaGetDevice(&dev);
     static std::atomic<uint64_t> done_mask{0};
     if (dev >= 0 && dev < 64 && (done_mask.load(std::memory_order_acquire) & (1ull << dev))) return;
-    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kDqSmem);
+    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N, W>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kDqSmem);
     check("exl3 dequantizer shared memory");
     if (dev >= 0 && dev < 64) done_mask.fetch_or(1ull << dev, std::memory_order_release);
 }
