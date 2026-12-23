@@ -194,7 +194,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
         p.sp_plane[0] = a(sp_plane_bytes(R, E));
         p.sp_plane[1] = a(sp_plane_bytes(R, E));
         p.sp_iq = (float*) a((size_t) sl_cap * g.idx_heads * g.idx_dim * 4);
-        p.sp_idx_pack = (uint8_t*) a((size_t) R * (size_t) kSpIdxPackBytes);
+        p.sp_idx_pack = (uint8_t*) a((size_t) R * (size_t) sp_idx_pack_bytes(g.idx_heads));
         int n_gdp = 0;
         for (const BlockWeights& bk_w : m.blocks(0))
             if (bk_w.b.kind == Kind::Gdp) ++n_gdp;
@@ -425,7 +425,7 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
 
 // Reuse dead scratch buffers for paired-head SDSA indexer panels (zero permanent VRAM).
 // In SP mode, `pack_buf` (p.sp_idx_pack, dead after idx_prepare_unpack) holds query panels
-// (R * 512 <= R * 672 bytes). Key panels use w.go (dead after idx_prepare / unused in SP),
+// (R * 512 <= R * sp_idx_pack_bytes(4) bytes). Key panels use w.go (dead after idx_prepare / unused in SP),
 // falling back to w.upd (dead until sdsa_out) when key_bytes > go_bytes.
 inline bool prepare_tp_idx_panels(const Geometry& g, const Work& w, const SdsaCache& sc, int64_t pos_end,
                                   const float* qf, int nr, int heads, uint8_t* pack_buf, size_t pack_bytes,
