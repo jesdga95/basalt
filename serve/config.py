@@ -397,6 +397,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
                        ("--cost-cache-write", "cost_cache_write"), ("--cost-cache-hit", "cost_cache_hit")):
         if any(w == flag or w.startswith(flag + "=") for w in cli):
             a.pricing_cli.add(attr)
+    if a.vision_cache_mib < 0:
+        ap.error("--vision-cache-mib must be nonnegative")
     if a.vision == "":                                     # a bare --vision
         ap.error(VISION_USAGE)
     for act in ap._actions:                                # a repeatable command-line option replaces the file's

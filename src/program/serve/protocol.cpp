@@ -145,8 +145,9 @@ bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor
     const auto reading = basalt::core::conversation_memory_reading(floor);
     const std::optional<uint64_t> avail = reading ? std::optional<uint64_t>(reading->available) : std::nullopt;
     const uint64_t eff_floor = reading ? reading->floor : floor.host;
-    const basalt::core::Admission a =
+    basalt::core::Admission a =
         basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need, eff_floor);
+    a.commit = reading && reading->commit;
     if (verdict) *verdict = a;
     return (bool) a;
 }
@@ -267,9 +268,13 @@ bool Runtime::halted() {
     std::lock_guard<std::mutex> lock(ram_stop_mu);
     if (!ram_stop_reason.empty()) return true;
     uint64_t avail = 0, floor = 0;
-    bool cgroup = false;
+    bool cgroup = false, commit = false;
     basalt::platform::MemoryStalls stalls;
-    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls, &cgroup) != basalt::platform::RamLevel::Critical) return false;
+    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls, &cgroup, &commit) != basalt::platform::RamLevel::Critical) return false;
+    if (commit) {
+        ram_stop_reason = basalt::platform::commit_exhausted_message(": request stopped");
+        return true;
+    }
     const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
     const uint64_t footprint = (uint64_t) pm.footprint_mib << 20;
     const uint64_t cache = (uint64_t) pm.file_cache_mib << 20;

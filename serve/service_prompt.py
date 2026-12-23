@@ -521,6 +521,14 @@ class ServicePrompt:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result (an image's token count, a video's VideoRows), and the ms the
         encode took. A refusal is raised for the caller to log."""
+        from serve import service
+        if service.DEBUG and images:
+            from serve.engine.vision_debug import reporting
+            with reporting(len(images)):
+                return self._encode_items(media, images, videos, image_access)
+        return self._encode_items(media, images, videos, image_access)
+
+    def _encode_items(self, media, images, videos, image_access):
         # before the fifo: a slow source must not hold the turn
         read = iter(self.vision.read(images, image_access)) if images else iter(())
         datas, video_bytes = [], 0

@@ -184,6 +184,11 @@ class ServiceRaw:
                         finally:
                             try:
                                 gen.close()
+                            except EngineError as e:
+                                if finish != "disconnect" and not cancel.is_set():
+                                    finish = "error"
+                                    print(f"[server] error: engine reported {e}", flush=True)
+                                    raise
                             except EngineSilent as e:
                                 finish = "error"
                                 self._say_died(e)

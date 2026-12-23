@@ -35,6 +35,7 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
                                  QueueTimeout, ServerPaused, ServerStarting)
 from serve.live import LiveRequests
 from serve.parking import ModelCache
+from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
@@ -75,13 +76,14 @@ def gib(mib: int) -> str:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix")
 
     def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = "",
-                 at: float | None = None):
+                 forced: bool = False, at: float | None = None):
         self.svc, self.holds, self.state, self.error = svc, holds, WAITING, None
         self.at = time.time() if at is None else at
         self.replica, self.generation, self.session = svc, generation, session
+        self.forced = forced
         self.prefix = prefix[:POOL_PREFIX_CHARS]
 
 
@@ -114,6 +116,7 @@ class Router(RouterStatus):
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
+        self.forced_in_flight = collections.Counter()
         self.pool_sessions = collections.defaultdict(collections.OrderedDict)
         self.pool_session_cursors = collections.defaultdict(int)
         self.pool_prefixes = collections.defaultdict(lambda: collections.deque(maxlen=POOL_PREFIX_LIMIT))
@@ -327,11 +330,12 @@ class Router(RouterStatus):
             out["paused"] = True
         return out
 
-    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
+    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
+             forced: bool = False) -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
-        turn = Turn(svc, generation=generation, session=key, prefix=prefix, at=self.clock())
+        turn = Turn(svc, generation=generation, session=key, prefix=prefix, forced=forced, at=self.clock())
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -401,6 +405,8 @@ class Router(RouterStatus):
                 self.busy[turn.svc] -= 1
                 if turn.generation:
                     self.in_flight[turn.replica] -= 1
+                    if turn.forced:
+                        self.forced_in_flight[turn.svc] -= 1
             elif turn.state == WAITING:
                 self.queue.remove(turn)
             turn.state = LEFT
@@ -753,6 +759,8 @@ class Router(RouterStatus):
                 recent.append(turn.prefix)
         if turn.generation and turn.holds:
             self.in_flight[turn.replica] += 1
+            if turn.forced:
+                self.forced_in_flight[turn.svc] += 1
         turn.state = GRANTED
         self.running += bool(turn.holds)
         self.busy[turn.svc] += bool(turn.holds)
@@ -785,9 +793,12 @@ class Router(RouterStatus):
 
     def _has_slot(self, turn: Turn) -> bool:
         """Whether `turn` finds a free slot for it on its model: a generation needs one on some replica, anything else
-        none. A pool or a queue limit keeps a generation here until a slot opens. Otherwise it goes at once and
+        none. Pools, queue limits and forced calls wait here for a slot. Otherwise a request goes at once and
         waits for its slot in its model (the engine's own first-come admission). Caller holds the lock."""
-        wait_here = turn.svc in self.pools or self.max_queue or self.queue_timeout
+        # A forced call can release its engine slot between thinking and the tool pass. Keep later generations
+        # here too until the whole turn ends, so they cannot take that slot between passes.
+        wait_here = (turn.svc in self.pools or self.max_queue or self.queue_timeout
+                     or turn.forced or self.forced_in_flight[turn.svc])
         return not (turn.generation and turn.holds and wait_here) or any(
             self.in_flight[r] < self._replica_slots(r) for r in self.replicas_for(turn.svc))
 
@@ -876,10 +887,13 @@ class Router(RouterStatus):
                     for v in victims:
                         self.active.pop(v, None)
                     self.swap["phase"] = "loading"
-            for replica in replicas:
-                replica.load()
-                loaded.append(replica)
-                replica.loading = False
+            if not parked and parallel_loads_admitted(new, replicas):
+                load_replicas_parallel(replicas, loaded)
+            else:
+                for replica in replicas:
+                    replica.load()
+                    loaded.append(replica)
+                    replica.loading = False
         except Exception as e:  # noqa: BLE001 - fail the waiting batch and leave the other models servable
             if not getattr(e, "shown", False):          # the replica's load printed an engine's start error already
                 print(f"[server] error: {new.model} did not load: {e}", flush=True)
