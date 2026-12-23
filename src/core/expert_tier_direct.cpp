@@ -22,7 +22,12 @@ bool ExpertTier::open_direct_staging(uint64_t max_blob) {
     stage_stride_ = ((max_blob + align - 1) / align + 1) * align;
     stage_bytes_ = stage_stride_ * (uint64_t) kStageSlots;
     stage_mapped_ = 0;
-    stage_buf_ = core::vmm::alloc_host(stage_bytes_, stage_mapped_);
+    std::vector<int> host_devices;
+    host_devices.reserve(s_.gpus.cards.size());
+    for (const auto& c : s_.gpus.cards) host_devices.push_back(c.device);
+    const bool scoped = !host_devices.empty();
+    const bool all_devices = scoped ? host_devices.size() > 1 : true;
+    stage_buf_ = core::vmm::alloc_host(stage_bytes_, stage_mapped_, all_devices, scoped ? &host_devices : nullptr);
     if (stage_buf_ != nullptr) {
         stage_dev_ = stage_buf_;
     } else {
