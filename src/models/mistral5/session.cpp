@@ -176,11 +176,13 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_
     d.lp_scr = need_logits ? f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab)) : nullptr;
     d.screen = need_screen ? a(bk::mx_screen_scratch_bytes(g.n_vocab)) : nullptr;
 }
-// ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
+// ... and each session's own: its chain's positions and tokens, its picks' log probabilities, and the hidden state carried
+// between split draft steps.
 template <class A>
-void lay_draft_own(Drafts& d, A&& a) {
+void lay_draft_own(Drafts& d, const Geometry& g, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+    d.w.hn = (float*) a((size_t) g.n_embd * 4);
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -189,7 +191,7 @@ uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
     lay_own(o, g, rows, b);
     if (mtp) {
         Drafts d;
-        lay_draft_own(d, b);
+        lay_draft_own(d, g, b);
     }
     return b.at;
 }
@@ -433,7 +435,7 @@ bool Session::init(std::string& err) {
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
-        lay_draft_own(ds_, b);
+        lay_draft_own(ds_, g_, b);
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;

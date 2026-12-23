@@ -75,7 +75,7 @@ struct PromptBuffers;
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
 
-/// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
+/// The MTP block's chain: its scratch (one row), its inputs and its graphs by step range.
 struct Drafts {
     Work w;
     float* hin = nullptr;       // [E] the hidden state the first step reads
@@ -90,7 +90,10 @@ struct Drafts {
     float* lp_h = nullptr;      // pinned
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
+    std::set<uint64_t> nocapture;
     int pending = 0;
+    int launched = 0;
+    int64_t keys = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -98,7 +101,7 @@ struct Drafts {
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 struct BatchScratch {
     Work solo;
-    Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
+    Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities, its step hidden state and its graphs
     float* lp = nullptr;          // row_logprobs' scratch for a session window
     Work w;
     float* logits = nullptr;      // [rows][V]
@@ -321,7 +324,8 @@ private:
                         bool* compact = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
-    void draft_chain(int n, int64_t keys);
+    void draft_chain(int j0, int j1, int64_t keys);
+    bool run_draft_steps(int j0, int j1, int64_t keys, std::string& err);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
