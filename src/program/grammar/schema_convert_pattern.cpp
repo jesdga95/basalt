@@ -3,6 +3,24 @@
 
 namespace basalt::program::grammar {
 
+namespace {
+
+// The members of a Perl shorthand character class as GBNF class text: \d is 0-9, \w is A-Za-z0-9_, \s is the
+// ASCII whitespace (space, tab, LF, VT, FF, CR). Empty for any other character.
+std::string shorthand_members(char c) {
+    switch (c) {
+        case 'd': return "0-9";
+        case 'w': return "A-Za-z0-9_";
+        case 's': return " \\t\\n\\x0B\\x0C\\r";
+        default: return {};
+    }
+}
+
+bool is_shorthand(char c) { return c == 'd' || c == 'w' || c == 's'; }
+bool is_negated_shorthand(char c) { return c == 'D' || c == 'W' || c == 'S'; }
+
+}  // namespace
+
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
     if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
         throw unsupported_pattern("not anchored with '^' and '$'");
@@ -111,6 +129,12 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 i++;
                 while (i < length && sub_pattern[i] != ']') {
                     if (sub_pattern[i] == '\\') {
+                        const char next = i + 1 < length ? sub_pattern[i + 1] : '\0';
+                        if (is_shorthand(next)) {
+                            square_brackets += shorthand_members(next);
+                            i += 2;
+                            continue;
+                        }
                         auto escape_length = gbnf_escape_length(sub_pattern, i);
                         if (escape_length == 0) {
                             throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
@@ -197,6 +221,16 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 if (c == '\\') {
                     if (i == length - 1) throw invalid_pattern("trailing backslash");
                     char next = sub_pattern[i + 1];
+                    const bool negated = is_negated_shorthand(next);
+                    const std::string members = shorthand_members(negated ? static_cast<char>(next + 32) : next);
+                    if (!members.empty()) {
+                        // One atom like a character class: a quantifier binds to it and join_seq keeps it apart
+                        // from the literals it stands among.
+                        seq.emplace_back((negated ? "[^" : "[") + members + "]", false);
+                        i += 2;
+                        last_quantified = false;
+                        continue;
+                    }
                     if (escaped_in_regexps_but_not_in_literals(next)) {
                         atom += next;
                         i += 2;

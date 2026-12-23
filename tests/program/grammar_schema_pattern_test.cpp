@@ -1,0 +1,66 @@
+// tests/program/grammar_schema_pattern_test.cpp - grammar_schema_test cases: the Perl shorthand pattern
+// classes (\d \D \w \W \s \S), inside and outside a character class, and the negated-class forms.
+#include "grammar_schema_fixture.hpp"
+
+namespace grammar_schema_test {
+// Perl shorthand character classes, inside and outside a class, and negated classes are enforced by the
+// grammar. A word boundary (\b) is a zero-width assertion GBNF cannot express, so it degrades to any
+// string (and warns) rather than failing.
+void test_pattern_shorthand_classes() {
+    // \d: digits only
+    auto d = build(R"({"type":"string","pattern":"^\\d+$"})");
+    CHECK(d && ok(d, "\"123\"") && ok(d, "\"0\"") && !ok(d, "\"12a\"") && !ok(d, "\"\"") && !ok(d, "\"1 2\""));
+    CHECK(pre(d, "\"12"));
+
+    // \w: word characters [A-Za-z0-9_]
+    auto w = build(R"({"type":"string","pattern":"^\\w+$"})");
+    CHECK(w && ok(w, "\"abc_123\"") && !ok(w, "\"abc-123\"") && !ok(w, "\"abc 123\"") && !ok(w, "\"\""));
+
+    // \s: ASCII whitespace (space, tab, LF, VT, FF, CR)
+    auto s = build(R"({"type":"string","pattern":"^\\s+$"})");
+    CHECK(s && ok(s, "\" \"") && ok(s, std::string("\"") + "\t" + "\"") && ok(s, std::string("\"") + " \t" + "\"") &&
+          !ok(s, "\"a\"") && !ok(s, "\"\""));
+
+    // \S: non-whitespace
+    auto S = build(R"({"type":"string","pattern":"^\\S+$"})");
+    CHECK(S && ok(S, "\"abc\"") && ok(S, "\"a-b\"") && !ok(S, "\"a b\"") && !ok(S, "\"\""));
+
+    // \D: non-digit; \W: non-word
+    auto D = build(R"({"type":"string","pattern":"^\\D+$"})");
+    CHECK(D && ok(D, "\"abc\"") && !ok(D, "\"123\"") && !ok(D, "\"a1\""));
+    auto W = build(R"({"type":"string","pattern":"^\\W+$"})");
+    CHECK(W && ok(W, "\"!@#\"") && !ok(W, "\"a\"") && !ok(W, "\"a!\""));
+
+    // a shorthand inside a character class contributes its members
+    auto din = build(R"({"type":"string","pattern":"^[\\d]+$"})");
+    CHECK(din && ok(din, "\"123\"") && !ok(din, "\"abc\"") && !ok(din, "\"1a\""));
+    auto win = build(R"({"type":"string","pattern":"^[a\\w]+$"})");
+    CHECK(win && ok(win, "\"ab1_\"") && !ok(win, "\"a-\""));
+
+    // a negated class with a shorthand inside
+    auto nd = build(R"({"type":"string","pattern":"^[^\\d]+$"})");
+    CHECK(nd && ok(nd, "\"abc\"") && !ok(nd, "\"1\"") && !ok(nd, "\"a1\""));
+
+    // shorthands compose with repetition, literals and groups
+    auto combo = build(R"({"type":"string","pattern":"^[0-9]{3}\\w$"})");
+    // \w includes digits, so a 4th digit counts; the pattern is exactly three digits then one word character
+    CHECK(combo && ok(combo, "\"123a\"") && ok(combo, "\"1234\"") && ok(combo, "\"123_\"") &&
+          !ok(combo, "\"12a\"") && !ok(combo, "\"123\"") && !ok(combo, "\"12345\""));
+    auto phone = build(R"({"type":"string","pattern":"^\\d{3}-\\d{4}$"})");
+    CHECK(phone && ok(phone, "\"123-4567\"") && !ok(phone, "\"1234567\"") && !ok(phone, "\"12-4567\""));
+    auto grp = build(R"({"type":"string","pattern":"^(abc|\\d{2})$"})");
+    CHECK(grp && ok(grp, "\"abc\"") && ok(grp, "\"42\"") && !ok(grp, "\"f\"") && !ok(grp, "\"4\""));
+
+    // two whitespace-separated words
+    auto two = build(R"({"type":"string","pattern":"^\\S+\\s+\\S+$"})");
+    CHECK(two && ok(two, "\"hello world\"") && !ok(two, "\"prompt\"") && !ok(two, "\"two words extra\""));
+
+    // a word boundary is unsupported: the field degrades to any string rather than fail
+    auto wb = build(R"({"type":"string","pattern":"^\\bfoo\\b$"})");
+    CHECK(wb && ok(wb, "\"anything\"") && ok(wb, "\"foo\"") && ok(wb, "\"bar\""));
+
+    // a negated shorthand inside a character class has no member spelling: it degrades too
+    auto ndin = build(R"({"type":"string","pattern":"^[\\D]+$"})");
+    CHECK(ndin && ok(ndin, "\"123\"") && ok(ndin, "\"abc\""));
+}
+}  // namespace grammar_schema_test

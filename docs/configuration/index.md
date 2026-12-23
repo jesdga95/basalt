@@ -122,10 +122,23 @@ Command line `--name`; the Where column says which config block takes it.
 
 ### JSON Schema patterns
 
-The grammar converter supports a subset of regular expressions. For example, use `^[0-9]+$` for
-ASCII digits. If the converter encounters an unsupported pattern such as `^\d+$`, it accepts any
-string for that field and logs a warning once per grammar. The request can still succeed. Validate
-the result in your application if you rely on the pattern.
+The grammar converter supports a subset of regular expressions, anchored with `^` and `$`; a string
+field's `pattern` becomes a GBNF rule the model must satisfy. Supported: literal text, `.`,
+character classes with ranges and negation (`[a-z]`, `[^0-9]`), the shorthand classes `\d` (`[0-9]`),
+`\D`, `\w` (`[A-Za-z0-9_]`), `\W`, `\s` (the ASCII whitespace: space, tab, LF, VT, FF, CR) and `\S`,
+groups `(...)` and `(?:...)`, alternation `|`, and the quantifiers `*`, `+`, `?`, `{m,n}` (a trailing
+`?` is accepted and, the match being anchored, does not change which strings pass). The escapes
+`\n`, `\t`, `\r`, `\\`, `\"`, `\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character
+they spell. A shorthand also works inside a class (`[\d]` is `[0-9]`).
+
+Not supported: the word-boundary assertions `\b` and `\B`, the lookaround forms `(?=`, `(?!`, `(?<=`
+and `(?<!`, an anchor inside the pattern, an unanchored pattern, and a negated shorthand (`\D`, `\W`,
+`\S`) inside a character class.
+
+If the converter meets a pattern outside this subset it accepts any string for that field and logs a
+warning once per grammar (`basalt grammar: warning: unsupported JSON Schema pattern ...`). The request
+can still succeed, so a 200 response is not evidence the pattern was enforced. Validate the result in
+your application if you rely on the pattern.
 
 ### Allowed tools in Responses requests
 
