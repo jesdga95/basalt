@@ -119,6 +119,11 @@ to `main` from tasks. `loop/glimmer` is retired (content is on `main` @ d335e239
 
 ## Roadmap
 
+**Priority (Rob, 2026-12-23 16:05):** get the loop path running and the loop adapter trained first. No dedicated
+benchmark-harness project: use published benchmarks as the baseline and keep the post-training check quick (a short
+exam-style run). More thorough testing only if looping + adapter training works and shows a real gain.
+
+
 ### Phase 0 — Setup (2026-12-23)
 - [x] Fork `jesdga95/basalt` → `maplepaladin73/basalt`; clone to `~/repos/basalt`; upstream remote
       fetch-only (`upstream` push URL `DISABLED`).
