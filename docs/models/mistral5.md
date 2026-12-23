@@ -262,7 +262,7 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 With ample RAM the main card holds copies only, made from RAM. Beside a peer, RAM also holds the hottest experts the peer homes, as many a
 layer as the main card has copy slots and the free RAM at the start has room for, so every copy slot fills and the main card serves more
-lookups itself. That takes more RAM (the start line "RAM expert tier" gives it); a start with less free RAM holds fewer, and says so.
+lookups itself. A layer the peer takes no homes of (Flash's drafter) is whole in RAM and counts for none of them. That takes more RAM (the start line "RAM expert tier" gives it); a start with less free RAM holds fewer, and says so.
 
 ## Flags
 
