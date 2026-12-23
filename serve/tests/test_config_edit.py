@@ -96,6 +96,17 @@ class Text(unittest.TestCase):
                               ('{"models": [{"model": "a"}]}', f'{{"models": [{{"model": "a"}}, {line}]}}')):
             self.assertEqual(self.edit("new", new, before), after)
 
+    def test_a_new_entry_is_written_like_the_one_before_it(self):
+        new = {"model": "n.basalt", "alias": "n"}
+        for nl in ("\n", "\r\n"):
+            for before, after in (('{\n  "models": [\n    { // big\n      "model": "a" // x\n    } // last\n  ]\n}',
+                                   '{\n  "models": [\n    { // big\n      "model": "a" // x\n    }, // last\n    {\n      "model": "n.basalt",\n      "alias": "n"\n    }\n  ]\n}'),
+                                  ('{ "models": [{\n\t"model": "a"\n}] }',
+                                   '{ "models": [{\n\t"model": "a"\n}, {\n\t"model": "n.basalt",\n\t"alias": "n"\n}] }'),
+                                  ('{\n  "models": [\n    { "model": "a",\n      "gpu": 0 }\n  ]\n}',
+                                   '{\n  "models": [\n    { "model": "a",\n      "gpu": 0 },\n    { "model": "n.basalt", "alias": "n" }\n  ]\n}')):
+                self.assertEqual(self.edit("new", new, before.replace("\n", nl)), after.replace("\n", nl))
+
     def test_removing_an_entry_or_a_block(self):
         self.assertEqual(remove_block(TEXT, 0), TEXT.replace('    { "model": "a/Big.basalt", "alias": "big", "gpu": 0 },\n', ""))
         i, j = TEXT.index('    {\n      "model": "b/Small'), TEXT.index('    { "model": "b/Small.basalt", "alias": "twin"')

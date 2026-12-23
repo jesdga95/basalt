@@ -14,7 +14,7 @@ and the `...` menu.
   unload) and a sleep icon ([start-up](running.md#start-up)). Each row has a facts line, the context, the cards and an icon
   for image or video input, with the KV type and slots in its tooltip; click the name to copy it. Unload and Sleep are off, with
   the reason, while the model has a request running or queued. With several loaded, the control counts them.
-- **`...`:** the server's address, with a copy button, and the language, one of the console's languages. The choice
+- **`...`:** the server's address, with a copy button, the [config editor](#the-config-editor), and the language, one of the console's languages. The choice
   changes every label, the chat's included, and nothing the model reads.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
@@ -104,6 +104,30 @@ is for, and Salty says it in his answer. Nothing is written until you press Appl
 
 The page calls `POST /api/salty/propose` (`target`, `changes` or `remove`; writes nothing) and `POST /api/salty/save` (the same and the
 `revision` the proposal named; 409 when the file is another one by now).
+
+Show in file opens the change in the config editor, in its place in the file.
+
+## The config editor
+
+Config in the `...` menu opens the server's `--config` file as text, over the console. A change is marked where it is made: the
+new line with a `+`, the old one dim above it. Save writes the file; the X, Escape or a click outside closes it, and an unsaved
+edit is asked about first.
+
+- **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. Key names
+  complete as you type them. Save is off while something is wrong.
+- **Salty's changes:** Show in file on his card opens the file with his lines marked, beside the chat where the window has room
+  for both. Save there is the card's Apply. Closing leaves the file as it is and the card in the chat.
+- **The file changed meanwhile:** an unsaved edit is put on the new file. Where both changed the same lines, you pick which to
+  keep. A save never writes over a file you have not seen.
+- **Saving:** the file from before is kept as `basalt_config.prev.json`, by the same rule as [above](#changing-the-config), and the
+  server uses the new one at its next start.
+- **Who can edit:** whoever can apply Salty's changes. What Salty can't change, the flags marked `by_hand` in
+  `data/flags.toml`, changes only in a browser on the server's own machine: who may use the server, programs, files that get
+  written over, debug and diagnostic flags. A browser that may not edit sees the settings without the comments. A value that
+  may be a secret shows as dots, and a save keeps it.
+- **On a phone** the editor shows the file and applies Salty's changes; typing needs a wider screen.
+
+The page calls `POST /api/config/read`, `check`, `merge` and `save`, all only from the server's own page.
 
 ## Benchmark
 

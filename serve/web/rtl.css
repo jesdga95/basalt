@@ -66,3 +66,6 @@ html[dir="rtl"] #chat .st { unicode-bidi: plaintext; text-align: right; }
 html[dir="rtl"] #chat .cfg code span { unicode-bidi: isolate; text-align: left; }   /* config lines read left to right */
 html[dir="rtl"] #chat .cfb { padding: 0 12px 0 8px; }
 html[dir="rtl"] #chat .cfs { padding: 0 0 0 4px; }
+/* the config file reads left to right, its bar and its problems right to left */
+html[dir="rtl"] #p-cfg .cec { direction: ltr; }
+html[dir="rtl"] #p-cfg .cl span { unicode-bidi: normal; text-align: left; }

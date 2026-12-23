@@ -342,7 +342,7 @@ function chatCard(c, i, t) {
   const button = (data, key) => `<button type="button" class="btn sm" ${data}>${chatEsc(t(key))}</button>`;
   const end = c.state === "saved" ? `<span class="cfr">${chatEsc(t("chat.cfgRestart"))}</span><span class="cfs" data-cf="${i}" tabindex="-1">${CHAT_CHECK}${chatEsc(t("chat.cfgApplied"))}</span>`
     : p.paste ? (p.add ? button("data-copy", "monitor.copy") : "")
-    : button(`data-cs="${i}" data-cf="${i}"${c.state === "saving" ? ' aria-disabled="true"' : ""}`, "chat.cfgApply");
+    : `<button type="button" class="btn sm q" data-cv="${i}">${chatEsc(t("chat.cfgShow"))}</button>` + button(`data-cs="${i}" data-cf="${i}"${c.state === "saving" ? ' aria-disabled="true"' : ""}`, "chat.cfgApply");
   return `<div class="cfg" role="group" title="${chatEsc(name)}" aria-label="${chatEsc(name)}">${code ? `<pre><code>${code}</code></pre>` : ""}`
     + `${notes.length ? `<div class="cft">${notes.join("")}</div>` : ""}${end ? `<div class="cfb">${end}</div>` : ""}</div>`;
 }
@@ -573,6 +573,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (refocus >= 0) { log.querySelector(`[data-cf="${refocus}"]`)?.focus({ preventScroll: true }); refocus = -1; }
       if (follow && near) log.scrollTop = log.scrollHeight;
       usage(); buddy();
+      if (typeof BTConfig !== "undefined") BTConfig.cards();
     });
   }
   const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : get("basalt.key")) || "";
@@ -595,6 +596,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // Apply on a card: the server makes the edit it proposed, unless the file changed since; then the card shows the change against
   // the new file and waits for another press. What came of it is the tool's result from here on, so the model knows too.
   let refocus = -1;                                 // the card a keyboard press was on: focus returns there, though it is drawn anew
+  const change = p => p.op === "remove" ? { remove: true } : { changes: Object.fromEntries(p.changes.map(c => [c.key, c.to])) };
   async function applyCard(m) {
     if (m.card.state !== "open") return;
     const p = m.card.p, set = c => {
@@ -604,8 +606,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     };
     set({ state: "saving" });
     try {
-      const done = await getJson("api/salty/save", undefined, { target: p.target, revision: p.revision,
-        ...(p.op === "remove" ? { remove: true } : { changes: Object.fromEntries(p.changes.map(c => [c.key, c.to])) }) });
+      const done = await getJson("api/salty/save", undefined, { target: p.target, revision: p.revision, ...change(p) });
       m.content = `The user applied this change: ${chatChanges(p)}. The server runs with it after a restart; unloading and loading the model is not enough. The file from before is ${done.backup}.`;
       set({ state: "saved" });
     } catch (e) {
@@ -811,6 +812,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.tl != null) { const m = S.msgs[+b.dataset.tl]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
+      else if (b.dataset.cv != null) BTConfig.open(S.msgs[+b.dataset.cv]);
       else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card) applyCard(m); }
       else if (b.hasAttribute("data-copy")) {
         const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
@@ -841,5 +843,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.msgs.forEach(m => { if (m.card && m.card.state === "saving") m.card.state = "open"; });
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync };
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync, auth, change, apply: applyCard,
+    card: () => [...S.msgs].reverse().find(m => m.card && m.card.state !== "saved" && m.card.p.paste !== "no-file") || null };
 })();
