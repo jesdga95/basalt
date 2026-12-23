@@ -91,6 +91,15 @@ int main(int argc, char** argv) {
 #endif
 #ifdef BASALT_MODEL_GEMMA4
     expect("gemma4", true);
+    if (const model::ModelAdapter* a = model::find_adapter("gemma4")) {
+        const program::GpuModes modes = a->gpu_modes();
+        check(modes.peer == 0 && modes.split == 2 && modes.tensor == 0, "gemma4: two-card split, no peer or tensor");
+        program::CommonOptions o;
+        o.gpu_mode = "split";
+        check(!a->reads_beside(o) && a->pooled_slots(o), "gemma4: split reads between windows from per-card pools");
+        o.gpu_mode = "peer";
+        check(a->reads_beside(o), "gemma4: the one-card path keeps beside reads");
+    }
 #else
     expect("gemma4", false);
 #endif
