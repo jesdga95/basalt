@@ -5,6 +5,8 @@ name: release
 # last job publishes it, so nobody is told of a release whose files are not there yet, and starts the Discord announcement. A release
 # created already published still gets its archives, and is left as it is.
 # workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. v0.3.1).
+# Before the tag is pushed, run ci on the release commit (`gh workflow run ci.yml --ref main`, which builds and tests everything) and
+# wait for its ci-ok: this workflow builds the archives without tests, and a push to main can leave the commit untested.
 # Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`). A
 # publish by this workflow therefore starts the announcement itself (workflow_dispatch is the one trigger the token may use).
 on:

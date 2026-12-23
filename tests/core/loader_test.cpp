@@ -19,15 +19,19 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <thread>
 #include <string>
 #include <vector>
+
 
 using namespace basalt::core;
 
@@ -201,13 +205,16 @@ void ram_table_shared(const TestFile& f) {
     std::string attach_err;
     bool attach_ok = false;
     std::thread t([&] {
-        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err);
+        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err,
+                                         /*defer_attach=*/true);
     });
 
     Loader loader;
     check(loader.run(owner_plan, err), "ram table shared: owner load run");
     t.join();
     check(attach_ok, "ram table shared: attacher open");
+    check(!attacher.attached(), "ram table shared: attacher is pending until awaited");
+    check(attacher.await_ready(attach_err), "ram table shared: attacher await");
     check(attacher.attached() && attach_plan.empty() && attach_plan.counted() == 0,
           "ram table shared: attacher queues no duplicate read");
     check(attacher.data() != nullptr && attacher.bytes() == bytes &&
@@ -216,6 +223,7 @@ void ram_table_shared(const TestFile& f) {
     attacher.close();
     owner.close();
 }
+
 
 void conversions(const TestFile& f) {
     const uint64_t n = 4096 * 5 + 8;   // elements: whole, at an odd file offset

@@ -50,6 +50,7 @@ struct Admission {
     uint64_t need = 0;         // the capture's bytes
     uint64_t floor = 0;        // what stays free after it
     uint64_t guard_floor = 0;  // the RAM guard's floor
+    bool commit = false;       // `available` is the free commit charge, which is less than the free RAM
     explicit operator bool() const { return check == AdmitCheck::Admitted; }
 
     /// Optimistic bound for a shedding retry: even if it frees every byte, both floors still apply.
