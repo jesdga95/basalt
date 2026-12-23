@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/core/graph.hpp"
+#include "basalt/core/sync_yield.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -184,7 +185,7 @@ public:
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
-            synced = cudaStreamSynchronize(st);
+            synced = core::sync_yield::stream_sync(st);   // spin-then-sleep wait (sync_yield.hpp)
         }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
