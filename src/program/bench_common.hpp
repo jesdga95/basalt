@@ -143,6 +143,7 @@ struct Result {
     int run = 0;
     long long depth = 0;   // prefill: requested depth in tokens
     Done d;
+    std::vector<SlotResult> slots;   // concurrent batch; empty for serial requests
     int sm_mhz = -1, mem_mhz = -1;
     std::vector<GpuClock> gpu_clocks;
     WinStats win;

@@ -34,6 +34,8 @@ void read_expert_counts(Done& d, const std::vector<std::string>& fields, size_t 
     d.lookups = std::atoll(fields[first + 1].c_str());
 }
 
+bool successful_finish(const std::string& finish) { return finish == "length" || finish == "stop"; }
+
 // Follows the engine's log file while the start waits for READY and prints the load summary.
 class LogFollower {
 public:
@@ -206,12 +208,20 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             if (is >> read >> total >> ms) d.prompt_ms = ms;
         } else if (line.rfind("DONE ", 0) == 0) {
             admission = line;   // only a request ending here takes its expert counts from DONE
+            std::istringstream is(line);
+            std::string tag;
+            if (!(is >> tag >> d.generated >> d.prompt >> d.prompt_ms >> d.decode_ms >> d.finish >> d.accepted >> d.offered)) {
+                d.err = "short DONE line: " + line;
+                return false;
+            }
         } else if (line.rfind("BADM 0 ", 0) == 0) {
             if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
             if (line == "BADM 0 0") {   // done at its first token
                 d.wall_s = secs(t0, Clock::now());
-                d.generated = 1;
-                d.finish = "length";
+                if (d.generated == 0 || !successful_finish(d.finish) || (d.finish == "length" && d.generated != max_new)) {
+                    d.err = "failed admission: " + d.finish;
+                    return false;
+                }
                 read_expert_counts(d, split(admission, ' '), 9);
                 d.ok = true;
                 return true;
@@ -224,10 +234,11 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             if (f.size() < 8) { d.err = "short BDONE line: " + line; return false; }
             d.generated = std::atoll(f[2].c_str());
             d.finish = f[3];
-            d.decode_ms = std::atof(f[4].c_str());
-            d.accepted = std::atoll(f[5].c_str());
-            d.offered = std::atoll(f[6].c_str());
+            d.decode_ms += std::atof(f[4].c_str());
+            d.accepted += std::atoll(f[5].c_str());
+            d.offered += std::atoll(f[6].c_str());
             read_expert_counts(d, f, 8);
+            if (d.generated == 0 || !successful_finish(d.finish)) { d.err = "failed slot: " + d.finish; return false; }
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {
@@ -237,6 +248,169 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
     }
     d.err = "the engine exited during the request (see " + log_path_ + ")";
     return false;
+}
+
+bool Engine::batch_request(const std::string& keys, long long max_new,
+                           const std::vector<std::vector<int64_t>>& prompts,
+                           std::vector<SlotResult>& slots, std::string& err) {
+    slots.clear();
+    err.clear();
+    if (prompts.empty() || max_new < 1) { err = "empty batch or invalid token limit"; return false; }
+    for (const auto& prompt : prompts) {
+        if (prompt.empty()) { err = "empty batch prompt"; return false; }
+    }
+    slots.resize(prompts.size());
+    const auto t0 = Clock::now();
+    std::atomic<bool> failed{false};
+    auto abort_child = [&] {
+        if (!failed.exchange(true)) basalt::platform::child_terminate(child_.child);
+    };
+    // The reader must drain stdout while a potentially pipe-sized prompt is being written.
+    std::thread writer([&] {
+        for (size_t i = 0; i < prompts.size() && !failed.load(); ++i) {
+            std::string msg = "BGEN " + std::to_string(i) + " " + std::to_string(max_new) + keys;
+            if (i + 1 < prompts.size()) msg += " more=1";
+            msg += ' ';
+            for (size_t j = 0; j < prompts[i].size(); ++j) {
+                if (j) msg += ',';
+                msg += std::to_string(prompts[i][j]);
+            }
+            msg += '\n';
+            slots[i].submitted_s = secs(t0, Clock::now());
+            if (!write_all(msg)) { abort_child(); break; }
+        }
+    });
+    std::vector<int> state(prompts.size(), 0); // awaiting admission, live, complete
+    std::vector<long long> tokens(prompts.size(), 0);
+    std::vector<bool> admission_done(prompts.size(), false);
+    // BGEN commands are consumed in order; each admission's untagged T and DONE precede its tagged BADM.
+    size_t admitting = 0, completed = 0;
+    std::string line;
+    auto fail = [&](const std::string& why) { err = why; abort_child(); };
+    auto stamp_token = [&](size_t i, long long count, double now) {
+        auto& s = slots[i];
+        if (count && s.d.first_token_s < 0) s.d.first_token_s = now;
+        if (count) s.bursts.push_back({now, count});
+        tokens[i] += count;
+    };
+    auto finish = [&](size_t i, double now) {
+        auto& s = slots[i];
+        s.completed_s = now;
+        s.d.ok = true;
+        state[i] = 2;
+        ++completed;
+    };
+    while (completed < slots.size() && read_line(line)) {
+        const double now = secs(t0, Clock::now());
+        std::istringstream is(line);
+        std::string tag;
+        is >> tag;
+        if (tag == "ERR" || tag == "BWAIT" || tag == "YIELDED") {
+            fail(line);
+            break;
+        } else if (tag == "T") {
+            long long token;
+            std::string extra;
+            if (admitting >= slots.size() || !(is >> token) || (is >> extra) || token < 0 || tokens[admitting] != 0) {
+                fail("invalid admission token: " + line); break;
+            }
+            stamp_token(admitting, 1, now);
+        } else if (tag == "DONE") {
+            long long generated, prompt, accepted, offered, reused, hits, lookups;
+            long long ram_blobs, file_blobs, read_n;
+            double prompt_ms, decode_ms, file_mb;
+            std::string finish_name;
+            if (admitting >= slots.size() || admission_done[admitting] ||
+                !(is >> generated >> prompt >> prompt_ms >> decode_ms >> finish_name >> accepted >> offered
+                     >> reused >> hits >> lookups >> ram_blobs >> file_blobs >> file_mb >> read_n) ||
+                (is.peek() != std::char_traits<char>::eof() &&
+                 !std::isspace(static_cast<unsigned char>(is.peek()))) ||
+                generated != tokens[admitting] || generated < 0 || generated > max_new || prompt < 0 ||
+                !std::isfinite(prompt_ms) || prompt_ms < 0 || !std::isfinite(decode_ms) || decode_ms < 0 ||
+                accepted < 0 || offered < 0 || reused < 0 || hits < 0 || lookups < 0 ||
+                ram_blobs < 0 || file_blobs < 0 || !std::isfinite(file_mb) || file_mb < 0 ||
+                read_n < 0) {
+                fail("invalid admission completion: " + line); break;
+            }
+            auto& d = slots[admitting].d;
+            d.generated = generated;
+            d.prompt = prompt;
+            d.finish = finish_name;
+            d.prompt_ms = prompt_ms;
+            d.decode_ms = decode_ms;
+            d.accepted = accepted;
+            d.offered = offered;
+            d.reused = reused;
+            d.hits = hits;
+            d.lookups = lookups;
+            d.read_n = read_n;
+            admission_done[admitting] = true;
+        } else if (tag == "BADM") {
+            long long b;
+            int continues;
+            std::string extra;
+            if (!(is >> b >> continues) || (is >> extra) || b < 0 || (size_t) b != admitting ||
+                admitting >= slots.size() || !admission_done[admitting] || continues < 0 || continues > 2 ||
+                (continues == 1 && tokens[admitting] != 1) || (continues == 2 && tokens[admitting] != 0)) {
+                fail("invalid admission: " + line); break;
+            }
+            if (continues == 0) {
+                const auto& d = slots[admitting].d;
+                if (d.generated == 0 || !successful_finish(d.finish) || (d.finish == "length" && d.generated != max_new)) {
+                    fail("failed admission: " + d.finish); break;
+                }
+                finish(admitting, now);
+            }
+            else state[admitting] = 1;
+            ++admitting;
+        } else if (tag == "BT") {
+            long long b, token, count = 0;
+            if (!(is >> b) || b < 0 || (size_t) b >= slots.size() || state[(size_t) b] != 1) {
+                fail("invalid slot tokens: " + line); break;
+            }
+            while (is >> token) {
+                if (token < 0) { count = -1; break; }
+                ++count;
+            }
+            if (count < 0 || !is.eof() || tokens[(size_t) b] + count > max_new) {
+                fail("invalid slot tokens: " + line); break;
+            }
+            stamp_token((size_t) b, count, now);
+        } else if (tag == "BDONE") {
+            long long b, generated, accepted, offered, windows;
+            double ms;
+            std::string finish_name;
+            if (!(is >> b >> generated >> finish_name >> ms >> accepted >> offered >> windows) ||
+                b < 0 || (size_t) b >= slots.size() || state[(size_t) b] != 1 ||
+                generated != tokens[(size_t) b] || generated < 0 || generated > max_new ||
+                !std::isfinite(ms) || ms < 0 || accepted < 0 || offered < 0 || windows < 0) {
+                fail("invalid slot completion: " + line); break;
+            }
+            if (generated == 0 || !successful_finish(finish_name)) { fail("failed slot: " + finish_name); break; }
+            auto& s = slots[(size_t) b];
+            s.d.generated = generated;
+            s.d.finish = finish_name;
+            s.d.decode_ms += ms;
+            s.d.accepted += accepted;
+            s.d.offered += offered;
+            s.windows = windows;
+            long long hits = 0, lookups = 0;
+            if (is >> hits >> lookups) { s.d.hits += hits; s.d.lookups += lookups; }
+            finish((size_t) b, now);
+        }
+    }
+    if (completed != slots.size() && err.empty()) fail("the engine exited during the batch (see " + log_path_ + ")");
+    writer.join();
+    if (failed.load()) {
+        if (err.empty()) err = "the engine closed its input";
+        reap();
+        return false;
+    }
+    for (auto& s : slots) {
+        s.d.wall_s = s.completed_s - s.submitted_s;
+        if (s.d.first_token_s >= 0) s.d.first_token_s -= s.submitted_s;
+    }
+    return true;
 }
 
 bool Engine::command(const std::string& line, const std::string& end_prefix, std::vector<std::string>& reply,

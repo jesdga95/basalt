@@ -102,6 +102,18 @@ int main(int argc, char** argv) {
         basalt::log::error("basalt-bench", "--config %s: %s", o.config.c_str(), err.c_str());
         return 2;
     }
+    std::vector<std::string> batch_flags;
+    if (o.concurrency > 1) {
+        const std::string value = has_arg(args, "--max-running") ? arg_value(args, "--max-running")
+                                                                 : std::to_string(o.concurrency);
+        errno = 0;
+        const unsigned long long slots = std::strtoull(value.c_str(), nullptr, 10);
+        if (!all_digits(value.c_str()) || errno == ERANGE || slots < (unsigned long long) o.concurrency) {
+            basalt::log::error("basalt-bench", "--max-running must be at least --concurrency");
+            return 2;
+        }
+        batch_flags = {"--serve", "--max-running", value};
+    }
     const std::string model_path = o.model.empty() ? arg_value(args, "--model") : o.model;
     // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
     std::string gpu_value;
@@ -162,7 +174,7 @@ int main(int argc, char** argv) {
         std::string answer;
         const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id());
         const std::string abs_model = model_path.empty() ? std::string() : fs::absolute(model_path).string();
-        const int asked = abs_model.empty() ? 0 : engine_plan(engine_bin, probe_args(abs_model, {}), plan_log, answer);
+        const int asked = abs_model.empty() ? 0 : engine_plan(engine_bin, probe_args(abs_model, batch_flags), plan_log, answer);
         if (o.community) {
             community_model = asked == 0 ? basalt::program::plan_field(answer, "model") : std::string();
             community_arch = basalt::program::plan_field(answer, "arch");
@@ -206,7 +218,7 @@ int main(int argc, char** argv) {
             for (auto& l : lines) decode_ids[i].insert(decode_ids[i].end(), l.begin(), l.end());
         }
     long long need = basalt::program::kDefaultContext;
-    if (do_prefill) {
+    if (do_prefill || (do_decode && o.concurrency > 1)) {
         if (!read_id_lines((fs::path(o.fixtures) / "prefill.ids").string(), prefill_parts, err) || prefill_parts.size() != 3) {
             basalt::log::error("basalt-bench", "%s", err.empty() ? "prefill.ids needs three lines (before, body, after)" : err.c_str());
             return 2;
@@ -230,7 +242,8 @@ int main(int argc, char** argv) {
     if (!user_max_context) {
         if (do_perf) {
             for (size_t i = 0; i < kDecodeCount; ++i)
-                if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
+                if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16 +
+                                                                  (o.concurrency > 1 ? 4 : 0));
             set_arg(args, "--max-context", std::to_string(need));
         } else if (do_quality) {
             set_arg(args, "--max-context", std::to_string(o.quality_max_context));
@@ -243,9 +256,11 @@ int main(int argc, char** argv) {
     if (wants("grammar") && !has_arg(args, "--grammar"))
         set_arg(args, "--grammar", "on");
     if (!community_kv.empty()) set_arg(args, "--kv", community_kv);
+    std::vector<std::string> perf_args = args;
+    if (o.concurrency > 1) set_arg(perf_args, "--max-running", batch_flags.back());
     if (o.print_command) {
         std::printf("%s --serve", engine_bin.c_str());
-        for (const auto& a : args) std::printf(" %s", a.c_str());
+        for (const auto& a : perf_args) std::printf(" %s", a.c_str());
         std::printf("\n");
         return 0;
     }
@@ -302,7 +317,6 @@ int main(int argc, char** argv) {
     KldGate kld;
 
     // ---- performance session
-    std::vector<std::string> perf_args = args;
     if (const auto rc = bench_performance(o, work, engine_bin, perf_args, decode_ids, prefill_parts, cleanup, err, lossy, info,
                                           peer_line, results, engine_args_text, nvml, gpus_start, do_perf)) return *rc;
 

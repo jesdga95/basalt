@@ -149,6 +149,29 @@ class BenchFlags(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("--seed", r.stderr)
 
+    def test_concurrency_validation_and_serial_compatibility(self):
+        for args in (["--concurrency"], ["--concurrency", "0"], ["--concurrency", "-1"],
+                     ["--concurrency", "x"], ["--concurrency", "2x"],
+                     ["--concurrency", "999999999999999999999999999999"]):
+            with self.subTest(args=args):
+                r = subprocess.run([str(BENCH), "--model", "m.basalt", *args], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("--concurrency", r.stderr)
+        serial = ("-t", "conv,prose", "-p", "16384", "-r", "2")
+        self.assertEqual(self.command(*serial), self.command(*serial, "--concurrency", "1"))
+        self.assertNotIn("--concurrency", self.command("--concurrency", "2"))
+
+        base = [str(BENCH), "--model", "m.basalt", "--fixtures", str(self.fixtures), "--print-command",
+                "--community", "--submitter", "test"]
+        default = subprocess.run(base, capture_output=True, text=True)
+        explicit = subprocess.run([*base, "--concurrency", "1"], capture_output=True, text=True)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(default.stdout, explicit.stdout)
+        rejected = subprocess.run([*base, "--concurrency", "2"], capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("incomparable", rejected.stderr)
+
     def test_built_ins_are_minimal(self):
         cmd = self.command()
         self.assertNotIn("--spec", cmd)

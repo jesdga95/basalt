@@ -1,5 +1,6 @@
 // src/program/bench_report.cpp - the basalt-bench report: the table, the community row and the JSON.
 
+#include "bench_concurrent.hpp"
 #include "bench_nvml.hpp"
 #include "bench_options.hpp"
 #include "bench_phases.hpp"
@@ -20,6 +21,10 @@ public:
     void num(double v) {
         pre();
         s_ += std::isfinite(v) ? fmt("%.6g", v) : std::string("null");
+    }
+    void timestamp(double v) {
+        pre();
+        s_ += std::isfinite(v) ? fmt("%.17g", v) : std::string("null");
     }
     void integer(long long v) { pre(); s_ += std::to_string(v); }
     void boolean(bool v) { pre(); s_ += v ? "true" : "false"; }
@@ -112,7 +117,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         Row r;
         r.test = fmt("pp%lld", d.tokens);
         for (const Result& x : results)
-            if (x.name == "prefill" && x.depth == d.tokens) r.ts.push_back(prefill_engine_ts(x.d));
+            if (x.slots.empty() && x.name == "prefill" && x.depth == d.tokens) r.ts.push_back(prefill_engine_ts(x.d));
         if (!r.ts.empty()) rows.push_back(std::move(r));
     }
     for (size_t i = 0; i < kDecodeCount; ++i) {
@@ -120,7 +125,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         r.test = std::string("tg ") + kDecode[i].name;
         r.decode = true;
         for (const Result& x : results)
-            if (x.name == kDecode[i].name) {
+            if (x.slots.empty() && x.name == kDecode[i].name) {
                 r.ts.push_back(tok_s(x.d));
                 r.acc.push_back(x.d.offered > 0 ? 100.0 * (double) x.d.accepted / (double) x.d.offered : 0.0);
                 r.dlen.push_back(x.d.offered > 0 ? (double) x.d.offered / window_count(x) : 0.0);
@@ -140,6 +145,35 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         for (double x : v) s += (x - m) * (x - m);
         return std::sqrt(s / (double) (v.size() - 1));
     };
+    struct ConcurrentRow {
+        std::string test;
+        size_t clients;
+        std::vector<double> decode, e2e, prefill;
+    };
+    auto have_e2e = [](const Result& r) {
+        double start = r.slots.front().submitted_s, end = r.slots.front().completed_s;
+        for (const auto& slot : r.slots) {
+            start = std::min(start, slot.submitted_s);
+            end = std::max(end, slot.completed_s);
+        }
+        return end > start;
+    };
+    std::vector<ConcurrentRow> concurrent_rows;
+    for (const Result& r : results) {
+        if (r.slots.empty()) continue;
+        const std::string test = r.name == "prefill" ? fmt("pp%lld", r.depth) : "tg " + r.name;
+        auto it = std::find_if(concurrent_rows.begin(), concurrent_rows.end(), [&](const ConcurrentRow& row) {
+            return row.test == test && row.clients == r.slots.size();
+        });
+        if (it == concurrent_rows.end()) {
+            concurrent_rows.push_back({test, r.slots.size(), {}, {}, {}});
+            it = concurrent_rows.end() - 1;
+        }
+        const ConcurrentStats stats = concurrent_stats(r.slots);
+        if (stats.decode_ts >= 0) it->decode.push_back(stats.decode_ts);
+        if (have_e2e(r)) it->e2e.push_back(stats.e2e_ts);
+        if (stats.prefill_submitted_ts >= 0) it->prefill.push_back(stats.prefill_submitted_ts);
+    }
     auto ulen = [](const std::string& s) {
         size_t n = 0;
         for (unsigned char c : s)
@@ -148,8 +182,9 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
     };
 
     std::string rep;
-    if (o.format == "md" && do_perf) {
+    if (o.format == "md" && do_perf && (!rows.empty() || !concurrent_rows.empty()))
         rep += fmt("basalt-bench  build %s  power limit %s%s\n\n", BASALT_BENCH_GIT, power.c_str(), lossy.empty() ? "" : "  LOSSY");
+    if (o.format == "md" && do_perf && !rows.empty()) {
         std::vector<std::array<std::string, 4>> cells;
         cells.push_back({"test", "t/s", "accept %", "draft len"});
         for (const Row& r : rows) {
@@ -172,6 +207,49 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                 std::string s = "|";
                 for (size_t k = 0; k < 4; ++k) s += " " + std::string(w[k] - (k == 0 ? 0 : 1), '-') + (k == 0 ? "" : ":") + " |";
                 rep += s + "\n";
+            }
+        }
+    }
+    if (o.format == "md" && do_perf && !rows.empty() && !concurrent_rows.empty()) rep += "\n";
+    if (o.format == "md" && do_perf && !concurrent_rows.empty()) {
+        rep += "Concurrent summary (mean \xC2\xB1 sample stddev, t/s)\n\n"
+               "| test | clients | concurrent decode | end-to-end | prefill workload |\n"
+               "| --- | ---: | ---: | ---: | ---: |\n";
+        auto rate = [&](const std::vector<double>& v) {
+            return v.empty() ? std::string("-") : fmt("%.2f \xC2\xB1 %.2f", mean(v), sd(v));
+        };
+        for (const ConcurrentRow& r : concurrent_rows)
+            rep += fmt("| %s | %zu | %s | %s | %s |\n", r.test.c_str(), r.clients,
+                       rate(r.decode).c_str(), rate(r.e2e).c_str(), rate(r.prefill).c_str());
+    }
+    if (o.format == "md" && do_perf) {
+        for (const Result& r : results) {
+            if (r.slots.empty()) continue;
+            const ConcurrentStats stats = concurrent_stats(r.slots);
+            rep += fmt("\n%s  repetition %d  clients %zu\n\n", r.name == "prefill" ? fmt("pp%lld", r.depth).c_str() : r.name.c_str(),
+                       r.run, r.slots.size());
+            rep += "concurrent decode t/s: " + (stats.decode_ts < 0 ? std::string("unavailable") : fmt("%.2f", stats.decode_ts));
+            rep += fmt("  overlap %.3f s  end-to-end ", stats.overlap_s);
+            rep += have_e2e(r) ? fmt("%.2f t/s", stats.e2e_ts) : "unavailable";
+            rep += fmt("  peak decoding %d\n", stats.peak_active);
+            if (stats.prefill_submitted_ts >= 0)
+                rep += fmt("aggregate prefill workload rate (submitted prompt tokens / time to last first token): %.2f t/s\n",
+                           stats.prefill_submitted_ts);
+            rep += "\n";
+            rep += "| client | decode t/s | TTFT s | wall s | prompt ms | reused | fresh tokens | fresh prompt t/s | accepted / drafted | accept % | windows |\n"
+                   "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+            for (size_t i = 0; i < r.slots.size(); ++i) {
+                const auto& slot = r.slots[i];
+                const auto& d = slot.d;
+                const std::string decode = d.decode_ms > 0 ? fmt("%.2f", tok_s(d)) : "-";
+                const std::string ttft = d.first_token_s >= 0 ? fmt("%.3f", d.first_token_s) : "-";
+                const std::string prompt_ms = d.prompt_ms > 0 ? fmt("%.2f", d.prompt_ms) : "-";
+                const std::string fresh_tokens = d.read_n >= 0 ? fmt("%lld", d.read_n) : "-";
+                const std::string fresh_rate = d.read_n >= 0 && d.prompt_ms > 0 ? fmt("%.2f", 1000.0 * (double) d.read_n / d.prompt_ms) : "-";
+                const std::string accept = d.offered > 0 ? fmt("%.1f", 100.0 * (double) d.accepted / (double) d.offered) : "-";
+                rep += fmt("| %zu | %s | %s | %.3f | %s | %lld | %s | %s | %lld / %lld | %s | %lld |\n", i, decode.c_str(),
+                           ttft.c_str(), d.wall_s, prompt_ms.c_str(), d.reused, fresh_tokens.c_str(), fresh_rate.c_str(),
+                           d.accepted, d.offered, accept.c_str(), slot.windows);
             }
         }
     }
@@ -351,6 +429,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         j.key("power_limit"); j.str(power);
         j.key("repetitions"); j.integer(o.reps);
         if (do_perf && o.seed) { j.key("seed"); j.str(std::to_string(o.seed)); }
+        if (o.concurrency > 1) { j.key("concurrency"); j.integer(o.concurrency); }
         j.key("driver"); j.str(nvml.driver());
         j.key("cuda_driver"); j.str(nvml.cuda_driver());
         j.key("gpus");
@@ -389,6 +468,21 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
             }
             j.end_obj();
         }
+        for (const ConcurrentRow& r : concurrent_rows) {
+            j.begin_obj();
+            j.key("test"); j.str(r.test);
+            j.key("clients"); j.integer(r.clients);
+            auto rate = [&](const char* mean_key, const char* sd_key, const std::vector<double>& v) {
+                if (v.empty()) return;
+                j.key(mean_key); j.num(mean(v));
+                j.key(sd_key); j.num(sd(v));
+            };
+            rate("concurrent_decode_tok_s_mean", "concurrent_decode_tok_s_stddev", r.decode);
+            rate("end_to_end_tok_s_mean", "end_to_end_tok_s_stddev", r.e2e);
+            rate("prefill_submitted_tok_s_to_last_first_token_mean",
+                 "prefill_submitted_tok_s_to_last_first_token_stddev", r.prefill);
+            j.end_obj();
+        }
         j.end_arr();
         j.key("results");
         j.begin_arr();
@@ -396,7 +490,52 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
             j.begin_obj();
             j.key("repetition"); j.integer(r.run);
             j.key("test"); j.str(r.name == "prefill" ? fmt("pp%lld", r.depth) : "tg " + r.name);
-            if (r.name == "prefill") {
+            if (!r.slots.empty()) {
+                const ConcurrentStats stats = concurrent_stats(r.slots);
+                if (r.name == "prefill") { j.key("depth_tokens"); j.integer(r.depth); }
+                if (stats.decode_ts >= 0) { j.key("concurrent_decode_tok_s"); j.num(stats.decode_ts); }
+                j.key("overlap_s"); j.num(stats.overlap_s);
+                if (have_e2e(r)) { j.key("end_to_end_tok_s"); j.num(stats.e2e_ts); }
+                j.key("peak_active"); j.integer(stats.peak_active);
+                if (stats.prefill_submitted_ts >= 0) {
+                    j.key("prefill_submitted_tok_s_to_last_first_token");
+                    j.num(stats.prefill_submitted_ts);
+                }
+                j.key("slots"); j.begin_arr();
+                for (const auto& slot : r.slots) {
+                    const auto& d = slot.d;
+                    j.begin_obj();
+                    j.key("submitted_s"); j.timestamp(slot.submitted_s);
+                    j.key("completed_s"); j.timestamp(slot.completed_s);
+                    j.key("first_token_s"); j.timestamp(d.first_token_s);
+                    j.key("wall_s"); j.num(d.wall_s);
+                    j.key("prompt_tokens"); j.integer(d.prompt);
+                    j.key("reused_tokens"); j.integer(d.reused);
+                    j.key("read_tokens"); j.integer(d.read_n);
+                    if (d.prompt_ms > 0) {
+                        j.key("prompt_ms"); j.num(d.prompt_ms);
+                        if (d.read_n >= 0) { j.key("fresh_prompt_tok_s"); j.num(1000.0 * (double) d.read_n / d.prompt_ms); }
+                    }
+                    j.key("tokens"); j.integer(d.generated);
+                    j.key("decode_ms"); j.num(d.decode_ms);
+                    if (d.decode_ms > 0) { j.key("tok_s"); j.num(tok_s(d)); }
+                    j.key("drafted"); j.integer(d.offered);
+                    j.key("accepted"); j.integer(d.accepted);
+                    j.key("acceptance_pct"); j.num(d.offered > 0 ? 100.0 * (double) d.accepted / (double) d.offered : 0);
+                    j.key("windows"); j.integer(slot.windows);
+                    j.key("finish"); j.str(d.finish);
+                    j.key("bursts"); j.begin_arr();
+                    for (const auto& burst : slot.bursts) {
+                        j.begin_obj();
+                        j.key("at_s"); j.timestamp(burst.at_s);
+                        j.key("tokens"); j.integer(burst.tokens);
+                        j.end_obj();
+                    }
+                    j.end_arr();
+                    j.end_obj();
+                }
+                j.end_arr();
+            } else if (r.name == "prefill") {
                 j.key("depth_tokens"); j.integer(r.depth);
                 j.key("prompt_tokens"); j.integer(r.d.prompt);
                 j.key("reused_tokens"); j.integer(r.d.reused);

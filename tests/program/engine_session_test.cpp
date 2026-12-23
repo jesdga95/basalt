@@ -43,6 +43,39 @@ int stand_in(const std::string& mode) {
     }
     if (mode == "silent") return 42;
     if (mode == "missing-dll") basalt::platform::hard_exit(static_cast<int>(0xC0000135u));
+    if (mode.rfind("batch-", 0) == 0) {
+        std::printf("INFO batch_slots=3\nREADY 4096 stop\n");
+        std::fflush(stdout);
+        if (mode == "batch-exit") {
+            std::fprintf(stderr, "engine error: scripted early exit\n");
+            return 1;
+        }
+        std::string line;
+        if (!std::getline(std::cin, line)) return 1;
+        if (mode == "batch-good") {
+            std::printf("T 11\nDONE 1 2 10 3 length 2 4 1 5 8 0 0 0 2\nBADM 0 1\n");
+            if (!std::getline(std::cin, line)) return 1;
+            std::printf("BT 0 12 13\nDONE 0 2 20 0 length 0 0 0 0 0 0 0 0 2\nBADM 1 2\n");
+            if (!std::getline(std::cin, line)) return 1;
+            std::printf("BT 1 21\nT 31\nDONE 1 2 30 7 stop 1 2 0 0 0 0 0 0 2\nBADM 2 0\n");
+            std::printf("BT 0 14\nBDONE 0 4 length 17 3 6 2 7 10 0\n");
+            std::printf("BT 1 22 23\nBDONE 1 3 stop 19 4 8 2 9 12 0\n");
+        } else if (mode == "batch-empty") {
+            std::printf("DONE 0 2 10 0 length 0 0 0 0 0 0 0 0 2\nBADM 0 0\n");
+        } else if (mode == "batch-empty-window") {
+            std::printf("DONE 0 2 10 0 length 0 0 0 0 0 0 0 0 2\nBADM 0 2\n");
+            std::printf("BDONE 0 0 stop 4 0 0 1\n");
+        } else if (mode.rfind("batch-admit-", 0) == 0) {
+            std::printf("T 11\nDONE 1 2 10 3 %s 0 0 0 0 0 0 0 0 2\nBADM 0 0\n",
+                        mode.substr(12).c_str());
+        } else {
+            std::printf("T 11\nDONE 1 2 10 3 length 0 0 0 0 0 0 0 0 2\nBADM 0 1\n");
+            std::printf("BDONE 0 1 %s 4 0 0 1\n", mode.substr(6).c_str());
+        }
+        std::fflush(stdout);
+        while (std::getline(std::cin, line)) if (line == "QUIT") break;
+        return 0;
+    }
     if (mode == "lossy") {
         std::fprintf(stderr, "basalt: warning: lossy flags enabled, these flags will affect the accuracy of the served model\n");
         std::fprintf(stderr, "basalt: warning: --route-tail-skip 7 drops low-ranked missed experts\n");
@@ -184,6 +217,59 @@ int main(int argc, char** argv) {
                   "a short BDONE carries no expert counts", d.err);
             check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5,
                   "CRLF admission end keeps DONE's expert counts", d.err);
+        }
+        e.stop();
+        std::filesystem::remove(log);
+    }
+    {
+        const std::string log = dir + "/engine_session_test_batch.log";
+        basalt::program::Engine e;
+        std::string err;
+        std::vector<basalt::program::SlotResult> slots;
+        const bool up = e.start(self, {"batch-good"}, log, err);
+        check(up, "scripted batch engine starts", err);
+        if (up) {
+            const bool ok = e.batch_request("", 8, {{1, 2}, {3, 4}, {5, 6}}, slots, err);
+            check(ok, "interleaved batch admissions and windows complete", err);
+            if (ok && slots.size() == 3) {
+                const auto& a = slots[0].d;
+                const auto& b = slots[1].d;
+                const auto& c = slots[2].d;
+                check(a.generated == 4 && b.generated == 3 && c.generated == 1,
+                      "BADM 1, 2 and 0 preserve cumulative token counts");
+                check(a.decode_ms == 20 && a.accepted == 5 && a.offered == 10,
+                      "admission and window decode time and draft counts accumulate");
+                check(b.decode_ms == 19 && b.accepted == 4 && b.offered == 8 &&
+                      c.decode_ms == 7 && c.accepted == 1 && c.offered == 2,
+                      "window-only and admission-only timing and counters survive");
+                check(a.prompt_ms == 10 && a.reused == 1 && a.read_n == 2 &&
+                      slots[0].windows == 2 && slots[1].windows == 2,
+                      "prompt statistics and window counts survive interleaving");
+                check(slots[0].bursts.size() == 3 && slots[1].bursts.size() == 2 &&
+                      slots[2].bursts.size() == 1 && b.first_token_s >= 0 &&
+                      a.wall_s >= a.first_token_s && b.wall_s >= b.first_token_s,
+                      "bursts and per-client timing include delayed first tokens");
+            } else {
+                check(false, "batch returns three slot results");
+            }
+        }
+        e.stop();
+        std::filesystem::remove(log);
+    }
+    for (const std::string mode : {"batch-admit-room", "batch-admit-error", "batch-admit-cancel",
+                                   "batch-room", "batch-error", "batch-cancel", "batch-empty",
+                                   "batch-empty-window", "batch-exit"}) {
+        const std::string log = dir + "/engine_session_test_" + mode + ".log";
+        basalt::program::Engine e;
+        std::string err;
+        std::vector<basalt::program::SlotResult> slots;
+        const bool up = e.start(self, {mode}, log, err);
+        check(up, mode + " engine starts", err);
+        if (up) {
+            std::vector<int64_t> prompt(mode == "batch-exit" ? 1000000 : 2, 12345);
+            const bool ok = e.batch_request("", 8, {prompt}, slots, err);
+            check(!ok, mode + " rejects failed or empty completion", err);
+            check(!err.empty(), mode + " reports the failure");
         }
         e.stop();
         std::filesystem::remove(log);
