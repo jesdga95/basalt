@@ -125,6 +125,7 @@ public:
     void warm_token_table() const;
     ngram::PleReader& engram_reader() const { return *engram_; }
     const char* ple_io() const { return engram_ ? (engram_ram_.data() ? "ram" : "direct") : ""; }
+    const std::string& external_engram_identity() const { return external_engram_identity_; }
     int experts_fd() const { return experts_fd_; }
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
@@ -239,7 +240,7 @@ private:
     std::string split_part(size_t card) const override;
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
-    bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    bool load(core::LoadPlan& reads, bool ple_ram, const std::string& external_engram, std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -285,6 +286,7 @@ private:
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
+    std::string external_engram_identity_;
 };
 
 /// Routes `T` normalized rows of layer `il`, dispatching BF16 (type 30) or F32 (type 0) gate weights identically.

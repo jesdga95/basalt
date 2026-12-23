@@ -2,6 +2,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -12,6 +13,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/engram_external.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -121,7 +123,7 @@ DsModel::~DsModel() {
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
 
-bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+bool DsModel::load(core::LoadPlan& plan, bool ple_ram, const std::string& external_engram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
     const int dense_file = plan.file_fd(embd_fd_);
@@ -159,25 +161,39 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
 
-    if (pack_.engram.present) {
-        engram_ = std::make_unique<ngram::PleReader>();
-        const EngramInfo& e = pack_.engram;
-        // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
-        // are a part of the start's one pass
-        if (ple_ram) {
-            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
-                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
-                return false;
-        } else {
-            const auto cache_rows = (uint32_t) tiers_.ple_row_cache;
-            bool known = false;
-            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
-            if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget) {
-                err = "not enough RAM for --ple-row-cache";
-                return false;
-            }
-            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
+    external_engram_identity_.clear();
+    if (!pack_.engram.present) {
+        if (!external_engram.empty()) { err = "--deepseek-engram-gguf: model has no Engram table"; return false; }
+        return true;
+    }
+    engram_ = std::make_unique<ngram::PleReader>();
+    const EngramInfo& e = pack_.engram;
+    const std::string& table = external_engram.empty() ? e.path : external_engram;
+    uint64_t offset = e.file_offset;
+    if (!external_engram.empty()) {
+        if (!external_engram_offset(table, e.rows, e.row_bytes, e.row_values, e.type, e.layers,
+                                    e.hash.offsets, e.hash.primes, e.hash.n_cols(), offset, err)) return false;
+        char hex[17];
+        std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) core::conversation_store_hash_file(table, 1));
+        external_engram_identity_ = hex;
+        basalt::log::info("basalt deepseek41", "external Engram: %s, %llu rows of %u bytes", table.c_str(),
+                          (unsigned long long) e.rows, e.row_bytes);
+    }
+    // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
+    // are a part of the start's one pass
+    if (ple_ram) {
+        if (!engram_ram_.open(table, offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+            !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+            return false;
+    } else {
+        const auto cache_rows = (uint32_t) tiers_.ple_row_cache;
+        bool known = false;
+        const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+        if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget) {
+            err = "not enough RAM for --ple-row-cache";
+            return false;
         }
+        if (!engram_->open(table, offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
     }
     return true;
 }
@@ -619,7 +635,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
-    if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!load(reads, req.ple_io == "ram", req.external_engram_gguf, err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));
         if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return {model::Status::Error, "deepseek41: " + err};
