@@ -173,7 +173,7 @@ std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, con
             errors.push_back("unsupported pattern in a delimited JSON parameter: " + std::string(err.what()));
             return "";
         }
-        warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
+        skipped_pattern = true;
         return add_rule(name, prim("string"));
     } catch (const invalid_pattern& err) {
         rules = std::move(rules_snapshot);
@@ -457,6 +457,10 @@ void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
 void SchemaConverter::check_errors() {
     if (!impl_->errors.empty()) {
         throw std::invalid_argument("JSON schema conversion failed:\n" + join(impl_->errors, "\n"));
+    }
+    // Warn once for the whole grammar without logging request text.
+    if (impl_->skipped_pattern) {
+        basalt::log::warn("basalt grammar", "unsupported JSON Schema pattern, accepting any string for affected fields");
     }
 }
 

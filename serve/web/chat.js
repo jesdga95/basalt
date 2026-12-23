@@ -59,10 +59,11 @@ function chatFrames(onData) {
     }
   };
 }
-/* ---- Salty: a short system prompt and three read-only tools the model calls. live_state is built here from the console's
+/* ---- Salty: a short system prompt and four tools the model calls, none of which writes anything. live_state is built here from the console's
    state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
    /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
-   /api/docs/read. With Salty off a request carries no system message and no tools. ---- */
+   /api/docs/read; suggest_config has the server work out a config change (/api/salty/propose), drawn as a card in the answer:
+   only the person's press of its Apply changes the file (/api/salty/save). With Salty off a request carries no system message and no tools. ---- */
 const chatOk = v => typeof v === "number" && Number.isFinite(v);
 const chatPos = v => chatOk(v) && v > 0;
 const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
@@ -203,7 +204,8 @@ const SALTY_PROMPT = [
   "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
-  "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the server's config file and command line, which live_state shows.",
+  "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card and applies it there; you cannot apply it, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
+  "Access settings are set by hand. An API key: only on the command line, with --api-key or --api-key-file, never in the config file. host, allowed-host, cors-origin and the others: in the config file under \"server\", or on the command line.",
   "If the tools do not show it, say you do not know.",
   "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
@@ -211,7 +213,11 @@ const SALTY_PROMPT = [
 const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
-  { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } }];
+  { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } },
+  { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card with an Apply button; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call. Rename a model by setting its alias. API keys, hosts and other access settings can't be changed here.", parameters: { type: "object", properties: {
+    target: { type: "string", description: "A model's name for that model only, \"engine\" for every model, \"server\" for the server's own options, or \"new\" to add a model" },
+    changes: { type: "object", additionalProperties: true, description: "The keys to set and their new values, for example {\"max-context\": 65536}. null removes a key. A new model needs \"model\", the path of its .basalt file" },
+    remove: { type: "boolean", description: "true removes the whole model entry; leave changes out then" } }, required: ["target"] } } }];
 const SALTY_MAX_ROUNDS = 6;
 // sent as the last message of the request after the final tool round, which offers no tools: the model answers from what it has
 const SALTY_LAST_ROUND = "Tool budget used up. Answer the question now from the tool results above, without calling any tools. If something is still unknown, say so.";
@@ -278,18 +284,20 @@ async function chatRun({ msgs, on, stream, exec, max = SALTY_MAX_ROUNDS, capText
     if (last) { m.error = capText; return "capped"; }        // offered no tools and still called one
     m.tool_calls = calls;
     for (let i = 0; i < calls.length; i++) {
-      let content;
+      let content;                                             // text, or { content, card }: a config change to draw
       try { content = await exec(calls[i]); }
       catch (e) {
         if (!e || e.name !== "AbortError") content = `Error: ${e && e.message || e}`;
         else { for (const c of calls.slice(i)) msgs.push({ role: "tool", tool_call_id: c.id, content: "Stopped." }); m.stopped = true; return "stopped"; }
       }
-      msgs.push({ role: "tool", tool_call_id: calls[i].id, content: String(content ?? "") });
+      const card = content && content.card;
+      msgs.push({ role: "tool", tool_call_id: calls[i].id, content: String((card ? content.content : content) ?? ""), ...(card ? { card } : {}) });
       if (change) change();
     }
   }
 }
 // the tool results, as text for the model
+const chatCards = cards => cards.map(c => `${c.index} ${c.name}${c.gib ? ` (${c.gib} GiB)` : ""}`).join(", ");
 // `cfg`: /api/salty/config's answer (the config file as written and the command line, no secrets), or { error }
 function chatLiveState(snapshot, cfg) {
   cfg = cfg || {};
@@ -297,14 +305,53 @@ function chatLiveState(snapshot, cfg) {
   const cli = Array.isArray(cfg.command_line) ? `Command line: ${cfg.command_line.length ? cfg.command_line.map(w => word(String(w))).join(" ") : "(no flags)"}` : "";
   const c = cfg.config && typeof cfg.config === "object" ? `Config file${chatTxt(cfg.config_path) ? ` ${cfg.config_path}` : ""}, as written:\n${JSON.stringify(cfg.config)}`
     : cli ? "Started without a config file." : `Server settings: not available (${chatTxt(cfg.error) || "unknown"})`;
-  return [snapshot, c, cli].filter(Boolean).join("\n\n");
+  const disk = cfg.config_on_disk ? `The config file on disk is newer than the settings the server runs with. After a restart it runs with:\n${JSON.stringify(cfg.config_on_disk)}` : "";
+  const cards = cfg.cards && cfg.cards.length ? `Cards a gpu setting can name, used or not: ${chatCards(cfg.cards)}` : "";
+  const packs = Array.isArray(cfg.packs) && cfg.packs.length ? `Model files on disk that the config does not use:\n${cfg.packs.join("\n")}` : "";
+  return [snapshot, cards, c, disk, cli, packs].filter(Boolean).join("\n\n");
+}
+/* ---- a config change: `p` is /api/salty/propose's answer ---- */
+const chatChanges = p => (p.op === "add" ? `a new entry for ${p.name}: ` : `${p.op === "remove" ? "remove " : ""}${p.block === "entry" ? `the entry of ${p.name}` : p.block === "command-line" ? "the command line" : `the ${p.block} block`}${p.op === "remove" ? "" : ": "}`)
+  + (p.op === "remove" ? [] : p.changes).map(c => c.to === null ? `remove ${c.key}` : `${c.key} ${c.from == null ? "" : `from ${JSON.stringify(c.from)} `}to ${JSON.stringify(c.to)}`).join(", ");
+// what the model is told: the card is on screen, and nothing is saved yet
+function chatProposalText(p) {
+  const why = { "no-file": "the server was started without a config file", "read-only": "the server can't write the file", remote: "this browser may not save" }[p.paste];
+  return [`Not applied yet. The user now sees this change in a card: ${chatChanges(p)}.`,
+    p.paste ? `It can't be applied from here (${why}), so the card shows what to add by hand.` : "They press Apply there if they want it.",
+    ...p.notes.map(n => n.kind === "own" ? `${n.names.join(", ")} set ${n.key} in their own entry and keep that value.` : `--${n.key} on the server's command line wins over the file, so this has no effect until it is removed there.`),
+    ...(p.pack && p.pack.gib ? [`The model file is ${p.pack.gib} GiB${p.pack.cards.length ? `; the cards: ${chatCards(p.pack.cards)}. Warn the user if it is much larger than the card it would run on` : ""}.`] : []),
+    "It takes a restart of the server to work. Say in a sentence or two what it does; do not repeat the settings."].join(" ");
+}
+// the card of the tool message at `i`, in the answer's bubble: the settings that change, and a bar with Apply.
+// `c`: { p, state: open, saving or saved, changed, error }
+const CHAT_CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
+function chatCard(c, i, t) {
+  const p = c.p, notes = [], say = (text, cls = "") => notes.push(`<p${cls}>${chatEsc(text)}</p>`);
+  const name = p.block === "entry" ? t({ add: "chat.cfgAdd", remove: "chat.cfgDrop" }[p.op] || "chat.cfgEntry", { name: p.name }) : t({ engine: "chat.cfgEngine", server: "chat.cfgServer" }[p.block] || "chat.cfgCli");
+  const val = v => Array.isArray(v) ? `[${v.map(val).join(", ")}]` : JSON.stringify(v);
+  const row = (cls, op, x, v) => `<span class="${cls}">${op} ${chatEsc(`${JSON.stringify(x.key)}: ${val(v)}`)}</span>`;
+  const code = p.paste && p.op !== "remove" ? chatEsc(p.add) : p.changes.map(x => (x.from === null ? "" : row("rm", "-", x, x.from)) + (x.to === null ? "" : row("ad", "+", x, x.to))).join("");
+  if (p.paste) {
+    const gone = p.op === "remove" ? [] : p.changes.filter(x => x.to === null).map(x => x.key);
+    say(t({ "no-file": "chat.cfgNoFile", "read-only": "chat.cfgReadOnly" }[p.paste] || "chat.cfgRemote", { file: p.file }));
+    if (gone.length) say(t("chat.cfgRemove", { keys: gone.join(", ") }));
+  }
+  for (const n of p.notes) say(n.kind === "own" ? t("chat.cfgOwn", { names: n.names.join(", "), key: n.key }) : t("chat.cfgCliWins", { key: n.key }));
+  if (c.changed) say(t("chat.cfgChanged"));
+  if (c.error) say(t("chat.cfgNotApplied", { error: c.error }), ' class="er"');
+  const button = (data, key) => `<button type="button" class="btn sm" ${data}>${chatEsc(t(key))}</button>`;
+  const end = c.state === "saved" ? `<span class="cfr">${chatEsc(t("chat.cfgRestart"))}</span><span class="cfs" data-cf="${i}" tabindex="-1">${CHAT_CHECK}${chatEsc(t("chat.cfgApplied"))}</span>`
+    : p.paste ? (p.add ? button("data-copy", "monitor.copy") : "")
+    : button(`data-cs="${i}" data-cf="${i}"${c.state === "saving" ? ' aria-disabled="true"' : ""}`, "chat.cfgApply");
+  return `<div class="cfg" role="group" title="${chatEsc(name)}" aria-label="${chatEsc(name)}">${code ? `<pre><code>${code}</code></pre>` : ""}`
+    + `${notes.length ? `<div class="cft">${notes.join("")}</div>` : ""}${end ? `<div class="cfb">${end}</div>` : ""}</div>`;
 }
 const chatSearchText = r => (r && r.results && r.results.length) ? r.results.map(x => `${x.path}#${x.heading}\n${x.snippet}`).join("\n\n") : "No matching documentation sections.";
 const chatToolArgs = c => { try { const a = JSON.parse(c.function.arguments || "{}"); return a && typeof a === "object" ? a : {}; } catch (_) { return null; } };
 const chatClip = (s, n) => { s = String(s ?? ""); return s.length > n ? `${s.slice(0, n)}...` : s; };
 const chatTokens = text => Math.ceil(String(text || "").length / 4);
 if (typeof module !== "undefined") module.exports = { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens, chatTools, chatToolDeltas, chatCalls, chatRun,
-  chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
+  chatLiveState, chatProposalText, chatCard, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
 
 const BTChat = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
@@ -324,7 +371,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
   // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
   const target = () => (S.pick && choices().some(m => m.id === S.pick) ? S.pick : BTBar.model());
-  const CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
   // the top bar's sleep icon, lit as on its model rows: an asleep model's mark (the row's label says it)
   const ZZZ = `<svg class="ic zz" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`;
 
@@ -345,6 +391,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     live_state: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h2.5l1.5-4 3 8 1.5-4H14"/></svg>',
     search_docs: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="M10.2 10.2L13.5 13.5"/></svg>',
     read_doc: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h5.5L12 4.5V14H4z"/><path d="M9.5 2v2.5H12M6 8h4M6 10.5h4"/></svg>',
+    suggest_config: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 2.5l3 3L6 13H3v-3z"/><path d="M8.5 4.5l3 3"/></svg>',
     other: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4L2 8l3.5 4M10.5 4L14 8l-3.5 4"/></svg>'
   };
   function toolParts(c) {
@@ -352,6 +399,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (n === "live_state") return { verb: t("chat.tvState"), arg: "" };
     if (n === "search_docs") return { verb: t("chat.tvSearch"), arg: String(a.query ?? "") };
     if (n === "read_doc") return { verb: t("chat.tvRead"), arg: `docs/${a.path ?? ""}` + (a.section ? ` · ${a.section}` : "") };
+    if (n === "suggest_config") return { verb: t("chat.tvConfig"), arg: String(a.target ?? "") };
     return { verb: n, arg: "" };
   }
   function toolOutcome(c, res) {
@@ -389,7 +437,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
           const ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
           if (ri < 0 || ri > lastIdx) return null;
           const res = S.msgs[ri];
-          csnap.push({ id: c.id, name: c.function && c.function.name, args: c.function && c.function.arguments, ri, res, resOpen: !!res.open, resContent: res.content });
+          csnap.push({ id: c.id, name: c.function && c.function.name, args: c.function && c.function.arguments, ri, res, resOpen: !!res.open, resContent: res.content, card: res.card });
         }
       }
       items.push({
@@ -421,7 +469,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
           const c = calls[ci], cs = s.calls[ci], res = S.msgs[cs.ri];
           if (c.id !== cs.id || (c.function && c.function.name) !== cs.name || (c.function && c.function.arguments) !== cs.args
             || !res || res !== cs.res || res.role !== "tool" || res.tool_call_id !== c.id
-            || cs.resOpen !== !!res.open || cs.resContent !== res.content) return false;
+            || cs.resOpen !== !!res.open || cs.resContent !== res.content || cs.card !== res.card) return false;
         }
       }
     }
@@ -440,7 +488,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const m = S.msgs[asst[asst.length - 1]];
       const pending = (m && m.tool_calls || []).find(c => !S.msgs.some(x => x.role === "tool" && x.tool_call_id === c.id));
       const name = pending ? pending.function.name : "think";
-      const verb = t({ think: "chat.tpThink", live_state: "chat.tpState", search_docs: "chat.tpSearch", read_doc: "chat.tpRead" }[name] || "chat.tpThink");
+      const verb = t({ think: "chat.tpThink", live_state: "chat.tpState", search_docs: "chat.tpSearch", read_doc: "chat.tpRead", suggest_config: "chat.tpConfig" }[name] || "chat.tpThink");
       const err = m && m.error ? `<p class="er">${chatEsc(m.error)}</p>` : "";
       return `<div class="cm a"><div class="bb"><div class="tch wkl"><span class="ti">${TICON[name] || TICON.think}</span>`
         + `<span class="tv">${chatEsc(verb)}</span>${HEXRUN()}</div>${err}</div></div>`;
@@ -467,6 +515,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (m.error) h += `<p class="er">${chatEsc(m.error)}</p>`;
       else if (m.stopped && !live) h += `<p class="mu">${chatEsc(t("chat.stopped"))}</p>`;
     }
+    // the config changes this turn proposed: a card each, under the answer's words
+    const cards = g.filter(i => S.msgs[i].card).map(i => chatCard(S.msgs[i].card, i, t)).join("");
+    h += cards;
     if (work) {
       const open = !!first.wopen;
       const wk = `<div class="wk${open ? " open" : ""}"><button type="button" class="tch wkh" data-wk="${g[0]}" aria-expanded="${open}">`
@@ -476,7 +527,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       h = wk + h;
     }
     if (!live && tail) st = statLine(tail.stats);
-    return `<div class="cm a">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
+    return `<div class="cm a${cards ? " wc" : ""}">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
   }
   function msgHtml(g, loc) {
     const first = S.msgs[g[0]];
@@ -519,6 +570,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       const loc = S.msgs.length ? localeSig() : "";
       patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
+      if (refocus >= 0) { log.querySelector(`[data-cf="${refocus}"]`)?.focus({ preventScroll: true }); refocus = -1; }
       if (follow && near) log.scrollTop = log.scrollHeight;
       usage(); buddy();
     });
@@ -534,11 +586,32 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     }, () => {});
   }
   const on = () => S.ctx && !docsErr;
-  async function getJson(url, signal) {
-    const r = await fetch(url, { headers: auth(), signal });
+  async function getJson(url, signal, body) {
+    const r = await fetch(url, body ? { method: "POST", signal, headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify(body) } : { headers: auth(), signal });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw Object.assign(new Error((j.error || {}).message || `HTTP ${r.status}`), { http: true });
+    if (!r.ok) throw Object.assign(new Error((j.error || {}).message || `HTTP ${r.status}`), { http: true, body: j });
     return j;
+  }
+  // Apply on a card: the server makes the edit it proposed, unless the file changed since; then the card shows the change against
+  // the new file and waits for another press. What came of it is the tool's result from here on, so the model knows too.
+  let refocus = -1;                                 // the card a keyboard press was on: focus returns there, though it is drawn anew
+  async function applyCard(m) {
+    if (m.card.state !== "open") return;
+    const p = m.card.p, set = c => {
+      const at = document.activeElement;
+      if (at && at.closest(".cfb")) refocus = S.msgs.indexOf(m);
+      m.card = { ...m.card, changed: false, error: "", ...c }; save(); draw();
+    };
+    set({ state: "saving" });
+    try {
+      const done = await getJson("api/salty/save", undefined, { target: p.target, revision: p.revision,
+        ...(p.op === "remove" ? { remove: true } : { changes: Object.fromEntries(p.changes.map(c => [c.key, c.to])) }) });
+      m.content = `The user applied this change: ${chatChanges(p)}. The server runs with it after a restart; unloading and loading the model is not enough. The file from before is ${done.backup}.`;
+      set({ state: "saved" });
+    } catch (e) {
+      const next = e.body && e.body.proposal;
+      set(next ? { state: "open", p: next, changed: true } : { state: "open", error: e.message });
+    }
   }
   // run one tool call: live_state here, the docs tools against the server; a failure is the result the model reads
   async function runTool(c, signal) {
@@ -555,6 +628,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(q)}`, signal));
       }
       if (c.function.name === "read_doc") return (await getJson(`api/docs/read?path=${encodeURIComponent(String(a.path ?? ""))}${a.section ? `&section=${encodeURIComponent(String(a.section))}` : ""}`, signal)).content;
+      if (c.function.name === "suggest_config") {
+        const p = await getJson("api/salty/propose", signal, { target: a.target, changes: a.changes, remove: a.remove });
+        return { content: chatProposalText(p), card: { p, state: "open" } };
+      }
       return `Error: unknown tool ${c.function.name}`;
     } catch (e) {
       if (e.name === "AbortError") throw e;
@@ -602,14 +679,16 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function header() {
     const opts = choices(), many = opts.length > 1, model = streaming ? sending : target();
     const mdl = root.querySelector(".mdl"), pk = root.querySelector(".pk");
-    mdl.hidden = many; pk.hidden = !many;
+    if (mdl.hidden !== many) mdl.hidden = many;               // a same-value write still fires an attribute mutation every frame
+    if (pk.hidden !== !many) pk.hidden = !many;
     if (!many || streaming) picking = false;
-    mdl.textContent = many ? "" : model || t("chat.noModel");
+    const name = many ? "" : model || t("chat.noModel");
+    if (mdl.textContent !== name) mdl.textContent = name;
     const label = chatEsc(t("chat.pickModel"));
     const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
       + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
       + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
-        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHECK : ""}</button>`).join("")}</div>` : "");
+        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHAT_CHECK : ""}</button>`).join("")}</div>` : "");
     if (pk._h !== h) { pk.innerHTML = h; pk._h = h; }     // a frame that changes nothing keeps the menu's focus
   }
   // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
@@ -732,9 +811,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.tl != null) { const m = S.msgs[+b.dataset.tl]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
+      else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card) applyCard(m); }
       else if (b.hasAttribute("data-copy")) {
-        const txt = b.closest(".cc").querySelector("code").textContent;
-        BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); setTimeout(() => b.classList.remove("ok"), 1200); });
+        const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
+        const word = k => { if (b.closest(".cfb")) b.textContent = t(k); };      // a card's Copy is a word, a code block's an icon
+        BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); word("monitor.copied"); setTimeout(() => { b.classList.remove("ok"); word("monitor.copy"); }, 1200); });
       }
     });
     document.addEventListener("keydown", e => {
@@ -756,7 +837,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // a language switch: the drawer's words (data-i18n) were re-applied by BTI18N; the controls and the turns redraw from the state
   // held here, so the draft, the messages, the scroll and a reply still streaming stay as they are
   BTI18N.onChange(() => { if (!root) return; chrome(); draw(false); });
-  // an interrupted stream in a stored copy is a stopped reply
+  // an interrupted stream in a stored copy is a stopped reply, and a save cut off by a reload can be pressed again
+  S.msgs.forEach(m => { if (m.card && m.card.state === "saving") m.card.state = "open"; });
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
   return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync };

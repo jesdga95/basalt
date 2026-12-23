@@ -84,6 +84,7 @@ TierFit plan_tier(const TierAsk& a) {
     avail_hm.cgroup_available = a.cgroup_available;
     avail_hm.cgroup_limit = a.cgroup_limit;
     avail_hm.available = avail_hm.pinnable = std::min(a.host_available, a.cgroup_available);
+    const uint64_t plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve;
     const uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
     uint64_t tier_extra = 0;
     const uint64_t effective = platform::effective_ram_reserve(avail_hm, a.ram_reserve, true);
@@ -94,7 +95,7 @@ TierFit plan_tier(const TierAsk& a) {
                          : usable;
     };
     const auto ram_slots = [&] {
-        const uint64_t places = core::ram_tier_room(available(), tier_extra, true) / f.one_each_ram;
+        const uint64_t places = core::ram_tier_room(available(), plan_extra + tier_extra, true) / f.one_each_ram;
         const int slots = (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
         return core::policy::ram_slots(slots, a.n_expert, f.one_each_ram, a.resident_budget, a.diag_tier_ram);
     };
@@ -103,14 +104,14 @@ TierFit plan_tier(const TierAsk& a) {
     total_hm.cgroup_available = a.cgroup_limit;
     total_hm.cgroup_limit = a.cgroup_limit;
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
-    const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers);
+    const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
     const int ram_cap = (a.unified || a.keep_homes) ? 0 : ram_given ? -1 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     if (h.file > 0 && !ram_given) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
-        const uint64_t keep = core::file_cache_keep(available(), 0, true,
+        const uint64_t keep = core::file_cache_keep(available(), plan_extra, true,
                                                      (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
         tier_extra = a.unified ? keep - std::min(keep, a.homes) : keep;
     }
@@ -118,7 +119,7 @@ TierFit plan_tier(const TierAsk& a) {
         const int want = core::policy::unified_ram_target(a.n_expert, main_homes, a.peer_slots, a.top_k,
                                                            a.diag_tier_ram, a.resident_budget, f.one_each_ram);
         main_homes -= core::policy::unified_carve_homes(usable, main_homes, f.one_each, f.one_each_ram,
-                                                        gpu_reserve, tier_extra, want, std::max(a.top_k, 1));
+                                                        gpu_reserve, plan_extra + tier_extra, want, std::max(a.top_k, 1));
     }
     if (h.file > 0) {
         h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
