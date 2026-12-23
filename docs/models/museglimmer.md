@@ -108,7 +108,8 @@ group's scale is its largest magnitude divided by 6 rounded to E4M3, and each ch
 (0, 0.5, 1, 1.5, 2, 3, 4 or 6, ties to the even code) against that scale; a decoded value is exact in fp16. `fp8` and `int8`
 quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
-quantized) and a tree window's kept path.
+quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
+in another order, so it is not used there and the prompt is read again.
 
 ## Slots
 

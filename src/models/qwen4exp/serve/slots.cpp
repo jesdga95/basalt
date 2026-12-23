@@ -10,6 +10,7 @@
 #include "regrow_refill.hpp"
 #include "session.hpp"
 
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -80,10 +81,82 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.ple.prev = v.ple_prev;
 }
 
+// Ensures every backed elastic KV granule of slot `b` overlapping `[pos, max_cells)` is privately writable.
+// No-sync fast path when `pos` lies past all read-only shared prefix granules.
+bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) {
+    bool needed = false;
+    for (size_t k = 0; k <= stages.size(); ++k)
+        if (basalt::core::session_kv_needs_privatize(stage_state(k, b), pos)) { needed = true; break; }
+    if (!needed) return true;
+    const bool prior_short = kv_short;   // a successful privatization must not erase an earlier room refusal
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e))) {
+        kv_short = false;
+        return false;
+    }
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        basalt::core::SessionState& u = stage_state(k, b);
+        if (!basalt::core::session_kv_needs_privatize(u, pos)) continue;
+        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        if (trim_tail && kv_floor > 0) {
+            const int64_t keep = cells_needed(u, pos);
+            if (basalt::core::session_kv_cells(u) > keep) {
+                std::string te;
+                if (basalt::core::session_kv_unmap(u, keep, te)) regrow_due_ = true;
+            }
+        }
+        const uint64_t need = basalt::core::session_kv_privatize_bytes(u, pos);
+        const int64_t fresh = std::max<int64_t>(0, (int64_t) need - pool_floor_free((int) k));
+        if (fresh > 0 && kv_floor > 0 &&
+            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom()))
+            return false;
+        const uint64_t keep_free = kv_floor > 0 ? ((uint64_t) o.vram_reserve_mib << 20) : 0;
+        if (!basalt::core::session_kv_privatize_from(u, pos, e, keep_free)) {
+            kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;
+            return false;
+        }
+        if (need > 0 && kv_floor > 0) kv_ceiling_note();
+    }
+    kv_short = prior_short;
+    return true;
+}
+
+// Releases any read-only shared prefix mappings held by slot `b` before overwriting from position 0 (unmapping to 0
+// avoids allocating duplicate private pages for discarded prefix history).
+bool Engine::drop_shared_slot(int b, std::string& e) {
+    bool any = false;
+    for (size_t k = 0; k <= stages.size(); ++k)
+        if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { any = true; break; }
+    if (!any) return true;
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
+        !cards_idle("releasing shared prefix", e))
+        return false;
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        basalt::core::SessionState& u = stage_state(k, b);
+        if (!basalt::core::session_kv_has_read_only(u)) continue;
+        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        if (!basalt::core::session_kv_unmap(u, 0, e)) return false;
+        if (kv_floor > 0) regrow_due_ = true;
+    }
+    return true;
+}
+
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
-bool Engine::zero_slot(int b, std::string& e) {
+bool Engine::zero_slot(int b, std::string& e, int64_t keep_cells) {
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
+    bool had_shared = false;
+    for (size_t k = 0; k <= stages.size(); ++k)
+        if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
+    if (had_shared) {
+        if (!drop_shared_slot(b, e)) return false;
+        if (kv_floor > 0) {
+            const int64_t need = keep_cells > 0 ? keep_cells : 0;
+            if (const Result r = slot_kv_back(b, need); !r.ok()) {
+                e = r.message;
+                return false;
+            }
+        }
+    }
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -135,6 +208,16 @@ int64_t Engine::cells_needed(const basalt::core::SessionState& u, int64_t positi
 int64_t Engine::slot_cells(const basalt::core::SessionState& u, int64_t positions) const {
     if (o.batch <= 0) return std::min<int64_t>(positions + kKvGrowCells, u.max_cells);
     const int64_t held = basalt::core::session_kv_cells(u);
+    const int64_t shared = basalt::core::session_kv_shared_cells(u);
+    if (shared > 0) {
+        // Double only private growth beyond a COW-shared prefix so sharing a long prefix into an empty slot backs
+        // only the needed tail instead of immediately allocating kKvGrowCells of unused private pages.
+        const int64_t priv = std::max<int64_t>(0, held - shared);
+        const int64_t grown = priv > 0
+            ? std::min<int64_t>(held + std::max<int64_t>(priv, kKvGrowCells / 4), positions + kKvGrowCells)
+            : 0;
+        return std::min<int64_t>(std::max<int64_t>(cells_needed(u, positions), grown), u.max_cells);
+    }
     const int64_t grown = std::min<int64_t>(std::max<int64_t>(2 * held, kKvGrowCells / 4), positions + kKvGrowCells);
     return std::min<int64_t>(std::max<int64_t>(cells_needed(u, positions), grown), u.max_cells);
 }
@@ -310,12 +393,18 @@ int64_t Engine::room_above_reserve(int side) const {
 }
 
 std::vector<basalt::model::ModelSession::CardKv> Engine::slot_kv_by_card(int b) {
-    // each side's share on its own card: CUDA0's and a layer split's later stages'
+    // each side's share on its own card: CUDA0's and a layer split's later stages'; deduplicate COW-shared physical
+    // granules already counted on lower-numbered slots so summing across slots reports true physical VRAM per card.
     std::vector<basalt::model::ModelSession::CardKv> out;
     for (size_t k = 0; k <= stages.size(); ++k) {
+        std::unordered_set<unsigned long long> seen;
+        if (!bslot_ss.empty() && k < bslot_ss.size()) {
+            for (int p = 0; p < b && (size_t) p < bslot_ss[k].size(); ++p)
+                (void) basalt::core::session_kv_unique_mapped_bytes(*bslot_ss[k][(size_t) p], seen);
+        }
         basalt::core::SessionState& u = stage_state(k, b);
         out.push_back({k == 0 ? home_dev() : stages[k - 1]->dev,
-                       basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0)});
+                       basalt::core::session_kv_unique_mapped_bytes(u, seen) + basalt::core::session_kv_bytes_for(u, 0)});
     }
     return out;
 }
@@ -346,7 +435,7 @@ int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
         const int64_t had = basalt::core::session_kv_cells(u);
         const int64_t need_cells = cells_needed(u, positions);
         const uint64_t kv_need = need_cells > had ? basalt::core::session_kv_grow_bytes(u, need_cells) : 0;
-        const uint64_t kv_freed = basalt::core::session_kv_unmap_bytes(u_freed, 0);
+        const uint64_t kv_freed = basalt::core::session_kv_reclaimable_bytes(u_freed, 0);
         const int64_t read_new = std::max<int64_t>(0, need_cells - had);
         const int64_t base_floor = cache_floor_slots_side(sd);
         const int64_t split_floor = k == 0 && o.batch > 1 ? split_floor_slots() : 0;
@@ -491,6 +580,7 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
 
 bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
+    if (!privatize_slot(b, pos, e, true)) return false;
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (tp.active) std::memcpy(tp_slot_state(b).ple_prev, head, 2 * sizeof(int32_t));
@@ -625,6 +715,7 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
+    if (!drop_shared_slot(b, e)) return false;
     if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
@@ -671,10 +762,25 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
         return false;
+    // Share complete immutable physical prefix granules read-only before backing the unshared tail so the destination
+    // never allocates duplicate VRAM for the shared prefix (skipped in TP mode where rank 1 holds separate KV).
+    for (size_t k = 0; !tp.active && k <= stages.size(); ++k) {
+        basalt::core::SessionState& s = stage_state(k, from);
+        basalt::core::SessionState& t = stage_state(k, to);
+        if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return false; }
+        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        const bool was_empty = !t.kv_extra.empty() && basalt::core::session_kv_cells(t) == 0;
+        const uint64_t was_bytes = basalt::core::session_kv_mapped_bytes(t);
+        const uint64_t shared = basalt::core::session_kv_share_prefix(t, s, positions, e);
+        if (!e.empty()) return false;
+        if (basalt::core::session_kv_mapped_bytes(t) < was_bytes && kv_floor > 0) regrow_due_ = true;
+        if (was_empty && shared > 0 && basalt::core::session_kv_cells(t) > 0) basalt::core::slot_state_remap(t);
+    }
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
     }
+    if (!privatize_slot(to, positions, e)) return false;
     if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& s = stage_state(k, from);
@@ -731,6 +837,7 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
     basalt::core::SessionState& u = slot_state(b);
     const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
     if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
+    if (!drop_shared_slot(b, e)) return false;
     if (const Result r = slot_kv_back(b, positions); !r.ok()) {
         e = r.message;
         return false;

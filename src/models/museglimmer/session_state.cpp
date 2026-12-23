@@ -68,6 +68,14 @@ size_t Session::running_bytes() const {
     return n;
 }
 
+// A checkpoint is each card's rings as they lie, its layers side by side in a cell: over another cut the same number of bytes is
+// another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
+bool Session::disk_identity_extra(std::string& out) const {
+    out = "rings cut";
+    for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    return true;
+}
+
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
     if (save && (int64_t) hist_.size() - pos > kChunk)

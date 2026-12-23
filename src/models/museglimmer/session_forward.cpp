@@ -10,49 +10,38 @@ namespace basalt::models::museglimmer {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
-// The global layers' launch bound: a power of two at least the keys of the call's last position.
-int64_t Session::full_keys_of(int64_t last) {
-    int64_t k = 1024;
-    while (k < last + 1) k <<= 1;
-    return k;
-}
-
-// A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the global layers'
-// launch bound.
-int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+// A call's tokens and positions to the card (pos0.., or every row's own in `positions`).
+void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
     int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
-    int64_t last = 0;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens[i];
         io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
-        last = std::max<int64_t>(last, io[R + i]);
     }
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
-    return full_keys_of(last);
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
                       bool tree) {
-    const int64_t keys = stage(tokens, rows, pos0, positions);
+    stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
-    if (m_.tensor()) return tensor_window(rows, head, keys, logits_, key, err, tree) && check(err);
-    if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) head << 8) | (uint64_t) rows;
+    if (m_.tensor()) return tensor_window(rows, head, std::max<int64_t>(1024, m_.context()), logits_, key, err, tree) && check(err);
+    if (m_.cut().split()) return split_window(rows, head, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, keys, logits_, tree);
+        body(rows, head, logits_, tree);
         return check(err);
     }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
-    body(rows, head, keys, logits_, tree);
+    body(rows, head, logits_, tree);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
@@ -138,14 +127,14 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
-void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+void Session::body(int rows, int head, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
     embed_tokens(m_, tok, rows, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
+    layers(x, 0, g_.n_layers, rows, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
@@ -157,7 +146,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
@@ -180,7 +169,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        a.max_keys = s.window > 0 ? s.window : full_keys;
+        // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
+        // on every replay. Each row still selects its own chunks from its staged position on the device.
+        a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;

@@ -63,6 +63,13 @@ existing prompt scheduling.
 
 ## Restored conversation buffers
 
+When a single slot switches to a different text conversation with the disk tier off, it can transfer its
+checkpoint buffers to the outgoing RAM image. The save finishes first. The image takes the buffers only
+after capture succeeds and returns them if the RAM cache refuses it. The cache charges the same bytes as
+for a copy. The free RAM check adds the new checkpoint entries to the capture cost and excludes the buffers
+already in RAM.
+A request resuming part of the live chain keeps that chain in the session.
+
 Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
 The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.

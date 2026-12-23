@@ -121,6 +121,7 @@ struct LoadRequest {
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
+    int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
@@ -318,7 +319,8 @@ public:
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }
-    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors).
+    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors, or how the running state
+    /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
     /// Returns false when a configured external input cannot be identified and disk caching must stay off.
     virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
@@ -493,8 +495,8 @@ public:
     virtual int64_t disk_row_cells() const { return 1; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
-    /// read from the file.
-    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
+    /// read from the file, `peer` the part of `offloaded` a second card held (the rest crossed a bus).
+    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0, peer = 0; };
     virtual ExpertCounts expert_counts() const { return {}; }
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };

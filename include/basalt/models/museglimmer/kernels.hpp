@@ -192,6 +192,8 @@ struct AttnPrompt {
     void* stage_k = nullptr;
     void* stage_v = nullptr;
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
+    void* stage_state = nullptr;        ///< global INT8 across stages, four (max, sum) float pairs per row and head
+    size_t stage_state_bytes = 0;
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
