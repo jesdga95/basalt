@@ -895,6 +895,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     d.max_tokens = s_.share_max_tokens;
     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
     d.n_expert = n_expert_;
+    d.peer_reserve_bytes = (size_t) ((uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20);
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots

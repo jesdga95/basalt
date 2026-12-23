@@ -101,9 +101,10 @@ struct PeerShare::Impl {
     cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
     cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
     cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
-    std::vector<cudaEvent_t> ev_staged, ev_free;
-    std::vector<uint8_t*> stage;
-    std::vector<const void**> w_ptrs;
+    cudaEvent_t ev_staged[kMaxStageBufs] = {}, ev_free[kMaxStageBufs] = {};
+    uint8_t* stage[kMaxStageBufs] = {};
+    const void** w_ptrs[kMaxStageBufs] = {};
+    int stage_count = 0;
     void* d_act = nullptr;
     size_t d_act_bytes = 0;
     int64_t active_launch_rows = 0;
@@ -183,9 +184,9 @@ struct PeerShare::Impl {
     bool use_zero_copy(const Layer& L, size_t count) const {
         return L.zero_copy && !L.stage && count <= (size_t) mmq::kGatherGroupMax;
     }
-    int active_stage_bufs() const { return (int) stage.size(); }
+    int active_stage_bufs() const { return stage_count; }
     size_t extra_stage_bytes() const {
-        const size_t extra = stage.size() > (size_t) d.stage_bufs ? stage.size() - (size_t) d.stage_bufs : 0;
+        const size_t extra = stage_count > d.stage_bufs ? (size_t) (stage_count - d.stage_bufs) : 0;
         return extra * (d.group_bytes + (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*));
     }
 

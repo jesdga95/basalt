@@ -13,18 +13,19 @@
 namespace basalt::core {
 
 // Re-sizes second card `card`'s prompt share strictly within post-pinning / post-slot / post-scratch free VRAM,
-// preserving full headroom for the on-demand FP32 reduction buffer so decode slots and fetch scratch are never reduced.
+// preserving the card's configured peer reserve and headroom for the on-demand FP32 reduction buffer so decode slots
+// and fetch scratch are never reduced.
 void ExpertTier::tune_share(size_t card) {
     if (card >= shares_.size() || !shares_[card] || !s_.share_max_tokens || !s_.share_stride) return;
     const prefill::PeerShare::Dims base_d = shares_[card]->dims();
     const uint64_t base_peer = prefill::PeerShare::peer_bytes(base_d);
     const uint64_t base_host = prefill::PeerShare::host_bytes(base_d);
     const uint64_t free_b = peers_[card]->room();
-    const uint64_t avail_peer = free_b + base_peer;
+    const uint64_t peer_res = (uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20;
     const uint64_t prefill_keep = card < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[card]) : 0;
     // Leave 32 MiB reduction headroom plus 48 MiB for lazy CUDA module and decode-graph allocations on the second card.
-    const uint64_t acc_keep = (uint64_t) s_.share_max_tokens * (uint64_t) s_.n_embd * 4 + (80ull << 20) + prefill_keep;
-    const uint64_t vram_budget = avail_peer > acc_keep ? avail_peer - acc_keep : 0;
+    const uint64_t acc_keep = (uint64_t) s_.share_max_tokens * (uint64_t) s_.n_embd * 4 + (80ull << 20);
+    const uint64_t vram_budget = core::policy::peer_share_tune_budget(free_b, base_peer, peer_res, acc_keep, prefill_keep);
     platform::HostMemory hm;
     const uint64_t host_avail = platform::host_available_memory(hm) ? hm.pinnable : 0;
     const uint64_t host_reserve = platform::ram_reserve() + (1ull << 30);
@@ -40,6 +41,7 @@ void ExpertTier::tune_share(size_t card) {
         d.group_bytes = (size_t) s_.share_stride * (size_t) d.stage_experts;
         d.fused_act = true;
         d.reduce_primary = true;
+        d.peer_reserve_bytes = (size_t) (peer_res + prefill_keep);
         return d;
     };
     auto fits = [&](const prefill::PeerShare::Dims& d) {

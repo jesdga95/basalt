@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +22,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::core::detail {
@@ -607,6 +610,119 @@ int main() {
                             "hi max rel %.3g, lo max rel %.3g\n",
                             cap_after_lo, (int) red_hi.active, (int) red_lo.active, fmax_rel, lmax_rel);
                 if (!red_hi.active || !red_lo.active || cap_after_lo < 8 || fmax_rel > 2e-3 || lmax_rel > 2e-3) ++fail;
+
+                // 4) Delayed worker in prepare() + fast-path run() growth + explicit peer_reserve_bytes enforcement:
+                // Hold a modest peer hog above a high peer_reserve_bytes so warm-up allocates d_acc without growing
+                // extra stage buffers; then prepare() with a delayed Layer::stage callback, free the hog while the
+                // worker is inside stage_group(), and run() so ensure_extra_stage() grows while launch/act/reduce hit
+                // their fast paths, stopping strictly above peer_reserve_bytes.
+                {
+                    basalt::prefill::PeerShare::Dims dr = d;
+                    dr.max_tokens = T_lo;
+                    dr.max_rows = (int64_t) T * K;
+                    dr.act_bytes = mmq::q8_bytes(T_lo, N);
+                    dr.launch_experts = 4;
+                    dr.stage_experts = 4;
+                    dr.launch_rows = 1024;
+                    dr.stage_bufs = 2;
+                    dr.bufs = 3;
+                    dr.group_bytes = g.stride * 4;
+                    dr.fused_act = true;
+                    dr.reduce_primary = true;
+                    const size_t open_b = (size_t) basalt::prefill::PeerShare::peer_bytes(dr);
+                    const size_t acc_lo_b = (size_t) T_lo * (size_t) N * 4;
+                    const size_t one_sb = dr.group_bytes + (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*) + 4096;
+                    const size_t hog_b = 2 * one_sb + (32ull << 20);
+                    size_t free1 = 0, total1 = 0;
+                    {
+                        const basalt::core::OnDevice op(1);
+                        ck(cudaMemGetInfo(&free1, &total1), "meminfo peer reserve");
+                    }
+                    if (free1 > open_b + hog_b + acc_lo_b + one_sb + (128ull << 20)) {
+                        void* hog = nullptr;
+                        {
+                            const basalt::core::OnDevice op(1);
+                            ck(cudaMalloc(&hog, hog_b), "peer hog");
+                            ck(cudaMemGetInfo(&free1, &total1), "meminfo after hog");
+                        }
+                        dr.peer_reserve_bytes = free1 - open_b - acc_lo_b - (one_sb / 2);
+                        basalt::prefill::PeerShare dyn_race;
+                        if (!dyn_race.open(0, 1, dr, err)) {
+                            const basalt::core::OnDevice op(1);
+                            cudaFree(hog);
+                            throw std::runtime_error(err);
+                        }
+                        // Warm-up run allocates d_acc while hog holds free VRAM below peer_reserve_bytes + one_sb.
+                        cudaMemsetAsync(dacc, 0, acc_lo_b, st);
+                        basalt::prefill::PeerShare::Reduce red_w{dw, (int64_t) T * K, dacc, false};
+                        if (!dyn_race.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_w)) throw std::runtime_error(err);
+                        if (!dyn_race.join(st, err)) throw std::runtime_error(err);
+                        ck(cudaStreamSynchronize(st), "race warmup");
+                        const int cap_before = dyn_race.stage_capacity();
+                        const int cap_est_before = dyn_race.stage_capacity(T_lo);
+
+                        std::atomic<bool> worker_entered{false};
+                        std::atomic<int> stage_calls{0};
+                        basalt::prefill::PeerShare::Layer L_delayed = Lf;
+                        L_delayed.zero_copy = false;
+                        L_delayed.stage = [&](const std::vector<std::pair<const uint8_t*, bool>>& blobs,
+                                              uint8_t* stage_buf, void* stream) {
+                            const int idx = stage_calls.fetch_add(1, std::memory_order_relaxed);
+                            if (idx == 0) worker_entered.store(true, std::memory_order_release);
+                            if (idx < 2) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                            for (size_t i = 0; i < blobs.size(); ++i)
+                                cudaMemcpyAsync(stage_buf + g.stride * i, blobs[i].first, g.bytes,
+                                                blobs[i].second ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+                                                (cudaStream_t) stream);
+                        };
+                        dyn_race.prepare(L_delayed, ex_lo);
+                        const auto t_wait0 = std::chrono::steady_clock::now();
+                        while (!worker_entered.load(std::memory_order_acquire) &&
+                               std::chrono::steady_clock::now() - t_wait0 < std::chrono::seconds(2))
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        const bool saw_worker = worker_entered.load(std::memory_order_acquire);
+                        {
+                            const basalt::core::OnDevice op(1);
+                            ck(cudaFree(hog), "free peer hog");
+                            hog = nullptr;
+                        }
+                        cudaMemsetAsync(dacc, 0, acc_lo_b, st);
+                        basalt::prefill::PeerShare::Reduce red_r{dw, (int64_t) T * K, dacc, false};
+                        if (!dyn_race.run(L_delayed, dx, T_lo, ex_lo, ddst, st, err, &red_r))
+                            throw std::runtime_error(err);
+                        if (!dyn_race.join(st, err)) throw std::runtime_error(err);
+                        ck(cudaStreamSynchronize(st), "race growth");
+                        const int cap_after = dyn_race.stage_capacity();
+                        size_t free_after = 0;
+                        {
+                            const basalt::core::OnDevice op(1);
+                            ck(cudaMemGetInfo(&free_after, &total1), "meminfo after growth");
+                        }
+                        dyn_race.release_reduce();
+                        std::vector<float> got_r((size_t) T_lo * N);
+                        cudaMemcpy(got_r.data(), dacc, got_r.size() * 4, cudaMemcpyDeviceToHost);
+                        double r_rel = 0;
+                        for (int t = 0; t < T_lo; ++t) {
+                            double nrm = 0;
+                            for (int c = 0; c < N; ++c)
+                                nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+                            for (int c = 0; c < N; ++c) {
+                                const double df = std::fabs((double) got_r[(size_t) t * N + c] -
+                                                            (double) got_acc[(size_t) t * N + c]);
+                                r_rel = std::max(r_rel, df / std::max(nrm, 1e-30));
+                            }
+                        }
+                        const bool reserve_kept = free_after >= dr.peer_reserve_bytes;
+                        std::printf("peer share delayed-worker growth + reserve (worker=%d, cap %d->%d [est0=%d], "
+                                    "free_after=%.0f MiB >= res=%.0f MiB [%d]): max rel %.3g\n",
+                                    (int) saw_worker, cap_before, cap_after, cap_est_before,
+                                    (double) free_after / 1048576.0, (double) dr.peer_reserve_bytes / 1048576.0,
+                                    (int) reserve_kept, r_rel);
+                        if (!saw_worker || !red_w.active || !red_r.active || cap_before != 8 || cap_est_before != 8 ||
+                            cap_after <= 8 || cap_after >= 36 || !reserve_kept || r_rel > 2e-3)
+                            ++fail;
+                    }
+                }
             }
 
             // A peer pair rejected by card_link's integrity probe must not be re-enabled by PeerShare::open() and must
