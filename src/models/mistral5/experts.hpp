@@ -134,6 +134,8 @@ public:
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err, bool save_draft = false, PromptLayers* keep = nullptr);
+    /// Park the doorbell thread while asleep (no periodic wakeups) and unpark it on wake.
+    void set_parked(bool parked);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

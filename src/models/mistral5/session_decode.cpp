@@ -374,6 +374,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
     std::string e;
     core::ExpertTier* t = m_.tier();
+    if (!low) m_.experts()->set_parked(false);
     if (!sync_experts(e)) return {model::Status::Error, "mistral5: " + e};
     if (low) {
         t->lend_all();
@@ -383,6 +384,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
+    if (low) m_.experts()->set_parked(true);
     expert_slots = t->gpu_slots();
     return {};
 }
