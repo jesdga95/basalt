@@ -302,7 +302,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         const bool first = stage_first_int8(m.pack(), m.cut(), l0, a.kv_type);
-        if (a.kv_type != KvType::F16 && (!m.cut().split() || first) && rows >= 128 && pos0 + rows >= 4096) {
+        // A later split stage owns both output planes until the attention projection.
+        // try_launch_staged falls back to inline dequantization if either plane is too small.
+        const bool secondary = l0 > 0 && m.cut().cards() == 2 && !m.pack().has_stq && a.kv_type == KvType::I8;
+        if (a.kv_type != KvType::F16 && (!m.cut().split() || first || secondary) && rows >= 128 && pos0 + rows >= 4096) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
