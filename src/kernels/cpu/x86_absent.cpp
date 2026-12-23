@@ -116,12 +116,18 @@ void kq256_gu_rows_base(int, const uint8_t*, size_t, size_t, int, const void* co
 void kq256_gu_rows_vnni(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_gu_rows_vnni");
 }
+void kq256_gu_rows_vnni_int8(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_gu_rows_vnni_int8");
+}
 void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq256_rows"); }
 void kq256_rows_base(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_rows_base");
 }
 void kq256_rows_vnni(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_rows_vnni");
+}
+void kq256_rows_vnni_int8(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_rows_vnni_int8");
 }
 
 namespace exl3_detail {
