@@ -798,6 +798,64 @@ class HandshakeTest(unittest.TestCase):
                 self.assertEqual(result["received"], b"ping")
                 tls_client.close()
 
+    def test_concurrent_peer_closed_backpressure_and_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cert_path, key_path = write_pair(d, ips=("127.0.0.1",))
+            config = load_tls_context(cert_path, key_path)
+            with paired_sockets() as (listener, client, raw):
+                for s in (client, raw):
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+                holder = {}
+
+                def accept():
+                    ts = handshake_server_socket(config.context, raw)
+                    ts.settimeout(5.0)
+                    holder["ts"] = ts
+
+                th = threading.Thread(target=accept, daemon=True)
+                th.start()
+                tls_client = verifying_client(cert_path).wrap_socket(client, server_hostname="127.0.0.1")
+                th.join(5)
+                ts = holder["ts"]
+                stop = threading.Event()
+                watcher_errors = []
+
+                def hammer_probe():
+                    while not stop.is_set():
+                        try:
+                            ts.peer_closed()
+                        except BaseException as exc:
+                            watcher_errors.append(exc)
+
+                probe = threading.Thread(target=hammer_probe, daemon=True)
+                probe.start()
+                payload = b"x" * (2 << 20)
+                received = bytearray()
+
+                def drain():
+                    while len(received) < len(payload):
+                        chunk = tls_client.recv(32768)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+
+                reader = threading.Thread(target=drain, daemon=True)
+                reader.start()
+                ts.sendall(payload)
+                reader.join(10)
+                self.assertEqual(bytes(received), payload)
+                ts.close_notify()
+                ts.shutdown(socket.SHUT_WR)
+                with self.assertRaises(OSError):
+                    ts.send(b"plain")
+                ts.close()
+                stop.set()
+                probe.join(2)
+                tls_client.close()
+                self.assertEqual(watcher_errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

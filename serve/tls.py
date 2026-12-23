@@ -3,6 +3,7 @@ with a deadline."""
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import ipaddress
 import os
@@ -494,31 +495,49 @@ def _pem_block_count(path: Path) -> int:
 class _ServerSSLSocket(ssl.SSLSocket):
     """Server TLS socket whose post-body writes, close_notify probe and shutdown share a lock around _sslobj."""
 
-    def _lock(self) -> threading.Lock:
-        lock = getattr(self, "_io_lock", None)
-        if lock is None:
-            lock = self._io_lock = threading.Lock()
-        return lock
+    @classmethod
+    def _create(cls, *args, **kwargs):
+        self = super()._create(*args, **kwargs)
+        self._io_lock = threading.Lock()
+        return self
+
+    def shutdown(self, how: int) -> None:
+        with self._io_lock:
+            super().shutdown(how)
+
+    def _real_close(self) -> None:
+        with self._io_lock:
+            super()._real_close()
 
     def send(self, data, flags: int = 0) -> int:
-        if flags != 0 or self._sslobj is None:
-            return super().send(data, flags)
-        timeout = self.gettimeout()
-        deadline = None if timeout is None or timeout <= 0 else time.monotonic() + timeout
+        if flags != 0:
+            raise ValueError(f"non-zero flags not allowed in calls to send() on {self.__class__}")
+        timeout = None
+        deadline = None
+        first = True
         while True:
-            with self._lock():
-                if self._sslobj is None:
-                    return 0
+            with self._io_lock:
+                sslobj = self._sslobj
+                if sslobj is None:
+                    raise OSError(errno.EBADF, "Bad file descriptor")
                 prev = self.gettimeout()
+                if first:
+                    first = False
+                    timeout = prev
+                    if timeout is not None and timeout > 0:
+                        deadline = time.monotonic() + timeout
                 self.setblocking(False)
                 try:
-                    return self._sslobj.write(data)
+                    return sslobj.write(data)
                 except ssl.SSLWantReadError:
                     want = selectors.EVENT_READ
                 except ssl.SSLWantWriteError:
                     want = selectors.EVENT_WRITE
                 finally:
-                    self.settimeout(prev)
+                    try:
+                        self.settimeout(prev)
+                    except OSError:
+                        pass
             if timeout == 0.0:
                 raise (ssl.SSLWantReadError if want == selectors.EVENT_READ else ssl.SSLWantWriteError)()
             left = None if deadline is None else deadline - time.monotonic()
@@ -531,31 +550,42 @@ class _ServerSSLSocket(ssl.SSLSocket):
 
     def peer_closed(self) -> bool:
         """True when unread TLS bytes on an already-read HTTP/1.0 connection decode to close_notify or a TLS error."""
-        with self._lock():
-            if self._sslobj is None:
+        with self._io_lock:
+            sslobj = self._sslobj
+            if sslobj is None:
                 return True
             prev = self.gettimeout()
-            self.setblocking(False)
             try:
-                return self._sslobj.read(64) == b""
+                self.setblocking(False)
+            except OSError:
+                return True
+            try:
+                return sslobj.read(64) == b""
             except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                 return False
             except (ssl.SSLError, OSError):
                 return True
             finally:
-                self.settimeout(prev)
+                try:
+                    self.settimeout(prev)
+                except OSError:
+                    pass
 
     def close_notify(self, timeout_s: float = 0.05) -> None:
         """Send the server's TLS close_notify alert without waiting for the peer's reply."""
         deadline = time.monotonic() + timeout_s
         while True:
-            with self._lock():
-                if self._sslobj is None:
+            with self._io_lock:
+                sslobj = self._sslobj
+                if sslobj is None:
                     return
                 prev = self.gettimeout()
-                self.setblocking(False)
                 try:
-                    self._sslobj.shutdown()
+                    self.setblocking(False)
+                except OSError:
+                    return
+                try:
+                    sslobj.shutdown()
                     return
                 except ssl.SSLWantReadError:
                     return

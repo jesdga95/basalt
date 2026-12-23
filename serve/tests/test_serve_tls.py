@@ -458,6 +458,21 @@ class ConfigStart(ServerStarts):
         self.assertEqual((status, body["service"]), (200, "basalt"))
         self.stopped(p)
 
+    def test_command_line_pair_overrides_tls_off_in_config(self):
+        from serve.config import build_parser, model_settings
+        from serve.tls import tls_mode
+        off_cfg = self.here / "off_config.json"
+        off_cfg.write_text(json.dumps({"version": 2,
+                                       "server": {"tls": "off", "tls-cert": "old.pem", "tls-key": "old.key"},
+                                       "models": [{"model": "m.basalt"}]}), encoding="utf-8")
+        ap = build_parser()
+        a = model_settings(ap, ["--config", str(off_cfg), "--tls-cert", "c.pem", "--tls-key", "k.pem"])[0][0]
+        self.assertEqual(tls_mode(a.tls, a.tls_cert, a.tls_key), "on")
+        self.assertEqual((a.tls_cert, a.tls_key), ("c.pem", "k.pem"))
+        a_half = model_settings(ap, ["--config", str(off_cfg), "--tls-cert", "c.pem"])[0][0]
+        with self.assertRaisesRegex(ValueError, "--tls-cert needs --tls-key FILE"):
+            tls_mode(a_half.tls, a_half.tls_cert, a_half.tls_key)
+
 
 class RefusedStarts(unittest.TestCase):
     """The --tls* combinations and files a start refuses before it listens: exit 2 and one error line."""

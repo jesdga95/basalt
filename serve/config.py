@@ -417,8 +417,11 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
             setattr(a, act.dest, getattr(a_cli, act.dest))
     if a_cli.tls == "auto" and not (a_cli.tls_cert or a_cli.tls_key):
         a.tls_cert = a.tls_key = ""                        # --tls auto on the command line replaces a config pair
-    elif (a_cli.tls_cert or a_cli.tls_key) and a_cli.tls is None and a.tls == "auto":
-        a.tls = None                                       # a command-line pair replaces a config file's tls: auto
+    elif (a_cli.tls_cert or a_cli.tls_key) and a_cli.tls is None and a.tls in ("auto", "off"):
+        if a.tls == "off":                                 # a command-line pair overrides tls: off without inheriting an off pair
+            a.tls_cert = a_cli.tls_cert or ""
+            a.tls_key = a_cli.tls_key or ""
+        a.tls = None
     # A per-card list ("16,8", pool only) is kept aside for the replicas; everything else sees the largest count,
     # which is also what the engine words carry until each replica swaps in its own (server.replica_configs).
     a.max_running_cards = None
