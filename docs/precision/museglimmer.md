@@ -71,13 +71,14 @@ Eight prompts as above, against A16:
 
 ## Tensor parallel
 
-Tensor on two cards is not bitwise against one card: decode windows' partial sums cross as BF16 and prompt chunks' as int8
-rows with a BF16 scale per 32 values (each summed in FP32), and each card's half-width attention output takes its own
-per-token scale. With CUDA peer access both ways the cards write those partials straight into each other's VRAM, through
-mapped page-locked memory otherwise; at the start it copies test data over each pair's direct link first, and a pair that
+Tensor on two cards is not bitwise against one card: the halves' partial sums cross as int8 rows with a BF16 scale per 32
+values, in decode windows as in prompt chunks, and both cards take the same FP32 sum of the two. A prompt's attention crosses as
+the NVFP4 rows its output product reads, each card's half with its own per-token scale, and each card runs that whole product.
+With CUDA peer access both ways the cards write their rows straight into each other's VRAM, through page-locked memory otherwise; at the start it copies test data over each pair's direct link first, and a pair that
 returns wrong data is named in a warning and uses host memory. The tensor path is opt-in, not the default.
 
-On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 0`, decode):
+On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 0`, decode), measured while decode's sums still
+crossed as BF16:
 
 | | mean KLD | top-1 | PPL ratio |
 | --- | ---: | ---: | ---: |
