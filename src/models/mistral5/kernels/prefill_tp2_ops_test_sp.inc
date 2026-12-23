@@ -14,6 +14,7 @@
 //   Test 10: sp_post's MXFP8 latent planes: each slice quantized on its own and copied to its place in the full [nr]
 //           planes (codes at r0 * LT, scales at scale_off(nr) + r0 * LT/32) byte-equal to quantizing all nr rows at
 //           once (run from test_sp_multipass).
+//   Tests 7-9 and the deferred exchange run at widths 3,072 and 5,632; the indexer pack at 3, 4, 6 and 8 heads.
 
 namespace sp_test {
 
@@ -70,12 +71,11 @@ Gates make_gates(Rng& rng, int W) {
 
 }  // namespace sp_test
 
-void test_stream_step_sp_pf() {
+void test_stream_step_sp_pf_at(int W) {
     using namespace sp_test;
     CK(cudaSetDevice(0));
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
-    constexpr int W = 3072;
     constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
     Rng rng{0x5eed5eed12345678ull};
     const Gates gt = make_gates(rng, W);
@@ -146,7 +146,7 @@ void test_stream_step_sp_pf() {
     CK(cudaStreamDestroy(st));
 }
 
-void test_sp_exchange() {
+void test_sp_exchange_at(int W) {
     using namespace sp_test;
     namespace mx = basalt::prefill::mxfp8;
     int ndev = 0, can01 = 0, can10 = 0;
@@ -160,7 +160,7 @@ void test_sp_exchange() {
         std::printf("SKIP test_sp_exchange: P2P not available between GPU 0 and GPU 1\n");
         return;
     }
-    constexpr int W = 3072, kMaxRows = 14856;
+    constexpr int kMaxRows = 14856;
     constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
     bk::TpSync sync[2];
     std::string err;
@@ -298,11 +298,12 @@ void test_sp_exchange() {
         const double cos_sp = cosine_sim(ref_v.data(), sp_v.data(), ref_v.size());
         const double cos_old = cosine_sim(ref_v.data(), old_v.data(), ref_v.size());
         expect(d_plane == 0 && d_chk == 0 && d_out == 0 && d_plane2 == 0 && d_out2 == 0,
-               "tp_sp exchange R=%d n0=%d slices=%d gather bit-identical (plane/quantize/out/read-only: %zu/%zu/%zu/%zu/%zu)",
-               rows, plan.n0, plan.slices, d_plane, d_chk, d_out, d_plane2, d_out2);
+               "tp_sp exchange W=%d R=%d n0=%d slices=%d gather bit-identical (plane/quantize/out/read-only: "
+               "%zu/%zu/%zu/%zu/%zu)",
+               W, rows, plan.n0, plan.slices, d_plane, d_chk, d_out, d_plane2, d_out2);
         expect(e_sp < e_old && cos_sp >= cos_old && cos_sp >= 0.99999 && max_rd < 0.05,
-               "tp_sp residual R=%d one rounding beats two: max err %.3e vs %.3e, cos %.9f vs %.9f (read err %.2e)",
-               rows, e_sp, e_old, cos_sp, cos_old, max_rd);
+               "tp_sp residual W=%d R=%d one rounding beats two: max err %.3e vs %.3e, cos %.9f vs %.9f (read err %.2e)",
+               W, rows, e_sp, e_old, cos_sp, cos_old, max_rd);
     }
     for (int r = 0; r < 2; ++r) {
         CK(cudaSetDevice(r));
@@ -344,10 +345,9 @@ void test_sp_lat_planes() {
     CK(cudaStreamDestroy(st));
 }
 
-void test_sp_multipass() {
+void test_sp_multipass_at(int W) {
     using namespace sp_test;
     namespace mx = basalt::prefill::mxfp8;
-    test_sp_lat_planes();   // Test 10 (main lives in prefill_tp2_ops_test.cpp)
     int ndev = 0, can01 = 0, can10 = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
         std::printf("SKIP test_sp_multipass: fewer than 2 CUDA devices\n");
@@ -359,7 +359,7 @@ void test_sp_multipass() {
         std::printf("SKIP test_sp_multipass: P2P not available between GPU 0 and GPU 1\n");
         return;
     }
-    constexpr int W = 3072, kMaxRows = 4096;
+    constexpr int kMaxRows = 4096;
     constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
     bk::TpSync sync[2];
     std::string err;
@@ -403,7 +403,7 @@ void test_sp_multipass() {
             std::unique_ptr<DBuf<float>> a, b, a_ref, b_ref, in, in2, in_ref, in2_ref, out, out_ref, gates[6];
             std::unique_ptr<DBuf<uint8_t>> plane, plane_ref;
         } rk[2];
-        auto own_rows = [](const std::vector<float>& full, const bk::TpSpPlan& pl, int r) {
+        auto own_rows = [W](const std::vector<float>& full, const bk::TpSpPlan& pl, int r) {
             const size_t per = (size_t) m5::kStreams * W;
             return std::vector<float>(full.begin() + (size_t) pl.row0(r) * per,
                                       full.begin() + (size_t) (pl.row0(r) + pl.own_rows(r)) * per);
@@ -504,9 +504,9 @@ void test_sp_multipass() {
         const auto a0_init = own_rows(h_a, pa, 0);
         const size_t moved = byte_diffs(a0.data(), a0_init.data(), a0.size() * 4);
         expect(d_a == 0 && d_b == 0 && d_pl == 0 && d_out == 0 && d_x == 0 && moved > 0,
-               "tp_sp multipass A=%d B=%d (%s): write-only + read of the other chunk bit-identical "
+               "tp_sp multipass W=%d A=%d B=%d (%s): write-only + read of the other chunk bit-identical "
                "(A/B/plane/rows/ranks diffs %zu/%zu/%zu/%zu/%zu, A moved %zu B)",
-               ra, rb, same ? "one exchange" : "write then gather", d_a, d_b, d_pl, d_out, d_x, moved);
+               W, ra, rb, same ? "one exchange" : "write then gather", d_a, d_b, d_pl, d_out, d_x, moved);
     }
     for (int r = 0; r < 2; ++r) {
         CK(cudaSetDevice(r));
@@ -555,15 +555,58 @@ void test_idx_prepare_pack_unpack_for(int kH) {
     CK(cudaStreamDestroy(st));
 }
 
+// us a launch of idx_prepare | idx_prepare_pack | idx_prepare_unpack on a 2,048-row slice, best of 5 runs of 20.
+void bench_idx_prepare_pack(int kH) {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    constexpr int kR = 2048, kLd = 144, kCap = 4096, kIt = 20;
+    const float hs = 1.0f / (std::sqrt((float) m5::kIdxDim) * std::sqrt((float) kH));
+    DBuf<float> dq(0, (size_t) kR * kH * m5::kIdxDim), dkw(0, (size_t) kR * kLd), dkn(0, m5::kIdxDim),
+        dkb(0, m5::kIdxDim), dqf(0, (size_t) kR * kH * m5::kIdxDim), dqw(0, (size_t) kR * kH);
+    std::vector<int32_t> hpos(kR);
+    for (int i = 0; i < kR; ++i) hpos[i] = i;
+    DBuf<int32_t> dpos(0, kR);
+    dpos.up(hpos);
+    CK(cudaMemset(dq.p, 0, (size_t) kR * kH * m5::kIdxDim * 4));
+    CK(cudaMemset(dkw.p, 0, (size_t) kR * kLd * 4));
+    DBuf<uint8_t> didx(0, (size_t) kCap * m5::kIdxRowBytes), dpk(0, (size_t) kR * (size_t) m5::sp_idx_pack_bytes(kH));
+    const m5::SdsaCache sc{nullptr, didx.p, m5::KvFmt::Int8, 0};
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    auto time = [&](auto&& f) {
+        float best = 1e30f;
+        for (int rep = 0; rep < 5; ++rep) {
+            CK(cudaEventRecord(e0, st));
+            for (int i = 0; i < kIt; ++i) f();
+            CK(cudaEventRecord(e1, st));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            best = std::min(best, ms * 1000.f / kIt);
+        }
+        return best;
+    };
+    const float t_ref = time([&] { m5::idx_prepare(dq.p, dkw.p, kLd, dkn.p, dkb.p, 1e-5f, dpos.p, kR, kH, hs, sc, dqf.p, dqw.p, st); });
+    const float t_pk = time([&] { m5::idx_prepare_pack(dq.p, dkw.p, kLd, dkn.p, dkb.p, 1e-5f, kR, kH, hs, dpk.p, st); });
+    const float t_un = time([&] { m5::idx_prepare_unpack(dpk.p, dpos.p, kR, kH, sc, dqf.p, dqw.p, st); });
+    std::printf("bench idx_prepare H=%d, %d rows (us a launch): idx_prepare %.2f | pack %.2f | unpack %.2f\n", kH, kR, t_ref,
+                t_pk, t_un);
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+    CK(cudaStreamDestroy(st));
+}
+
 void test_idx_prepare_pack_unpack() {
     static_assert(m5::sp_idx_pack_bytes(4) == 672 && m5::sp_idx_pack_bytes(8) == 1200, "packed indexer row sizes");
     for (const int heads : {4, 8, 3, 6}) test_idx_prepare_pack_unpack_for(heads);
+    for (const int heads : {4, 8}) bench_idx_prepare_pack(heads);
 }
 
-void test_sp_deferred_for(int R) {
+void test_sp_deferred_for(int R, int W) {
     using namespace sp_test;
     namespace mx = basalt::prefill::mxfp8;
-    constexpr int W = 3072;
     constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
     bk::TpSync sync[2];
     std::string err;
@@ -707,8 +750,9 @@ void test_sp_deferred_for(int R) {
     const auto p0 = rk[0].p_def[1]->down(), p1 = rk[1].p_def[1]->down();
     dx = byte_diffs(o0.data(), o1.data(), o0.size() * 4) + byte_diffs(p0.data(), p1.data(), p0.size());
     expect(ds == 0 && dp == 0 && do_d == 0 && dx == 0,
-           "tp_sp_defer_end R=%d 3-step chained bit-exact vs tp_sp_end (streams/planes/out/ranks diffs %zu/%zu/%zu/%zu)",
-           R, ds, dp, do_d, dx);
+           "tp_sp_defer_end W=%d R=%d 3-step chained bit-exact vs tp_sp_end (streams/planes/out/ranks diffs "
+           "%zu/%zu/%zu/%zu)",
+           W, R, ds, dp, do_d, dx);
     for (int r = 0; r < 2; ++r) {
         CK(cudaSetDevice(r));
         CK(cudaStreamDestroy(st[r]));
@@ -722,7 +766,7 @@ void test_sp_deferred() {
     CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
     CK(cudaDeviceCanAccessPeer(&can10, 1, 0));
     if (!can01 || !can10) return;
-    constexpr int W = 3072;
+    for (const int W : {3072, 5632}) {
     bk::TpSync sync[2];
     std::string err;
     if (!bk::tp_sync_alloc(sync, 0, 1, 0, m5::tp_sp_sync_elems(16384, W), bk::TpLink::P2P, err, /*sliced_f32=*/true)) {
@@ -735,9 +779,18 @@ void test_sp_deferred() {
         const int sl_rows = (int) std::min<int64_t>(sz_r, std::max<int64_t>(2048, (((int64_t) sz_r + 1) / 2 + 127) / 128 * 128 / 4));
         bk::TpSpPlan pl;
         expect(bk::tp_sp_plan(sy, sz_r, W, sl_rows, pl),
-               "tp_sp_plan fits tp_sp_sync_elems at R=%d (sl_elems=%lld)", sz_r, (long long) sy.sl_elems);
+               "tp_sp_plan fits tp_sp_sync_elems at W=%d R=%d (sl_elems=%lld)", W, sz_r, (long long) sy.sl_elems);
     }
     bk::tp_sync_free(sync);
-    test_sp_deferred_for(640);
-    test_sp_deferred_for(12288);
+    test_sp_deferred_for(640, W);
+    test_sp_deferred_for(12288, W);
+    }
+}
+
+// The SP residual at the two release widths (3,072 and 5,632).
+void test_stream_step_sp_pf() { for (const int W : {3072, 5632}) test_stream_step_sp_pf_at(W); }
+void test_sp_exchange() { for (const int W : {3072, 5632}) test_sp_exchange_at(W); }
+void test_sp_multipass() {
+    test_sp_lat_planes();   // Test 10 (main lives in prefill_tp2_ops_test.cpp)
+    for (const int W : {3072, 5632}) test_sp_multipass_at(W);
 }
