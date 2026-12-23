@@ -463,7 +463,10 @@ int guard_reclaim_cases() {
     }
     auto touch = [&]() {
         volatile uint8_t sink = 0;
-        for (uint64_t i = 0; i < bytes; i += 4096) sink = (uint8_t) (sink + base[i]);
+        // A sequential scan can lose its first pages before we measure residency. Visit every page once
+        // in a nonsequential order. The odd stride is coprime to the power-of-two page count.
+        const uint64_t pages = bytes / 4096;
+        for (uint64_t i = 0; i < pages; ++i) sink = (uint8_t) (sink + base[(i * 257 % pages) * 4096]);
     };
     auto intact = [&]() {
         for (uint64_t i = 0; i < bytes; i += 997) if (base[i] != pattern[i]) return false;
@@ -879,7 +882,7 @@ int main() {
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() | commit_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {
