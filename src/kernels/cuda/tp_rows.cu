@@ -25,17 +25,9 @@ __global__ void __launch_bounds__(kThreads) tp_pack_rows_kernel(const float* __r
     uint16_t* scales = reinterpret_cast<uint16_t*>(row + width);
     for (int i = threadIdx.x; i < n8; i += kThreads) {   // n8 is a multiple of 4: a group's threads leave together
         const float4 a = y4[2 * i], b = y4[2 * i + 1];
-        float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
-                        fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
-        const uint32_t group = 0xfu << (threadIdx.x & 28);
-        m = fmaxf(m, __shfl_xor_sync(group, m, 1));
-        m = fmaxf(m, __shfl_xor_sync(group, m, 2));
-        const __nv_bfloat16 sb = __float2bfloat16_ru(m * (1.0f / 127.0f));   // rounded up: no code passes 127
-        const float s = __bfloat162float(sb), inv = s > 0.f ? 1.0f / s : 0.f;
-        const auto code = [inv](float v) { return (uint32_t) (__float2int_rn(v * inv) & 0xff); };
-        reinterpret_cast<uint2*>(row)[i] = make_uint2(code(a.x) | code(a.y) << 8 | code(a.z) << 16 | code(a.w) << 24,
-                                                      code(b.x) | code(b.y) << 8 | code(b.z) << 16 | code(b.w) << 24);
-        if ((i & 3) == 0) scales[i >> 2] = *reinterpret_cast<const uint16_t*>(&sb);
+        float s = 0.f;
+        reinterpret_cast<uint2*>(row)[i] = tp_row_codes(a, b, s);
+        if ((i & 3) == 0) scales[i >> 2] = bf16_from_f32(s);   // exact: s is a BF16 value
     }
 }
 

@@ -71,6 +71,29 @@ __device__ __forceinline__ uint4 ld_cv_v4(const void* ptr) {
     return v;
 }
 
+
+
+
+// Between the threads of a block, on a __shared__ word.
+__device__ __forceinline__ void st_release_block_u32(uint32_t* ptr, uint32_t v) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("st.release.cta.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
+#else
+    (void) ptr;
+    (void) v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_block_u32(const uint32_t* ptr) {
+    uint32_t v = 0;
+#if defined(__CUDA_ARCH__)
+    asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+#else
+    (void) ptr;
+#endif
+    return v;
+}
+
 __device__ __forceinline__ float4 u4_to_f4(uint4 u) {
     return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
 }
@@ -592,6 +615,133 @@ __global__ void __launch_bounds__(kTpThreads) tp_allreduce_ffn_end_kernel(FfnEnd
     if (tid == 0) link.gen[slot_r] = gen;
 }
 
+// ---- packed rows, both directions at once
+
+constexpr int kRowWarps = 14, kSendWarp = 14, kRecvWarp = 15;   // the warps that hold a row's values, then one for each direction
+constexpr int kRowWidth = kRowWarps * 32 * 16;                  // a thread holds 16 values
+constexpr int kRowScales = kRowWidth / 32;
+
+/// x += rms_norm(y0 + y1, eps) * w over the two cards' partials y; with `next_w`, x's own norm times it into act (BF16) and
+/// xn (FP32), each when given.
+struct RowSum {
+    float* x = nullptr;
+    const float* y = nullptr;
+    const float* w = nullptr;
+    float eps = 0.f, next_eps = 0.f;
+    const float* next_w = nullptr;
+    uint16_t* act = nullptr;
+    float* xn = nullptr;
+};
+
+// One block a row slot. The flag's store waits until the row has landed, so a warp of its own makes it, and another waits for the
+// other card's flag; the rest read as soon as that one is up. Over PCIe an access costs a packet however small it is, so a thread
+// moves 16 codes at once and one warp a row's scales. A card sums its own partial as the other card reads it, so both hold the
+// same rows.
+template <bool kNext>
+__global__ void __launch_bounds__(kTpThreads) tp_sum_rows_kernel(RowSum f, int rows, int width, TpLink link) {
+    __shared__ uint32_t s_seen, s_abort;
+    __shared__ uint4 s_mine[kRowScales / 8], s_peer[kRowScales / 8];   // the two partials' scales, BF16
+    const int slot = blockIdx.x, tile = link.tile_rows, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const bool holds = tid < width / 16;
+    const bool scales = lane < width / 256;   // of the two flag warps
+    const float4* w4 = reinterpret_cast<const float4*>(f.w) + 4 * tid;
+    const float4* n4 = reinterpret_cast<const float4*>(f.next_w) + 4 * tid;
+    float4 wv[4], nv[4];
+    if (holds) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wv[j] = w4[j];
+            if constexpr (kNext) nv[j] = n4[j];
+        }
+    }
+    bk::pdl_wait();
+    uint64_t gen = link.gen[slot];
+    if (tid == 0) s_seen = (uint32_t) gen, s_abort = 0;
+    for (int r = slot; r < rows; r += tile) {
+        ++gen;
+        const size_t off = ((size_t) (gen & 1) * tile + slot) * bk::tp_row_bytes(width);
+        uint4* tx = reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(link.tx) + off);
+        const uint4* rx = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(link.rx) + off);
+        const float4* y4 = reinterpret_cast<const float4*>(f.y + (size_t) r * width) + 4 * tid;
+        float4* x4 = reinterpret_cast<float4*>(f.x + (size_t) r * width) + 4 * tid;
+        float4 yv[4], xv[4];
+        if (holds) {
+            const float4 v[4] = {y4[0], y4[1], y4[2], y4[3]};
+            float s = 0.f;
+            const uint4 c = bk::tp_row_codes16(v, s);
+            st_cs_v4(tx + tid, c);
+            if ((tid & 1) == 0) reinterpret_cast<uint16_t*>(s_mine)[tid >> 1] = bk::bf16_from_f32(s);
+            const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) yv[j] = bk::tp_row_values(cw[j], s), xv[j] = x4[j];
+        }
+        __syncthreads();
+        if (warp == kSendWarp && scales) st_cs_v4(tx + width / 16 + lane, s_mine[lane]);
+        __syncthreads();
+        if (tid == kSendWarp * 32) st_release_sys_u64(&link.my_flags[slot].val, gen);
+        if (tid == kRecvWarp * 32) {
+            if (!wait_peer(&link.peer_flags[slot], gen, link.err_flag)) s_abort = 1;
+            st_release_block_u32(&s_seen, (uint32_t) gen);
+        }
+        if (holds || warp == kRecvWarp)
+            while (ld_acquire_block_u32(&s_seen) != (uint32_t) gen) {}
+        if (r + tile >= rows) bk::pdl_launch_dependents();
+        uint4 pc{0, 0, 0, 0};
+        if (holds) pc = ld_cv_v4(rx + tid);
+        else if (warp == kRecvWarp && scales) s_peer[lane] = ld_cv_v4(rx + width / 16 + lane);
+        __syncthreads();
+        float ss = 0.f;
+        if (holds) {
+            const float s = bk::f32_from_bf16(reinterpret_cast<const uint16_t*>(s_peer)[tid >> 1]);
+            const uint32_t cw[4] = {pc.x, pc.y, pc.z, pc.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 p = bk::tp_row_values(cw[j], s);
+                float4& v = yv[j];
+                v = make_float4(v.x + p.x, v.y + p.y, v.z + p.z, v.w + p.w);
+                ss = __fmaf_rn(v.x, v.x, ss);
+                ss = __fmaf_rn(v.y, v.y, ss);
+                ss = __fmaf_rn(v.z, v.z, ss);
+                ss = __fmaf_rn(v.w, v.w, ss);
+            }
+        }
+        const float inv = 1.0f / sqrtf(tp_block_sum(ss) / (float) width + f.eps);
+        if (s_abort) return;
+        float s2 = 0.f;
+        if (holds) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 v = yv[j], u = wv[j];
+                float4& o = xv[j];
+                o.x = __fmaf_rn(__fmul_rn(v.x, inv), u.x, o.x);
+                o.y = __fmaf_rn(__fmul_rn(v.y, inv), u.y, o.y);
+                o.z = __fmaf_rn(__fmul_rn(v.z, inv), u.z, o.z);
+                o.w = __fmaf_rn(__fmul_rn(v.w, inv), u.w, o.w);
+                x4[j] = o;
+                if constexpr (kNext) {
+                    s2 = __fmaf_rn(o.x, o.x, s2);
+                    s2 = __fmaf_rn(o.y, o.y, s2);
+                    s2 = __fmaf_rn(o.z, o.z, s2);
+                    s2 = __fmaf_rn(o.w, o.w, s2);
+                }
+            }
+        }
+        if constexpr (kNext) {
+            const float in = 1.0f / sqrtf(tp_block_sum(s2) / (float) width + f.next_eps);
+            if (holds) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 v = xv[j], u = nv[j];
+                    const float4 n = make_float4(v.x * in * u.x, v.y * in * u.y, v.z * in * u.z, v.w * in * u.w);
+                    if (f.act) store_bf16x4(f.act + (size_t) r * width, 4 * tid + j, n.x, n.y, n.z, n.w);
+                    if (f.xn) reinterpret_cast<float4*>(f.xn + (size_t) r * width)[4 * tid + j] = n;
+                }
+            }
+        }
+    }
+    if (tid == 0) link.gen[slot] = gen;
+}
+
 constexpr int kHeld8 = kTpHeld4 / 2;
 
 // The two cards' packed partials of the rows, both in this card's VRAM (y0 card 0's): their sum's RMSNorm and the residual
@@ -650,6 +800,14 @@ void check_dims(const char* what, int width, const TpLink& link) {
     if (link.tile_rows < 1) throw std::invalid_argument(std::string("museglimmer ") + what + ": empty link");
 }
 
+void sum_rows(const char* what, const RowSum& f, int rows, int width, const TpLink& link, void* stream) {
+    if (width % 256 != 0 || width > kRowWidth) throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported packed width");
+    const dim3 grid((unsigned) std::min(rows, link.tile_rows)), block(kTpThreads);
+    if (f.next_w) bk::launch_pdl(tp_sum_rows_kernel<true>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
+    else bk::launch_pdl(tp_sum_rows_kernel<false>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
+    check(what);
+}
+
 }  // namespace
 
 void tp_broadcast_send(const float* x, const void* act, int rows, int width, const TpLink& link, void* stream) {
@@ -674,8 +832,11 @@ void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, 
                                 void* act, int rows, int width, const TpLink& link, void* stream) {
     if (rows <= 0) return;
     check_dims("tp_allreduce_add_norm_pack", width, link);
+    if (link.wire == TpWire::Packed)
+        return sum_rows("tp_allreduce_add_norm_pack", {x, y_local, w, eps, eps_next, w_next, static_cast<uint16_t*>(act), nullptr}, rows,
+                        width, link, stream);
     const int grid = std::min(rows, link.tile_rows);
-    if (link.bf16_exchange) {
+    if (link.wire == TpWire::Bf16) {
         bk::launch_pdl(tp_allreduce_add_norm_kernel<true, true>, dim3((unsigned) grid), dim3(kTpThreads), 0,
                        (cudaStream_t) stream, x, y_local, w, eps, w_next, eps_next, static_cast<uint16_t*>(act), rows, width, link);
     } else {
@@ -689,8 +850,9 @@ void tp_allreduce_add_norm(float* x, const float* y_local, const float* w, float
                            void* stream) {
     if (rows <= 0) return;
     check_dims("tp_allreduce_add_norm", width, link);
+    if (link.wire == TpWire::Packed) return sum_rows("tp_allreduce_add_norm", {x, y_local, w, eps}, rows, width, link, stream);
     const int grid = std::min(rows, link.tile_rows);
-    if (link.bf16_exchange) {
+    if (link.wire == TpWire::Bf16) {
         bk::launch_pdl(tp_allreduce_add_norm_kernel<false, true>, dim3((unsigned) grid), dim3(kTpThreads), 0,
                        (cudaStream_t) stream, x, y_local, w, eps, nullptr, 0.f, nullptr, rows, width, link);
     } else {
@@ -710,8 +872,11 @@ void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float
 void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream) {
     if (rows <= 0) return;
     check_dims("tp_allreduce_ffn_end", width, link);
+    if (link.wire == TpWire::Packed)
+        return sum_rows("tp_allreduce_ffn_end", {f.x, f.mlp, f.n_post, f.eps_post, f.eps, f.next_w, static_cast<uint16_t*>(f.act), f.xn},
+                        rows, width, link, stream);
     const int grid = std::min(rows, link.tile_rows);
-    if (link.bf16_exchange) {
+    if (link.wire == TpWire::Bf16) {
         bk::launch_pdl(tp_allreduce_ffn_end_kernel<true>, dim3((unsigned) grid), dim3(kTpThreads), 0, (cudaStream_t) stream, f,
                        rows, width, link);
     } else {
