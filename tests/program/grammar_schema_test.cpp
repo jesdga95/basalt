@@ -20,6 +20,7 @@ static void test_scalars() {
     CHECK(i && ok(i, "-12") && ok(i, "0") && !pre(i, "1.") && !pre(i, "01"));
     auto f = build(R"({"type":"number"})");
     CHECK(f && ok(f, "1.5e-3") && ok(f, "-0.25") && !pre(f, "1,5"));
+    CHECK(f && ok(f, "1e-05") && ok(f, "2.5E+08") && !ok(f, "1e-") && !pre(f, "01"));
     auto s = build(R"({"type":"string"})");
     CHECK(s && ok(s, "\"a b\\n\\u00e9\"") && !pre(s, "\"a\nb") && !pre(s, "a"));
     auto sl = build(R"({"type":"string","minLength":2,"maxLength":3})");
