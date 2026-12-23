@@ -3,6 +3,7 @@ when a session is named, an explicit date wins, and previews create no pin."""
 from __future__ import annotations
 
 import http.client
+import itertools
 import json
 import unittest
 from contextlib import contextmanager
@@ -18,6 +19,12 @@ from serve.util.text import ByteTokenizer
 
 TEMPLATE = (Path(__file__).resolve().parent / "fixtures" / "museglimmer_chat_template.jinja").read_text(encoding="utf-8")
 USER = [{"role": "user", "content": "hi"}]
+PICTURE = [{"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]
+PICTURE_TURN = [{"role": "user", "content": PICTURE}]
+OVER_CONTEXT_TURN = [{"role": "user", "content": "x" * 8192}]
+# Two turns the prompt refuses: a picture with no vision on the server, and a prompt over the context.
+# Each pins nothing when it is the first turn, and moves nothing when it is an override.
+REJECTIONS = (("an image with no vision", PICTURE_TURN), ("a prompt over the context", OVER_CONTEXT_TURN))
 DAY_ONE, DAY_TWO = datetime(2026, 1, 2), datetime(2026, 1, 3)
 
 
@@ -83,6 +90,16 @@ class SessionDatePin(unittest.TestCase):
         self.assertEqual(first, second)  # identical ids: the whole prefix, date line included, is reused
         self.assertEqual(self.pinned("s1"), "2026-01-02")
 
+    def test_the_first_render_keeps_the_date_the_request_read(self):
+        # the clock moves between the dialect's read and the render: the prompt keeps the resolved date,
+        # not whatever the template's own clock says when the render happens
+        with patch("serve.models.museglimmer.datetime") as clock:
+            days = itertools.cycle([DAY_ONE, DAY_TWO])
+            clock.now.side_effect = lambda: next(days)
+            self.assertEqual(self.chat(session="s1")[0], 200)
+        self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+        self.assertEqual(self.pinned("s1"), "2026-01-02")
+
     def test_no_session_header_uses_todays_date_each_request(self):
         with clock_at(DAY_ONE):
             self.chat()
@@ -113,6 +130,74 @@ class SessionDatePin(unittest.TestCase):
     def test_invalid_explicit_date_is_a_400(self):
         self.assertEqual(self.chat(session="s1", chat_template_kwargs={"current_date": "2026-1-2"})[0], 400)
         self.assertEqual(self.pinned("s1"), None)  # a refused render pins nothing
+
+    def test_a_rejected_first_turn_leaves_no_pin(self):
+        for session, (why, body) in zip(("s1", "s2"), REJECTIONS):
+            with self.subTest(why=why), clock_at(DAY_TWO):
+                self.assertEqual(self.chat(session=session, messages=body, max_tokens=20)[0], 400)
+                self.assertIsNone(self.pinned(session))
+                self.assertEqual(self.chat(session=session)[0], 200)    # the first valid render pins today
+                self.assertIn("Current date: 2026-01-03.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+
+    def test_a_rejected_override_keeps_the_prior_pin(self):
+        for session, (why, body) in zip(("s1", "s2"), REJECTIONS):
+            with self.subTest(why=why), clock_at(DAY_ONE):
+                self.assertEqual(self.chat(session=session)[0], 200)
+                self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+                with clock_at(DAY_TWO):
+                    status, _ = self.post("/v1/chat/completions",
+                                          {"model": "glimmer", "messages": body, "max_tokens": 20,
+                                           "chat_template_kwargs": {"current_date": "2026-01-04"}}, session)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(self.post("/v1/chat/completions", {"model": "glimmer", "messages": USER,
+                                                                        "max_tokens": 20}, session)[0], 200)
+                    self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+
+    @contextmanager
+    def counting(self):
+        """The production engine counts a text prompt in generate: `prepare` renders it and returns it, and the
+        context refusal arrives while the reply is primed. `MockEngine` has no `takes_text`, so without this the
+        over-context case would be refused in `prepare` and never reach that later refusal."""
+        def counted(ids, max_new, sampling, cancel, embeddings=None, session=None, stamps=None):
+            ids.settle(len(ids.ids()), max_new, self.svc.engine.max_context)
+            yield 0
+
+        with patch.object(self.svc.engine, "takes_text", True, create=True), \
+             patch.object(self.svc.engine, "generate", counted):
+            yield
+
+    def test_a_rejected_first_turn_leaves_no_pin_on_the_text_path(self):
+        for stream, session in ((False, "s1"), (True, "s2")):
+            with self.subTest(stream=stream), clock_at(DAY_TWO), self.counting():
+                body = {"model": "glimmer", "messages": OVER_CONTEXT_TURN, "max_tokens": 20, "stream": stream}
+                self.assertEqual(self.post("/v1/chat/completions", body, session)[0], 400)
+                self.assertIsNone(self.pinned(session))
+            with clock_at(DAY_TWO):
+                self.assertEqual(self.chat(session=session)[0], 200)   # the first valid render pins today
+                self.assertIn("Current date: 2026-01-03.",
+                              self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+
+    def test_a_rejected_override_keeps_the_prior_pin_on_the_text_path(self):
+        for stream, session in ((False, "s1"), (True, "s2")):
+            with self.subTest(stream=stream), clock_at(DAY_ONE):
+                self.assertEqual(self.chat(session=session)[0], 200)
+                self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+                with clock_at(DAY_TWO), self.counting():
+                    body = {"model": "glimmer", "messages": OVER_CONTEXT_TURN, "max_tokens": 20, "stream": stream,
+                            "chat_template_kwargs": {"current_date": "2026-01-04"}}
+                    self.assertEqual(self.post("/v1/chat/completions", body, session)[0], 400)
+                with clock_at(DAY_TWO):
+                    self.assertEqual(self.chat(session=session)[0], 200)
+                    self.assertIn("Current date: 2026-01-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+
+    def test_responses_and_messages_refuse_a_text_prompt_without_pinning(self):
+        with clock_at(DAY_TWO), self.counting():
+            self.assertEqual(self.post("/v1/responses", {"model": "glimmer", "input": "x" * 8192,
+                                                         "max_output_tokens": 20}, "resp")[0], 400)
+            self.assertEqual(self.post("/v1/messages", {"model": "glimmer", "messages": OVER_CONTEXT_TURN,
+                                                        "max_tokens": 20}, "anth")[0], 400)
+        self.assertIsNone(self.pinned("resp"))
+        self.assertIsNone(self.pinned("anth"))
 
     def test_apply_template_honors_the_pin_but_creates_none(self):
         with clock_at(DAY_ONE):
