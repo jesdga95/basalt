@@ -796,6 +796,7 @@ void test_mixed_union_and_param_close_exclusion() {
                    err.find(cyclic) == err.rfind(cyclic);
         };
         CHECK(refused(R"({"$ref":"#/$defs/n","$defs":{"n":)" + merging("#/$defs/n") + "}}"));
+        CHECK(refused(merging("#")));
         auto twice = build(R"({"allOf":[{"$ref":"#/$defs/d"},{"type":"object","properties":{"q":{"type":"integer"}}}],"$defs":{"d":{
             "type":"object","properties":{"x":{"allOf":[{"type":"object","properties":{"k":{"$ref":"#/$defs/d"}}},
                                                         {"type":"object","properties":{"z":{"type":"integer"}}}]}}}}})");
