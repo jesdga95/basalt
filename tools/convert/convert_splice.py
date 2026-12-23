@@ -607,6 +607,18 @@ def dspark_record(size: int) -> dict:
     return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
 
 
+def check_replace_dspark(a, ap) -> None:
+    if a.replace_dspark and (
+        not a.into or not a.undo_dir or not a.dspark
+        or a.dfly or a.drafter or a.dmtp or a.roll_back
+        or a.mtp or a.splice or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.dense_i8
+        or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2
+        or a.verify or a.nvfp4 or a.dense_q6k or a.force or a.name or a.trunk_bf16
+        or a.mtp_source or a.mtp_dense or a.draft_vocab or a.head
+    ):
+        ap.error("--replace-dspark takes --dspark, --into and --undo-dir, and nothing else")
+
+
 def add_dspark(a) -> None:
     """--dspark with --into: the drafter joins a pack that exists, whose other sections stay where and as they are."""
     pack = Path(a.into)

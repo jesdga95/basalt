@@ -199,7 +199,7 @@ import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
-from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
+from convert_splice import (add_dense_i8, add_dspark, check_dspark, check_replace_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
@@ -743,15 +743,7 @@ def main():
         or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
     ):
         ap.error("--dry-run goes with --gguf conversion only")
-    if a.replace_dspark and (
-        not a.into or not a.undo_dir or not a.dspark
-        or a.dfly or a.drafter or a.dmtp or a.roll_back
-        or a.mtp or a.splice or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.dense_i8
-        or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2
-        or a.verify or a.nvfp4 or a.dense_q6k or a.force or a.name or a.trunk_bf16
-        or a.mtp_source or a.mtp_dense or a.draft_vocab or a.head
-    ):
-        ap.error("--replace-dspark takes --dspark, --into and --undo-dir, and nothing else")
+    check_replace_dspark(a, ap)
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
                 or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
