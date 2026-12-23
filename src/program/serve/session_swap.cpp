@@ -264,24 +264,16 @@ bool SessionRuntime::next_batch_window() {
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
-void SessionRuntime::enc_command(const std::string& cmd) {
+SessionRuntime::EncOutcome SessionRuntime::enc_run_job(
+    const std::string& cmd, const std::vector<basalt::model::ModelSession::ImageKvHold>& holds,
+    basalt::model::ModelSession* sp) {
+    basalt::model::ModelSession& S = *sp;
     const bool video = cmd.rfind("ENCV ", 0) == 0;
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
-    std::vector<std::string> replies;
-    std::string fail;
-    std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
-    for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
-        const BSlot& sl = bs[b];
-        if (!sl.swapped)
-            holds[b] = {std::max<int64_t>((int64_t) sl.ids.size(), sl.active ? sl.p : 0), sl.active};
-    }
-    // Slot 0 also serves the solo path. Keep both books' positions if they name the same model session.
-    if (solo_out != nullptr || live_ok || solo_busy) {
-        const auto& ids = solo_out != nullptr ? solo_out->live : live;
-        holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
-        holds[0].active = holds[0].active || solo_busy;
-    }
-    session().images_begin(holds);
+    EncOutcome out;
+    std::vector<std::string>& replies = out.replies;
+    std::string& fail = out.fail;
+    S.images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
@@ -295,10 +287,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
-        if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
+        if (!S.reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
+        if (!S.reads_patches() && !S.reads_video()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
-        } else if (!session().reads_patches()) {   // the model's own processor
+        } else if (!S.reads_patches()) {   // the model's own processor
             std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
             const int we = errno;
             if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
@@ -311,7 +303,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 return false;
             };
             if (fo) {
-                const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
+                const basalt::model::Result er = S.encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
                 if (!er.ok() && fail.empty()) fail = er.message;
                 std::fclose(fo);
             }
@@ -333,7 +325,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
-                    const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
+                    const basalt::model::Result er = S.encode_patches(part, v.canvas.w, v.canvas.h, rows);
                     if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
                     else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
                 }
@@ -375,7 +367,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             basalt::model::ImageGrid grid;
             const auto te = Clock::now();
             const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+                                                           : S.encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
             if (basalt::core::diagnostics().decode_timing)
                 basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
@@ -401,11 +393,101 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                               std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
         }
     }
-    session().images_done();
-    // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
+    S.images_done();
+    // the engine log keeps the refusal beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
-    if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
-    else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
+    return out;
+}
+
+void SessionRuntime::enc_worker_loop() {
+    for (;;) {
+        EncJob job;
+        {
+            std::unique_lock<std::mutex> lk(enc_mu_);
+            enc_cv_.wait(lk, [&] { return enc_stop_ || !enc_queue_.empty(); });
+            if (enc_stop_ && enc_queue_.empty()) return;
+            job = std::move(enc_queue_.front());
+            enc_queue_.pop_front();
+            enc_busy_ = true;
+        }
+        EncOutcome out;
+        try {
+            std::lock_guard<std::mutex> run(enc_run_mu_);
+            out = enc_run_job(job.cmd, job.holds, sessions_[0].get());
+        } catch (const std::exception& e) {
+            out.fail = e.what();
+        } catch (...) {
+            out.fail = "image encoding failed";
+        }
+        {
+            std::lock_guard<std::mutex> lk(enc_mu_);
+            enc_busy_ = false;
+            for (std::string& r : out.replies) enc_out_.push_back(std::move(r));
+            if (!out.fail.empty()) enc_out_.push_back("ENC ERR " + out.fail);
+        }
+        enc_cv_.notify_all();
+    }
+}
+
+bool SessionRuntime::enc_working() {
+    std::lock_guard<std::mutex> lk(enc_mu_);
+    return enc_busy_ || !enc_queue_.empty() || !enc_out_.empty();
+}
+
+void SessionRuntime::enc_poll() {
+    std::deque<std::string> lines;
+    {
+        std::lock_guard<std::mutex> lk(enc_mu_);
+        if (enc_out_.empty()) return;
+        lines.swap(enc_out_);
+    }
+    for (const std::string& l : lines) std::printf("%s\n", l.c_str());
+    std::fflush(stdout);
+}
+
+void SessionRuntime::stop_enc_worker() {
+    {
+        std::lock_guard<std::mutex> lk(enc_mu_);
+        enc_stop_ = true;
+        enc_queue_.clear();
+    }
+    enc_cv_.notify_all();
+    if (enc_thread_.joinable()) enc_thread_.join();
+}
+
+void SessionRuntime::enc_command(const std::string& cmd) {
+    const bool video = cmd.rfind("ENCV ", 0) == 0;
+    const bool retain = cmd.rfind("ENCM ", 0) == 0;
+    std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
+    for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
+        const BSlot& sl = bs[b];
+        if (!sl.swapped)
+            holds[b] = {std::max<int64_t>((int64_t) sl.ids.size(), sl.active ? sl.p : 0), sl.active};
+    }
+    // Slot 0 also serves the solo path. Keep both books' positions if they name the same model session.
+    if (solo_out != nullptr || live_ok || solo_busy) {
+        const auto& ids = solo_out != nullptr ? solo_out->live : live;
+        holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
+        holds[0].active = holds[0].active || solo_busy;
+    }
+    // An offloaded encoder owns its card and buffers: while decode windows run, ENC goes to the encoder worker instead
+    // of holding the serving thread. Video and retained rows (media_cache) stay synchronous.
+    if (!video && !retain && o.batch > 0 && batch_on() && sessions_[0]->encode_on_worker()) {
+        {
+            std::lock_guard<std::mutex> lk(enc_mu_);
+            if (!enc_thread_.joinable()) enc_thread_ = std::thread([this] { enc_worker_loop(); });
+            enc_queue_.push_back({cmd, std::move(holds)});
+        }
+        enc_cv_.notify_one();
+        return;
+    }
+    EncOutcome out;
+    {
+        std::lock_guard<std::mutex> run(enc_run_mu_);
+        out = enc_run_job(cmd, holds, &session());
+    }
+    if (!out.fail.empty()) std::printf("ENC ERR %s\n", out.fail.c_str());
+    else for (const std::string& r : out.replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
 }
 

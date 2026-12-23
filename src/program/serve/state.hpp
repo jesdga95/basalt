@@ -224,6 +224,10 @@ public:
     virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
+    /// Whether an asynchronous encoder job is still queued, running or has a reply to print.
+    virtual bool enc_working() { return false; }
+    /// Prints any finished encoder replies (serving thread only).
+    virtual void enc_poll() {}
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
