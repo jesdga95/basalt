@@ -70,11 +70,10 @@ size_t Session::running_bytes() const {
 
 // A checkpoint is each card's rings as they lie, its layers side by side in a cell: over other cards the same number of bytes
 // is another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
-std::string Session::state_layout() const {
-    if (m_.tensor()) return "rings halves";
-    std::string s = "rings cut";
-    for (int c = 1; c < m_.cut().cards(); ++c) s += " " + std::to_string(m_.cut().begin(c));
-    return s;
+bool Session::disk_identity_extra(std::string& out) const {
+    out = m_.tensor() ? "rings halves" : "rings cut";
+    for (int c = 1; !m_.tensor() && c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    return true;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {

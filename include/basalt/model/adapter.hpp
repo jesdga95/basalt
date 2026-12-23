@@ -318,6 +318,10 @@ public:
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors, or how the running state
+    /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
+    /// Returns false when a configured external input cannot be identified and disk caching must stay off.
+    virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
@@ -488,9 +492,6 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
-    /// How the running state lies over the cards, for a model whose checkpoints do not say it themselves: part of the disk
-    /// tier's identity, so a conversation saved over other cards is never taken for one of this start's. Empty: one layout.
-    virtual std::string state_layout() const { return {}; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file.
