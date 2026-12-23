@@ -17,7 +17,7 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
 from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
-from serve.util.config_json import load_config_json
+from serve.util.config_json import load_config_json, without_comments
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
 from serve.util.text import THINK_CLOSE_MAX, valid_think_close, valid_think_close_seq
@@ -230,10 +230,11 @@ def config_dir(path: str) -> Path:
     return Path(os.path.abspath(path)).parent
 
 
-def read_config(path: str) -> dict:
-    """The file's object, of this format and version; ValueError for anything else."""
+def read_config(path: str, text: str | None = None) -> dict:
+    """The file's object, of this format and version; ValueError for anything else. `text` stands for what the file holds:
+    a change is checked before it is written."""
     try:
-        raw = load_config_json(path)
+        raw = load_config_json(path) if text is None else json.loads(without_comments(text))
     except OSError as e:
         raise ValueError(f"cannot read: {e.strerror or e}") from None
     except json.JSONDecodeError as e:
@@ -259,37 +260,44 @@ def read_config(path: str) -> dict:
 SECRET_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd"})
 
 
+HIDDEN = "(hidden)"                         # stands for a secret's value wherever a person or a model reads the settings
+
+
 def secret_name(name) -> bool:
-    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): never shown."""
+    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): its value is never shown.
+    The engine's own flags hold none (`turn-token` is a token's number)."""
     words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", str(name)).lower())
-    return not SECRET_WORDS.isdisjoint(words)
+    return not SECRET_WORDS.isdisjoint(words) and config_name(name) not in ENGINE_FLAGS
 
 
 def without_secrets(value):
-    """`value` with every field whose name may hold a secret dropped, at any depth."""
+    """`value` with the value of every field whose name may hold a secret hidden, at any depth."""
     if isinstance(value, dict):
-        return {k: without_secrets(v) for k, v in value.items() if not secret_name(k)}
+        return {k: HIDDEN if secret_name(k) else without_secrets(v) for k, v in value.items()}
     if isinstance(value, list):
         return [without_secrets(v) for v in value]
     return value
 
 
 def words_without_secrets(words: list[str]) -> list[str]:
-    """Command-line words with every flag whose name may hold a secret dropped, and its value with it."""
+    """Command-line words with the value of every flag whose name may hold a secret hidden."""
     out, i = [], 0
     while i < len(words):
         flag, eq, _ = words[i].partition("=")
-        if flag.startswith("-") and secret_name(flag.lstrip("-")):
-            i += 1 if eq or i + 1 == len(words) or words[i + 1].startswith("--") else 2
-            continue
         out.append(words[i])
+        if flag.startswith("-") and secret_name(flag.lstrip("-")):
+            if eq:
+                out[-1] = f"{flag}={HIDDEN}"
+            elif i + 1 < len(words) and not words[i + 1].startswith("--"):
+                out.append(HIDDEN)
+                i += 1
         i += 1
     return out
 
 
 def settings_view(config: str | None, cli: list[str]) -> dict:
     """What the server was started with, for the console chat (/api/salty/config): the --config file as written and
-    the command line as typed, with no secret in either."""
+    the command line as typed, with every secret's value hidden."""
     view = {"command_line": words_without_secrets(cli)}
     if config:
         view["config_path"] = os.path.abspath(config)
@@ -297,18 +305,20 @@ def settings_view(config: str | None, cli: list[str]) -> dict:
     return view
 
 
-def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] | None = None) -> ConfigFile:
+def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] | None = None,
+                     text: str | None = None) -> ConfigFile:
     """A --config JSON file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
     whole server shares; `engine` what applies to every model that takes it; each entry of `models` names one model, and
     its settings win over `engine`'s. Engine flags map to values (true: switch, false: off, a list: several values). Paths
     are relative to the file; ValueError for anything else. Given `errors`, a setting that is wrong adds its message there
-    and the rest is still read (the file's structure must be right to get that far); without it the first one is raised."""
+    and the rest is still read (the file's structure must be right to get that far); without it the first one is raised.
+    `text`: as in read_config."""
     def refuse(e: ValueError) -> None:
         if errors is None:
             raise e
         errors.append(str(e))
 
-    raw = read_config(path)
+    raw = read_config(path, text)
     server, shared, entries = raw.get("server", {}), raw.get("engine", {}), raw["models"]
     for k, v in (("server", server), ("engine", shared)):
         if not isinstance(v, dict):
@@ -379,10 +389,11 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     return ConfigFile(server_argv, models)
 
 
-def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) -> list[tuple]:
+def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, text: str | None = None) -> list[tuple]:
     """parse_settings() for each model the server runs: the --config file's entries, else the command line's one.
     `refused(path, group)` says a model has no such engine flag; a top-level setting it refuses is left out of that model's
-    words and named in `a.skipped`. With --config the command line's settings apply to every entry."""
+    words and named in `a.skipped`. With --config the command line's settings apply to every entry.
+    `text`: as in read_config."""
     a_cli = ap.parse_known_args(cli)[0]
     if not a_cli.config:
         return [parse_settings(ap, cli)]
@@ -390,7 +401,7 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
     if given:
         verb = "is" if len(given) == 1 else "are"
         raise ValueError(f"{' and '.join(given)} {verb} not supported when using a config file")
-    cfg = load_config_file(a_cli.config, ap)
+    cfg = load_config_file(a_cli.config, ap, text=text)
     # the engine probes of every entry run at once; one probe per distinct (model file, flag group)
     probes = list(dict.fromkeys((entry.path, tuple(group)) for entry in cfg.models for group in engine_groups(entry.shared_words)))
     answers = dict(zip(probes, parallel_map(lambda p: refused(p[0], list(p[1])), probes))) if refused is not None else {}

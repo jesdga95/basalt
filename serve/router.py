@@ -39,6 +39,7 @@ from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
+from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
@@ -142,6 +143,7 @@ class Router(RouterStatus):
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
+        self.session_dates = SessionDates(POOL_SESSION_LIMIT)   # one pin per session, shared by all replicas
 
     def replicas_for(self, svc):
         return self.pools.get(svc, (svc,))

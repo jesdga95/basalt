@@ -604,19 +604,17 @@ int cache_size(Context& context) {
                              "the expert cache's last %lld slots until a request needs them",
                      (long long) kv_floor, (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
     if (o.expert_cache > 0) {
-        basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
-                     (long long) xcache.slots(), xcache.gib());
+        const char* policy = profile.empty()
+            ? "compulsory-miss (fills with whatever the run routes first)."
+            : "PROFILE, ranked by routing frequency, no eviction.";
+        basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is %s",
+                     (long long) xcache.slots(), xcache.gib(), policy);
         xcache.set_per_layer_admission(false);
         // A GPU expert and the CPU's compute the same quantized expert with different float order, so a near-tie can
         // flip against a cache-off run; neither output is more correct than the other.  (native_expert_parity,
         // expert_parity and the grouped kernels' tests check the kernels themselves.)
-        basalt::log::info("basalt generate", "the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
-                     "                 so a reply can differ slightly from a run without the cache (same quality).");
-        if (profile.empty()) {
-            basalt::log::raw("                 compulsory-miss (fills with whatever the run routes first).\n");
-        } else {
-            basalt::log::raw("                 PROFILE, ranked by routing frequency, no eviction.\n");
-        }
+        basalt::log::info("basalt generate", "the GPU computes the experts in the cache; it rounds differently from the CPU, "
+                     "so a reply can differ slightly from a run without the cache (same quality).");
     }
 
     context.peer_prompt_bytes = peer_prompt_bytes;

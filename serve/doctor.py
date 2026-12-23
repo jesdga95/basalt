@@ -129,7 +129,8 @@ Check = tuple[str, bool, str]               # (id, ok, text)
 def settings_checks(argv: list[str]) -> list[Check]:
     """The model files and listeners, read the way the server reads them, one check per line."""
     from serve.config import build_parser, model_settings
-    from serve.server import check_listener, check_web_listener, model_file_problems
+    from serve.server import check_listener, check_web_listener
+    from serve.start_checks import model_file_problems
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
     if config and not os.path.isfile(config):

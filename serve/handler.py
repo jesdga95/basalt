@@ -18,12 +18,13 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
+from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
@@ -79,6 +80,12 @@ OWN_PAGE_ROUTES = {
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
+    "/api/salty/propose": "a config change can be proposed",
+    "/api/salty/save": "the config can be changed",
+    "/api/config/read": "the config can be read",
+    "/api/config/check": "a config can be checked",
+    "/api/config/merge": "a config edit can be merged",
+    "/api/config/save": "the config can be changed",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -103,6 +110,8 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
+    "/api/config/merge", "/api/config/save",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -183,6 +192,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
             return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
+        def _session_date_kw(self, kw, req, session, *, pin: bool = True):
+            """Template kwargs with the session's pinned date, and the call that pins it once the prompt has rendered."""
+            return session_date_kw(router.session_dates, self.svc.dialect, kw, req, session, pin=pin)
+
         def log_message(self, fmt, *args):
             pass
 
@@ -192,10 +205,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_header("X-Request-Id", self.live.id)
             super().end_headers()
 
-        def _open_live(self, rid: str, req: dict) -> None:
+        def _open_live(self, rid: str, req: dict, session=None) -> None:
             """Register this request under its response id (and the client's x-client-request-id) for answer now."""
-            client = (self.headers.get("x-client-request-id") or "").strip()[:256] or None
-            self.live = router.live.open(rid, self._session_id(req), client)
+            self.live = router.live.open(rid, self._session_id(req) if session is None else session, (self.headers.get("x-client-request-id") or "").strip()[:256] or None)
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
@@ -310,7 +322,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.end_headers()
 
         def _stream_error(self, obj) -> None:
-            """An error after the stream's headers went out (a request that waited for a swap), in the API's own form."""
+            """An error after the stream's headers went out, in the API's own form."""
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
             if path == "/v1/messages":
@@ -492,7 +504,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
                 if self._authorized():
-                    stream_state(self, self.server.ui_state)
+                    stream_state(self, self.server.ui_state,
+                                 may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
@@ -622,6 +635,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path in ("/api/salty/propose", "/api/salty/save"):
+                    return self._salty_change(path, req)
+                if path.startswith("/api/config/"):
+                    return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')

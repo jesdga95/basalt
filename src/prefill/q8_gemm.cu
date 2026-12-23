@@ -495,6 +495,7 @@ void gemm_persist_kernel(const __grid_constant__ Args p) {
     persist_stage(p, (int) blockIdx.x, (int) gridDim.x, raw);
 }
 
+template <bool Pad>
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
                                                int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
     const int64_t nb = cols >> 5;
@@ -513,7 +514,8 @@ __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int6
     char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
             (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
     *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
-    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+    if constexpr (Pad) store_act_scale<8>(scales + k * sc_ld, r, rows, sc_ld, d);
+    else if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
 }
 
 __global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -529,7 +531,7 @@ __global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, in
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
     codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
-    if (lane == 0) scales[k * sc_ld + r] = d;
+    store_act_scale<32>(scales + k * sc_ld, r, rows, sc_ld, d);
 }
 
 // quantize_q8_planes_vec4_kernel over 16-bit rows: a warp takes four blocks of 32, a lane four values (8 bytes)
@@ -556,7 +558,7 @@ __global__ void quantize_q8_planes_h4_kernel(const uint16_t* __restrict__ x, boo
     char4 q{(signed char) __float2int_rn(v0 * id), (signed char) __float2int_rn(v1 * id),
             (signed char) __float2int_rn(v2 * id), (signed char) __float2int_rn(v3 * id)};
     *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
-    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+    store_act_scale<8>(scales + k * sc_ld, r, rows, sc_ld, d);
 }
 
 // quantize_q8_planes_scalar_kernel over 16-bit rows (one warp a block of 32)
@@ -575,7 +577,7 @@ __global__ void quantize_q8_planes_h_kernel(const uint16_t* __restrict__ x, bool
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
     codes[r * cols + (k << 5) + lane] = (int8_t) __float2int_rn(v * id);
-    if (lane == 0) scales[k * sc_ld + r] = d;
+    store_act_scale<32>(scales + k * sc_ld, r, rows, sc_ld, d);
 }
 
 // one Q8_0 block a warp: lane l moves code l; lane 0 the scale, into the transposed plane (row r's block k at
@@ -696,7 +698,9 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     const int64_t nblocks = rows * (cols >> 5);
     if (((uintptr_t) x & 15) == 0 && (ld & 3) == 0 && (((uintptr_t) act) & 3) == 0) {
         const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
-        quantize_q8_planes_vec4_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        const auto kernel = rows == act_scale_ld(rows) ? quantize_q8_planes_vec4_kernel<false>
+                                                       : quantize_q8_planes_vec4_kernel<true>;
+        kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
             x, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols));
     } else {
         const unsigned grid = (unsigned) ((nblocks + 7) / 8);

@@ -204,7 +204,7 @@ class Monitor:
                 record["finished_at"] = time.time()
                 record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
                 if record["http_status"] is None and record["state"] != "error":
-                    record["http_status"] = 200          # SSE replies never go through _json
+                    record["http_status"] = 200          # a stream that did not fail never goes through _json
                 if record["state"] != "error":
                     record["state"] = "completed"
                 if not record["timings"]:
