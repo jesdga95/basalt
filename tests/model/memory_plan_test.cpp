@@ -286,6 +286,23 @@ int main() {
         CHECK(dense.verdict == "fits");
     }
 
+    // A peer can hold copies of the main card's experts. A short profile leaves unranked experts on the CPU.
+    {
+        MemoryPlan p;
+        p.experts_total = 4;
+        p.cards.resize(2);
+        p.cards[0].experts = p.cards[0].experts_full = 3;
+        p.cards[1].experts = p.cards[1].experts_full = 2;
+        p.host.experts = 1;
+        settle(p);
+        CHECK(!p.fits_full());
+        CHECK(p.verdict == "ram");
+        p.host.experts = 0;   // one of the peer's slots now holds the fourth expert
+        settle(p);
+        CHECK(p.fits_full());
+        CHECK(p.verdict == "fits");
+    }
+
     const Planner planner;
     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
     {
