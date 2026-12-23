@@ -123,6 +123,8 @@ public:
     bool join(void* stream, std::string& err);
     /// Main-card event recorded when the last `run`'s return transfer into main-card memory completes (opaque cudaEvent_t).
     void* done_event() const;
+    /// True when verified main-to-peer P2P transfers are active (false on the mapped-host fallback).
+    bool p2p_active() const;
 
 private:
     struct Impl;
