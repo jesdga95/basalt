@@ -107,6 +107,8 @@ struct BlockDrafter {
 struct SelfDrafter {
     int block = 0, mask_id = -1;        ///< the rows of a draft pass, the anchor's among them
     float coreset_top_p = 0.0f;         ///< the routed experts' block-wide coreset (0: none)
+    int skip_from = 0, skip_to = 0;     ///< the layers [from, to) the pass leaves out
+    bool skips(int il) const { return il >= skip_from && il < skip_to; }
 };
 
 struct Geometry {

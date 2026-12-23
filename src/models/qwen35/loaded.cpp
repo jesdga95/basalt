@@ -247,7 +247,11 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         const MetaValue *mask = gg.get("qwen35.block_draft.mask_token_id"), *p = gg.get("qwen35.block_draft.coreset_top_p");
         w.self.block = 8;   // the anchor and seven drafts: the default window of a routed-expert model
         w.self.mask_id = mask ? (int) mask->u : -1;
-        w.self.coreset_top_p = p ? (float) p->num() : 0.0f;
+        // a rougher pass than the checkpoint's own (its coreset, every layer) drafts more tokens a second: a smaller coreset,
+        // and the middle fifth of the layers left out, which costs the fewest drafts
+        w.self.coreset_top_p = p ? std::min((float) p->num(), 0.7f) : 0.0f;
+        w.self.skip_from = 2 * g.n_layers / 5;
+        w.self.skip_to = 3 * g.n_layers / 5;
         if (w.self.mask_id < 0 || w.self.mask_id >= g.n_vocab) {
             err = "qwen35: the pack's block-diffusion drafter has no mask token";
             return false;

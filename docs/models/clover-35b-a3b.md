@@ -14,8 +14,8 @@ One `.basalt` file (19.8 GiB) built from the BF16 checkpoint ([Diffuspace/Clover
 
 On by default (`--spec` default 8, the most it takes; `--spec 0` turns it off).
 
-- **The draft pass.** One pass of all 40 layers over a block of eight rows, the last token and seven masks. Every row sees the whole block and the conversation before it, and each mask's likeliest token is a draft. The verify window that follows is the ordinary one, so output is the token-for-token output of plain decoding, greedy or sampled.
-- **What differs from a verify window.** Attention sees the whole block. A gated delta-net layer adds a convolution over the rows to the right and replaces the recurrence by a softmax over the block's keys and one entry for the committed state. The block's rows share one reduced set of experts.
+- **The draft pass.** One pass of 32 of the 40 layers (all but 16 to 23) over a block of eight rows, the last token and seven masks. Every row sees the whole block and the conversation before it, and each mask's likeliest token is a draft. The verify window that follows is the ordinary one, so output is the token-for-token output of plain decoding, greedy or sampled.
+- **What differs from a verify window.** Attention sees the whole block. A gated delta-net layer adds a convolution over the rows to the right and replaces the recurrence by a softmax over the block's keys and one entry for the committed state. The block's rows share one reduced set of experts: those that hold 0.7 of the block's routing weight, where the checkpoint's own pass keeps 0.9. That and the layers left out make rougher drafts in less time; the verify window still decides every token.
 - **State.** The pass never writes the recurrent state. Its attention cells are the ones the verify window writes next, so nothing is rolled back.
 - **Slots.** Up to 8 running requests draft together in one pass. With more, a round takes one row a request and nothing drafts.
 

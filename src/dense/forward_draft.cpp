@@ -16,6 +16,7 @@ void self_body(Model& m, SessionState& st, int T, int64_t pos) {
     kernels::PdlScope pdl(true);
     embed_rows(m, b.tok, T, s);
     for (int il = m.lb; il < m.le; ++il) {
+        if (w.self.skips(il)) continue;
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
             draft_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
@@ -113,6 +114,7 @@ bool self_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchors
             kernels::PdlScope pdl(true);
             embed_rows(m, b.tok, R, s);
             for (int il = m.lb; il < m.le; ++il) {
+                if (w.self.skips(il)) continue;
                 const Layer& L = w.layers[(size_t) il];
                 if (L.kind == Mixer::Gdn) draft_gdn(m, *sts[0], L, m.gdn_index[(size_t) il], B, s, S);
                 else batch_attn(m, L, m.attn_index[(size_t) il], R, tab.ameta.tile0[S], ntl, s);
