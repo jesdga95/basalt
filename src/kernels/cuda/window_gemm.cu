@@ -500,6 +500,12 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
     tickets = p.ks > 1 ? (size_t) p.tiles * (c.rounds ? 2 : 1) : 0;
 }
 
+int64_t early_rows(const Call& c) {
+    if (c.fmt != Format::Nvfp4 || c.n != 1) return 0;
+    const Plan p = plan_for(c);
+    return p.whole < c.m[0].rows ? p.whole : 0;
+}
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
     const int groups = (T + kRows - 1) / kRows;
@@ -518,6 +524,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
+    if (c.ready && (c.fmt != Format::Nvfp4 || c.n != 1 || c.epi != Epilogue::Store || groups > 1)) refuse("tiles marked as they come", c);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
@@ -576,6 +583,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     a.act_out = (uint16_t*) c.act_out;
     a.partial = ws.partial;
     a.tickets = ws.tickets;
+    a.ready = c.ready;
+    a.ready_seq = c.ready_seq;
     if (k.fn_tm) {
         TmArgs t{};
         t.a = a;

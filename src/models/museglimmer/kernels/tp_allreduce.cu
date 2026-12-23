@@ -631,32 +631,58 @@ struct RowSum {
     const float* next_w = nullptr;
     uint16_t* act = nullptr;
     float* xn = nullptr;
+    TpEarly early;   // y's product may still run
 };
+
+// Tile t of 128 values of every row of y is written. False when it never comes. The product still runs on this SM: the looks are
+// far apart, and relaxed (an acquire drops the SM's L1, where the product keeps its activations).
+__device__ __forceinline__ bool wait_ready(const TpEarly& e, int t, uint32_t* err_flag) {
+    const uint64_t t0 = clock64();
+    while (__nv_atomic_load_n(const_cast<uint32_t*>(e.ready) + t, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE) != e.seq) {
+        if (clock64() - t0 > kSpinTimeoutCycles) {
+            if (err_flag) atomicExch(err_flag, 1u);
+            return false;
+        }
+        __nanosleep(400);
+    }
+    return true;
+}
+
+// The other card's flag, as wait_peer, beside a running product.
+__device__ __forceinline__ bool wait_peer_beside(const TpFlag* peer_flag, uint64_t gen, uint32_t* err_flag) {
+    const uint64_t t0 = clock64();
+    while (__nv_atomic_load_n(const_cast<uint64_t*>(&peer_flag->val), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_SYSTEM) < gen) {
+        if (clock64() - t0 > kSpinTimeoutCycles) {
+            if (err_flag) atomicExch(err_flag, 1u);
+            return false;
+        }
+        __nanosleep(200);
+    }
+    return ld_acquire_sys_u64(&peer_flag->val) >= gen;
+}
+
+// Every warp of the block but kSendWarp, whose flag's store may take as long as a row's way over PCIe.
+__device__ __forceinline__ void sync_but_sender() { asm volatile("barrier.cta.sync.aligned 1, %0;" ::"n"(kTpThreads - 32) : "memory"); }
+
+constexpr int kSumRegs = 64;   // a thread's registers: a block leaves half an SM's to the product it runs beside
 
 // One block a row slot. The flag's store waits until the row has landed, so a warp of its own makes it, and another waits for the
 // other card's flag; the rest read as soon as that one is up. Over PCIe an access costs a packet however small it is, so a thread
 // moves 16 codes at once and one warp a row's scales. A card sums its own partial as the other card reads it, so both hold the
-// same rows.
+// same rows. Beside a running product (TpEarly) the row crosses in two parts, each as its values come: the kernel is then up before
+// the product ends, takes y by the product's marks, and waits for the kernels before it only ahead of what they do not mark.
 template <bool kNext>
-__global__ void __launch_bounds__(kTpThreads) tp_sum_rows_kernel(RowSum f, int rows, int width, TpLink link) {
-    __shared__ uint32_t s_seen, s_abort;
+__global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int width, TpLink link) {
+    __shared__ uint32_t s_abort;
     __shared__ uint4 s_mine[kRowScales / 8], s_peer[kRowScales / 8];   // the two partials' scales, BF16
     const int slot = blockIdx.x, tile = link.tile_rows, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const bool holds = tid < width / 16;
-    const bool scales = lane < width / 256;   // of the two flag warps
+    const bool holds = tid < width / 16, beside = f.early.ready != nullptr;
     const float4* w4 = reinterpret_cast<const float4*>(f.w) + 4 * tid;
     const float4* n4 = reinterpret_cast<const float4*>(f.next_w) + 4 * tid;
-    float4 wv[4], nv[4];
-    if (holds) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            wv[j] = w4[j];
-            if constexpr (kNext) nv[j] = n4[j];
-        }
-    }
-    bk::pdl_wait();
-    uint64_t gen = link.gen[slot];
-    if (tid == 0) s_seen = (uint32_t) gen, s_abort = 0;
+    if (!beside) bk::pdl_wait();
+    uint64_t gen = __nv_atomic_load_n(link.gen + slot, __NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE);
+    if (tid == 0) s_abort = 0;
+    const int cut = beside ? f.early.values / 16 : 0;   // the threads of the early values
     for (int r = slot; r < rows; r += tile) {
         ++gen;
         const size_t off = ((size_t) (gen & 1) * tile + slot) * bk::tp_row_bytes(width);
@@ -664,50 +690,80 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_rows_kernel(RowSum f, int r
         const uint4* rx = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(link.rx) + off);
         const float4* y4 = reinterpret_cast<const float4*>(f.y + (size_t) r * width) + 4 * tid;
         float4* x4 = reinterpret_cast<float4*>(f.x + (size_t) r * width) + 4 * tid;
-        float4 yv[4], xv[4];
-        if (holds) {
-            const float4 v[4] = {y4[0], y4[1], y4[2], y4[3]};
-            float s = 0.f;
-            const uint4 c = bk::tp_row_codes16(v, s);
-            st_cs_v4(tx + tid, c);
-            if ((tid & 1) == 0) reinterpret_cast<uint16_t*>(s_mine)[tid >> 1] = bk::bf16_from_f32(s);
-            const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
-#pragma unroll
-            for (int j = 0; j < 4; ++j) yv[j] = bk::tp_row_values(cw[j], s), xv[j] = x4[j];
-        }
-        __syncthreads();
-        if (warp == kSendWarp && scales) st_cs_v4(tx + width / 16 + lane, s_mine[lane]);
-        __syncthreads();
-        if (tid == kSendWarp * 32) st_release_sys_u64(&link.my_flags[slot].val, gen);
-        if (tid == kRecvWarp * 32) {
-            if (!wait_peer(&link.peer_flags[slot], gen, link.err_flag)) s_abort = 1;
-            st_release_block_u32(&s_seen, (uint32_t) gen);
-        }
-        if (holds || warp == kRecvWarp)
-            while (ld_acquire_block_u32(&s_seen) != (uint32_t) gen) {}
-        if (r + tile >= rows) bk::pdl_launch_dependents();
-        uint4 pc{0, 0, 0, 0};
-        if (holds) pc = ld_cv_v4(rx + tid);
-        else if (warp == kRecvWarp && scales) s_peer[lane] = ld_cv_v4(rx + width / 16 + lane);
-        __syncthreads();
+        float4 yv[4], xv[4], wv[4];
         float ss = 0.f;
-        if (holds) {
-            const float s = bk::f32_from_bf16(reinterpret_cast<const uint16_t*>(s_peer)[tid >> 1]);
-            const uint32_t cw[4] = {pc.x, pc.y, pc.z, pc.w};
+        __syncthreads();
+        for (int part = cut > 0 ? 0 : 1; part < 2; ++part) {
+            const int t0 = part ? cut : 0, t1 = part ? width / 16 : cut;   // the part's threads, 8 a tile of the product
+            const int q = t0 / 16 + lane;                                  // a flag warp's 8 scales, of 16 threads
+            const bool in = tid >= t0 && tid < t1, scales = q < t1 / 16;
+            if (beside) {   // one warp polls; then every thread's own acquire makes its tile's values safe to read
+                if (warp == kRecvWarp) {
+                    for (int t = t0 / 8 + lane; t < t1 / 8; t += 32)
+                        if (!wait_ready(f.early, t, link.err_flag)) s_abort = 1;
+                    // More at once than a link takes backs up into the card's memory traffic, the running product's too: the
+                    // rows go one after the other, until the product is done.
+                    if (part == 0 && lane == 0)
+                        for (const uint64_t c = clock64(); clock64() - c < (uint64_t) slot * f.early.pace;) {
+                            if (__nv_atomic_load_n(const_cast<uint32_t*>(f.early.ready) + width / 128 - 1, __NV_ATOMIC_RELAXED,
+                                                   __NV_THREAD_SCOPE_DEVICE) == f.early.seq)
+                                break;
+                            __nanosleep(100);
+                        }
+                }
+                __syncthreads();
+                if (s_abort) return;
+                if (in) (void) __nv_atomic_load_n(const_cast<uint32_t*>(f.early.ready) + tid / 8, __NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE);
+            }
+            if (in) {
+                const float4 v[4] = {y4[0], y4[1], y4[2], y4[3]};
+                float s = 0.f;
+                const uint4 c = bk::tp_row_codes16(v, s);
+                st_cs_v4(tx + tid, c);
+                if ((tid & 1) == 0) reinterpret_cast<uint16_t*>(s_mine)[tid >> 1] = bk::bf16_from_f32(s);
+                const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float4 p = bk::tp_row_values(cw[j], s);
-                float4& v = yv[j];
-                v = make_float4(v.x + p.x, v.y + p.y, v.z + p.z, v.w + p.w);
-                ss = __fmaf_rn(v.x, v.x, ss);
-                ss = __fmaf_rn(v.y, v.y, ss);
-                ss = __fmaf_rn(v.z, v.z, ss);
-                ss = __fmaf_rn(v.w, v.w, ss);
+                for (int j = 0; j < 4; ++j) yv[j] = bk::tp_row_values(cw[j], s);
+            }
+            __syncthreads();
+            if (warp == kSendWarp && scales) st_cs_v4(tx + width / 16 + q, s_mine[q]);
+            __syncthreads();
+            if (tid == kSendWarp * 32) st_release_sys_u64(&link.my_flags[part ? slot : tile + slot].val, gen);
+            if (part) {
+                if (beside && r == slot) bk::pdl_wait();   // before the rows the kernels before this one wrote are read or written
+                if (holds)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) xv[j] = x4[j], wv[j] = w4[j];
+            }
+            if (tid == kRecvWarp * 32) {
+                const TpFlag* const flag = &link.peer_flags[part ? slot : tile + slot];
+                if (!(part ? wait_peer(flag, gen, link.err_flag) : wait_peer_beside(flag, gen, link.err_flag))) s_abort = 1;
+            }
+            if (warp != kSendWarp) sync_but_sender();   // parked, not spinning: the product may still run beside them
+            if (part && r + tile >= rows) bk::pdl_launch_dependents();
+            uint4 pc{0, 0, 0, 0};
+            if (in) pc = ld_cv_v4(rx + tid);
+            else if (warp == kRecvWarp && scales) s_peer[q] = ld_cv_v4(rx + width / 16 + q);
+            __syncthreads();
+            if (in) {
+                const float s = bk::f32_from_bf16(reinterpret_cast<const uint16_t*>(s_peer)[tid >> 1]);
+                const uint32_t cw[4] = {pc.x, pc.y, pc.z, pc.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 p = bk::tp_row_values(cw[j], s);
+                    float4& v = yv[j];
+                    v = make_float4(v.x + p.x, v.y + p.y, v.z + p.z, v.w + p.w);
+                    ss = __fmaf_rn(v.x, v.x, ss);
+                    ss = __fmaf_rn(v.y, v.y, ss);
+                    ss = __fmaf_rn(v.z, v.z, ss);
+                    ss = __fmaf_rn(v.w, v.w, ss);
+                }
             }
         }
         const float inv = 1.0f / sqrtf(tp_block_sum(ss) / (float) width + f.eps);
         if (s_abort) return;
         float s2 = 0.f;
+        float4 nv[4];
         if (holds) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -725,6 +781,9 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_rows_kernel(RowSum f, int r
                     s2 = __fmaf_rn(o.w, o.w, s2);
                 }
             }
+            if constexpr (kNext)   // on their way while the block sums
+#pragma unroll
+                for (int j = 0; j < 4; ++j) nv[j] = n4[j];
         }
         if constexpr (kNext) {
             const float in = 1.0f / sqrtf(tp_block_sum(s2) / (float) width + f.next_eps);
@@ -802,6 +861,8 @@ void check_dims(const char* what, int width, const TpLink& link) {
 
 void sum_rows(const char* what, const RowSum& f, int rows, int width, const TpLink& link, void* stream) {
     if (width % 256 != 0 || width > kRowWidth) throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported packed width");
+    if (f.early.ready && (f.early.values % 256 != 0 || f.early.values >= width || rows > link.tile_rows))
+        throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported early values");
     const dim3 grid((unsigned) std::min(rows, link.tile_rows)), block(kTpThreads);
     if (f.next_w) bk::launch_pdl(tp_sum_rows_kernel<true>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
     else bk::launch_pdl(tp_sum_rows_kernel<false>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
@@ -829,12 +890,13 @@ void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& l
 }
 
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
-                                void* act, int rows, int width, const TpLink& link, void* stream) {
+                                void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early) {
     if (rows <= 0) return;
     check_dims("tp_allreduce_add_norm_pack", width, link);
     if (link.wire == TpWire::Packed)
-        return sum_rows("tp_allreduce_add_norm_pack", {x, y_local, w, eps, eps_next, w_next, static_cast<uint16_t*>(act), nullptr}, rows,
-                        width, link, stream);
+        return sum_rows("tp_allreduce_add_norm_pack", {x, y_local, w, eps, eps_next, w_next, static_cast<uint16_t*>(act), nullptr, early},
+                        rows, width, link, stream);
+    if (early.ready) throw std::invalid_argument("museglimmer tp_allreduce_add_norm_pack: early values cross packed");
     const int grid = std::min(rows, link.tile_rows);
     if (link.wire == TpWire::Bf16) {
         bk::launch_pdl(tp_allreduce_add_norm_kernel<true, true>, dim3((unsigned) grid), dim3(kTpThreads), 0,
@@ -869,12 +931,13 @@ void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float
     check("tp_sum_add_norm");
 }
 
-void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream) {
+void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early) {
     if (rows <= 0) return;
     check_dims("tp_allreduce_ffn_end", width, link);
     if (link.wire == TpWire::Packed)
-        return sum_rows("tp_allreduce_ffn_end", {f.x, f.mlp, f.n_post, f.eps_post, f.eps, f.next_w, static_cast<uint16_t*>(f.act), f.xn},
-                        rows, width, link, stream);
+        return sum_rows("tp_allreduce_ffn_end",
+                        {f.x, f.mlp, f.n_post, f.eps_post, f.eps, f.next_w, static_cast<uint16_t*>(f.act), f.xn, early}, rows, width, link, stream);
+    if (early.ready) throw std::invalid_argument("museglimmer tp_allreduce_ffn_end: early values cross packed");
     const int grid = std::min(rows, link.tile_rows);
     if (link.wire == TpWire::Bf16) {
         bk::launch_pdl(tp_allreduce_ffn_end_kernel<true>, dim3((unsigned) grid), dim3(kTpThreads), 0, (cudaStream_t) stream, f,

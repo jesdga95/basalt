@@ -56,6 +56,8 @@ struct Args {
     uint16_t* act_out;     // SwiGLU: h as the next product's bf16 rows ([16][rows]), or null
     float* partial;
     int32_t* tickets;
+    uint32_t* ready;       // Call::ready
+    uint32_t ready_seq;
 };
 
 // a TM kernel's arguments: the call's, and its matrices' codes as [rows][K / 2] bytes, boxes of 128 bytes x RS rows
@@ -623,6 +625,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 write((int) Epilogue::Add);
             } else {
                 write((int) Epilogue::Store);
+                if (a.ready) {
+                    __syncthreads();   // every warp's rows of the tile
+                    if (threadIdx.x == 0) __nv_atomic_store_n(a.ready + tile, a.ready_seq, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE);
+                }
             }
         }
     }

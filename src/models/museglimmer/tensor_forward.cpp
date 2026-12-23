@@ -8,6 +8,7 @@
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -34,7 +35,7 @@ InboxLayout inbox_layout(int tile_rows, int E) {
         return p;
     };
     const size_t rows = 2 * (size_t) tile_rows * (size_t) E;   // two generations of every row slot
-    L.flags = take((size_t) tile_rows * sizeof(TpFlag));
+    L.flags = take(2 * (size_t) tile_rows * sizeof(TpFlag));
     L.sums = take(rows * sizeof(float));
     L.bcast_x = take(rows * sizeof(float));
     L.bcast_act = take(rows * sizeof(uint16_t));
@@ -129,6 +130,40 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
     return true;
 }
 
+// The slower link's speed, for the pace of the rows that cross beside a running product (TpEarly): both cards copy out and in at
+// once, as an exchange does. A few ms.
+bool TensorShared::time_links(std::string& err) {
+    constexpr size_t kBytes = 8u << 20;
+    bool ok = true;
+    for (int r = 0; r < kTensorCards && ok; ++r) {
+        const core::OnDevice on(devs[r]);
+        void *dev = nullptr, *host = nullptr;
+        cudaStream_t st[2] = {};
+        ok = cudaMalloc(&dev, 2 * kBytes) == cudaSuccess && cudaMallocHost(&host, 2 * kBytes) == cudaSuccess;
+        for (cudaStream_t& s : st) ok = ok && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
+        double best = 1e9;
+        for (int i = 0; i < 4 && ok; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ok = cudaMemcpyAsync(host, dev, kBytes, cudaMemcpyDeviceToHost, st[0]) == cudaSuccess &&
+                 cudaMemcpyAsync((char*) dev + kBytes, (char*) host + kBytes, kBytes, cudaMemcpyHostToDevice, st[1]) == cudaSuccess &&
+                 cudaStreamSynchronize(st[0]) == cudaSuccess && cudaStreamSynchronize(st[1]) == cudaSuccess;
+            best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        int khz = 0;
+        ok = ok && cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, devs[r]) == cudaSuccess;
+        if (ok) link_clocks = std::max(link_clocks, best * khz * 1e3 / (double) kBytes);
+        for (cudaStream_t s : st)
+            if (s) cudaStreamDestroy(s);
+        if (host) cudaFreeHost(host);
+        if (dev) cudaFree(dev);
+    }
+    if (!ok) {
+        cudaGetLastError();
+        err = "cannot time the cards' links";
+    }
+    return ok;
+}
+
 bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     devs[0] = m.device_of(0);
     devs[1] = m.device_of(1);
@@ -179,8 +214,8 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             err = "tensor-parallel slab is not mapped on CUDA" + std::to_string(devs[r]);
             return false;
         }
-        if (cudaMalloc(&gen_dev[r], (size_t) tile * sizeof(uint64_t)) != cudaSuccess ||
-            cudaMemset(gen_dev[r], 0, (size_t) tile * sizeof(uint64_t)) != cudaSuccess) {
+        const size_t counters = (size_t) tile * sizeof(uint64_t) + (size_t) (E + 127) / 128 * sizeof(uint32_t);
+        if (cudaMalloc(&gen_dev[r], counters) != cudaSuccess || cudaMemset(gen_dev[r], 0, counters) != cudaSuccess) {
             cudaGetLastError();
             err = "out of device memory for tensor-parallel counters on CUDA" + std::to_string(devs[r]);
             return false;
@@ -197,10 +232,12 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         dl.my_flags = reinterpret_cast<TpFlag*>(peer + L.flags);
         dl.peer_flags = reinterpret_cast<const TpFlag*>(mine + L.flags);
         dl.gen = gen_dev[r];
+        ready[r] = reinterpret_cast<uint32_t*>(gen_dev[r] + tile);
         dl.err_flag = reinterpret_cast<uint32_t*>(db);
         dl.tile_rows = tile;
         dl.wire = TpWire::Packed;
     }
+    if (!p2p && !time_links(err)) return false;
     basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d and CUDA%d link over %s", devs[0], devs[1],
                       p2p ? "P2P" : "host memory");
     return init_lanes(m, err);
@@ -283,7 +320,7 @@ void Session::tensor_begin(int rank, int rows) {
 }
 
 void Session::tensor_layer(int l, int rank, int rows, bool tree) {
-    const TensorShared& ts = *sh_->tensor;
+    TensorShared& ts = *sh_->tensor;
     Shared& x = rank == 0 ? *x_ : *ts.sh1;
     const cudaStream_t st = rank == 0 ? stream_ : ts.stream1;
     const TpLink& link = ts.decode_link[rank];
@@ -294,18 +331,26 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     const int32_t* pos = x.io + x.R;
     constexpr int64_t kWarmKeys = 8192;
 
-    // half a matrix has few tiles for the card's blocks: they go out in whole rounds
-    const auto half = [&](const Mat& m, float* y, int64_t ld_y, const void* act) {
+    // a product of this card's half of a matrix, in whole rounds: half a matrix has few tiles for the card's blocks
+    const auto half = [&](const Mat& m, float* y, int64_t ld_y) {
         wg::Call c;
         c.fmt = wg::Format::Nvfp4, c.rounds = true;
         c.K = m.K;
         c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
+        return c;
+    };
+    // a sublayer's last product, whose partial sums start to cross while it runs
+    const auto last = [&](const Mat& m, float* y, const void* act) {
+        wg::Call c = half(m, y, E);
+        c.ready = ts.ready[rank], c.ready_seq = ++ts.ready_seq[rank];
         wg::gemm(c, act, rows, x.ws, st);
+        const int values = (int) (wg::early_rows(c) / 256 * 256);
+        return TpEarly{c.ready, c.ready_seq, values, (int) (ts.link_clocks * (double) bk::tp_row_bytes(values))};
     };
 
     const LayerWeights& w = m_.layer(l, rank);
     const LayerShape& s = w.sh;
-    half(w.qgkv, x.qg, QG, x.act);
+    wg::gemm(half(w.qgkv, x.qg, QG), x.act, rows, x.ws, st);
     Prep p;
     p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
     p.pos = pos;
@@ -327,8 +372,8 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     a.tree = p.tree;
     attn_rows(a, qd, rows, st);
 
-    half(w.o, x.tmp, E, x.act);
-    tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st);
+    const TpEarly o = last(w.o, x.tmp, x.act);
+    tp_allreduce_add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, link, st, o);
 
     {
         wg::Call c;
@@ -341,7 +386,7 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         c.act_out = x.act_h;
         wg::gemm(c, x.act, rows, x.ws, st);
     }
-    half(w.down, x.mlp, E, x.act_h);
+    const TpEarly down = last(w.down, x.mlp, x.act_h);
 
     FfnEnd fe;
     fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
@@ -352,7 +397,7 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         fe.next_w = m_.output_norm();
         fe.xn = x.xn;
     }
-    tp_allreduce_ffn_end(fe, rows, E, link, st);
+    tp_allreduce_ffn_end(fe, rows, E, link, st, down);
 
     for (int j = 0; rank == 0 && j < kTaps; ++j)
         if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
