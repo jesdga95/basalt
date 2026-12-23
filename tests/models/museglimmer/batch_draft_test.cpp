@@ -4,7 +4,7 @@
 // and every slot's draft ids and confidences, must be its twin's bit for bit: the rings the batch wrote are the ones each
 // slot's own commit writes, and a block's path does not depend on the blocks beside it in its pass. A twin's block drafted
 // alone (draft_begin) offers the solo window's tree: its nodes marked by the chance 2, the first the path's first draft.
-// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either.
+// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU, --tensor two; exits 77 without them.
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
@@ -43,7 +43,12 @@ constexpr int kSlots = 4, kDrafts = 15, kWindow = 3;
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
-    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    bool tensor = false;
+    std::string pack = env ? env : "";
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--tensor") == 0) tensor = true;
+        else pack = argv[i];
+    }
     int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
@@ -64,6 +69,24 @@ int main(int argc, char** argv) {
     req.sessions = 2 * kSlots;
     req.draft = true;
     req.spec = 16;
+    if (tensor) {
+        if (devices < 2) {
+            std::printf("skip: --tensor needs two CUDA devices\n");
+            return 77;
+        }
+        req.gpus.mode = program::GpuMode::Tensor;
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            cudaSetDevice(i);
+            cudaMemGetInfo(&free, &total);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        cudaSetDevice(0);
+    }
     model::Started started;
     need(a->start(req, started), "start");
     check((int) started.sessions.size() == 2 * kSlots, "eight slots start");
@@ -118,9 +141,9 @@ int main(int argc, char** argv) {
               "slot " + std::to_string(i) + "'s drafts in the pass of four are its twin's in a pass of two, bit for bit");
     }
     // Two passes with unequal prefixes. Compare one full head window and one row over its capacity
-    // with the same blocks scored a pass at a time.
+    // with the same blocks scored a pass at a time. (A call's longest ask sets its blocks' rows: both passes' is the same.)
     for (int extra : {0, 1}) {
-        int want[] = {1, 9, 7, 15, 3, 12, 5, 12 + extra};
+        int want[] = {1, 9, 7, 15, 3, 9 + extra, 5, 15};
         for (int i = 0; i < 2 * kSlots; i += kSlots) {
             need(s[i]->draft_batch(s.data() + i, next + i, pos + i, want + i, kSlots), "reference pass");
             for (int j = i; j < i + kSlots; ++j)
