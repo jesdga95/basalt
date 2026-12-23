@@ -18,6 +18,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -65,6 +66,11 @@ struct TpRankPf {
     void* sp_plane[2] = {};         // sequence-parallel: two slice-compact MXFP8 planes [R][E] (sp_plane_bytes)
     float* sp_iq = nullptr;         // sequence-parallel: 1-slice indexer query scratch [sl_cap][idx_heads * idx_dim]
     uint8_t* sp_idx_pack = nullptr; // sequence-parallel: gathered 672B/row packed indexer keys/queries/weights [R]
+    // sequence-parallel, the indexer's rows split (sp_idx_share): this rank's attention of a group has read w.sel; its
+    // half of the group's selection is in the peer's w.sel; the host rendezvous it has reached (TpPrompt's counter)
+    cudaEvent_t idx_read = nullptr, idx_sent = nullptr;
+    std::atomic<uint64_t>* idx_met = nullptr;
+    uint64_t idx_meets = 0;
     uint16_t* sp_peer_ab = nullptr; // sequence-parallel: peer rank's head-sharded gdp.ab weights [n_gdp][abw][E]
     float* sp_ab_send = nullptr;    // sequence-parallel: own-row staging for peer rank's gdp.ab [sp_stream_rows][lab]
     const void** up_ptrs = nullptr;
@@ -480,6 +486,10 @@ inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const flo
                    st);
     }
 }
+
+// Sequence-parallel groups whose first row sees at least this many keys split the indexer's rows between the ranks
+// (sp_idx_share): half the selections a rank, then 8 KiB a row over P2P.
+constexpr int64_t kIdxShareMinKeys = 32768;
 
 // The indexer's top_k of a pass's rows [row_off, row_off + nn) into `sel`. Eight heads (no panel scorer) screen the
 // pass's whole groups of 32 rows once its first row sees kIdxScreenMinKeys keys; the other rows score and pick in full.
