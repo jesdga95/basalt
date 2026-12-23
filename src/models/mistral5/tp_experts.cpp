@@ -9,9 +9,13 @@
 namespace basalt::models::mistral5 {
 
 std::vector<float> tp_layer_slot_weights(int n_layers) {
-    const int n = (int) std::size(kLayerSlotWeights);
-    if (n_layers != n && n_layers != n - 1) return {};
-    return std::vector<float>(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + n_layers);
+    // the release's table whose routed layers (and drafter's block, when the pack has it) the count matches
+    const int n = (int) std::size(kLayerSlotWeights), nf = (int) std::size(kLayerSlotWeightsFlash);
+    if (n_layers == n || n_layers == n - 1)
+        return std::vector<float>(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + n_layers);
+    if (n_layers == nf || n_layers == nf - 1)
+        return std::vector<float>(std::begin(kLayerSlotWeightsFlash), std::begin(kLayerSlotWeightsFlash) + n_layers);
+    return {};
 }
 
 uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t ram_total, int n_layers, int n_expert, int pairs) {

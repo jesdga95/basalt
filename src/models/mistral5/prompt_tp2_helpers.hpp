@@ -672,13 +672,24 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
                                reinterpret_cast<uint16_t*>(w.upd), st);
     cudaStreamSynchronize(st);
     free_rank_pf(tmp);
-    // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in a 240 MiB scratch buffer.
+    // Warm large-N cuBLAS BF16 GEMM tile variants (sliced N=1856/2048 and full N=14856/16384) in one scratch buffer: the
+    // full rows' BF16 input then the narrow products' output, or the latent's input then lat_up's model-wide output, and
+    // the workspace after the larger of the two (each part in whole 16 MiB).
+    constexpr int64_t kWarmRows = 16384;
+    auto mib16 = [](uint64_t b) { return (b + (16 * kMiB - 1)) / (16 * kMiB) * (16 * kMiB); };
+    const int64_t narrow = std::max<int64_t>({g.n_expert, g.n_latent, (int64_t) g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()),
+                                             b_sdsa ? b_sdsa->sdsa.idx_kw.rows : 0});
+    const uint64_t out_big_at = mib16((uint64_t) kWarmRows * E * 2);
+    const uint64_t out_lat_at = mib16((uint64_t) kWarmRows * (g.n_latent / 2) * 2);
+    const uint64_t ws_at =
+        mib16(std::max(out_big_at + (uint64_t) kWarmRows * narrow * 4, out_lat_at + (uint64_t) kWarmRows * E * 4));
+    const uint64_t scratch_bytes = ws_at + kBlasWorkspace;
     uint8_t* scratch = nullptr;
-    if (cudaMalloc(&scratch, 240 * kMiB) == cudaSuccess) {
-        cudaMemsetAsync(scratch, 0, 240 * kMiB, st);
-        tmp.blas_ws = scratch + 208 * kMiB;
+    if (cudaMalloc(&scratch, scratch_bytes) == cudaSuccess) {
+        cudaMemsetAsync(scratch, 0, scratch_bytes, st);
+        tmp.blas_ws = scratch + ws_at;
         const uint16_t* xb_big = reinterpret_cast<const uint16_t*>(scratch);
-        float* out_big = reinterpret_cast<float*>(scratch + 96 * kMiB);
+        float* out_big = reinterpret_cast<float*>(scratch + out_big_at);
         if (b_gdp) {
             const GdpShape& gs = g.gdp;
             const int64_t abw = (int64_t) gs.heads * (1 + gs.n), lab = abw + (int64_t) gs.heads * gs.rec_n();
@@ -691,7 +702,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
                 gemm_xb_pf(tmp, b_moe->moe.lat_down.w, g.n_latent, E, nr, out_big, g.n_latent, false, st, xb_big);
             }
             const uint16_t* xb_lat = reinterpret_cast<const uint16_t*>(scratch);
-            float* out_lat = reinterpret_cast<float*>(scratch + 16 * kMiB);
+            float* out_lat = reinterpret_cast<float*>(scratch + out_lat_at);
             for (int nr : {14856, 16384})
                 gemm_xb_pf(tmp, b_moe->moe.lat_up.w, E, g.n_latent / 2, nr, out_lat, E, false, st, xb_lat);
         }
@@ -699,7 +710,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
             for (int nr : {14856, 16384})
                 gemm_xb_pf(tmp, b_sdsa->sdsa.idx_kw.w, b_sdsa->sdsa.idx_kw.rows, E, nr, out_big,
                            b_sdsa->sdsa.idx_kw.rows, false, st, xb_big);
-        if (b_sdsa) warm_sdsa_pf(m, *b_sdsa, scratch, 208 * kMiB, st);
+        if (b_sdsa) warm_sdsa_pf(m, *b_sdsa, scratch, ws_at, st);
         cudaStreamSynchronize(st);
         cublasSetWorkspace((cublasHandle_t) tmp.blas, nullptr, 0);
         tmp.blas_ws = nullptr;

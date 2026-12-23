@@ -19,6 +19,7 @@
 #include "models/mistral5/tp_worker.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -378,6 +379,22 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(const Geometry& g, std::vector<int32_t>& ids, std::string& path, std::string& note);
+/// What of the pack --gpu-mode tensor does not compute (the router's bias on the logits, a floor on the decay, a drafter
+/// routing after its mixer), or empty when it runs the pack.
+std::string tensor_unsupported(const Pack& p);
+/// Tensor mode's exchange pairs, floats a slot of their FP32 inboxes: the decode pair a verify window's rows of
+/// [residual | latent] and at least 65536 (which gives it the head's top-k inbox), the side stream's pair a window's
+/// latents, the drafter's pair one row of both.
+struct TpInboxes {
+    int dec = 0, lat = 0, mtp = 0;
+};
+inline TpInboxes tp_inboxes(const Geometry& g) {
+    TpInboxes b;
+    b.dec = std::max(131072, kSoloRows * (g.n_embd + g.n_latent));
+    b.lat = std::max(32768, kSoloRows * g.n_latent);
+    b.mtp = std::max(4096, g.n_embd + g.n_latent);
+    return b;
+}
 /// The routed experts' router: sigmoid scores, the top k ranked on the scores plus the bias, or on the logits plus the bias
 /// when the pack puts it there.
 inline kernels::RouterArgs router_args(const Geometry& g) {
@@ -386,9 +403,6 @@ inline kernels::RouterArgs router_args(const Geometry& g) {
     ra.gate = g.router_bias_logit ? kernels::RouterGate::SigmoidLogitBias : kernels::RouterGate::Sigmoid;
     return ra;
 }
-/// What of the pack --gpu-mode tensor does not compute (the router's bias on the logits, a floor on the decay, a drafter
-/// routing after its mixer), or empty when it runs the pack.
-std::string tensor_unsupported(const Pack& p);
 /// The device bytes the MTP head takes beside the weights: the draft head's rows, their map and the spare rows' staging
 /// (`ids` tokens in the list, 0 for the whole head, which takes no rows of its own) and the 2-bit copy of its rows.
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
