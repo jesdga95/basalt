@@ -308,6 +308,13 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     regrow_due_ = true;
 }
 
+// whether a trim waits for a loan to come back
+bool Engine::trims_due() const {
+    for (const int64_t keep : trim_due_)
+        if (keep >= 0) return true;
+    return false;
+}
+
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
 // the trims a loan held back, once it is back (between rounds and before a slot backs cells)
 void Engine::trims_due_apply() {

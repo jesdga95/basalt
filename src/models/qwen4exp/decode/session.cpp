@@ -109,7 +109,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (slots < pages) {
             s.kv_disk = new basalt::kernels::KvDiskBacking();
             std::string kerr;
-            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr)) {
+            // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
+            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
+                                 basalt::kernels::kKvDiskDefaultRingBlocks,
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()))) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;

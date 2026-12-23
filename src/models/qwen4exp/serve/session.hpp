@@ -34,6 +34,7 @@ public:
         const int w = prefill_window_rows();
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
+    int64_t prompt_checkpoint_rows() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
@@ -49,10 +50,16 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int max_lookup_window() const override;
+    int solo_series_rows(const SeriesHistory& h) const override;
+    int window_limit(int64_t pos) const override;
+    bool skip_draft_for_series(int rows) const override;
     int prompt_fold_window() const override;
     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
+    // the model's PLE table: its lookup fills its window's whole room
+    bool owns_side_table() const override { return true; }   // the PLE table: its lookup fills the window
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }
     basalt::model::Result draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
@@ -64,6 +71,13 @@ public:
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
+    bool disk_identity_extra(std::string& out) const override {
+        if (e_.o.cvec_files.empty()) return true;
+        const auto& cv = basalt::kernels::cvec();
+        if (!cv.loaded() || cv.identity.empty()) return false;
+        out = "cvec " + cv.identity;
+        return true;
+    }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;
@@ -198,6 +212,7 @@ private:
     bool experts_all_resident() const;
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
+    int64_t prior_rounds_ = 0;   ///< adaptive rankings before this slot started decoding
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

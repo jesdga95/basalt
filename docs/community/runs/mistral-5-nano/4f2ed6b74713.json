@@ -1,0 +1,38 @@
+{
+  "submitter": "orany",
+  "date": "2026-12-22",
+  "commit": "59ded3c35e",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 7.1,
+      "sm_mhz": 2812,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "AMD Ryzen 5 3600X, 6 cores",
+  "ram_gbps": 37.4,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2270.5,
+  "prefill_64k_tps": 2285.1,
+  "decode_tps": 187.5,
+  "decode_conv_tps": 76.9,
+  "decode_struct_tps": 315.7,
+  "decode_prose_tps": 83.0,
+  "accept_conv_pct": 52.2,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 49.2,
+  "draft_len_conv": 1.2,
+  "draft_len_struct": 15.9,
+  "draft_len_prose": 1.0,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

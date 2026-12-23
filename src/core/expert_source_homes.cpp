@@ -225,7 +225,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t keep = file_cache_keep(usable, extra, pin, want, file_cache_);
+    const uint64_t keep = file_cache_keep(hm, ram_res, pin, extra, want, file_cache_);
     const uint64_t room =
         ram_tier_room(usable, extra + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
     // hottest first, as many as fit
@@ -397,6 +397,7 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     const uint64_t off = complement_offsets_[i];
+    if (complement_shared_.valid() && off < complement_bytes_) return false;
     uint64_t cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
         cap = it->second;
@@ -432,6 +433,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
     if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    if (complement_shared_.valid() && complement_offsets_[i_in] < complement_bytes_) return false;
     const uint64_t out_bytes = blob_bytes_at(layer, out);
     uint64_t in_cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(complement_offsets_[i_in]); it != spare_cap_.end()) in_cap = it->second;

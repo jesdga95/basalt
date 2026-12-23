@@ -9,6 +9,7 @@
 
 #include <new>
 #include <system_error>
+#include <tuple>
 
 namespace basalt::program::serve {
 
@@ -286,7 +287,7 @@ void Runtime::start_guard() {
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     basalt::platform::HostMemory ready_hm;
     if (basalt::platform::host_available_memory(ready_hm)) {
-        ready_avail = ready_hm.shared_room(false);
+        ready_avail = ready_hm.physical().shared_room(false);
         ready_cgroup_avail = ready_hm.cgroup_available != ~uint64_t{0} ? ready_hm.cgroup_available : ready_avail;
     } else {
         ready_avail = basalt::platform::available_memory();
@@ -322,7 +323,7 @@ void Runtime::clear_conversation_cache() {
 }
 
 void Runtime::shed_if_low() {
-    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) {
+    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {
         park_shed_drop_.reset();
         return;
     }
@@ -448,7 +449,7 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
     for (ConvCheckpoint& c : checks)
         if ((int64_t) c.ids.size() == to) {   // a turn end or the root outranks a stride that landed on it
             c.used = ++check_clock;
-            if (source > c.source) c.source = source;
+            if (source == ConvCheckpoint::kRoot || (source == ConvCheckpoint::kTurnEnd && is_stride(c))) c.source = source;
             return true;
         }
     return false;
@@ -457,11 +458,19 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
     checks.push_back(std::move(c));
-    while ((int) checks.size() > o.prompt_cache) {
-        std::vector<uint64_t> stamps;
-        stamps.reserve(checks.size());
-        for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache);
+    for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
+        size_t victim = chain_stride_victim(checks);
+        if (victim == checks.size()) {
+            std::vector<uint64_t> stamps;
+            std::vector<size_t> at;
+            for (size_t i = 0; i < checks.size(); ++i)
+                if (!is_stride(checks[i])) {
+                    stamps.push_back(checks[i].used);
+                    at.push_back(i);
+                }
+            if ((int) at.size() <= o.prompt_cache) break;
+            victim = at[basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache)];
+        }
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
@@ -581,8 +590,9 @@ bool Runtime::slot_turn_checkpoint(int b) {
     if (sl.pend_anchor)
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
+    const size_t strides = (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), is_stride<ConvCheckpoint>);
     const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
-                        (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0);
+                        (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0) + strides;
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
@@ -602,7 +612,7 @@ uint64_t state_bytes(const ConvCheckpoint& c) {
 }
 }  // namespace
 
-void Runtime::trim_check_pool() {
+void Runtime::trim_check_pool(bool strides_only) {
     if (checks_read) return;
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
@@ -620,7 +630,9 @@ void Runtime::trim_check_pool() {
         }
         const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache, o.batch);
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
-        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
+        auto [chain, at] = pool_stride_victim(chains);
+        if (chain == chains.size() && strides_only) return;
+        if (chain == chains.size()) std::tie(chain, at) = basalt::program::conv_cache::pool_victim(stamps);
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
@@ -675,8 +687,10 @@ int Runtime::run_requests() {
             // A failed host allocation (Windows refuses one when the commit limit is reached while RAM still looks
             // free) ends the engine here, with its cause in the log and on the protocol, not as an unhandled C++
             // exception that the process reports as a crash.
+            basalt::platform::HostMemory hm;
+            (void) basalt::platform::host_available_memory(hm);
             basalt::log::error("basalt serve", "out of memory: the host refused an allocation (%llu MiB free of RAM%s); "
-                               "the engine stops", (unsigned long long) (basalt::platform::available_memory() >> 20),
+                               "the engine stops", (unsigned long long) (hm.physical().available >> 20),
                                basalt::platform::commit_headroom_note().c_str());
             std::printf("ERR out of memory: the host refused an allocation\n");
             std::fflush(stdout);
