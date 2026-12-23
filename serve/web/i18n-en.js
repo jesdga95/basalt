@@ -316,6 +316,7 @@ window.BASALT_LOCALES.en = {
   "topbar.requests": "Requests",
   "topbar.ready": "Ready",
   "topbar.selectModel": "Select a model",
+  "topbar.restart": "Restart to apply pending changes",
   "topbar.share": "Share",
   "topbar.shareNeeds": "Needs a loaded model with a measured speed",
   "topbar.bestSession": "Best this session",

@@ -316,6 +316,7 @@ window.BASALT_LOCALES.zh = {
   "topbar.requests": "请求",
   "topbar.ready": "就绪",
   "topbar.selectModel": "选择模型",
+  "topbar.restart": "重启以应用待生效的更改",
   "topbar.share": "分享",
   "topbar.shareNeeds": "需要已加载且有测速结果的模型",
   "topbar.bestSession": "本次会话最佳",

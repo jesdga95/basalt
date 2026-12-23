@@ -80,7 +80,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .top .dd { position: relative; flex: none; min-width: 0; }
 /* the model: its name, what is happening to it and the menu's chevron, in a thin outline of its status' colour, muted until it is
    hovered or its menu is open */
-.top .dd.model { display: flex; flex: 0 1 auto; max-width: 260px; margin-inline-end: 4px; }
+.top .dd.model { display: flex; flex: 0 1 auto; max-width: 260px; }
 .top .model > .t { display: flex; align-items: center; gap: 9px; min-width: 0; height: 30px; padding: 0 10px; border: 1px solid var(--st); border-radius: 6px; font: 500 14px/1.2 var(--font-sans); color: var(--fg); white-space: nowrap; }
 .top .model > .t:disabled { cursor: default; }
 .top .model > .t[data-s="idle"] { --st: #2C353D; --st-on: var(--basalt-500); }
@@ -101,6 +101,9 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .top .tb:hover { color: var(--fg); background: var(--surface); }
 .top .tb[aria-expanded="true"] { color: var(--accent); }
 .top .tb .ic { width: 19px; height: 19px; stroke-width: 1.7; }
+.top .tb.rs, .top .tb.rs:hover { color: var(--warn); }   /* the config waits for a restart */
+.top .tb.rs.in { animation: rsin .4s ease; }
+@keyframes rsin { from { opacity: 0; } }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .state[data-s="generating"], .state[data-s="reading"] { color: var(--accent); }
 .state[data-s="offline"], .state[data-s="error"] { color: var(--err); }
@@ -586,6 +589,8 @@ a.tot { color: inherit; text-decoration: none; }
   .top .model > .t { gap: 6px; padding: 0 8px; }
   .top .ver { margin-inline-start: -4px; }
   .top .sep { display: none; }
+  .top .tools { gap: 0; }
+  .top .tb { width: 32px; }
   .top .dd { position: static; }
   .pp, .pp.r { left: 12px; right: 12px; width: auto; max-width: none; }
   .wordmark { font-size: 20px; }
@@ -619,6 +624,14 @@ a.tot { color: inherit; text-decoration: none; }
 
 .rw .p.nm .api { font: 400 var(--fs-meta)/1 var(--font-sans); color: var(--fg-3); }
 .rw .p.nm .api.hot { color: var(--accent); }
+
+/* five icons beside the name on the narrowest phones */
+@media (max-width: 380px) {
+  .top { column-gap: 6px; }
+  .top .brand { gap: 7px; }
+  .top .ver { margin-inline-start: 0; padding: 0 5px; }
+  .top .tb { width: 29px; }
+}
 
 /* ---------- pricing and totals: the dialog the totals line opens ---------- */
 .tot:hover, .tot:hover b { color: var(--fg); }

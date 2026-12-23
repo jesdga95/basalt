@@ -18,7 +18,7 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
@@ -500,7 +500,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
                 if self._authorized():
-                    stream_state(self, self.server.ui_state)
+                    stream_state(self, self.server.ui_state,
+                                 may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),

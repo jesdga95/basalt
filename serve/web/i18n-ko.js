@@ -316,6 +316,7 @@ window.BASALT_LOCALES.ko = {
   "topbar.requests": "요청",
   "topbar.ready": "준비됨",
   "topbar.selectModel": "모델 선택",
+  "topbar.restart": "변경 사항을 적용하려면 다시 시작하세요",
   "topbar.share": "공유",
   "topbar.shareNeeds": "로드된 모델과 측정된 속도가 필요합니다",
   "topbar.bestSession": "이번 세션 최고",

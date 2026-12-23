@@ -245,6 +245,7 @@ class ConfigText:
     def __init__(self, editor: ConfigEditor):
         self.editor = editor
         self.started = self._settings()
+        self._seen: tuple | None = None                 # what pending() last read: (the file's stat, its answer)
 
     def _settings(self):
         """What the file on disk sets, comments aside; None when it can't be read."""
@@ -252,6 +253,20 @@ class ConfigText:
             return read_config(self.editor.path) if self.editor.path else None
         except ValueError:
             return None
+
+    def pending(self) -> bool:
+        """Whether the file sets other things than the server started with, so a restart would change them. Asked with every
+        state frame: the file is read only when its stat is another one."""
+        if self.started is None:
+            return False
+        try:
+            st = os.stat(self.editor.path)
+            now = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            now = ()
+        if self._seen is None or self._seen[0] != now:
+            self._seen = (now, self._settings() != self.started)
+        return self._seen[1]
 
     def _disk(self) -> tuple[str, str]:
         """(the file's text with plain line ends, as a page's field holds it, its revision for the page)"""

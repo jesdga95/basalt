@@ -316,6 +316,7 @@ window.BASALT_LOCALES.fr = {
   "topbar.requests": "Requêtes",
   "topbar.ready": "Prêt",
   "topbar.selectModel": "Choisir un modèle",
+  "topbar.restart": "Redémarrez pour appliquer les modifications en attente",
   "topbar.share": "Partager",
   "topbar.shareNeeds": "Il faut un modèle chargé avec une vitesse mesurée",
   "topbar.bestSession": "Record de la session",

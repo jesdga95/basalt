@@ -316,6 +316,7 @@ window.BASALT_LOCALES.ar = {
   "topbar.requests": "الطلبات",
   "topbar.ready": "جاهز",
   "topbar.selectModel": "اختر نموذجًا",
+  "topbar.restart": "أعد التشغيل لتطبيق التغييرات المعلّقة",
   "topbar.share": "مشاركة",
   "topbar.shareNeeds": "تتطلب المشاركة نموذجًا محمّلًا بسرعة مقاسة",
   "topbar.bestSession": "أفضل نتيجة في هذه الجلسة",

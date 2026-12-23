@@ -1,4 +1,6 @@
 """The config editor's server side (serve/config_text.py): problems by line, hidden values, the lines of a change, the write."""
+import http.client
+import itertools
 import json
 import random
 import tempfile
@@ -172,6 +174,20 @@ class Text(unittest.TestCase):
         self.path.write_text("// new\n" + TEXT)
         self.assertFalse(self.read()["restart"], "a comment needs no restart")
 
+    def test_a_restart_is_pending_while_the_file_sets_other_things(self):
+        reads = []
+        real = self.tab._settings
+        self.tab._settings = lambda: reads.append(1) or real()
+        self.assertEqual([self.tab.pending() for _ in range(5)], [False] * 5)
+        self.assertEqual(len(reads), 1, "read once for one state of the file")
+        for text, want in ((TEXT.replace("8080", "80801"), True), ("// a comment\n" + TEXT, False), (TEXT + "x", True), (TEXT, False)):
+            self.path.write_text(text)
+            self.assertEqual((self.tab.pending(), self.tab.pending()), (want, want))
+        self.assertEqual(len(reads), 5)
+        self.path.unlink()
+        self.assertTrue(self.tab.pending())
+        self.assertFalse(ConfigText(ConfigEditor(None, [])).pending())
+
     def test_windows_line_ends_stay(self):
         self.path.write_bytes(TEXT.replace("\n", "\r\n").encode())
         got = self.read()
@@ -205,6 +221,35 @@ class Text(unittest.TestCase):
         self.assertEqual(ConfigText(ConfigEditor(None, [])).read(None, True), {"why": "no-file"})
         with mock.patch.object(ConfigEditor, "writable", return_value=False):
             self.assertEqual(self.read()["why"], "read-only")
+
+
+class Frames(unittest.TestCase):
+    """The state stream says that a restart is pending, to a client that may edit the config only."""
+    start = test_salty_api.Changes.start
+
+    def frames(self, peer):
+        """The state frames one client gets, as they come."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        with mock.patch("serve.security.peer_of", return_value=peer):
+            c.request("GET", "/api/state/stream", headers={"Host": self.own})
+            r = c.getresponse()
+        return (json.loads(line[6:]) for line in iter(r.readline, b"") if line.startswith(b"data: "))
+
+    def test_who_hears_of_it(self):
+        test_salty_api.Changes.setUp(self)
+        self.start()
+        shared = self.httpd.router.shared
+        shared.config_text = ConfigText(shared.config_editor)
+        here, near, far = (self.frames(p) for p in ("127.0.0.1", "192.168.1.20", "8.8.8.8"))
+        for client in (here, near, far):
+            self.assertNotIn("config_restart", next(client))
+        self.path.write_text(self.path.read_text().replace("fp8", "int8"))
+        for client in (here, near):
+            self.assertTrue(any(f.get("config_restart") for f in itertools.islice(client, 5)))
+        self.assertFalse(any("config_restart" in f for f in itertools.islice(far, 4)))
+        self.path.write_text(self.path.read_text().replace("int8", "fp8"))
+        self.assertTrue(any("config_restart" not in f for f in itertools.islice(here, 8)))
 
 
 class Routes(unittest.TestCase):

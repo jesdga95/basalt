@@ -316,6 +316,7 @@ window.BASALT_LOCALES.ru = {
   "topbar.requests": "Запросы",
   "topbar.ready": "Готово",
   "topbar.selectModel": "Выбери модель",
+  "topbar.restart": "Перезапусти, чтобы применить изменения",
   "topbar.share": "Поделиться",
   "topbar.shareNeeds": "Нужна загруженная модель с измеренной скоростью",
   "topbar.bestSession": "Лучшее за сессию",

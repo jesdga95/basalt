@@ -316,6 +316,7 @@ window.BASALT_LOCALES.tr = {
   "topbar.requests": "İstekler",
   "topbar.ready": "Hazır",
   "topbar.selectModel": "Bir model seç",
+  "topbar.restart": "Bekleyen değişiklikleri uygulamak için yeniden başlat",
   "topbar.share": "Paylaş",
   "topbar.shareNeeds": "Ölçülmüş bir hıza sahip yüklenmiş bir model gerekir",
   "topbar.bestSession": "Bu oturumun en iyisi",

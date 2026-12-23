@@ -316,6 +316,7 @@ window.BASALT_LOCALES.hu = {
   "topbar.requests": "Kérések",
   "topbar.ready": "Kész",
   "topbar.selectModel": "Válassz modellt",
+  "topbar.restart": "Indítsd újra a függőben lévő módosítások alkalmazásához",
   "topbar.share": "Megosztás",
   "topbar.shareNeeds": "Betöltött modell kell hozzá, mért sebességgel",
   "topbar.bestSession": "Legjobb ebben a munkamenetben",
