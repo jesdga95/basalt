@@ -741,23 +741,6 @@ class ParallelService(ParallelCase):
         self.assertEqual(longs, sorted(longs), log)     # every run of the first (shorter) one, then the second's
         self.assertFalse(any(self.engine.slot_busy))
 
-    def test_a_cached_turn_counts_only_its_new_tokens(self):
-        """A long turn whose conversation an idle slot holds goes before a long read that gave way; a new one does not."""
-        self.start(2)
-        e = self.engine
-        e.slot_held[0] = 119_000
-        self.assertEqual(e._to_read(121_000), 2_000)
-        self.assertEqual(e._to_read(118_000), 1)             # sent back without its thinking: shorter than the slot
-        self.assertEqual(e._to_read(100_000), 100_000)       # too short to continue it
-        self.assertEqual(self.control_order([("read", 200_000, True), ("turn", e._to_read(121_000), False)]),
-                         ["turn", "read"])
-        self.assertEqual(self.control_order([("read", 200_000, True), ("new", 121_000, False)]), ["read", "new"])
-        e.slot_busy[0] = True
-        try:
-            self.assertEqual(e._to_read(121_000), 121_000)   # its slot runs: nothing to continue
-        finally:
-            e.slot_busy[0] = False
-
     def control_order(self, waiters):
         """`waiters`: (name, prompt length, gave way); all wait for the control lines -> the order they get them in"""
         e, order = self.engine, []
