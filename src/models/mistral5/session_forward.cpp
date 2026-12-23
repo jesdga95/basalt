@@ -363,7 +363,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             index.cs = kIdxRowBytes;
             idx_gather(sc, (int) prompt_end, index.idx, stream_);
         }
-        const bool screen = panels && kb == (1 << 20) && g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer();
+        const bool screen = panels && kb == (1 << 20) && prompt_end <= backed_ && prompt_end - nrows >= kb / 2 &&
+                            nrows % 32 == 0 && g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer();
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);

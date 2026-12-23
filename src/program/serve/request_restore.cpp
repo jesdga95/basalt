@@ -488,8 +488,8 @@ Flow Request::restore() {
         documents && runtime_.live_ok && runtime_.cvec_cached == want_cvec && runtime_.o.prompt_cache >= 4 &&
         runtime_.o.reply_role_token < 0 && (resume == 0 || resume >= 256) && parked.tokens == resume && !parked.live &&
         ram_at_start == basalt::platform::RamLevel::Ok && !runtime_.halted() &&
-        document_question(ids32, n - 1, resume, runtime_.o.turn_token,
-                          [this](int32_t id) { return runtime_.token_bytes(id); }) > 0) {
+        document_question(ids32, n - 1, runtime_.o.turn_token,
+                          [this](int32_t id) { return runtime_.token_bytes(id); }, resume, false) > 0) {
         // document_question found a unique first turn marker. For short systems the
         // document split is itself the root, and no system checkpoint is available.
         const auto first = std::find(ids32.begin(), ids32.end(), runtime_.o.turn_token) - ids32.begin();

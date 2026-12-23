@@ -126,7 +126,7 @@ Flow Request::read_prompt() {
         // All checkpoint restores still match the exact prefix in Request::restore.
         const bool mid = edit && read_from >= 32768 && read_from % 16384 == 0 && turn_at - read_from > 256;
         const int64_t start = mid ? 0 : std::max(read_from, root_at);
-        int64_t split = document_question(ids32, turn_at, start, runtime_.o.turn_token, bytes, true);
+        int64_t split = document_question(ids32, turn_at, runtime_.o.turn_token, bytes, start);
         if (split < 0) split = document_packet(ids32, turn_at, start, runtime_.o.turn_token, bytes);
         if (split < 0 && mid) split = shared_document_root(runtime_.live, ids32, turn_at, 256, 0, packets);
         if (!read_from && root_at < 0 && split < 0 && turn_at == n - 1 && turn_at < 4096) {

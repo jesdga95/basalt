@@ -197,8 +197,6 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage<Fragments>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-#include "sdsa_panels.cuh"
-
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_reg8k_kernel(const float* __restrict__ scores, int64_t ld,
@@ -259,15 +257,12 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_two_sweep_kernel(const f
 
 // TWO: the chunk is selected with two sweeps over it instead of four (top_select_f32_two_sweep, in dynamic shared memory), a chunk
 // whose threshold bin is too big for it going on in the four sweep stage. The candidates are the same either way.
-template <bool REG8K, bool TWO = false, bool Retry = false>
+template <bool REG8K, bool TWO = false>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                      const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, uint64_t* __restrict__ cand,
                                                                      int* __restrict__ count) {
     bk::pdl_wait();
-    if constexpr (Retry) {
-        if (!(uint32_t(count[chunks * gridDim.y]) & (1u << blockIdx.y))) return;
-    }
     const int c = blockIdx.x, r = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * chunk;
     if (n <= top_k || c0 >= n) return;
@@ -302,15 +297,12 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float
     }
 }
 
-template <bool Cached, bool Retry = false>
+template <bool Cached>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, const uint64_t* __restrict__ cand,
                                                                      const int* __restrict__ count,
                                                                      int32_t* __restrict__ sel) {
     bk::pdl_wait();
-    if constexpr (Retry) {
-        if (!(uint32_t(count[chunks * gridDim.x]) & (1u << blockIdx.x))) return;
-    }
     const int r = blockIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     if (n <= top_k) return;
@@ -576,6 +568,8 @@ static int score_sm_count() {
     return n;
 }
 
+#include "sdsa_panels.cuh"
+
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream) {
     if (count <= 0 || rows < 32) return;
     if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panels: rows must be a multiple of 32");
@@ -598,43 +592,6 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, grid, dim3(256), 0,
                    (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{});
     check("idx_panel_scores");
-}
-
-// Full 32-row score panels in the 1M bucket. The transient sample, cuts,
-// counters and candidates fit in the score workspace. The retry mask is
-// separate and uses four bytes of the selector's 512-byte alignment margin.
-bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
-                      float* scores, int ld, int32_t* sel, void* scratch, void* stream) {
-    const auto st = (cudaStream_t) stream;
-    constexpr int rows = 32, K = kPanelTop, chunks = 5;
-    if (ld != (1 << 20) || live <= ld / 2 || live > ld || !scratch ||
-        (((uintptr_t) scores | (uintptr_t) scratch) & 15u) || top_chunks(rows, K, live, st) != chunks) return false;
-    const auto* q = reinterpret_cast<const uint4*>(queries);
-    auto* cuts = reinterpret_cast<TopCut*>(scores + rows * kSampleKeys);
-    auto* counts = reinterpret_cast<uint32_t*>(cuts + rows);
-    auto* kept = reinterpret_cast<uint64_t*>(counts + rows * kStripes);
-    auto* cand = static_cast<uint64_t*>(scratch);
-    auto* count = reinterpret_cast<int*>(cand + rows * chunks * K);
-    auto* retry = reinterpret_cast<uint32_t*>(count + rows * chunks);
-    const PanelScreen buffers{cuts, counts, kept, retry};
-    const dim3 grid((live + kKeyPanel - 1) / kKeyPanel);
-    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Sample>, dim3(kSampleKeys / kKeyPanel), dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(live), buffers);
-    bk::launch_pdl(idx_screen_cut, dim3(rows), dim3(kTopThreads), 0, st, scores, live, cuts, counts, retry);
-    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Filter>, grid, dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(live), buffers);
-    bk::launch_pdl(idx_finish_screen, dim3(rows), dim3(kTopThreads), 0, st, kept, counts, retry, sel);
-    // Retry entirely on the device. The full selector is unchanged for all
-    // other calls. Only the marked rows can replace a finished selection.
-    const int chunk = ((live + chunks - 1) / chunks + 1023) / 1024 * 1024;
-    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Retry>, grid, dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(ld), buffers);
-    bk::launch_pdl(idx_topk_chunk_kernel<false, false, true>, dim3(chunks, rows), dim3(kTopThreads), 0, st,
-                   scores, int64_t(ld), pos, K, chunk, chunks, cand, count);
-    bk::launch_pdl(idx_topk_merge_kernel<false, true>, dim3(rows), dim3(kTopThreads), 0, st,
-                   pos, K, chunk, chunks, cand, count, sel);
-    check("idx_panel_select");
-    return true;
 }
 
 void idx_scores_packed(const float* qf, const float* qw, const int32_t* pos, int top_k, const SdsaCache& c,

@@ -315,13 +315,6 @@ void bench_rows_tc(cudaStream_t st) {
 // query per head also gives an independent exact CPU score for each key.
 void test_idx_panel_select(cudaStream_t st, bool bench) {
     constexpr int rows = 32, heads = 4, k = 2048, ld = 1 << 20;
-    int device = 0, sms = 0;
-    ck(cudaGetDevice(&device), "device");
-    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "SM count");
-    if (sms / rows != 5) {
-        std::printf("idx_panel_select: requires five chunks per row, skipping\n");
-        return;
-    }
     auto* keys = zeros<uint32_t>(size_t(ld) * kIdxRowBytes / 4);
     auto* queries = zeros<float>(rows * kIdxDim);
     auto* scores = zeros<float>(size_t(rows) * ld);
@@ -359,7 +352,7 @@ void test_idx_panel_select(cudaStream_t st, bool bench) {
         }
         for (int r = 0; r < rows; ++r) {
             for (int h = 0; h < heads; ++h) {
-                // Interleave short lists, overflowing stripes and exact ties in the same retry mask.
+                // Interleave short lists, overflowing stripes and exact ties in one panel.
                 w[r * heads + h] = edge ? float(r % 3 < 2 && r % 3 == h) : float(1 << ((h + r) % 4));
             }
         }
@@ -387,13 +380,13 @@ void test_idx_panel_select(cudaStream_t st, bool bench) {
         ck(cudaStreamSynchronize(st), "screened panel");
         const auto got = host(sel, rows * k);
         expect(got == baseline, "screened panel matches all dense selections");
-        // The retry mask follows five candidate lists and counts per query.
-        const size_t mask_at = rows * 5 * (k * sizeof(uint64_t) + sizeof(int));
-        const auto retry = host(reinterpret_cast<uint32_t*>(scratch + mask_at), 1)[0];
+        const auto retry = host(reinterpret_cast<int32_t*>(scratch), rows);
         if (edge) {
             for (int r = 0; r < rows; ++r)
-                expect(((retry >> r) & 1u) == (r % 3 != 2), "short and overflowing rows retry, tied rows fit");
-        } else expect(retry != UINT32_MAX, "screening completes without a full fallback");
+                expect(retry[r] == (r % 3 == 2 ? -1 : pos[r]), "retry only short or overflowing rows");
+        } else {
+            expect(std::find(retry.begin(), retry.end(), -1) != retry.end(), "screening avoids a full fallback");
+        }
         for (int r : {0, 1, 2, 31}) {
             std::vector<float> ref(pos[r] + 1);
             for (int i = 0; i <= pos[r]; ++i) {

@@ -116,9 +116,10 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
 /// A long first user turn ending in a short question on its own line. Split only on
 /// a token boundary. The split saves freshly read state and never authorizes a restore.
 template<class Bytes>
-int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t start, int64_t marker, Bytes bytes,
-                          bool creating = false) {
-    if (marker < 0 || start < 0 || turn < start + 388 || (!creating && turn > 8192) || turn > 1048576 || turn >= (int64_t) ids.size()) return -1;
+int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes,
+                          int64_t start = 0, bool creating = true) {
+    if (marker < 0 || start < 0 || turn < start + 388 || turn != (int64_t) ids.size() - 1 ||
+        turn > (creating ? 1048576 : 8192)) return -1;
     bool question = false;
     for (int64_t i = turn - 1; i >= turn - 65 && i >= start + 383; --i) {
         const std::string_view text = bytes(ids[(size_t) i]);

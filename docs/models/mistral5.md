@@ -130,10 +130,16 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   When the GPU holds permanent expert weights, the engine tries to keep room for prompt staging.
   As the KV cache grows, it releases temporary expert copies first. If needed it can then use the
   staging allowance while keeping `--vram-reserve-mib` free.
+  For text-only loads with one GPU and one running slot, if even two layers of staging cannot fit after loading the weights,
+  the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
+  The context budget and VRAM floor still apply. With `--vision dynamic`, the planner keeps the staging reserve
+  because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
-  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
-  saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
-  question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
+  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
+  server saves the prefix through the newline before a final line of 4 to 64 tokens containing `?`. The prefix must
+  span at least 384 tokens from the user marker and the newline must end a token. After restoring a system prompt of
+  at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
+  1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
@@ -174,8 +180,12 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
   thinking or answer as text. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. This includes a JSON string that swallows a second call header made of the actual
-  `[TOOL_CALLS]` and `[ARGS]` control tokens. Quoting the same characters as ordinary text is fine.
+  to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
+  header, the server keeps any preceding prose and asks the model to try again once in place of the rejected
+  calls. Neither fragment runs. A valid call anywhere in the reply prevents the retry. The retry needs room
+  for the note and at least 64 more tokens, with no forced call or stop strings.
+  If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
+  as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
