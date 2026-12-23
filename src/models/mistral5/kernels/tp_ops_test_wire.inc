@@ -308,8 +308,8 @@ void test_head(Ranks& rk, bool striped) {
 // ---- draft-in-verify's kernels: tp_mtp_sdsa_moe_ar over rows (each row the 1-row call's bits), tp_broadcast_i32 of n
 // values, tp_accept_row, and the striped gather of draft head rows.
 
-void test_mtp_rows(Ranks& rk) {
-    const int we = 3072, wl = 768, k = 10;
+void test_mtp_rows(Ranks& rk, int we = 3072, int wl = 768) {
+    const int k = 10;
     for (const int rows : {5, 16, 32}) {
         Rng g{(uint64_t) (950 + rows)};
         LatCase c(g, rows, k, wl);
@@ -344,10 +344,10 @@ void test_mtp_rows(Ranks& rk) {
             rk.run(one);
             const bool same = same_bits(res[0].down(), res[1].down()) && same_bits(d0.out.down(), d1.out.down());
             const bool as_one = same_bits(res[0].down(), res1[0].down()) && same_bits(d0.out.down(), lat1[0].down());
-            expect(same && as_one && !has_nan(res[0].down()), "tp_mtp_sdsa_moe_ar %s rows %d %s: ranks bit-identical %d, "
-                   "each row the 1-row call's bits %d", rk.name(), rows, mode, (int) same, (int) as_one);
+            expect(same && as_one && !has_nan(res[0].down()), "tp_mtp_sdsa_moe_ar %s %d+%d rows %d %s: ranks bit-identical "
+                   "%d, each row the 1-row call's bits %d", rk.name(), we, wl, rows, mode, (int) same, (int) as_one);
             char what[96];
-            std::snprintf(what, sizeof what, "tp_mtp_sdsa_moe_ar %s rows %d lat %s", rk.name(), rows, mode);
+            std::snprintf(what, sizeof what, "tp_mtp_sdsa_moe_ar %s %d+%d rows %d lat %s", rk.name(), we, wl, rows, mode);
             check_lat(what, c, d);
         };
         fresh();
@@ -363,6 +363,57 @@ void test_mtp_rows(Ranks& rk) {
         }
     }
     expect(rk.healthy(), "tp_mtp_sdsa_moe_ar %s rows: link healthy", rk.name());
+}
+
+// The drafter that routes after its mixer: tp_mtp_sdsa_moe_ar with no latent (width_l 0), res = x + (r0 + r1) exactly,
+// both ranks' bits the same and each row the 1-row call's.
+void test_mtp_attn(Ranks& rk, int we, std::initializer_list<int> row_counts) {
+    for (const int rows : row_counts) {
+        Rng g{(uint64_t) (970 + rows)};
+        const size_t n = (size_t) rows * we;
+        DBuf<float> x[2], sp[2], res[2], res1[2];
+        for (int r = 0; r < 2; ++r)
+            for (auto* b : {&x[r], &sp[r], &res[r], &res1[r]}) b->alloc(rk.dev[r], n);
+        std::vector<float> hx(n), hs[2] = {std::vector<float>(n), std::vector<float>(n)};
+        auto fresh = [&] {
+            for (float& v : hx) v = g.uni(-2.f, 2.f);
+            for (int r = 0; r < 2; ++r) {
+                for (float& v : hs[r]) v = g.uni(-2.f, 2.f);
+                x[r].up(hx), sp[r].up(hs[r]);
+            }
+        };
+        auto op = [&](int r, cudaStream_t s) {
+            m5::tp_mtp_sdsa_moe_ar(x[r].p, sp[r].p, res[r].p, nullptr, nullptr, nullptr, nullptr, 0, we, 0, nullptr, kEps,
+                                   nullptr, rk.sync[r], s, rows);
+        };
+        auto one = [&](int r, cudaStream_t s) {
+            for (int i = 0; i < rows; ++i)
+                m5::tp_mtp_sdsa_moe_ar(x[r].p + (size_t) i * we, sp[r].p + (size_t) i * we, res1[r].p + (size_t) i * we,
+                                       nullptr, nullptr, nullptr, nullptr, 0, we, 0, nullptr, kEps, nullptr, rk.sync[r], s);
+        };
+        auto verify = [&](const char* mode) {
+            rk.run(one);
+            const std::vector<float> r0 = res[0].down();
+            size_t bad = 0;
+            for (size_t i = 0; i < n; ++i) bad += r0[i] != hx[i] + (hs[0][i] + hs[1][i]);
+            const bool same = same_bits(r0, res[1].down()), as_one = same_bits(r0, res1[0].down());
+            expect(same && as_one && bad == 0, "tp_mtp_sdsa_moe_ar %s attention only, width %d rows %d %s: ranks "
+                   "bit-identical %d, each row the 1-row call's bits %d, %zu differ from FP32 x + (r0 + r1)", rk.name(), we,
+                   rows, mode, (int) same, (int) as_one, bad);
+        };
+        fresh();
+        rk.run(op);
+        verify("direct");
+        Graphs gr(rk, op);
+        for (int it = 0; it < 6; ++it) {
+            fresh();
+            gr.replay();
+            char mode[32];
+            std::snprintf(mode, sizeof mode, "graph replay %d", it);
+            verify(mode);
+        }
+    }
+    expect(rk.healthy(), "tp_mtp_sdsa_moe_ar %s attention only: link healthy", rk.name());
 }
 
 void test_div_misc(Ranks& rk, bool p2p, bool once) {

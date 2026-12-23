@@ -416,9 +416,9 @@ void tp_add_allreduce_f32(const float* a, const float* b, float* out, int n_elem
                           const basalt::kernels::TpSync& sync, void* stream);
 
 /// Fused MTP step all-reduce: exchanges `sdsa_partial` [rows][width_e] and masked MoE latent partial [rows][width_l] in
-/// one epoch (`width_e + width_l <= 4096`; rows > 1: a CTA per row, rows * (width_e + width_l) within the inbox),
-/// writing `res_out = x_in + (sdsa_r0 + sdsa_r1)` and `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)` per row, each
-/// row's bits those of a 1-row call. Graph-capture & PDL safe.
+/// one epoch (rows * (width_e + width_l) within the inbox; rows > 1: a CTA per row), writing
+/// `res_out = x_in + (sdsa_r0 + sdsa_r1)` and `lat_out = rms_norm(lat_r0 + lat_r1, lat_norm, eps)` per row, each row's bits
+/// those of a 1-row call; width_l 0 sums the attention alone. Graph-capture & PDL safe.
 void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res_out, const float* ex_rows,
                         const float* rw, const int32_t* ids, const uint8_t* own_mask, int k, int width_e, int width_l,
                         const float* lat_norm, float eps, float* lat_out, const basalt::kernels::TpSync& sync,
