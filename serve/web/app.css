@@ -91,6 +91,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .top .mn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .top .mn.off { color: var(--fg-3); }
 .top .stx { flex: none; font: 400 13px/1 var(--font-sans); color: var(--fg-3); }
+.top .stx.pct { color: var(--warn); }   /* a load's percentage, in the loading outline's yellow */
 .top .stx.ic { display: inline-flex; width: auto; height: auto; }
 .top .stx.ic svg { width: 15px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .top .dn { flex: none; width: 14px; height: 14px; margin-inline-start: -3px; color: var(--fg-3); }

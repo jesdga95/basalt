@@ -253,7 +253,7 @@ const BTBar = (function () {
     // the status is the outline's colour; its word stands beside the name, except that asleep reads as an icon and ready only as
     // the button's label, and a load's percentage has its word there
     const word = v.icon === "zzz" ? `<span class="stx ic" role="img" aria-label="${esc(v.word)}" title="${esc(v.word)}">${ICON.zzz}</span>`
-      : v.word ? `<span class="${v.icon === "ready" ? "sr" : "stx"}">${esc(v.word)}</span>${/%$/.test(v.word) ? `<span class="sr">${esc(t("ui.loading"))}</span>` : ""}` : "";
+      : v.word ? `<span class="${v.icon === "ready" ? "sr" : /%$/.test(v.word) ? "stx pct" : "stx"}">${esc(v.word)}</span>${/%$/.test(v.word) ? `<span class="sr">${esc(t("ui.loading"))}</span>` : ""}` : "";
     const modelBtn = `<button type="button" class="t" data-s="${v.s || "idle"}" data-k="model" data-dd="model" aria-haspopup="dialog" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""} title="${esc(v.tip || nm)}">${name}${word}${v.off || !v.models.length ? "" : ICO.down}</button>`;
     const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
     const cur = p => p === page ? ' aria-current="page"' : "";
