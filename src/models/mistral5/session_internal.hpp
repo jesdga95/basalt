@@ -283,6 +283,7 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
+    void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);

@@ -416,6 +416,27 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            // No extra stop or KV copy. Hold the running state locally until the read succeeds.
+            ConvCheckpoint pass;
+            if (at == 0 && end == document_at && root_at < 0 && stride_at.empty() && !gridded && !beside &&
+                !pr.yield && !pr.others && runtime_.check_pool > (size_t) runtime_.o.prompt_cache) {
+                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
+                    if (!pass.ids.empty() || !document_pass(pos, end)) return true;
+                    const size_t bytes = st.bytes();
+                    if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
+                    runtime_.ckd_finish();
+                    try {
+                        pass.ids.assign(ids32.begin(), ids32.begin() + pos);
+                        pass.state_a.resize(bytes);
+                    } catch (const std::bad_alloc&) {
+                        pass = {};
+                        return true;   // the extra checkpoint is optional
+                    }
+                    pass.source = ConvCheckpoint::kPeriodic;
+                    std::copy(st.head.begin(), st.head.end(), pass.state_a.begin());
+                    return basalt::core::running_copy_out(st, pass.state_a.data(), error);
+                };
+            }
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -424,6 +445,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
+            if (r.ok() && !runtime_.halted() && !pass.ids.empty()) runtime_.keep_check(std::move(pass));
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);

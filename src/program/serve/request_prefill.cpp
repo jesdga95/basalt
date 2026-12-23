@@ -72,7 +72,10 @@ Flow Request::read_prompt() {
     // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
     // end, and a stride where a boundary lies now stands for it.
     const auto& held = runtime_.checks;
-    if (resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) { return is_stride(c) && (int64_t) c.ids.size() == resume; })) {
+    const bool resumed_stride = resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
+        return is_stride(c) && (int64_t) c.ids.size() == resume;
+    });
+    if (resumed_stride) {
         const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
         if (root > resume) root_at = root;
         if (root == resume) runtime_.touch_check(resume, ConvCheckpoint::kRoot);
@@ -87,9 +90,10 @@ Flow Request::read_prompt() {
         runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
         runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
-        if (read_from == 0 && runtime_.o.reply_role_token < 0)
+        // Recompute the end of an edited document so a later question can reuse the revised text.
+        if ((read_from == 0 || (resumed_stride && read_from == resume)) && runtime_.o.reply_role_token < 0)
             document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
-                                            [this](int32_t id) { return runtime_.token_bytes(id); });
+                                            [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
         else if (read_from >= 256 && read_from == system_root(turn_at))
             document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
     }

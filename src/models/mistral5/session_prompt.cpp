@@ -208,6 +208,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
+        // A full pass has settled the recurrent state and left the last row for the next MTP input.
+        // Windows still owe rows, and the final boundary already has the caller's own checkpoint.
+        if (r.checkpoint && !windows && n > kRows && t0 < r.n_tokens && win_rows_ == 0 &&
+            win_pos_ == r.pos + t0 && (!m_.mtp() || mtp_next_ == win_pos_ - 1)) {
+            core::RunningState st;
+            running_view(st);
+            if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
+        }
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);

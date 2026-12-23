@@ -104,10 +104,16 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// Keep one completed pass near the end of a long document. Leave a substantial suffix for a late edit,
+/// and skip early boundaries where most of the document would still need reading.
+inline bool document_pass(int64_t pos, int64_t end) {
+    return pos >= 32768 && end - pos >= 8192 && end - pos <= 49152;
+}
+
 /// A short question on the last line of a long first user turn. Only suggest where to save fresh state.
 /// Restore still compares every token of the prefix, including the token that ends the preceding line.
 template <class Bytes>
-int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes) {
+int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes, int64_t from = 0) {
     constexpr int64_t prefix = 384, shortest = 4, longest = 64;
     if (marker < 0 || turn < prefix + shortest || turn != (int64_t) ids.size() - 1) return -1;
     bool question = false;
@@ -116,7 +122,7 @@ int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t
         if (text.empty()) return -1;
         if (text.find('\n') != std::string_view::npos) {
             const int64_t split = i + 1;
-            if (!question || text.back() != '\n' || turn - split < shortest) return -1;
+            if (split <= from || !question || text.back() != '\n' || turn - split < shortest) return -1;
             const auto end = ids.begin() + turn;
             const auto user = std::find(ids.begin(), end, marker);
             if (user == end || split - (user - ids.begin()) < prefix) return -1;

@@ -125,6 +125,11 @@ int run_prompt_parts_test() {
     }
     {
         using basalt::program::serve::document_question;
+        using basalt::program::serve::document_pass;
+        check(document_pass(98304, 131072) && document_pass(32768, 81920) && document_pass(32768, 40960),
+              "an interior pass can cover a late edit");
+        check(!document_pass(32767, 65536) && !document_pass(32768, 81921) && !document_pass(32768, 40959) &&
+              !document_pass(131072, 131072), "skip early passes and the document tail");
         const auto bytes = [](int32_t token) -> std::string_view {
             switch (token) {
                 case 10: return ".\r\n";
@@ -139,6 +144,9 @@ int run_prompt_parts_test() {
         ids[396] = 10;
         ids[400] = 11;
         const auto cut = [&] { return document_question(ids, (int64_t) ids.size() - 1, kTurn, bytes); };
+        check(document_question(ids, 401, kTurn, bytes, 392) == 397 &&
+              document_question(ids, 401, kTurn, bytes, 397) < 0 && document_question(ids, 401, kTurn, bytes, 399) < 0,
+              "checkpoint the revised document only beyond the restored prefix");
         check(cut() == 397, "save through the newline after 384 tokens including the unique user marker");
         check(document_question(ids, 400, kTurn, bytes) < 0 && document_question(ids, 401, -1, bytes) < 0,
               "a partial turn or disabled marker adds no document checkpoint");

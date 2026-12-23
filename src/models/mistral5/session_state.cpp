@@ -319,6 +319,12 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
+    running_view(st);
+    return {};
+}
+
+// The caller has settled the window or completed a whole prompt pass on this stream.
+void Session::running_view(core::RunningState& st) const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     st.regions.push_back({gs_, gs_floats_ * 4});
     st.regions.push_back({gconv_, conv});
@@ -332,7 +338,6 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
         st.peer_stream = r1_.stream;
         st.peer_device = m_.device(1);
     }
-    return {};
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t* head) {

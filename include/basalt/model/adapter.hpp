@@ -191,6 +191,9 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
+    /// call only. A model may skip it and must keep its normal partition of the read.
+    std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
