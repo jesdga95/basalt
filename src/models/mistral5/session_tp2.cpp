@@ -592,15 +592,15 @@ void Session::shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const f
     mx8_tp2(mw.sh_down, w, hq, rows, out, st);
 }
 
-void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st) {
+void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, const int32_t* ids, cudaStream_t st) {
     const int LT = g_.n_latent, k = g_.n_used;
     TpExpertStore& ex = *m_.tp_experts();
     if (rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {   // moe_plan_q8 takes 1..32 rows
-        moe_plan_q8(w.ids, rows, ex.tab(rank, mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+        moe_plan_q8(ids, rows, ex.tab(rank, mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
                     w.ex_tok, st);
     } else {
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, st);
-        bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(rank, mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
+        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(rank, mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst,
                      w.ex_tok, st);
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
@@ -664,29 +664,30 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             bk::RouterArgs ra;
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
             ra.gate = bk::RouterGate::Sigmoid;
+            // With experts off the cards, rank 0's router writes the choice log itself: a copy on `side` would queue behind the
+            // mixer's projection on `st` and hold back the card's own experts.
+            int32_t* ids = rank == 0 && tp_ex->off_card() ? tp_ex->choices_r0(b.moe.layer) : w.ids;
             const auto xr_bits = reinterpret_cast<uintptr_t>(w.xr);
             if ((rows == 16 || rows == 32) && k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
                 !(xr_bits & 7u) && !(reinterpret_cast<uintptr_t>(b.moe.lat_down.w) & 3u)) {
                 // Wide windows: mmvf_multi(router) + fused router_select_latent matches mmvf_pair bits so 16/32-row
                 // verify stays bit-exact with 1-row decode while fusing top-10 selection with lat_down.
                 bk::bf16_gemv_fp32_mmvf_multi(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, E, g_.n_expert, rows, st);
-                bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, w.ids, w.rw, w.xr, b.moe.lat_down.w,
+                bk::router_select_latent(w.rlog, b.moe.bias, rows, ra.weight_scale, ids, w.rw, w.xr, b.moe.lat_down.w,
                                          w.lat, st);
             } else {
                 // Fused x-stationary router + lat_down in one launch (reads w.xr once, removes fork/join overhead).
                 bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, b.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, b.moe.lat_down.w,
                                              w.lat, LT, LT, E, rows, st);
-                bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
+                bk::router_select(w.rlog, b.moe.bias, rows, ra, ids, w.rw, st);
             }
             cudaEventRecord(fork_ev, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
-            if (rank == 0 && tp_ex->off_card()) {
-                tp_ex->ring_r0(b.moe.layer, rows, w.lat, w.ids, side);
-                tp_ex->log_ids_r0(b.moe.layer, rows, w.ids, side);
-            }
+            if (rank == 0 && tp_ex->off_card())
+                tp_ex->ring_r0(b.moe.layer, rows, w.lat, ids, side);
             {
                 const bk::PdlScope pdl(true, true);
-                moe_local_tp2(rank, w, b.moe, rows, side);
+                moe_local_tp2(rank, w, b.moe, rows, ids, side);
             }
             // Record done_ev on side stream right after moe_local (before latent AR / lat_up, which do not read expert slots).
             if (tp_ex->off_card()) tp_ex->mark_done(rank, b.moe.layer, side);
@@ -698,7 +699,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
                 const bk::PdlScope pdl(false);
                 const auto db = (rank == 0 && tp_ex->off_card()) ? tp_ex->doorbell_r0() : TpExpertStore::DoorbellR0{};
                 const int half_lt = LT / 2;
-                tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
+                tp_latent_merge_allreduce_norm(w.ex_rows, w.rw, ids, tp_ex->own_mask(rank, b.moe.layer), rows, k, LT,
                                                b.moe.lat_norm, eps, w.latn,
                                                db.bell ? tp_ex->ring_tab_r0(b.moe.layer) : nullptr, db.host_rows,
                                                db.bell, db.seq, m_.tp_lat(rank), side);
