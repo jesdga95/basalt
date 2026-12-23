@@ -86,7 +86,7 @@ class GlmParser:
 
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
-        text = "".join(self._raw_parts).strip("\n")
+        text = "".join(self._raw_parts)
         if isinstance(self.schema, dict) and self.schema:
             value = frontend._decode_param(text, self.schema)
         else:
