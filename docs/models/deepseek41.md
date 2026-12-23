@@ -115,18 +115,13 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   Packs with a `Q6_K` output head allocate an optional 2-bit verify-head proxy (`q6k_vhead`, about 197 MiB at `5120 x 129280`) only **after** the expert tier attaches and only on a card where every layer's experts are already GPU-resident with spare headroom above the reserve floor, remaining KV growth reserve, and kernel-module reserve (shared in place by DSpark on the head card, or packed on card 0 in `split` mode when card 0 also meets the headroom gate). Tight or partially GPU-resident cards pay 0 bytes and lose 0 expert slots, staying on full exact `native_mmvq`.
 - **Cache precision:** `--kv fp8` (default) stores the caches as the model's reference rounds them, 920 bytes per position;
   `--kv fp16` keeps the unrounded values, 3,200 bytes per position (a 1M context about 3.2 GiB). [precision](../precision/deepseek41.md#where-each-stage-rounds)
-- **K/V streaming:** `--kv-resident N` (default 0, off) keeps each conversation's compressed latents of the first N positions on
-  the card and the rest in pinned RAM (720 bytes per position with `--kv fp8`), mapped when the conversation first reaches them
-  and given back when it is trimmed below them; the index keys stay on the card. A conversation past N then takes 200 bytes per
-  position from the card's KV pool, so the pool holds more of them. Decode reads the indexer's selected rows over the bus (at
-  most 512 per layer); a prompt chunk that reaches the rows in RAM reads them from a VRAM copy of one cache, which grows above
-  the VRAM reserve and is skipped (the rows are read in place) when the card has no room. Output is unchanged. The expert
-  tier is sized as without the flag, except with `--kv-pool full|N`: the floor holds only the part on the card, and the tier takes
-  the room. Decode costs the same until a conversation passes N; past it each window is slower: 64.9 against 52.0 ms (15.4 against
-  19.2 passes/s, 93.5 against 115.8 tok/s; 600 W, 12 copies per layer) after a 61,732-token prompt with `--kv-resident 1024`, so set
-  N to cover the usual conversation. N is rounded up to 2 MiB of rows per cache. The RAM is pinned as conversations
-  reach it, after the experts' RAM is sized, so it comes out of `--ram-reserve-mib`: leave room for every slot's part (the start
-  line gives its size). Needs host virtual memory management; a session is refused without it.
+- **K/V streaming:** `--kv-resident N` (default 0, off) keeps the compressed latents of a conversation's first N positions on the
+  card and the rest in pinned RAM (720 bytes per position with `--kv fp8`). Output is unchanged. With `--kv-pool full|N` the freed
+  VRAM goes to the expert tier, so conversations below N decode faster; with the default pool the tier keeps its size. Past N,
+  decode reads the selected rows over the bus and each window is slower: 64.9 against 52.0 ms (15.4 against 19.2 passes/s, 93.5
+  against 115.8 tok/s; 600 W, 12 copies per layer) after a 61,732-token prompt with `--kv-resident 1024`. Set N to cover the usual
+  conversation; it is rounded up to 2 MiB of rows per cache. The RAM is pinned when a conversation reaches it and comes out of
+  `--ram-reserve-mib`: leave room for every slot's part (the start line gives its size). Needs host virtual memory management.
 - **Refused flags:** `--rope-*`, `--yarn-*` (YaRN is part of the model).
 
 ## Cards
