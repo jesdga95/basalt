@@ -5,6 +5,7 @@ import threading
 import time
 
 from serve.service_core import done_line, prompt_tokens_seen, request_timings
+from serve.util.energy import request_generation
 
 
 _COUNTER_GROUPS = (("drafts_offered", "drafts_accepted"), ("hits", "lookups"), ("offloaded",), ("file_reads",))
@@ -19,7 +20,7 @@ class ServiceFinish:
             self.status["queued"] -= 1
             self.waiting.pop(id(wait_key), None)
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                      energy_j=0.0,
+                      energy_j=0.0, energy_gen=request_generation(),
                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                       window_tokens=None, pass_counts={},

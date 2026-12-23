@@ -162,6 +162,34 @@ class Split(unittest.TestCase):
         m.tick()
         self.assertEqual(st["energy_j"], 0.0)
 
+    def test_a_turnover_between_the_sample_and_the_credit_charges_the_next_request_nothing(self):
+        """The race the meter must not lose: request 1 settles and the service hands its status dict to request 2
+        after the meter has sampled the card and read request 1 as running, but before the credit lands."""
+        svc, other = self.service(), self.service()             # the meter visits two models per tick
+        m, sampler = self.meter(svc)
+        m.router.services = [svc, other]
+        st = self.start(svc)                                    # one request, on the first model
+        m.tick()                                                # baseline: the meter now knows the card's total
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 40.0           # the interval request 1 ran in
+        real_reps = m.router.replicas_for
+
+        def replicas_for(service):                              # the turnover lands mid-tick: the meter has read
+            if service is other and not getattr(replicas_for, "fired", False):   # model A and is on its way to B
+                replicas_for.fired = True
+                with svc.status_lock, contextlib.redirect_stdout(io.StringIO()):
+                    svc._finish_request(st, "/v1/chat/completions", ids=[1, 2, 3], n=4, finish="stop",
+                                        cancel=threading.Event(), last={}, before=getattr(svc.engine, "last", None),
+                                        reused0=None, prompt_ms0=None, arrived=st["started"])
+                svc._start_request(st, collections.deque(), True, None,   # request 2 reuses the same dict
+                                   "/v1/chat/completions", [4, 5, 6], 10)
+            return real_reps(service)
+
+        m.router.replicas_for = replicas_for
+        m.tick()
+        self.assertEqual(st["energy_j"], 0.0)                   # request 2 pays for no interval it did not run in
+        self.assertEqual(svc.totals["energy_j"], 0.0)           # and request 1 had not been charged when it settled
+
 
 class Settlement(unittest.TestCase):
     """A finished request carries its energy in its row and adds it to the totals, and the key is saved."""
