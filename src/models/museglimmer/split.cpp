@@ -243,7 +243,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     p.host.available = ask.host_available;
     if (kv_host_vmm) {
         for (int l = 0; l < g.n_layers; ++l)
-            if (!g.swa[(size_t) l]) p.host.pinned += 2 * (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd) * (uint64_t) want;
+            if (!g.swa[(size_t) l]) p.host.pinned += (uint64_t) n * 2 * (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd) * (uint64_t) want;
     }
 }
 

@@ -79,16 +79,16 @@ public:
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
-    void* stage_k() const { return tmp_; }
-    void* stage_v() const { return mlp_; }
+    void* stage_k() const { return base_ ? tmp_ : nullptr; }
+    void* stage_v() const { return base_ ? mlp_ : nullptr; }
     size_t stage_bytes() const { return stage_bytes_; }
+    /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
+    void free_kv_prefetch();
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;
-    /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
-    void free_kv_prefetch();
     size_t stage_bytes_ = 0;
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,

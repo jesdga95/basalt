@@ -130,6 +130,9 @@ public:
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
     uint64_t card_spare() const { return card_spare_; }
+    uint64_t pool_spare(int card = 0) const {
+        return card >= 0 && (size_t) card < pool_spares_.size() ? pool_spares_[(size_t) card] : card_spare_;
+    }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
     /// Same, counted on host NUMA VMM when `--kv-resident host` backs the global layers (0 otherwise).
