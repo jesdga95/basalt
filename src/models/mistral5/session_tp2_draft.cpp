@@ -101,8 +101,11 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         // (token_id, prob) on both ranks.
         float* lp = ds.lp + (size_t) j * bk::kLogprobStride;
         bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen,
-                                   partial, st);
-        tp_draft_screen_reduce(partial, ds.io + kMaxDrafts + 1 + j, rank == 0 ? lp : nullptr, sync, st);
+                                   partial, st, ds.cands);
+        tp_draft_screen_reduce(partial, ds.io + kMaxDrafts + 1 + j, rank == 0 ? lp : nullptr, sync, st,
+                               ds.cands, ds.draw_meta, j,
+                               rank == 0 ? ds.q_ids + (size_t) j * bk::kMxScreenQMax : nullptr,
+                               rank == 0 ? ds.q_p + (size_t) j * bk::kMxScreenQMax : nullptr);
     }
 }
 
@@ -175,7 +178,8 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     // draft-in-verify: the window settled at pos made the first draft from the anchor's row (equivalent up to
     // draft-vocabulary timing; verify remains exact), so the chain runs n - 1 steps from pos; else n steps from pos - 1.
     // the cache then holds every position before pos for the next window, if its first token is the anchor.
-    const bool dv = div_ready_ && head_rows_ > 0 && pos == div_pos_ && anchor == div_anchor_ && mtp_next_ == pos - 1;
+    const bool want_drawn = has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
+    const bool dv = !want_drawn && div_ready_ && head_rows_ > 0 && pos == div_pos_ && anchor == div_anchor_ && mtp_next_ == pos - 1;
     div_ready_ = false;
     mtp_exact_ = pos, mtp_anchor_ = anchor;
     const int steps = dv ? n - 1 : n;
@@ -183,6 +187,16 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - (dv ? 0 : 1) + j);
     ds_.io_h[kMaxDrafts] = dv ? div_tok_ : anchor;
     if (dv) ds_.io_h[kMaxDrafts + 1] = div_tok_, ds_.lp_h[0] = div_prob_;
+    *ds_.draw_meta_h = bk::MxScreenDraw{};
+    if (want_drawn) {
+        ds_.draw_meta_h->top_k = sampling_.top_k;
+        ds_.draw_meta_h->min_keep = sampling_.min_keep;
+        ds_.draw_meta_h->temperature = sampling_.temperature;
+        ds_.draw_meta_h->top_p = sampling_.top_p;
+        ds_.draw_meta_h->min_p = sampling_.min_p;
+        ds_.draw_meta_h->pos = pos;
+        ds_.draw_meta_h->seed = sampling_.seed;
+    }
     // All dynamic spare rows live on Rank 1; draft_ctx_tp2 enqueues updates on stream_[1] before launch.
     m_.draft_ctx(nullptr, 0, anchor, stream_);
 
@@ -242,6 +256,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
         Drafts& ds = rank == 0 ? ds_ : r1_.ds;
         cudaMemcpyAsync(ds.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(ds.draw_meta, ds_.draw_meta_h, sizeof(bk::MxScreenDraw), cudaMemcpyHostToDevice, st);
         if (!dv) cudaMemcpyAsync(ds.hin, rank == 0 ? h_last_ : r1_.h_last, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
         if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode drafter gate aborted"; return false; }
         try {
@@ -267,9 +282,14 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
     // Overlap main-layer expert table rebuild and copy-stream H2D behind the draft chain.
     if (!m_.tp_experts()->prepare_behind_draft(m_.tp_worker(), err)) {
         ds_.pending = 0;
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
         m_.tp_recover_or_exit(2000);
         return {model::Status::Error, "mistral5: " + err};
     }
+    ds_.drawn_active = want_drawn;
+    ds_.drawn_pos = pos;
+    ds_.drawn_anchor = anchor;
     return {};
 }
 
@@ -282,12 +302,23 @@ model::Result Session::draft_end_tp2(int32_t* ids, float* conf, int max_n, int& 
                             [&] { s1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
     if (!s0 || !s1 || m_.tp_timed_out_any()) {
         ds_.pending = 0;
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
         m_.tp_recover_or_exit(2000);
         return {model::Status::Error, "mistral5: tensor-mode drafter failed"};
     }
-    if (std::string err; m_.tp_experts()->failed(err)) { ds_.pending = 0; return {model::Status::Error, "mistral5: tensor-mode drafter: " + err}; }
+    if (std::string err; m_.tp_experts()->failed(err)) {
+        ds_.pending = 0;
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+        return {model::Status::Error, "mistral5: tensor-mode drafter: " + err};
+    }
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) ids[i] = ds_.io_h[kMaxDrafts + 1 + i], conf[i] = ds_.lp_h[(size_t) i * bk::kLogprobStride];
+    if (ds_.drawn_active) {
+        ds_.drawn_n = n;
+        for (int i = 0; i < n; ++i) ds_.drawn_ids[i] = ids[i];
+    }
     ds_.pending = 0;
     return {};
 }
@@ -305,6 +336,18 @@ model::Result Session::set_low_memory_tp2(bool low, int64_t& expert_slots) {
     sync2();
     expert_slots = ex->gpu_slots(-1);
     return {};
+}
+
+
+void Session::kv_trim_tp2(int64_t positions) {
+    positions = std::max<int64_t>(positions, 0);
+    if (positions >= backed_) return;
+    m_.tp_worker().run_pair(
+        [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
+        [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
+    backed_ = positions;
+    div_win_ = div_ready_ = false, mtp_exact_ = -1;
+    if (positions == 0) { stale_ = false; ds_.drawn_active = false; ds_.drawn_n = 0; }
 }
 
 }  // namespace basalt::models::mistral5

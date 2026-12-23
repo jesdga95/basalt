@@ -394,36 +394,6 @@ __global__ void __launch_bounds__(256) tp_accept_row_kernel(const int32_t* pick,
     for (int v = threadIdx.x; v < (width >> 2); v += blockDim.x) reinterpret_cast<float4*>(out)[v] = src[v];
 }
 
-// The draft pick of a vocab-sharded head from both ranks' 16-byte MxScreenPartial {id, best_ex, lse_m, lse_sum}, rank 0's
-// first on both ranks: the higher exact score (rank 0's on a tie: its rows come first, and mx_screen_top1 takes the lowest
-// row), the probability over both shards' log-sum-exp.  Both ranks write the same bits.
-__global__ void __launch_bounds__(32)
-tp_draft_screen_reduce_kernel(const float4* local, int32_t* out_id, float* out_prob, SyncArgs sa) {
-    bk::pdl_wait();
-    if (threadIdx.x != 0) return;
-    const float4 mine = ld_cg_v4_f32(local);
-    const uint64_t ep = next_epoch<false>(sa.my_epoch);
-    const int slot = (int) (ep & (TpSync::kSlots - 1));
-    st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride), mine);
-    __threadfence_system();
-    st_release_sys_u64(sa.peer_sig, ep);
-    spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag);
-    const float4 peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride));
-    const float4 p0 = sa.rank == 0 ? mine : peer, p1 = sa.rank == 0 ? peer : mine;
-    const bool take1 = p1.y > p0.y;
-    const int32_t id = __float_as_int(take1 ? p1.x : p0.x);
-    const float best = take1 ? p1.y : p0.y;
-    if (!isfinite(best)) {   // both shards empty
-        *out_id = 0;
-        if (out_prob) *out_prob = 1.0f;
-        return;
-    }
-    const float m = fmaxf(p0.z, p1.z);
-    const float s = (p0.w > 0.f ? p0.w * expf(p0.z - m) : 0.f) + (p1.w > 0.f ? p1.w * expf(p1.z - m) : 0.f);
-    *out_id = id;
-    if (out_prob) *out_prob = s > 0.f ? expf(best - m) / s : 1.0f;
-}
-
 // ---- tp_add_allreduce_f32 -------------------------------------------------------------------------------------------
 
 // out = (a + b) of rank 0 + (a + b) of rank 1. `out` may alias `a` or `b`: a thread reads its elements before it writes
@@ -779,15 +749,6 @@ void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const floa
         throw std::runtime_error("mistral5 tp_accept_row: rows >= 1, width % 4 and 16-byte rows required");
     bk::launch_pdl(tp_accept_row_kernel, dim3(1), dim3(256), 0, (cudaStream_t) stream, pick, tok, rows, h, width, out, a_out);
     check("tp_accept_row");
-}
-
-void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
-                            const basalt::kernels::TpSync& sync, void* stream) {
-    need_sync(sync, "tp_draft_screen_reduce");
-    if (!aligned16(local_partial)) throw std::runtime_error("mistral5 tp_draft_screen_reduce: 16-byte partial required");
-    bk::launch_pdl(tp_draft_screen_reduce_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
-                   (const float4*) local_partial, out_id, out_prob, sync_args(sync));
-    check("tp_draft_screen_reduce");
 }
 
 namespace {

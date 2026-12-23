@@ -53,9 +53,17 @@ struct alignas(16) MxScreenPartial {
     float lse_m;     ///< reference max logit for shard's denominator sum (best_ex, or -inf if empty)
     float lse_sum;   ///< sum_{r in shard} exp(score_r - lse_m) with rescored rows swapped to exact (0 if empty)
 };
+/// Per-shard top-32 exact-MXFP8 candidates for 2-GPU stochastic draft sampling (256 bytes, 16-byte aligned).
+constexpr int kMxScreenShardCands = 32;
+struct alignas(16) MxScreenCands {
+    int32_t id[kMxScreenShardCands];
+    float ex[kMxScreenShardCands];
+};
 /// Runs the 2-bit screen + exact rescore on one shard of rows, writing its 16-byte `MxScreenPartial` (device pointer)
-/// for cross-rank reduction (`tp_draft_screen_reduce`). Capturable.
+/// and optionally its sorted, deduplicated top-32 exact candidates (`out_cands`) for cross-rank reduction
+/// (`tp_draft_screen_reduce`). Capturable.
 void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
-                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream);
+                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream,
+                            MxScreenCands* out_cands = nullptr);
 
 }  // namespace basalt::kernels

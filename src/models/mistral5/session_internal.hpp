@@ -90,6 +90,7 @@ struct Drafts {
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
     kernels::MxScreenDraw* draw_meta = nullptr;     // device: active stochastic draft settings (temperature <= 0: greedy)
+    kernels::MxScreenCands* cands = nullptr;        // device: TP=2 per-shard top-32 exact candidates (256 B)
     kernels::MxScreenDraw* draw_meta_h = nullptr;   // pinned
     int32_t* q_ids = nullptr;   // device [kMaxDrafts][kMxScreenQMax]: proposal token ids (-1 padded)
     float* q_p = nullptr;       // device [kMaxDrafts][kMxScreenQMax]: proposal probabilities (0 padded)

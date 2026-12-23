@@ -9,6 +9,8 @@
 // null.
 #pragma once
 
+#include "basalt/kernels/mx_screen.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -432,7 +434,9 @@ void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const f
 /// 2-GPU P2P reduction of sharded draft-head `MxScreenPartial` (16 bytes per rank) into identical `(out_id, out_prob)`
 /// on both ranks over `sync`'s 4-slot ring. Graph-capture & PDL safe.
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
-                            const basalt::kernels::TpSync& sync, void* stream);
+                            const basalt::kernels::TpSync& sync, void* stream,
+                            const void* local_cands = nullptr, const basalt::kernels::MxScreenDraw* draw = nullptr,
+                            int step = 0, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
 
 /// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
 /// sharded head counts).
