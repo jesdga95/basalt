@@ -139,6 +139,9 @@ void kq256_rows_vnni_int8(int, const uint8_t*, size_t, int, const void* const*, 
     absent("kq256_rows_vnni_int8");
 }
 void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq512_rows"); }
+void kq512_novbmi_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq512_novbmi_rows");
+}
 
 namespace exl3_detail {
 void rows_avx2(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx2"); }

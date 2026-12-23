@@ -95,8 +95,9 @@ bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni, bool
 
 // The multi-token rows of a K-quant, IQ4_XS, Q5_0, Q5_1 or Q8_0 matrix on this CPU, or null where the ggml dot serves it.
 using KqRows = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
-KqRows kq_rows_for(int type, int nt, bool avx2, bool avx512, bool avxvnni, bool avxvnni_int8) noexcept {
+KqRows kq_rows_for(int type, int nt, bool avx2, bool avx512, bool avx512_novbmi, bool avxvnni, bool avxvnni_int8) noexcept {
     if (avx512 && kq512_supported(type)) return kq512_rows;
+    if (avx512_novbmi && kq512_supported(type)) return kq512_novbmi_rows;
     return kq256_use_type(type, nt, avx2, avx512, avxvnni, avxvnni_int8) ? kq256_rows : nullptr;
 }
 
@@ -450,8 +451,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        const KqRows kg = kq_rows_for(f.gu_type, nt, avx2, avx512, avxvnni, avxvnni_int8);
-        const KqRows ku = kq_rows_for(f.up_type, nt, avx2, avx512, avxvnni, avxvnni_int8);
+        const KqRows kg = kq_rows_for(f.gu_type, nt, avx2, avx512, avx512_novbmi, avxvnni, avxvnni_int8);
+        const KqRows ku = kq_rows_for(f.up_type, nt, avx2, avx512, avx512_novbmi, avxvnni, avxvnni_int8);
         if (kg && ku) {
             gu_rows_kq(kg, ku, f, blob, act, nt, ff, r0, r1);
             return;
@@ -479,7 +480,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (const KqRows kq = kq_rows_for(f.gu_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
+    if (const KqRows kq = kq_rows_for(f.gu_type, nt, avx2, avx512, avx512_novbmi, avxvnni, avxvnni_int8)) {
         gu_rows_kq(kq, kq, f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -587,7 +588,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const bool single_token_iq256 = nt == 1 && !avxvnni &&
         (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS);
     // Multi-token K-quant, IQ4_XS, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (const KqRows kq = kq_rows_for(f.d_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
+    if (const KqRows kq = kq_rows_for(f.d_type, nt, avx2, avx512, avx512_novbmi, avxvnni, avxvnni_int8)) {
         kq(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

@@ -336,7 +336,7 @@ int test_q8_0_extremes(const char* tag, KqRowsFn fn, bool exact_i8 = false) {
 }
 
 // Every code and scale bit set, clear or random, against saturating activations: the widest sums each format can reach.
-int test_kq512_extremes(ggml_type type) {
+int test_kq512_extremes(const char* tag, KqRowsFn fn, ggml_type type) {
     const auto* tc = ggml_get_type_traits_cpu(type);
     const int cols = 512, rows = 9, nt = 4;
     const size_t rb = ggml_row_size(type, cols), bs = ggml_type_size(type);
@@ -366,9 +366,9 @@ int test_kq512_extremes(ggml_type type) {
         for (int r = 0; r < rows; ++r)
             tc->vec_dot(cols, &ref[(size_t) t * rows + r], 0, w.data() + (size_t) r * rb, 0, ap[t], 0, 1);
     }
-    kq512_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+    fn((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
     if (std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) != 0) {
-        std::printf("FAIL %s[avx512] extreme code mismatch\n", ggml_type_name(type));
+        std::printf("FAIL %s[%s] extreme code mismatch\n", ggml_type_name(type), tag);
         return 1;
     }
     return 0;
@@ -615,7 +615,7 @@ void run_bench() {
 void run_bench_512() {
     const int rows = 64, cols = 2560;
     std::printf("\n=== AVX-512 rows (rows=%d, cols=%d, in cache, 1 thread, best of 400) ===\n", rows, cols);
-    std::printf("%-8s %3s %9s %9s %9s %11s %8s %9s\n", "Format", "nt", "ggml_us", "avx2_us", "avx512_us", "avx512_GB/s", "vs_ggml",
+    std::printf("%-8s %3s %9s %9s %9s %9s %11s %8s %9s\n", "Format", "nt", "ggml_us", "avx2_us", "avx512_us", "novbmi_us", "avx512_GB/s", "vs_ggml",
                 "vs_avx2");
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
         const auto* tc = ggml_get_type_traits_cpu(type);
@@ -646,10 +646,11 @@ void run_bench_512() {
             const double a = kq256_supported((int) type)
                                  ? best_us([&] { kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); }) : 0.0;
             const double z = best_us([&] { kq512_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); });
+            const double nv = best_us([&] { kq512_novbmi_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); });
             std::printf("%-8s %3d %9.2f ", ggml_type_name(type), nt, g);
             if (a > 0.0) std::printf("%9.2f", a);
             else std::printf("%9s", "-");
-            std::printf(" %9.2f %11.2f %7.2fx", z, (double) rows * (double) rb / (z * 1e3), g / z);
+            std::printf(" %9.2f %9.2f %11.2f %7.2fx", z, nv, (double) rows * (double) rb / (z * 1e3), g / z);
             if (a > 0.0) std::printf(" %8.2fx\n", a / z);
             else std::printf(" %9s\n", "-");
         }
@@ -664,13 +665,15 @@ int main(int argc, char** argv) {
         std::printf("kq_cpu_rows_test: AVX2 not present, skipped\n");
         return 77;
     }
-    const bool vnni = cpu_avxvnni_ok(), vnni8 = vnni && cpu_avxvnni_int8_ok(), avx512 = cpu_avx512_ok();
-    std::printf("kq_cpu_rows_test: %s, AVX-VNNI %s, AVX-VNNI-INT8 %s, AVX-512 %s\n", cpu_name().c_str(),
-                vnni ? "yes" : "no", vnni8 ? "yes" : "no", avx512 ? "yes" : "no (its rows not checked)");
-    std::printf("  direct functions: kq256_rows_base, kq256_gu_rows_base%s%s%s\n",
+    const bool vnni = cpu_avxvnni_ok(), vnni8 = vnni && cpu_avxvnni_int8_ok(), avx512 = cpu_avx512_ok(),
+               avx512_novbmi = cpu_avx512_novbmi_ok();
+    std::printf("kq_cpu_rows_test: %s, AVX-VNNI %s, AVX-VNNI-INT8 %s, AVX-512 %s, AVX-512 without VBMI %s\n", cpu_name().c_str(),
+                vnni ? "yes" : "no", vnni8 ? "yes" : "no", avx512 ? "yes" : "no (its rows not checked)",
+                avx512_novbmi ? "yes" : "no (its rows not checked)");
+    std::printf("  direct functions: kq256_rows_base, kq256_gu_rows_base%s%s%s%s\n",
                 vnni ? ", kq256_rows_vnni, kq256_gu_rows_vnni" : "",
                 vnni8 ? ", kq256_rows_vnni_int8 (Q8_0/Q5_0/Q6_K), kq256_gu_rows_vnni_int8 (Q8_0/Q5_0/Q6_K)" : "",
-                avx512 ? ", kq512_rows" : "");
+                avx512 ? ", kq512_rows" : "", avx512_novbmi ? ", kq512_novbmi_rows" : "");
     std::printf("  dispatched kq256_rows/kq256_gu_rows: Q8_0/Q5_0/multi-token Q6_K -> %s, remaining K-quants -> %s\n",
                 vnni8 ? "vnni_int8" : (vnni ? "vnni" : "base"),
                 vnni ? "vnni" : "base");
@@ -703,14 +706,21 @@ int main(int argc, char** argv) {
     // the AVX-512 rows, on the CPUs that have them
     const ggml_type types512[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS};
     for (ggml_type t : types512) {
-        if (!avx512) break;
+        if (!avx512 && !avx512_novbmi) break;
         if (!kq512_supported((int) t)) {
             std::printf("FAIL kq512_supported(%s) == false\n", ggml_type_name(t));
             ++failures;
         }
-        failures += test_rows_type("avx512", kq512_rows, t, 37, 256, 10 + (uint32_t) t);
-        failures += test_rows_type("avx512", kq512_rows, t, 29, 2304, 50 + (uint32_t) t);
-        failures += test_kq512_extremes(t);
+        if (avx512) {
+            failures += test_rows_type("avx512", kq512_rows, t, 37, 256, 10 + (uint32_t) t);
+            failures += test_rows_type("avx512", kq512_rows, t, 29, 2304, 50 + (uint32_t) t);
+            failures += test_kq512_extremes("avx512", kq512_rows, t);
+        }
+        if (avx512_novbmi) {
+            failures += test_rows_type("novbmi", kq512_novbmi_rows, t, 37, 256, 10 + (uint32_t) t);
+            failures += test_rows_type("novbmi", kq512_novbmi_rows, t, 29, 2304, 50 + (uint32_t) t);
+            failures += test_kq512_extremes("novbmi", kq512_novbmi_rows, t);
+        }
     }
 
     failures += test_q6_k_extremes("base", kq256_rows_base);
@@ -748,7 +758,7 @@ int main(int argc, char** argv) {
         failures += test_native_dispatch(GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, 512, 256, glus[gi], 450 + (uint32_t) gi);
         failures += test_native_dispatch(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, 512, 256, glus[gi], 460 + (uint32_t) gi);
         failures += test_native_dispatch(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, 512, 256, glus[gi], 470 + (uint32_t) gi);
-        if (!avx512) continue;   // IQ4_XS on AVX2 CPUs is iq_avx2_test's
+        if (!avx512 && !avx512_novbmi) continue;   // IQ4_XS on AVX2 CPUs is iq_avx2_test's
         failures += test_native_dispatch(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, 512, 256, glus[gi], 480 + (uint32_t) gi);
         failures += test_native_dispatch(GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 512, 256, glus[gi], 490 + (uint32_t) gi);
     }
