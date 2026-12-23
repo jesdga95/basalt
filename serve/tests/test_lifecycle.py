@@ -123,6 +123,41 @@ class Lifecycle(unittest.TestCase):
         proc.kill.assert_not_called()
         self.assertIsNone(engine.proc)
 
+    def test_pin_retry_requires_confirmed_exit(self):
+        from serve.engine import pin_calibration as pins
+
+        for exit_code in (None, 1):
+            with self.subTest(exit_code=exit_code):
+                engine = ProcessEngine("missing-executable", [], lazy=True)
+                engine.calibrate_pins = True
+                first, second = mock.Mock(), mock.Mock()
+                first.wait.side_effect = subprocess.TimeoutExpired("engine", 5)
+                first.poll.return_value = exit_code
+                children = iter((first, second))
+
+                def launch(*args):
+                    engine.proc = next(children)
+
+                with (mock.patch.object(pins, "identity", return_value=None),
+                      mock.patch.object(pins, "measure", return_value=pins.GIB) as measure,
+                      mock.patch.object(engine, "_launch", side_effect=launch) as start,
+                      mock.patch.object(engine, "_wait_ready", side_effect=["out of memory", None]),
+                      mock.patch.object(engine, "_activate")):
+                    if exit_code is None:
+                        with self.assertRaisesRegex(EngineStuck, "still releasing"):
+                            engine.restart()
+                        measure.assert_called_once()
+                        start.assert_called_once()
+                        self.assertIs(engine.proc, first)
+                    else:
+                        # The child exited between the timeout and the final poll.
+                        engine.restart()
+                        self.assertEqual(measure.call_count, 2)
+                        self.assertEqual(start.call_count, 2)
+                        self.assertIs(engine.proc, second)
+                    first.kill.assert_called_once()
+                    first.wait.assert_called_once_with(timeout=5)
+
     def test_restart_refuses_duplicate_spawn_when_close_raises_engine_stuck(self):
         engine = ProcessEngine("missing-executable", [], lazy=True)
         proc = mock.Mock()

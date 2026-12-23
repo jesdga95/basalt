@@ -473,6 +473,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 self.proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            # A calibrated retry would measure RAM again and replace this run's process handle.
+            if self.proc.poll() is None:
+                raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits")
         self._run.release()
 
     def _activate(self, args):
