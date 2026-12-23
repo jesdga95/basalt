@@ -108,6 +108,8 @@ if(Python3_Interpreter_FOUND)
                           BenchFlags.test_scaled_prefill_depth_must_fit_the_prompt)
   set_tests_properties(bench_selectors_test bench_integers_test PROPERTIES
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
+  basalt_cpu_test(NAME spill_check_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_spills.py)
 endif()
 
 # the engine as a child process: an error line in a healthy start does not fail it, an exit before READY does (CPU only)
