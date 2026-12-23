@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Mistral 5 Nano, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Mistral 5, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -326,7 +326,7 @@ expert's rows on each, summed across the cards after each half layer. Every expe
   BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
   product's sum in a different order ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
 
-Mistral 5 Nano with `--gpu 0,1 --gpu-mode tensor` splits every layer the same way (half the heads and rows on each card,
+Mistral 5 (Nano and Flash) with `--gpu 0,1 --gpu-mode tensor` splits every layer the same way (half the heads and rows on each card,
 the head in 128-row stripes), but each routed expert lives whole on one card or the other, with every expert in pinned RAM
 and the CPU computing the ones neither card holds ([Mistral 5](../models/mistral5.md#two-cards)).
 

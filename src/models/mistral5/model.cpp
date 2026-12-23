@@ -66,14 +66,6 @@ int verify_window_rows(const model::LoadRequest& req, int drafts) {
     return kRows;
 }
 
-std::string tensor_unsupported(const Pack& p) {
-    const Geometry& g = p.geo;
-    if (g.router_bias_logit) return "the router's bias on the logits";
-    if (g.gdp.decay_lower_bound > -1e30f) return "the floor on the DeltaProduct's decay";
-    if (g.mtp_layers > 0 && !p.find("mtp.moe_norm")) return "a drafter routing after its mixer";
-    return "";
-}
-
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>& layers, uint64_t free_b) {
     Sizing z;

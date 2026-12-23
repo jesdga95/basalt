@@ -554,8 +554,6 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (g.n_vocab % 256) != 0 ||
         (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0)
         return fail("pack geometry is not divisible for gpu-mode tensor");
-    if (const std::string u = tensor_unsupported(pack_); !u.empty())
-        return fail("--gpu-mode tensor does not compute " + u + "; use --gpu-mode peer");
 
     dev1_ = req.gpus.cards[1].device;
     if (dev1_ == device_) return fail("--gpu-mode tensor requires two distinct CUDA devices");
