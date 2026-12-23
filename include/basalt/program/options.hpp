@@ -69,6 +69,7 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
+    int64_t engram_cache_rows = model::flag_default::ple_row_cache;
     bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
     std::vector<std::pair<std::string, float>> cvec_files;   ///< --control-vector-scaled: direction files and scales
     int cvec_mode = 0;                     ///< --cvec-mode: 0 = project, 1 = add

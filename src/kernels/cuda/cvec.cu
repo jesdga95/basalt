@@ -140,6 +140,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_cvec.hc = hc;
     g_cvec.steered.assign(s.size(), false);
     for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f;
+    g_cvec.identity = cvec_identity(dir, s, mode, first, last, n_embd, hc);
     return true;
 }
 

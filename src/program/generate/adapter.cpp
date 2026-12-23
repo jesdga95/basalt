@@ -451,6 +451,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.cvec_first = o.cvec_first;
     lreq.cvec_last = o.cvec_last;
     lreq.cvec_single = o.cvec_single;
+    lreq.ple_row_cache = o.engram_cache_rows;
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
