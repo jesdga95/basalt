@@ -442,8 +442,12 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         solo_leave(e);
         claimed = reading_claims.claim(b);
         if (!finish_loan_return(true, e)) { ok = false; return; }
-        // the cells the chunk writes are the slot's own before its layers start (slot_read)
-        if (!privatize_slot(b, r.pos, e)) { ok = false; no_room = kv_short; return; }
+        // the slot backs the rest of the prompt, and the cells the chunk writes are its own, before its layers start (slot_read)
+        if (!read_back(b, read_positions(r.pos, r.n_tokens, r.total_tokens), e) || !privatize_slot(b, r.pos, e)) {
+            ok = false;
+            no_room = kv_short;
+            return;
+        }
         (void) cudaGetLastError();
         apply_pending(true);
         if (!xq_drain()) { e = "an adaptive refill failed"; ok = false; return; }

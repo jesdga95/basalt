@@ -639,7 +639,9 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         // shrinks the expert cache before the worker is seen to be busy
         bool lent = false;
         for (const PfPart& p : rt_.pf_parts) lent = lent || !p.lent.empty();
-        if (rt_.mail_.on() && ok && split.chunk <= 0 && !lent) rt_.beside_busy_.store(true, std::memory_order_release);
+        // backing the slot's cells just before may have shrunk the cache: with an expert out, the windows wait for the layers
+        const bool home = experts_home(rt_.host_res, 0, rt_.g.n_layers * rt_.g.n_expert);
+        if (rt_.mail_.on() && ok && split.chunk <= 0 && !lent && home) rt_.beside_busy_.store(true, std::memory_order_release);
     });
     bool ran = true;
     if (ok) {
@@ -716,7 +718,8 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     }
     if (rt_.mail_.on()) {
         // beside the windows: the layers run on this thread over buffers of the read's own, with no CPU pool (the windows'
-        // own). A read that had to lend cache slots runs on the serving thread instead, the windows waiting for it.
+        // own). A read that had to lend cache slots, or found an expert out of the cache, runs on the serving thread instead,
+        // the windows waiting for it.
         if (!rt_.beside_busy_.load(std::memory_order_acquire)) {   // (set with the loan, in read)
             bool ok = false;
             rt_.mail_.run([&] { ok = rt_.sp.run(ids + a0, b0 - a0, a0, e); });
