@@ -1,4 +1,6 @@
 """The config editor's server side (serve/config_text.py): problems by line, hidden values, the lines of a change, the write."""
+import http.client
+import itertools
 import json
 import random
 import tempfile
@@ -104,6 +106,21 @@ class Text(unittest.TestCase):
         got = self.merged(lambda t: t.replace("8080", "1"), lambda t: t.replace("8080", "1"))
         self.assertEqual(got["text"], got["base"])
 
+    def test_saltys_change_on_an_unsaved_edit(self):
+        base = self.read()["text"]
+        change = ("engine", {"kv": "int8", "max-context": 4096}, False)
+        got = self.tab.merge(base, base.replace("8080", "1"), [], True, change)
+        self.assertIn('"port": 1', got["text"])
+        self.assertIn('    "kv": "int8",\n    "max-context": 4096\n  },', got["text"])
+        self.assertEqual((got["base"], self.path.read_text()), (base, TEXT), "nothing is written, and the file is still the base")
+        both = base.replace("fp8", "nvfp4")
+        self.assertIn(["?", "0"], self.tab.merge(base, both, [], True, change)["rows"])
+        self.assertIn('"kv": "nvfp4",\n    "max-context": 4096', self.tab.merge(base, both, ["mine"], True, change)["text"])
+        # the file changed too: all three
+        self.path.write_text(TEXT.replace("two", "zwei"))
+        got = self.tab.merge(base, base.replace("8080", "1"), [], True, change)["text"]
+        self.assertTrue(all(x in got for x in ("zwei", '"port": 1', "int8")), got)
+
     def test_the_same_line_changed_twice(self):
         mine, disk = lambda t: t.replace("fp8", "nvfp4").replace("8080", "1"), lambda t: t.replace("fp8", "int8")
         rows = self.merged(mine, disk)["rows"]
@@ -157,6 +174,20 @@ class Text(unittest.TestCase):
         self.path.write_text("// new\n" + TEXT)
         self.assertFalse(self.read()["restart"], "a comment needs no restart")
 
+    def test_a_restart_is_pending_while_the_file_sets_other_things(self):
+        reads = []
+        real = self.tab._settings
+        self.tab._settings = lambda: reads.append(1) or real()
+        self.assertEqual([self.tab.pending() for _ in range(5)], [False] * 5)
+        self.assertEqual(len(reads), 1, "read once for one state of the file")
+        for text, want in ((TEXT.replace("8080", "80801"), True), ("// a comment\n" + TEXT, False), (TEXT + "x", True), (TEXT, False)):
+            self.path.write_text(text)
+            self.assertEqual((self.tab.pending(), self.tab.pending()), (want, want))
+        self.assertEqual(len(reads), 5)
+        self.path.unlink()
+        self.assertTrue(self.tab.pending())
+        self.assertFalse(ConfigText(ConfigEditor(None, [])).pending())
+
     def test_windows_line_ends_stay(self):
         self.path.write_bytes(TEXT.replace("\n", "\r\n").encode())
         got = self.read()
@@ -192,6 +223,35 @@ class Text(unittest.TestCase):
             self.assertEqual(self.read()["why"], "read-only")
 
 
+class Frames(unittest.TestCase):
+    """The state stream says that a restart is pending, to a client that may edit the config only."""
+    start = test_salty_api.Changes.start
+
+    def frames(self, peer):
+        """The state frames one client gets, as they come."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        with mock.patch("serve.security.peer_of", return_value=peer):
+            c.request("GET", "/api/state/stream", headers={"Host": self.own})
+            r = c.getresponse()
+        return (json.loads(line[6:]) for line in iter(r.readline, b"") if line.startswith(b"data: "))
+
+    def test_who_hears_of_it(self):
+        test_salty_api.Changes.setUp(self)
+        self.start()
+        shared = self.httpd.router.shared
+        shared.config_text = ConfigText(shared.config_editor)
+        here, near, far = (self.frames(p) for p in ("127.0.0.1", "192.168.1.20", "8.8.8.8"))
+        for client in (here, near, far):
+            self.assertNotIn("config_restart", next(client))
+        self.path.write_text(self.path.read_text().replace("fp8", "int8"))
+        for client in (here, near):
+            self.assertTrue(any(f.get("config_restart") for f in itertools.islice(client, 5)))
+        self.assertFalse(any("config_restart" in f for f in itertools.islice(far, 4)))
+        self.path.write_text(self.path.read_text().replace("int8", "fp8"))
+        self.assertTrue(any("config_restart" not in f for f in itertools.islice(here, 8)))
+
+
 class Routes(unittest.TestCase):
     """Who reaches the tab's routes: the rules of the Salty card's, tested in test_salty_api; here what differs."""
     post, start = test_salty_api.Changes.post, test_salty_api.Changes.start
@@ -203,11 +263,23 @@ class Routes(unittest.TestCase):
         shared.config_text = ConfigText(shared.config_editor)
         code, mine = self.post("/api/config/read", {})
         self.assertEqual((code, mine["why"]), (200, ""))
-        code, far = self.post("/api/config/read", {}, peer="192.168.1.20")
-        self.assertEqual((code, far["why"], "s3cret" in json.dumps(far)), (200, "remote", False))
+        code, far = self.post("/api/config/read", {}, peer="8.8.8.8")
+        self.assertEqual((code, far["why"], "//" in far["text"], "s3cret" in json.dumps(far)), (200, "remote", False, False))
+        # the private network edits as the machine itself, but for the by_hand settings; it reads the comments, never a secret
+        lan = {"peer": "192.168.1.20", "Host": "192.168.1.5:8080", "Origin": "http://192.168.1.5:8080"}
+        self.path.write_text(TEXT)
+        near = self.post("/api/config/read", {}, **lan)[1]
+        self.assertEqual((near["why"], "//" in near["text"], "s3cret" in json.dumps(near)), ("", True, False))
+        for old, new, key in (('"port": 8080', '"port": 8080, "host": "0.0.0.0"', "host"), ('"alias": "a"', '"vision-exe": "/bin/x"', "vision-exe")):
+            body = {"text": near["text"].replace(old, new), "revision": near["revision"]}
+            self.assertIn(key, [p.get("by_hand") for p in self.post("/api/config/check", body, **lan)[1]["problems"]])
+            self.assertEqual(self.post("/api/config/save", body, **lan)[0], 400)
+        self.assertEqual(self.path.read_text(), TEXT)
+        self.assertEqual(self.post("/api/config/save", {"text": near["text"].replace("8080", "8081"), "revision": near["revision"]}, **lan)[0], 200)
+        self.path.write_text(test_salty_api.CONFIG)
         self.assertEqual(self.post("/api/config/read", {}, drop=("Origin",))[0], 403)
         body = {"text": mine["text"].replace("fp8", "int8"), "revision": mine["revision"]}
-        self.assertEqual(self.post("/api/config/save", body, peer="192.168.1.20")[0], 403)
+        self.assertEqual(self.post("/api/config/save", body, peer="8.8.8.8")[0], 403)
         self.assertEqual(self.post("/api/config/save", body)[0], 200)
         self.assertEqual(self.post("/api/config/save", body)[0], 409)
         code, got = self.post("/api/config/merge", {"base": mine["text"], "text": mine["text"].replace('"a"', '"b"')})

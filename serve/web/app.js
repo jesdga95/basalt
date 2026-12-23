@@ -774,6 +774,25 @@ function openSupport() {
 }
 $("#support").onclick = openSupport;
 
+/* ---- a yes or no in the same dialog: `title`, `yes` and `no` are dictionary keys. Resolves to true for yes; no has the focus, and
+   Escape and a click outside mean no ---- */
+function confirm({ title, yes, no }) {
+  let d = $("#ask-dlg");
+  if (!d) {
+    d = document.createElement("dialog"); d.id = "ask-dlg"; d.className = "price ask";
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 id="ask-t"></h3></div><div class="price-foot"><span class="grow"></span>`
+      + `<button class="price-ghost" value="yes"></button><button class="price-save" value="" autofocus></button></div></form>`;
+    d.setAttribute("aria-labelledby", "ask-t");
+    document.body.append(d);
+    d.onclick = e => { if (e.target === d) d.close(""); };
+    d.onkeydown = e => e.stopPropagation();                 // what lies under it does not hear its Escape
+  }
+  [["h3", title], [".price-ghost", yes], [".price-save", no]].forEach(([sel, key]) => { d.querySelector(sel).textContent = BTI18N.t(key); });
+  d.returnValue = "";
+  d.showModal();
+  return new Promise(done => { d.onclose = () => done(d.returnValue === "yes"); });
+}
+
 let lastTotals = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };
 // the dialog's live figure: the same formula as serve/totals.py, from the counts and the rates as typed
@@ -919,5 +938,5 @@ function stop() {
 function state(data) { M = data; if (data) scheduleDraw(); }
 // the key was accepted: the log stream starts over with it
 function unlocked() { connectLogs(); }
-return { start, stop, state, unlocked };
+return { start, stop, state, unlocked, confirm };
 })();

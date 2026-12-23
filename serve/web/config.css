@@ -1,12 +1,10 @@
-/* ---------- the config editor (config.js): one bar, the lines, the problems. The field lies over the lines, letter on letter ---------- */
-#p-cfg { --gw: 6ch; display: flex; flex-direction: column; width: min(760px, 100%); max-height: calc(65 * var(--vh)); padding: 4px 18px 18px; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; outline: none; box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
+/* ---------- the config editor (config.js): the file's name, its lines, then the status and Save. The field lies over the lines, letter on letter ---------- */
+#p-cfg { --gw: 6ch; display: flex; flex-direction: column; width: min(760px, 100%); max-height: calc(65 * var(--vh)); padding: 4px 18px 0; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; outline: none; box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
 #p-cfg.none { width: min(520px, 100%); padding-bottom: 4px; }
+#p-cfg.none .cec, #p-cfg.none .cfo { display: none; }
 #p-cfg .ceh { flex: none; display: flex; align-items: center; gap: 10px; min-height: 46px; }
-#p-cfg .cef { flex: none; font: 400 var(--fs-body)/1 var(--font-mono); color: var(--fg); }
-#p-cfg .cew { flex: 1; min-width: 0; margin-left: 6px; font: 400 var(--fs-body)/1.35 var(--font-sans); color: var(--fg-3); }
-#p-cfg .cew.er { color: var(--warn); }
-#p-cfg.none .cew { margin: 0; }
-#p-cfg.none .cec, #p-cfg.none .cep { display: none; }
+#p-cfg .cef { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 var(--fs-body)/1.4 var(--font-mono); color: var(--fg); }
+#p-cfg .cew { flex: 1; min-width: 0; font: 400 var(--fs-body)/1.35 var(--font-sans); color: var(--fg-3); }
 #p-cfg .ceb { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 4px; color: var(--fg-3); }
 #p-cfg .ceb:hover { color: var(--fg); background: var(--surface); }
 #p-cfg .cec { flex: 0 1 auto; min-height: 0; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: #0A0D10; }
@@ -15,7 +13,7 @@
 #p-cfg .cel, #p-cfg textarea, #p-cfg .cem { font: 400 13px/20px var(--font-mono); font-variant-ligatures: none; tab-size: 4; letter-spacing: 0; }
 #p-cfg .cel { margin: 0; padding: 10px 0; color: var(--fg-3); }
 #p-cfg .cl { display: grid; grid-template-columns: var(--gw) minmax(0, 1fr); }
-#p-cfg .cl i { position: sticky; left: 0; padding-right: 2ch; font-style: normal; text-align: right; white-space: pre; color: var(--basalt-500); background: #0A0D10; user-select: none; }
+#p-cfg .cl i { position: sticky; left: 0; padding-right: 1.5ch; font-style: normal; text-align: right; white-space: pre; color: var(--basalt-500); background: #0A0D10; user-select: none; }
 #p-cfg .cl span { padding-right: 24px; white-space: pre; }
 #p-cfg .cl b { font-weight: 400; }
 #p-cfg .cl .jk { color: var(--fg); }
@@ -25,9 +23,7 @@
 /* old lines dim, new ones on a raised ground with an ember edge; an applied line keeps the mark a moment, then lets go of it */
 #p-cfg .cl.rm b, #p-cfg .cl.rm span { color: var(--basalt-500); }
 #p-cfg .cl.ad, #p-cfg .cl.ad i { background: var(--basalt-800); }
-#p-cfg .cl.ad i { padding-right: 0; color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
-#p-cfg .cl.ad:not(.done) i { padding-right: 1ch; }
-#p-cfg .cl.done i { padding-right: 2ch; }
+#p-cfg .cl.ad i { color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }
 #p-cfg .cl.bad i { color: var(--err); box-shadow: inset 2px 0 0 var(--err); }
 #p-cfg .cl.pick { padding: 6px 0; }
 #p-cfg .cl.pick span { display: flex; gap: 8px; font-family: var(--font-sans); }
@@ -36,25 +32,35 @@
 #p-cfg .cem { width: auto; min-width: 200px; padding: 4px 0; }
 #p-cfg .cem .mi { min-height: 26px; font: 400 12.5px/1 var(--font-mono); cursor: pointer; }
 #p-cfg .cem .mi[aria-selected="true"], #p-cfg .cem .mi:hover { background: var(--basalt-800); color: var(--fg); }
-#p-cfg .cep { flex: none; display: grid; justify-items: start; gap: 4px; }
-#p-cfg .cep:not(:empty) { padding-top: 10px; }
-#p-cfg .cep button, #p-cfg .cep p { font: 400 var(--fs-body)/1.4 var(--font-sans); color: var(--fg-2); text-align: start; }
-#p-cfg .cep b { margin-inline-end: 8px; font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--err); }
-#p-cfg .cep button:hover { color: var(--fg); }
+/* the footer: the status at the start, Save at the end; long words take a second line and leave Save where it is */
+#p-cfg .cfo { flex: none; display: flex; align-items: center; gap: 16px; min-height: 52px; padding: 8px 0; }
+#p-cfg .cst { flex: 1; min-width: 0; }
+#p-cfg .cst, #p-cfg .cst button { display: flex; align-items: center; gap: 9px; font: 400 var(--fs-body)/1.4 var(--font-sans); color: var(--fg-2); text-align: start; }
+#p-cfg .cst button { min-width: 0; }
+#p-cfg .cst button:hover { color: var(--fg); }
+#p-cfg .chx { flex: none; width: 10px; height: 11px; fill: var(--basalt-500); }
+#p-cfg .chx.ok { fill: #9DAF55; }
+#p-cfg .chx.warn { fill: var(--warn); }
+#p-cfg .chx.bad { fill: #C4566B; }
+#p-cfg .chx.busy { fill: var(--warn); animation: chx 1.6s ease-in-out infinite; }
+@keyframes chx { 50% { opacity: .35; } }
+#p-cfg .cwd { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+#p-cfg .cwd b { margin-inline-end: 6px; font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--err); }
+#p-cfg .cmo { flex: none; color: var(--fg-3); }
+#p-cfg .csv { flex: none; }
 
 .cfgm { grid-template: minmax(0, 1fr) / minmax(0, 1fr); padding: 20px; background: rgba(8, 10, 12, .6); backdrop-filter: none; }   /* the console stays in sight */
 /* the open chat (420px) stays in front and in use, the dialog beside it */
 @media (min-width: 1100px) {
   body.cfg-on #chat.open { z-index: 101; }
   body.cfg-on:has(#chat.open) .cfgm { padding: 20px 440px 20px 20px; }
+  body.cfg-on:has(#chat.open) .price.ask { right: 420px; }   /* the question, over the middle of the editor */
 }
 @media (max-width: 760px) {
   .cfgm { padding: 0; }
-  #p-cfg:not(.none) { width: 100%; height: 100%; max-height: none; padding: 4px 12px 12px; border: 0; border-radius: 0; }
-  #p-cfg .ceh { flex-wrap: wrap; padding: 8px 0; }
-  #p-cfg .cew { order: 5; flex: 1 0 100%; margin: 0; }
-  #p-cfg .cew:empty { display: none; }
-  #p-cfg .cef { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 28px; }
+  /* the part of the screen the browser's own bars leave */
+  .cfgm { bottom: auto; height: 100vh; height: 100dvh; }
+  #p-cfg:not(.none) { width: 100%; height: 100%; max-height: none; padding: 4px 12px env(safe-area-inset-bottom); border: 0; border-radius: 0; }
   #p-cfg .cec { flex: 1; }
   #p-cfg .cet { width: auto; }
   #p-cfg .cel { font-size: 12px; }

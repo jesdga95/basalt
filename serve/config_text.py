@@ -79,15 +79,28 @@ def _same(lines: list[str]) -> list[str]:
     return [COMMA.sub(r"\1", x) for x in lines]
 
 
+KEY = re.compile(r'\s*("(?:[^"\\\n]|\\.)*")\s*:')
+
+
 def _hunks(base: list[str], new: list[str], side: int) -> list[tuple]:
-    """What `new` changes in `base`: (from, to, side, lines), the lines base[from:to] became. A line is a hunk of its own where
-    both sides of a change have as many."""
+    """What `new` changes in `base`: (from, to, side, lines), the lines base[from:to] became. In a run of changed lines one that
+    sets the same key on both sides is a hunk of its own, and so is each line where both sides have as many."""
     out = []
-    for op, i, i2, j, j2 in difflib.SequenceMatcher(None, _same(base), _same(new), autojunk=False).get_opcodes():
-        if op == "replace" and i2 - i == j2 - j:
-            out += [(i + k, i + k + 1, side, new[j + k:j + k + 1]) for k in range(i2 - i)]
-        elif op != "equal":
+
+    def differ(i, i2, j, j2):
+        if i2 - i == j2 - j:
+            out.extend((i + k, i + k + 1, side, new[j + k:j + k + 1]) for k in range(i2 - i))
+        elif i < i2 or j < j2:
             out.append((i, i2, side, new[j:j2]))
+    keys = lambda lines: [m[1] if (m := KEY.match(x)) else object() for x in lines]
+    for op, i, i2, j, j2 in difflib.SequenceMatcher(None, _same(base), _same(new), autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        a, b = i, j
+        for m in difflib.SequenceMatcher(None, keys(base[i:i2]), keys(new[j:j2]), autojunk=False).get_matching_blocks():
+            differ(a, i + m.a, b, j + m.b)
+            differ(i + m.a, i + m.a + m.size, j + m.b, j + m.b + m.size)
+            a, b = i + m.a + m.size, j + m.b + m.size
     return out
 
 
@@ -232,6 +245,7 @@ class ConfigText:
     def __init__(self, editor: ConfigEditor):
         self.editor = editor
         self.started = self._settings()
+        self._seen: tuple | None = None                 # what pending() last read: (the file's stat, its answer)
 
     def _settings(self):
         """What the file on disk sets, comments aside; None when it can't be read."""
@@ -239,6 +253,20 @@ class ConfigText:
             return read_config(self.editor.path) if self.editor.path else None
         except ValueError:
             return None
+
+    def pending(self) -> bool:
+        """Whether the file sets other things than the server started with, so a restart would change them. Asked with every
+        state frame: the file is read only when its stat is another one."""
+        if self.started is None:
+            return False
+        try:
+            st = os.stat(self.editor.path)
+            now = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            now = ()
+        if self._seen is None or self._seen[0] != now:
+            self._seen = (now, self._settings() != self.started)
+        return self._seen[1]
 
     def _disk(self) -> tuple[str, str]:
         """(the file's text with plain line ends, as a page's field holds it, its revision for the page)"""
@@ -308,21 +336,28 @@ class ConfigText:
         old, revision = self._disk()
         return {"revision": revision, "problems": self._problems(unhide(self._text(text), hide(old)[1]), old, here)}
 
-    def merge(self, base, text, picks, local: bool) -> dict:
+    def merge(self, base, text, picks, local: bool, change: tuple | None = None) -> dict:
         """An edit made from `base`, put on the file as it is now (`base` in the answer), or the lines both changed (`rows`) until
-        `picks`, "mine" or "file" for each in order, say which stay. `wait`: the edit can't be read as JSON yet."""
+        `picks`, "mine" or "file" for each in order, say which stay. `wait`: the edit can't be read as JSON yet. With `change`,
+        one of Salty's (target, changes, remove), on the file as that would make it."""
         self._editable(local)
         base, mine = self._text(base), self._text(text)
         old, revision = self._disk()
         disk = self._shown(old, True)
         if not _reads(mine):
             return {"revision": revision, "wait": True}
+        theirs = disk
+        if change:
+            got = self.preview(*change, local)
+            if got["revision"] != revision:
+                raise ValueError("the config file is changing: try again")
+            theirs = got["text"]
         picks = [p == "mine" for p in picks] if isinstance(picks, list) else []
-        parts = merge(base, mine, disk)
+        parts = merge(base, mine, theirs)
         out, view = _settled(parts, picks)
         if view is None and not _reads(out):                # the lines fit and the file does not: one version or the other
             left = picks[sum(1 for p in parts if p[0]):]
-            out, view = _settled([("?", disk.split("\n"), mine.split("\n"))], left)
+            out, view = _settled([("?", theirs.split("\n"), mine.split("\n"))], left)
         return {"revision": revision, **({"rows": view} if view else {"base": disk, "text": out})}
 
     def preview(self, target, changes, remove: bool, local: bool) -> dict:
