@@ -2,6 +2,7 @@
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -91,25 +92,12 @@ bool PromptPath::open_bounce(std::string& err) {
              cudaEventCreateWithFlags(&bounce_.out[c * 2 + 1], cudaEventDisableTiming) == cudaSuccess;
     }
     cudaSetDevice(prev);
-    // a second card whose memory the main card reaches, and the other way: its experts are copied card to card in one hop in
-    // place of two through the bounce. Peer access is enabled here for each pair that allows it.
+    // a second card whose memory the main card reaches with verified peer access, and the other way: its experts are
+    // copied card to card in one hop in place of two through the bounce.
     direct_.assign(peers.size(), 0);
-    const auto reach = [&](int from, int to) {
-        int can = 0;
-        if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
-            cudaGetLastError();
-            return false;
-        }
-        int cur = 0;
-        cudaGetDevice(&cur);
-        cudaSetDevice(from);
-        const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
-        cudaGetLastError();
-        cudaSetDevice(cur);
-        return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
-    };
     for (size_t c = 0; c < peers.size(); ++c)
-        direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device()) &&
+        direct_[c] = core::enable_peer_access_pair(m_.device(), peers[c]->device()) &&
+                     core::enable_peer_access_pair(peers[c]->device(), m_.device()) &&
                      core::peer_copy_verified(peers[c]->device(), copy_);
     basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
                       (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
