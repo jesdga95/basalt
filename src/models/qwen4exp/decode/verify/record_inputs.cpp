@@ -63,7 +63,7 @@ bool Verifier::WindowRecorder::inputs() {
     if (v_.finisher_on() && !v_.batch_rec_ && cs == v_.cs_) {
         const GdnCommitLayers fa = v_.commit_gdn_args();
         if (fa.n_layers > 0)
-            gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_, v_.solo_max_t(),
+            gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_, std::max(v_.solo_max_t(), T),
                               "gdn_commit_finish@window_graph");
     }
     // ---- the window's inputs, from mapped staging

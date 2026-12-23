@@ -290,8 +290,7 @@ private:
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
-    // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
-    // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
+    // the next, so each stage saves its own part when it reaches a checkpoint position, and the last stage puts them together.
     std::mutex part_mu{};
     std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
     std::vector<int64_t> part_next{};
@@ -389,12 +388,13 @@ private:
     void vis_table_shift(int32_t off);
     int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
+    void state_tp_vision_room() const;
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
-    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand cudaMalloc arena on CUDA0, freed on vis_detach()
+    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
     std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
@@ -746,9 +746,12 @@ private:
     basalt::core::SessionState& stage_state(size_t k, int b);   ///< slot b's state on stage k of a layer split (0: the main card)
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
-    bool zero_slot(int b, std::string& e);
+    bool privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail = false);
+    bool drop_shared_slot(int b, std::string& e);
+    bool zero_slot(int b, std::string& e, int64_t keep_cells = -1);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
+    bool trims_due() const;
     void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);

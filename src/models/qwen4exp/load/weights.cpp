@@ -214,12 +214,9 @@ int weights(Context& context) {
         basalt::kernels::wgemm::plan_device(0);
         if (tp.link == basalt::kernels::TpLink::P2P) {
             for (const auto& [a, b] : {std::pair<int, int>{0, tp.dev}, std::pair<int, int>{tp.dev, 0}}) {
-                const basalt::core::OnDevice on(a);
-                const cudaError_t pe = cudaDeviceEnablePeerAccess(b, 0);
-                (void) cudaGetLastError();
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                    basalt::log::error("basalt generate", "gpu-mode tensor: CUDA%d could not open CUDA%d's memory: %s", a, b,
-                                       cudaGetErrorString(pe));
+                if (!basalt::core::enable_peer_access_pair(a, b)) {
+                    basalt::log::error("basalt generate",
+                                       "gpu-mode tensor: CUDA%d could not open verified peer access to CUDA%d", a, b);
                     return 1;
                 }
             }

@@ -7,8 +7,21 @@
 
 namespace basalt::core {
 
-/// Opts every ordered pair of devices [0, n) into peer access, once per process; a pair the driver refuses is left alone and
-/// its copies go through page-locked host memory. Returns the pairs enabled; `tried` gets the pairs that could be.
+/// Opts the ordered pair `from -> to` into CUDA peer access once per process and verifies data integrity over the
+/// link (`cudaMemcpyPeer` DMA in both directions plus direct UVA kernel read/write). If the integrity probe fails
+/// (e.g. silent PCIe/IOMMU corruption), peer access is immediately disabled for both directions of the pair, both
+/// directions are cached as unusable, and a warning is logged. Returns true iff verified peer access `from -> to`
+/// is active.
+bool enable_peer_access_pair(int from, int to);
+
+/// True iff ordered pair `from -> to` has verified peer access available. Returns false immediately for `from == to`,
+/// negative device indices, or when the pair previously failed verification. For an untested
+/// pair, enables and verifies it once via `enable_peer_access_pair(from, to)`.
+bool can_access_peer(int from, int to);
+
+/// Opts every ordered pair of devices [0, n) into verified peer access, once per process; a pair the driver refuses
+/// or that fails the integrity probe is left disabled and its copies go through page-locked host memory. Returns the
+/// pairs enabled; `tried` gets the pairs the driver reported as peer-capable.
 int enable_peer_access(int n, int& tried);
 
 /// The current device's host->device bandwidth in GB/s from page-locked memory: the fastest burst over up to sixteen

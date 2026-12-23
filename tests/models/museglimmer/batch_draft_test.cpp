@@ -117,6 +117,26 @@ int main(int argc, char** argv) {
                   std::memcmp(conf[i], conf[t], sizeof conf[i]) == 0,
               "slot " + std::to_string(i) + "'s drafts in the pass of four are its twin's in a pass of two, bit for bit");
     }
+    // Two passes with unequal prefixes. Compare one full head window and one row over its capacity
+    // with the same blocks scored a pass at a time.
+    for (int extra : {0, 1}) {
+        int want[] = {1, 9, 7, 15, 3, 12, 5, 12 + extra};
+        for (int i = 0; i < 2 * kSlots; i += kSlots) {
+            need(s[i]->draft_batch(s.data() + i, next + i, pos + i, want + i, kSlots), "reference pass");
+            for (int j = i; j < i + kSlots; ++j)
+                need(s[j]->draft_end(ids[j], conf[j], kDrafts, n[j], {}), "reference drafts");
+        }
+        need(s[0]->draft_batch(s.data(), next, pos, want, 2 * kSlots), "two draft passes");
+        for (int i = 0; i < 2 * kSlots; ++i) {
+            int32_t got[16] = {};
+            float prob[16] = {};
+            int len = 0;
+            need(s[i]->draft_end(got, prob, kDrafts, len, {}), "two-pass drafts");
+            check(len == want[i] && n[i] == len && std::memcmp(got, ids[i], len * sizeof(*got)) == 0 &&
+                      std::memcmp(prob, conf[i], len * sizeof(*prob)) == 0,
+                  "two-pass draft ids and confidences match for slot " + std::to_string(i));
+        }
+    }
     // each twin alone: the solo window's tree
     for (int i = kSlots; i < 2 * kSlots; ++i) {
         int32_t tids[16] = {};

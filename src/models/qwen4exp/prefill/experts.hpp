@@ -29,9 +29,9 @@ struct Prefill::Run::Chunk::Experts {
     bool fp4_fused();
     bool mx8_flat();
     bool finish();
-    void wait_issued(size_t k) { chunk.wait_issued(k); }
+    bool wait_issued(size_t k) { return chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
-    void copy_ahead(int64_t L) { chunk.copy_ahead(L); }
+    bool copy_ahead(int64_t L) { return chunk.copy_ahead(L); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return chunk.remote_blob(l,e); }
     Chunk& chunk;
     decltype(Chunk::run)& run = chunk.run;
@@ -72,7 +72,6 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::seq)& seq = chunk.seq;
     decltype(Chunk::seq_start)& seq_start = chunk.seq_start;
     decltype(Chunk::consumed)& consumed = chunk.consumed;
-    decltype(Chunk::a_issued)& a_issued = chunk.a_issued;
     decltype(Chunk::a_consumed)& a_consumed = chunk.a_consumed;
     decltype(Chunk::a_stop)& a_stop = chunk.a_stop;
     decltype(Chunk::iss_ms)& iss_ms = chunk.iss_ms;
@@ -135,9 +134,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool start_staging();
     const uint8_t* other_card(int32_t e);
     bool stage_one(size_t j);
-    void fp4_flush();
-    void mx8_flush();
-    void flush();
+    bool fp4_flush();
+    bool mx8_flush();
+    bool flush();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
@@ -145,7 +144,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     const uint8_t* resident_blob(size_t j);
     bool walk();
-    void wait_issued(size_t k) { experts.wait_issued(k); }
+    bool wait_issued(size_t k) { return experts.wait_issued(k); }
     void give_back(size_t upto) { experts.give_back(upto); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return experts.remote_blob(l,e); }
     Experts& experts;
@@ -187,7 +186,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::seq)& seq = experts.seq;
     decltype(Experts::seq_start)& seq_start = experts.seq_start;
     decltype(Experts::consumed)& consumed = experts.consumed;
-    decltype(Experts::a_issued)& a_issued = experts.a_issued;
     decltype(Experts::a_consumed)& a_consumed = experts.a_consumed;
     decltype(Experts::a_stop)& a_stop = experts.a_stop;
     decltype(Experts::iss_ms)& iss_ms = experts.iss_ms;

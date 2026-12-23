@@ -52,7 +52,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
+    if (ahead_n > 0 && l + 1 < LE && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;

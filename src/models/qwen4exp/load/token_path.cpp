@@ -335,7 +335,7 @@ int token_path(Context& context) {
     context.peers = &peers;
     // the looped adapter's core runs several times a token: the adaptive tier counts each visit's lookups, discounted by
     // the layer's visits as Inkling's copies are
-    if (context.loop != nullptr) drive.d.usage_weight = basalt::core::policy::visit_weights(context.loop->config().visit_counts());
+    if (context.loop != nullptr) drive.d.layer_weight = basalt::core::policy::visit_weights(context.loop->config().visit_counts());
     context.drive = &drive;
     context.routing = &routing;
     context.gr = &gr;

@@ -7,6 +7,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/system.hpp"
 #include "session.hpp"
 
 #include <utility>
@@ -42,7 +43,10 @@ bool Engine::solo_enter(int b, int64_t pos) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
         const int sets = ver.solo_set_count();
-        bool fresh = sets < kSoloSets;
+        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
+        // in warm_session so a width change during decode never has to update it.
+        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && sets > 0;
+        bool fresh = !reuse && sets < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
@@ -136,7 +140,8 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
-    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
+    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e, r.n_tokens))) return {Status::Error, e};
+    if (r.pos > 0 && !privatize_slot(b, r.pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
         make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
         if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
@@ -217,7 +222,13 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         });
     }
     tp_recover(false);
+    // Usage decays by round. Keep a borrowed series at the weight of an ordinary full round
+    // so it cannot drown out the next prompt. Peer promotion uses an absolute margin in routed
+    // entries (kPromoteMargin), and a saved routing profile also counts every row.
+    if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
+        drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
@@ -330,8 +341,18 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
+    // A sampled solo window verifies against the dedicated solo proposal bank.
+    // Only draft() writes that bank. The batch graph writes the session's proposal instead.
+    // Restrict the default to native WDDM (StayAwake::supported() is false on Linux and WSL2).
+    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported();
+    uint64_t batch_gen = 0;
+    if (use_batch_graph) {
+        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
+            return {Status::Error, e};
+        batch_gen = dflash2.launch_gen();
+    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
         return {Status::Error, e};
+    }
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
@@ -345,7 +366,10 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
-    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
+    const bool took = use_batch_graph
+                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
+                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
+    if (!took) {
         clear_solo_proposal();
         return {Status::Error, e};
     }

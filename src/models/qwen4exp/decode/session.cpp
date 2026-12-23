@@ -114,7 +114,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (slots < pages) {
             s.kv_disk = new basalt::kernels::KvDiskBacking();
             std::string kerr;
-            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr)) {
+            // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
+            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
+                                 basalt::kernels::kKvDiskDefaultRingBlocks,
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()))) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;
@@ -315,6 +318,86 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     return b;
 }
 
+uint64_t session_kv_unique_mapped_bytes(const SessionState& s, std::unordered_set<unsigned long long>& seen) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->unique_mapped_bytes(seen);
+    for (const KvArena* a : s.kv_extra) b += a->unique_mapped_bytes(seen);
+    return b;
+}
+
+uint64_t session_kv_shared_bytes(const SessionState& s) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->shared_bytes();
+    for (const KvArena* a : s.kv_extra) b += a->shared_bytes();
+    return b;
+}
+
+int64_t session_kv_shared_cells(const SessionState& s) {
+    int64_t c = -1;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_arena == nullptr && st.kv_group == nullptr) return 0;
+        if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->shared_cells() : std::min(c, st.kv_arena->shared_cells());
+    }
+    for (const KvArena* a : s.kv_extra) c = c < 0 ? a->shared_cells() : std::min(c, a->shared_cells());
+    return c > 0 ? c : 0;
+}
+
+bool session_kv_has_read_only(const SessionState& s) {
+    if (s.kv_group != nullptr && s.kv_group->has_read_only()) return true;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
+            if (a->has_read_only()) return true;
+    return false;
+}
+
+bool session_kv_needs_privatize(const SessionState& s, int64_t cells) {
+    if (s.kv_group != nullptr && s.kv_group->needs_privatize(cells)) return true;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
+            if (a->needs_privatize(cells)) return true;
+    return false;
+}
+
+uint64_t session_kv_share_prefix(SessionState& dst, SessionState& src, int64_t prefix_cells, std::string& err) {
+    err.clear();
+    if (&dst == &src || prefix_cells <= 0) return 0;
+    uint64_t shared = 0;
+    if (dst.kv_group != nullptr && src.kv_group != nullptr) {
+        shared += dst.kv_group->share_prefix_from(*src.kv_group, prefix_cells, err);
+        if (!err.empty()) return 0;
+    }
+    if (dst.qsa_states != nullptr && src.qsa_states != nullptr && dst.qsa_alloc == src.qsa_alloc) {
+        for (int64_t j = 0; j < dst.qsa_alloc; ++j) {
+            KvArena* da = dst.qsa_states[dst.qsa_ord0 + j].kv_arena;
+            KvArena* sa = src.qsa_states[src.qsa_ord0 + j].kv_arena;
+            if (da != nullptr && sa != nullptr) {
+                shared += da->share_prefix_from(*sa, prefix_cells, err);
+                if (!err.empty()) return 0;
+            }
+        }
+    }
+    return shared;
+}
+
+bool session_kv_privatize_from(SessionState& s, int64_t cells, std::string& err, uint64_t keep_free) {
+    if (s.kv_group != nullptr && !s.kv_group->privatize_from(cells, err, keep_free)) return false;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
+            if (!a->privatize_from(cells, err, keep_free)) return false;
+    return true;
+}
+
+uint64_t session_kv_privatize_bytes(const SessionState& s, int64_t cells) {
+    uint64_t b = 0;
+    if (s.kv_group != nullptr) b += s.kv_group->privatize_bytes(cells);
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->privatize_bytes(cells);
+    return b;
+}
+
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
@@ -338,6 +421,14 @@ uint64_t session_kv_unmap_bytes(const SessionState& s, int64_t cells) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->unmap_bytes(cells);
     for (const KvArena* a : s.kv_extra) b += a->unmap_bytes(cells);
+    return b;
+}
+
+uint64_t session_kv_reclaimable_bytes(const SessionState& s, int64_t cells) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->reclaimable_bytes(cells);
+    for (const KvArena* a : s.kv_extra) b += a->reclaimable_bytes(cells);
     return b;
 }
 

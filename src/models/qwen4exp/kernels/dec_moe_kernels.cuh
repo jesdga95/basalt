@@ -150,17 +150,19 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         }
     }
     if (!pub) return;
-    __threadfence_system();
+    // system-scope fences only in the last arriving block, not once per block: each publishing block fences GPU scope before arriving
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;
         if (arrived == gridDim.x) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
             *a.ctr = 0u;
-            if (a.stats != nullptr) a.stats[0] = dm_clock();
             __threadfence_system();
+            if (a.stats != nullptr) a.stats[0] = dm_clock();
             // the peer's word: the ring, the tokens and whether it has entries (it fetches nothing otherwise)
-            *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
-                                                 (a.rows ? 1u << 29 : 0u);
+            doorbell_store_release(a.peer_seq_m, a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u));
             dm_xring_doorbells(a, s_nx);
             *(volatile uint32_t*) a.host_seq_m = a.ring;
             __threadfence_system();
@@ -178,7 +180,7 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
         dm_stat_record(stats, plan, layer);
         return;
     }
-    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (*peer_done < ring) spin_pause();
+    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) spin_pause();
     if (plan->counts[3] > 0) while (*host_flag < ring) spin_pause();
     __threadfence_system();
     pdl_wait();   // started during the down kernel: its rows are complete once this returns

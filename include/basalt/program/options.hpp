@@ -185,6 +185,7 @@ struct CommonOptions {
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
     int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
+    bool conversation_cache_page_lock = true;
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
     /// --serve: park only conversations of at least N tokens (0 = park every one)
@@ -229,9 +230,10 @@ struct CommonOptions {
     /// root goes past a run of leading system turns, to the end of the last.
     int64_t system_role_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
-    /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
-    /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
-    /// -1 = off (the checkpoint at the last <|im_start|>).
+    /// "system" of a trailing reasoning-effort turn).  When the turn before the last turn opener starts with
+    /// `<turn_token><tail_role_token>` (two-token templates, `reply_role_token >= 0`) or `<tail_role_token>` within
+    /// 64 tokens (single-token templates, `reply_role_token < 0`), the checkpoint goes in front of that turn instead.
+    /// -1 = off (the checkpoint at the last turn opener).
     int64_t tail_role_token = model::flag_default::tail_role_token;
     /// A flag on in this start that changes the model's output: the flag as typed and the warning line that says how.
     struct LossyFlag {
