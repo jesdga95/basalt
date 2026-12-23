@@ -69,9 +69,16 @@ class ServicePrompt:
                 return kwargs, self.render_text(probe, None, kwargs)[0]
             except ValueError:
                 return kwargs, None
+
+        rejected = []
         levels: dict[str, str] = {}                  # rendered prompt -> the dialect's own tier name (highest first)
         for tier in EFFORT_TIERS:
             kwargs, rendered = request(tier)
+            native_kwargs = self.dialect.template_kwargs({"enable_thinking": True, "reasoning_effort": tier})
+            try:
+                self.template.render(probe, None, **native_kwargs)
+            except ValueError:
+                rejected.append(tier)
             if rendered is not None and kwargs.get("enable_thinking") is not False:
                 eff = kwargs.get("reasoning_effort")
                 native = self.dialect.effort_level(eff) if eff not in (None, "") else tier
@@ -85,7 +92,7 @@ class ServicePrompt:
         if none_same and default == "none":
             default = levels[request("none")[1]]
         result = ([*levels.values(), *([] if none_same else ["none"])], default)
-        self._effort_probe = (key, result)
+        self._effort_probe = (key, result, tuple(reversed(rejected)))
         return result
 
     def supported_efforts(self) -> list[str]:
@@ -104,8 +111,9 @@ class ServicePrompt:
         if not self.dialect.caps["supports_reasoning_effort"]:
             return {"reasoning_effort_levels": [], "reasoning_effort_rejected": []}
         supported = self.supported_efforts()
-        return {"reasoning_effort_levels": [tier for tier in reversed(supported) if tier != "none"],
-                "reasoning_effort_rejected": [tier for tier in reversed(EFFORT_TIERS) if tier not in supported]}
+        levels = [tier for tier in reversed(supported) if tier != "none"]
+        return {"reasoning_effort_levels": levels,
+                "reasoning_effort_rejected": list(self._effort_probe[2]) if levels else []}
 
     def render_prompt(self, messages, tools, kwargs) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer

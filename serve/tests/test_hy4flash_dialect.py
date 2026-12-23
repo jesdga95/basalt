@@ -480,7 +480,8 @@ class Served(unittest.TestCase):
 
     def test_props_reports_the_caps(self):
         with urllib.request.urlopen(self.base + "/props", timeout=10) as r:
-            self.assertEqual(json.loads(r.read().decode())["chat_template_caps"], Hy4Flash.caps)
+            caps = json.loads(r.read().decode())["chat_template_caps"]
+        self.assertEqual(caps, {**Hy4Flash.caps, **self.svc.effort_caps()})
 
     def test_non_streaming_truncated_tool_call_does_not_leak(self):
         # cut off mid-call: non-streaming OpenAI and Anthropic must not return executable tool calls
