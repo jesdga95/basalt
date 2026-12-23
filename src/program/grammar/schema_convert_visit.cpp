@@ -376,8 +376,19 @@ std::string SchemaConverter::Impl::visit(const SchemaNode& schema, const std::st
             return add_rule(rule_name, resolve_ref(schema));
         case SchemaNode::AnyOf:
             return add_rule(rule_name, generate_union_rule(name, schema.children));
-        case SchemaNode::AllOf:
-            return visit_all_of(schema, name, rule_name);
+        case SchemaNode::AllOf: {
+            // Merged $ref targets get no rule of their own: the same allOf again, with no $ref named since, never ends.
+            // An error already refuses the schema, so stop there instead of trying every order of its cycles.
+            if (!errors.empty()) return "";
+            const auto open = open_all_of.insert({&schema, ref_rule_names.size()});
+            if (!open.second) {
+                errors.push_back("Cyclic $ref in allOf");
+                return "";
+            }
+            const std::string rule = visit_all_of(schema, name, rule_name);
+            open_all_of.erase(open.first);
+            return rule;
+        }
         case SchemaNode::Const:
             return add_rule(rule_name, generate_constant_rule(schema.values.at(0)));
         case SchemaNode::Enum: {
