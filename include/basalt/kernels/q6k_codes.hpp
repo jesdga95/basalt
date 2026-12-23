@@ -1,4 +1,4 @@
-// Q6_K byte arithmetic for the prompt tile loader.
+// Center four independent Q6_K codes in one word.
 #pragma once
 
 #include <cstdint>
