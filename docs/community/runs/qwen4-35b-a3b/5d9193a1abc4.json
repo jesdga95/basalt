@@ -44,5 +44,5 @@
   "draft_len_struct": 6.9,
   "draft_len_prose": 2.1,
   "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8",
-  "notes": "Best of 10. Tensor vs 1 GPU, 10-run medians on 0.11.0. Decode 1130.7 to 1184.5 tok/s (+4.8%), 64K prefill -63.5%, GPU energy/1k +31.9%. Host RAM transfer, DFlash 2, Russian Fix rank 1."
+  "notes": "Tensor vs 1 GPU (medians of 10, v0.11.0). Decode 1130.7 to 1184.5 tok/s (+4.8%), 64K prefill -63.5%, GPU J/1k tokens +31.9%. Host RAM transfers, DFlash 2, Russian Fix rank 1. Best of 10. PR #4233"
 }
