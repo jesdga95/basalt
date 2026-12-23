@@ -148,6 +148,78 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
+bool Session::can_copy_cells_from(const ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    if (!f || &f->m_ != &m_ || f == this || !copies_cells() || f->stale_ || positions < 0 || positions > m_.context())
+        return false;
+    for (int c = 0; c < m_.cut().cards(); ++c)
+        if (positions > f->pooled_[(size_t) c].backed()) return false;
+    return true;
+}
+
+model::Result Session::copy_cells_from(ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Error, "museglimmer: cannot copy cells from that session"};
+    auto* f = static_cast<Session*>(&from);
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    cudaStreamSynchronize(stream_);
+    cudaStreamSynchronize(f->stream_);
+    if (!split_sync() || !f->split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
+    draft_reset(positions);
+    if (positions > 0) {
+        for (int c = 0; c < m_.cut().cards(); ++c) {
+            int first = -1;
+            for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
+                if (!g_.swa[(size_t) l]) {
+                    first = l;
+                    break;
+                }
+            if (first < 0) continue;
+            const SegKv& dst = caches_[(size_t) first];
+            const SegKv& src = f->caches_[(size_t) first];
+            if (dst.cs != src.cs || dst.cs <= 0)
+                return {model::Status::Error, "museglimmer: global cell stride mismatch"};
+            const core::OnDevice on(m_.device_of(c));
+            const cudaStream_t st = c == 0 ? stream_ : sh_->split->cards[(size_t) c].stream;
+            if (cudaMemcpyAsync(dst.k, src.k, (size_t) positions * (size_t) dst.cs, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: copying global cells failed"};
+        }
+    }
+    return {};
+}
+
+model::Result Session::copy_idle_end(ModelSession& from, int64_t positions) {
+    if (idle_copy_limit() <= 0 || !can_copy_cells_from(from, positions))
+        return {model::Status::Error, "museglimmer: cannot copy this idle slot"};
+    if (model::Result r = copy_cells_from(from, positions); !r.ok()) return r;
+    core::RunningState src, dst;
+    if (model::Result r = from.running_state(positions, true, src); !r.ok()) return r;
+    if (model::Result r = running_state(positions, false, dst); !r.ok()) return r;
+    auto copy_regions = [](const std::vector<core::DeviceRegion>& s, const std::vector<core::DeviceRegion>& d,
+                           cudaStream_t st, int dev) -> bool {
+        if (s.size() != d.size()) return false;
+        const core::OnDevice on(dev);
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i].bytes != d[i].bytes) return false;
+            if (s[i].bytes == 0) continue;
+            if (!s[i].dev || !d[i].dev) return false;
+            if (cudaMemcpyAsync(d[i].dev, s[i].dev, s[i].bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) return false;
+        }
+        return cudaStreamSynchronize(st) == cudaSuccess;
+    };
+    if (src.further.size() != dst.further.size() ||
+        !copy_regions(src.regions, dst.regions, stream_, m_.device_of(0)) ||
+        (!src.peer_regions.empty() && !copy_regions(src.peer_regions, dst.peer_regions, static_cast<cudaStream_t>(dst.peer_stream), dst.peer_device)))
+        return {model::Status::Error, "museglimmer: copying idle slot rings failed"};
+    for (size_t i = 0; i < src.further.size(); ++i)
+        if (!copy_regions(src.further[i].regions, dst.further[i].regions, static_cast<cudaStream_t>(dst.further[i].stream), dst.further[i].device))
+            return {model::Status::Error, "museglimmer: copying idle slot rings failed"};
+    const auto* f = static_cast<const Session*>(&from);
+    hist_.assign(f->hist_.begin(), f->hist_.begin() + (ptrdiff_t) std::min<size_t>((size_t) positions, f->hist_.size()));
+    return running_restored(positions, src.head.data());
+}
+
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
