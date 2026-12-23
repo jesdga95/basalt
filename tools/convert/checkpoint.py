@@ -44,6 +44,9 @@ UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
 # The pre-tokenizer split of the qwen35 vocabulary as Hugging Face tokenizers writes it.
 QWEN35_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
                    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+# The split transformers' Qwen2Tokenizer saves in place of the checkpoint's own: the same without the marks.
+QWEN2_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
+                  r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 
 # ------------------------------------------------------------------ metadata and tokenizer
@@ -72,7 +75,8 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
     added tokens are control tokens when marked special or written `<|...|>`, other added tokens user-defined.
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
-    for it; `n_vocab` the ids kept (default the config's vocab_size)."""
+    for it, or, where transformers saved QWEN2_HF_SPLIT over it, tokenizer_config.json's pretokenize_regex (qwen3_5
+    only: that save also drops Qwen4's ignore_merges); `n_vocab` the ids kept (default the config's vocab_size)."""
     d = ck.dir
     n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
     if (d / "tokenizer.json").is_file() or not (d / "tiktoken.model").is_file():
@@ -91,7 +95,9 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
         raise S.ConvertError(f"tokenizer.json: a {model.get('type')} model; only byte-level BPE is converted")
     pre = tj.get("pre_tokenizer") or {}
     splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
-    if splits != [split]:
+    resaved = (str(ck.text.get("model_type")).startswith("qwen3_5") and splits == [QWEN2_HF_SPLIT]
+               and tcfg.get("pretokenize_regex") == split)
+    if splits != [split] and not resaved:
         raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
