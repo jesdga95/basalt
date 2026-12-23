@@ -95,8 +95,10 @@ int ram_reserve_cases() {
     check("committed but not resident", m.optional_pin_room() / G, 44);
     m.pinnable = gib(44);
     check("resident commitment counted once", m.optional_pin_room() / G, 44);
-    m.pinnable = gib(32);
-    check("pin limit below remaining commitment", m.optional_pin_room() / G, 32);
+    m = commit_limited_memory(gib(60), gib(32));
+    m.set_commitment(gib(64), gib(20));
+    check("commit limit below remaining physical capacity", m.optional_pin_room() / G, 32);
+    check("physical reading excludes the commit limit", m.physical().available / G, 60);
     m.set_commitment(gib(64), gib(70));
     check("overcommitted", m.optional_pin_room() / G, 0);
     // A successful reading with no headroom must still reach the hard floor.
@@ -892,7 +894,7 @@ int main() {
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() | commit_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {

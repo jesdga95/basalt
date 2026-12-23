@@ -277,6 +277,8 @@ private:
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
+    // session_state.cpp
+    bool evict_graphs(int64_t keep_keys = -1);
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);

@@ -6,6 +6,7 @@
 namespace memory_test {
 inline uint64_t gib(double g) { return (uint64_t) (g * 1073741824.0); }
 
+int commit_cases();
 int hugepages_hint_cases();
 int thp_defrag_cases();
 int thp_budget_cases();
