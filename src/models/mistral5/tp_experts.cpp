@@ -265,12 +265,17 @@ const uint8_t* TpExpertStore::resident_dev(int rank, int l, int e) const {
 const uint8_t* TpExpertStore::host_blob(int l, int e) const { return impl_->host_blob(l, e); }
 bool TpExpertStore::host_pinned(int l, int e) const {
     const Impl& p = *impl_;
-    return (size_t) l < p.pinned.size() && p.pinned[(size_t) l] && (!p.homes_mode || p.ram_idx[(size_t) l * p.NE + e] >= 0);
+    if (p.homes_mode) {
+        const size_t idx = (size_t) l * p.NE + e;
+        return p.ram_idx[idx] >= 0 ? ((size_t) l < p.pinned.size() && p.pinned[(size_t) l]) : p.lent.is_pinned(idx);
+    }
+    return (size_t) l < p.pinned.size() && p.pinned[(size_t) l];
 }
 
 bool TpExpertStore::begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
     if (failed(err)) return false;
+    if (p.homes_mode && platform::ram_guard_level() != platform::RamLevel::Ok) p.lent.trim_idle(/*force=*/true);
     p.wake();
     p.close_logs();   // the windows before have run: their logs may be learned
     return p.ready(st0, st1, worker, err, false);
@@ -371,6 +376,7 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
     std::vector<tp_ex_homes::EvictSrc> ev[2];
     uint8_t* lent_buf[2] = {nullptr, nullptr};
     uint32_t lent_ci[2] = {0, 0};
+    bool lent_pinned[2] = {false, false};
     std::vector<uint64_t> lent_offs[2];
     for (int r = 0; r < 2; ++r) {
         if (keep_main[r] >= 0 || keep_mtp[r] >= 0) {
@@ -379,23 +385,40 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
             p.plan_compact(r, km, kt, moves[r], ev[r]);
         }
     }
-    if (p.homes_mode) {
+    auto reserve_lent_pair = [&]() -> bool {
+        const uint64_t b0 = tp_ex_homes::LentStore::evict_bytes(ev[0]);
+        const uint64_t b1 = tp_ex_homes::LentStore::evict_bytes(ev[1]);
+        const bool pin_both = tp_ex_homes::LentStore::can_pin_bytes(b0 + b1);
+        const int ap[2] = {pin_both || (b0 > 0 && tp_ex_homes::LentStore::can_pin_bytes(b0)) ? 1 : 0,
+                           pin_both ? 1 : 0};
+        worker.run_pair(
+            [&] {
+                const core::OnDevice on(p.dev[0]);
+                if (!ev[0].empty()) lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0], ap[0], false);
+            },
+            [&] {
+                if (!ev[1].empty()) lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1], ap[1], false);
+            });
         for (int r = 0; r < 2; ++r) {
-            if (ev[r].empty()) continue;
-            lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r]);
-            if (!lent_buf[r]) {
-                if (r == 1 && lent_buf[0]) p.lent.cancel(0, lent_ci[0]);
-                basalt::log::warn("basalt mistral5", "tensor-mode experts (homes): out of host RAM backing lent experts");
-                return false;
-            }
+            if (!ev[r].empty() && !lent_buf[r])
+                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r], ap[r], true);
         }
+        if ((!ev[0].empty() && !lent_buf[0]) || (!ev[1].empty() && !lent_buf[1])) {
+            for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
+            return false;
+        }
+        return true;
+    };
+    if (p.homes_mode && !reserve_lent_pair()) {
+        basalt::log::warn("basalt mistral5", "tensor-mode experts (homes): out of host RAM backing lent experts");
+        return false;
     }
     for (int r = 0; r < 2; ++r)
         if (keep_main[r] >= 0 || keep_mtp[r] >= 0) p.apply_compact(r, moves[r], ev[r]);
     bool ok0 = true, ok1 = true;
     worker.run_pair(
-        [&] { const core::OnDevice on(p.dev[0]); if (keep_main[0] >= 0 || keep_mtp[0] >= 0) ok0 = p.exec_compact_shrink(0, keep_main[0], keep_mtp[0], moves[0], ev[0], lent_buf[0], lent_offs[0]); },
-        [&] { if (keep_main[1] >= 0 || keep_mtp[1] >= 0) ok1 = p.exec_compact_shrink(1, keep_main[1], keep_mtp[1], moves[1], ev[1], lent_buf[1], lent_offs[1]); });
+        [&] { const core::OnDevice on(p.dev[0]); if (keep_main[0] >= 0 || keep_mtp[0] >= 0) ok0 = p.exec_compact_shrink(0, keep_main[0], keep_mtp[0], moves[0], ev[0], lent_buf[0], lent_offs[0], lent_pinned[0]); },
+        [&] { if (keep_main[1] >= 0 || keep_mtp[1] >= 0) ok1 = p.exec_compact_shrink(1, keep_main[1], keep_mtp[1], moves[1], ev[1], lent_buf[1], lent_offs[1], lent_pinned[1]); });
     if (p.homes_mode) {
         for (int r = 0; r < 2; ++r)
             if (lent_buf[r]) p.lent.commit(r, lent_ci[r], ev[r], lent_offs[r], p.NE);
@@ -417,32 +440,39 @@ void TpExpertStore::lend_all(TpWorker& worker) {
     }
     uint8_t* lent_buf[2] = {nullptr, nullptr};
     uint32_t lent_ci[2] = {0, 0};
+    bool lent_pinned[2] = {false, false};
     std::vector<uint64_t> lent_offs[2];
     if (p.homes_mode) {
-        for (int r = 0; r < 2; ++r) {
-            if (ev[r].empty()) continue;
-            lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r]);
-            if (!lent_buf[r]) {
-                if (r == 1 && lent_buf[0]) p.lent.cancel(0, lent_ci[0]);
-                p.fail("out of host RAM backing experts for lend_all");
-                return;
-            }
-        }
-        bool ok[2] = {true, true};
+        const uint64_t b0 = tp_ex_homes::LentStore::evict_bytes(ev[0]);
+        const uint64_t b1 = tp_ex_homes::LentStore::evict_bytes(ev[1]);
+        const bool pin_both = tp_ex_homes::LentStore::can_pin_bytes(b0 + b1);
+        const int ap[2] = {pin_both || (b0 > 0 && tp_ex_homes::LentStore::can_pin_bytes(b0)) ? 1 : 0,
+                           pin_both ? 1 : 0};
         worker.run_pair(
             [&] {
                 const core::OnDevice on(p.dev[0]);
-                for (size_t i = 0; i < ev[0].size() && ok[0]; ++i)
-                    ok[0] = cudaMemcpyAsync(lent_buf[0] + lent_offs[0][i], p.slot_ptr(0, ev[0][i].slot), ev[0][i].bytes,
-                                            cudaMemcpyDeviceToHost, p.copy_st[0]) == cudaSuccess;
-                if (ok[0] && !ev[0].empty()) ok[0] = cudaStreamSynchronize(p.copy_st[0]) == cudaSuccess;
+                if (!ev[0].empty()) lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0], ap[0], false);
             },
             [&] {
-                for (size_t i = 0; i < ev[1].size() && ok[1]; ++i)
-                    ok[1] = cudaMemcpyAsync(lent_buf[1] + lent_offs[1][i], p.slot_ptr(1, ev[1][i].slot), ev[1][i].bytes,
-                                            cudaMemcpyDeviceToHost, p.copy_st[1]) == cudaSuccess;
-                if (ok[1] && !ev[1].empty()) ok[1] = cudaStreamSynchronize(p.copy_st[1]) == cudaSuccess;
+                if (!ev[1].empty()) lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1], ap[1], false);
             });
+        for (int r = 0; r < 2; ++r)
+            if (!ev[r].empty() && !lent_buf[r])
+                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r], ap[r], true);
+        if ((!ev[0].empty() && !lent_buf[0]) || (!ev[1].empty() && !lent_buf[1])) {
+            for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
+            p.fail("out of host RAM backing experts for lend_all");
+            return;
+        }
+        bool ok[2] = {true, true};
+        auto save_r = [&](int r) {
+            bool need_sync = false;
+            ok[r] = tp_ex_homes::save_evicted(
+                ev[r], [&](int32_t s) { return p.slot_ptr(r, s); }, lent_buf[r], lent_offs[r], lent_pinned[r],
+                (size_t) p.cfg.slot_bytes, p.bounce[r], p.copy_st[r], need_sync);
+            if (ok[r] && need_sync) ok[r] = cudaStreamSynchronize(p.copy_st[r]) == cudaSuccess;
+        };
+        worker.run_pair([&] { const core::OnDevice on(p.dev[0]); save_r(0); }, [&] { save_r(1); });
         if (!ok[0] || !ok[1]) {
             for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
             p.fail("saving evicted experts before lend_all");
@@ -544,6 +574,11 @@ size_t TpExpertStore::down_off() const { return impl_->down_off; }
 bool TpExpertStore::off_card() const { return impl_->server.joinable(); }
 bool TpExpertStore::frozen() const { return impl_->cfg.diag_tier_frozen; }
 uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
+uint64_t TpExpertStore::mtp_mapped_bytes(int rank) const {
+    const Impl& p = *impl_;
+    const int r = rank & 1;
+    return p.mtp_cache[r].valid() && p.mtp_cache[r].segmented() ? (uint64_t) p.mtp_cache[r].mapped_bytes() : 0;
+}
 
 bool TpExpertStore::failed(std::string& err) const {
     std::lock_guard<std::mutex> lk(impl_->err_mu);

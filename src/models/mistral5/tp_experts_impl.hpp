@@ -84,6 +84,7 @@ struct TpExpertStore::Impl {
     std::vector<uint8_t> swap_used[2];  // [rank][l] -> 1 when a swap was already queued this issue()
     std::vector<tp_ex_homes::SwapCopy> pending_swap[2];
     tp_ex_homes::LentStore lent;
+    tp_ex_homes::PinBounce bounce[2];
     int64_t init_filled_main[2] = {0, 0}, init_filled_mtp[2] = {0, 0};
     std::vector<core::RamAllocation> ram;
     std::vector<core::RamPin> pins;
@@ -153,6 +154,7 @@ struct TpExpertStore::Impl {
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
+            bounce[r].close();
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
             for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
@@ -691,12 +693,13 @@ struct TpExpertStore::Impl {
     bool exec_compact_shrink(int r, int64_t keep_main_b, int64_t keep_mtp_b,
                              const std::vector<std::pair<int32_t, int32_t>>& moves,
                              const std::vector<tp_ex_homes::EvictSrc>& ev_list,
-                             uint8_t* lent_buf, const std::vector<uint64_t>& lent_offs) {
+                             uint8_t* lent_buf, const std::vector<uint64_t>& lent_offs, bool lent_pinned) {
         bool ok = true;
+        bool need_sync = false;
         if (homes_mode && !ev_list.empty()) {
-            for (size_t i = 0; i < ev_list.size() && ok; ++i)
-                ok = cudaMemcpyAsync(lent_buf + lent_offs[i], slot_ptr(r, ev_list[i].slot), ev_list[i].bytes,
-                                     cudaMemcpyDeviceToHost, copy_st[r]) == cudaSuccess;
+            ok = tp_ex_homes::save_evicted(
+                ev_list, [&](int32_t s) { return slot_ptr(r, s); }, lent_buf, lent_offs, lent_pinned,
+                (size_t) cfg.slot_bytes, bounce[r], copy_st[r], need_sync);
             if (!ok) fail("saving evicted experts on GPU " + std::to_string(dev[r]) + " before a lend");
         }
         if (ok && !moves.empty()) {
@@ -707,8 +710,9 @@ struct TpExpertStore::Impl {
             if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                 for (size_t i = 0; i < dsts.size(); ++i)
                     ok = ok && cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyDeviceToDevice, copy_st[r]) == cudaSuccess;
+            need_sync = true;
         }
-        if ((homes_mode && !ev_list.empty()) || !moves.empty()) {
+        if (need_sync) {
             ok = cudaStreamSynchronize(copy_st[r]) == cudaSuccess && ok;
             if (!ok) fail("moving experts on GPU " + std::to_string(dev[r]) + " before a lend");
         }
@@ -748,19 +752,20 @@ struct TpExpertStore::Impl {
             if (homes_mode) restored.push_back((size_t) l * NE + e);
             return true;
         };
-        for (int r = 0; r < 2; ++r) {
+        // Restore LIFO so nested lend()/reclaim() (outer KV growth -> inner prefill staging) empties the larger inner
+        // LentStore chunk immediately at the end of prefill instead of stranding experts in it through decode.
+        auto refill_from = [&](int src_r, int dst_r) {
             std::vector<std::pair<int, int>> rem;
-            for (const auto& [l, e] : evicted[r])
-                if (owner[(size_t) l * NE + e] == kCpu && !put(r, l, e)) rem.emplace_back(l, e);
-            evicted[r].swap(rem);
-        }
-        if (homes_mode) {
-            for (int r = 0; r < 2; ++r) {
-                std::vector<std::pair<int, int>> rem;
-                for (const auto& [l, e] : evicted[r])
-                    if (owner[(size_t) l * NE + e] == kCpu && !put(1 - r, l, e)) rem.emplace_back(l, e);
-                evicted[r].swap(rem);
+            for (size_t i = evicted[src_r].size(); i-- > 0;) {
+                const auto [l, e] = evicted[src_r][i];
+                if (owner[(size_t) l * NE + e] == kCpu && !put(dst_r, l, e)) rem.emplace_back(l, e);
             }
+            std::reverse(rem.begin(), rem.end());
+            evicted[src_r].swap(rem);
+        };
+        for (int r = 0; r < 2; ++r) refill_from(r, r);
+        if (homes_mode) {
+            for (int r = 0; r < 2; ++r) refill_from(r, 1 - r);
         } else {
             for (int l = 0; l < NL; ++l)
                 for (int rr = 0; rr < NE; ++rr)
@@ -768,6 +773,7 @@ struct TpExpertStore::Impl {
         }
         if (!fill(worker, filled, err)) return false;
         for (const size_t idx : restored) lent.release(idx);
+        if (homes_mode) lent.trim_idle(/*force=*/false);
         return true;
     }
 
@@ -775,32 +781,46 @@ struct TpExpertStore::Impl {
         bool ok[2] = {true, true}; std::string e[2];
         auto go = [&](int r) {
             std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
+            std::vector<tp_ex_homes::BounceFillItem> bounced;
             dsts.reserve(slots[r].size()); srcs.reserve(slots[r].size()); lens.reserve(slots[r].size());
-            int64_t batched_main = 0, batched_mtp = 0;
+            int64_t batched_main = 0, batched_mtp = 0, bounced_main = 0, bounced_mtp = 0;
+            bool used_legacy = false;
             for (const int32_t s : slots[r]) {
                 const int l = slot_layer[r][(size_t) s], x = slot_exp[r][(size_t) s];
                 if (x < 0) continue;
                 const bool is_m = is_mtp_slot(r, s);
-                const bool src_pin = pinned[(size_t) l] && (!homes_mode || ram_idx[(size_t) l * NE + x] >= 0);
+                const size_t idx = (size_t) l * NE + x;
+                const bool from_lent = homes_mode && ram_idx[idx] < 0;
+                const bool src_pin = from_lent ? lent.is_pinned(idx) : pinned[(size_t) l] != 0;
                 if (src_pin) {
                     dsts.push_back(slot_ptr(r, s)), srcs.push_back(host_blob(l, x)), lens.push_back((size_t) blob_bytes(l));
                     ++(is_m ? batched_mtp : batched_main);
+                } else if (from_lent) {
+                    bounced.push_back(tp_ex_homes::BounceFillItem{slot_ptr(r, s), host_blob(l, x), (size_t) blob_bytes(l)});
+                    ++(is_m ? bounced_mtp : bounced_main);
                 } else {
                     auto& c = is_m ? mtp_cache[r] : cache[r];
                     const int32_t ps = is_m ? (int32_t) (s - main_slots[r]) : s;
                     if (!(ok[r] = c.fill_slot_queued(ps, host_blob(l, x), e[r], (int64_t) blob_bytes(l)))) return;
+                    used_legacy = true;
                 }
             }
+            bool need_copy_sync = false;
             if (!dsts.empty()) {
                 if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                     for (size_t i = 0; i < dsts.size() && ok[r]; ++i)
                         ok[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]), "fill", e[r]);
-                if (ok[r]) ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
-                if (ok[r] && batched_main > 0) cache[r].note_filled(batched_main);
-                if (ok[r] && batched_mtp > 0) mtp_cache[r].note_filled(batched_mtp);
+                need_copy_sync = true;
             }
-            if (ok[r] && cache[r].valid()) ok[r] = cache[r].sync_queued(e[r]);
-            if (ok[r] && mtp_cache[r].valid()) ok[r] = mtp_cache[r].sync_queued(e[r]);
+            if (ok[r] && !bounced.empty())
+                ok[r] = tp_ex_homes::fill_pageable_bounced(bounced, (size_t) cfg.slot_bytes, bounce[r], copy_st[r],
+                                                           need_copy_sync, e[r]);
+            if (ok[r] && need_copy_sync)
+                ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
+            if (ok[r] && batched_main + bounced_main > 0) cache[r].note_filled(batched_main + bounced_main);
+            if (ok[r] && batched_mtp + bounced_mtp > 0) mtp_cache[r].note_filled(batched_mtp + bounced_mtp);
+            if (ok[r] && used_legacy && cache[r].valid()) ok[r] = cache[r].sync_queued(e[r]);
+            if (ok[r] && used_legacy && mtp_cache[r].valid()) ok[r] = mtp_cache[r].sync_queued(e[r]);
         };
         worker.run_pair([&] { const core::OnDevice on(dev[0]); go(0); }, [&] { go(1); });
         for (int r = 0; r < 2; ++r) if (!ok[r]) return refuse(err, "filling GPU " + std::to_string(dev[r]) + ": " + e[r]);
