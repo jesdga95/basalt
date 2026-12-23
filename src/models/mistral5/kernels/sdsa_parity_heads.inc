@@ -1,5 +1,5 @@
-// src/models/mistral5/kernels/sdsa_parity_heads.inc - the attention at other head counts: the 8-head instances.
-// Included inside sdsa_parity.cpp's anonymous namespace.
+// src/models/mistral5/kernels/sdsa_parity_heads.inc - the attention at other head counts: the 8-head instances and the
+// tiles of more heads than one block takes. Included inside sdsa_parity.cpp's anonymous namespace.
 
 // TP=2 8-head specialization parity: sdsa_attend and sdsa_attend_rows at heads=8 vs FP64 CPU ref
 // and bit-exact vs heads=16 padded with 8 zero heads (across Fp8, Int8, Bf16).
@@ -84,4 +84,66 @@ void test_attend_h8_parity(cudaStream_t st) {
     }
     for (void* p : {(void*) dk, (void*) dv, (void*) dq8, (void*) dq16, (void*) d_all, (void*) d_qpos, (void*) d_sel,
                     (void*) o8, (void*) o16, (void*) or8, (void*) or16, scr}) cudaFree(p);
+}
+
+// A row's heads attend in tiles of kSdsaHeadTile, a block each: 32 heads give the bits of two calls of 16 heads on the
+// halves of the query rows, for the chunked kernels (and their q8_1 output), the prompt rows' kernels (the tensor-core
+// one past a chunk's keys, the small one within it) and every cache format.
+void test_attend_head_tiles(cudaStream_t st) {
+    constexpr int kH = 2 * kSdsaHeadTile, kHalf = kSdsaHeadTile, kTop = 2048, kRows = 16, D = kSdsaHeadDim;
+    const int64_t n_keys = 4096, ld_q = (int64_t) kH * D + 2 * D;
+    const float scale = 1.0f / std::sqrt((float) D);
+    const auto k_in = rnd((size_t) n_keys * D, -3.f, 3.f, 1201), v_in = rnd((size_t) n_keys * D, -3.f, 3.f, 1202);
+    const auto q_in = rnd((size_t) kRows * ld_q, -1.5f, 1.5f, 1203);
+    std::vector<int32_t> all_pos((size_t) n_keys), sel_h((size_t) kRows * kTop);
+    std::iota(all_pos.begin(), all_pos.end(), 0);
+    for (int r = 0; r < kRows; ++r)
+        for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 2 + r) % n_keys);
+    const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 64, 2048, 4095, 15, 1999, 3000, 2049};
+    float *d_k = dev(k_in), *d_v = dev(v_in), *d_q = dev(q_in);
+    int32_t *d_all = dev(all_pos), *d_qpos = dev(qpos_h), *d_sel = dev(sel_h);
+    void* scr = zeros<uint8_t>(attn_scratch_bytes(kRows, kH, kTop, n_keys));
+    float *o32 = zeros<float>((size_t) kRows * kH * D), *oa = zeros<float>((size_t) kRows * kHalf * D),
+          *ob = zeros<float>((size_t) kRows * kHalf * D);
+    const size_t q8b = basalt::kernels::native_q8_1_bytes(kH * D, kRows);
+    void *q8_fused = zeros<uint8_t>(q8b), *q8_ref = zeros<uint8_t>(q8b);
+    // out [rows][32][D] against the halves [rows][16][D]
+    const auto halves_match = [&](const char* what, KvFmt fmt) {
+        ck(cudaStreamSynchronize(st), what);
+        const auto h = host(o32, (size_t) kRows * kH * D), a = host(oa, (size_t) kRows * kHalf * D), b = host(ob, (size_t) kRows * kHalf * D);
+        bool same = true;
+        for (int r = 0; r < kRows; ++r)
+            for (int i = 0; i < kHalf * D; ++i) {
+                same = same && std::memcmp(&h[(size_t) r * kH * D + i], &a[(size_t) r * kHalf * D + i], 4) == 0;
+                same = same && std::memcmp(&h[(size_t) r * kH * D + kHalf * D + i], &b[(size_t) r * kHalf * D + i], 4) == 0;
+            }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "%s: 32 heads are the bits of two calls of 16 (fmt=%d)", what, (int) fmt);
+        expect(same, msg);
+    };
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+        SdsaCache c{};
+        c.fmt = fmt;
+        c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
+        kv_store(d_k, d_v, D, d_all, (int) n_keys, c, st);
+        sdsa_attend(d_q, ld_q, d_qpos, d_sel, kRows, kH, kTop, scale, c, n_keys, scr, o32, st);
+        sdsa_attend(d_q, ld_q, d_qpos, d_sel, kRows, kHalf, kTop, scale, c, n_keys, scr, oa, st);
+        sdsa_attend(d_q + kHalf * D, ld_q, d_qpos, d_sel, kRows, kHalf, kTop, scale, c, n_keys, scr, ob, st);
+        halves_match("sdsa_attend", fmt);
+        sdsa_attend(d_q, ld_q, d_qpos, d_sel, kRows, kH, kTop, scale, c, n_keys, scr, o32, st);
+        sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, kRows, kH, kTop, scale, c, n_keys, scr, q8_fused, st);
+        basalt::kernels::native_quantize_q8_1(o32, q8_ref, kH * D, kRows, st);
+        ck(cudaStreamSynchronize(st), "q8 tiles");
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "sdsa_attend_q8_1 at 32 heads: native_quantize_q8_1's bits (fmt=%d)", (int) fmt);
+        expect(host(static_cast<const uint8_t*>(q8_fused), q8b) == host(static_cast<const uint8_t*>(q8_ref), q8b), msg);
+        sdsa_attend_rows(d_q, ld_q, d_qpos, d_sel, kRows, kH, kTop, scale, c, o32, st);
+        sdsa_attend_rows(d_q, ld_q, d_qpos, d_sel, kRows, kHalf, kTop, scale, c, oa, st);
+        sdsa_attend_rows(d_q + kHalf * D, ld_q, d_qpos, d_sel, kRows, kHalf, kTop, scale, c, ob, st);
+        halves_match("sdsa_attend_rows", fmt);
+        cudaFree(c.kv);
+    }
+    for (void* p : {(void*) d_k, (void*) d_v, (void*) d_q, (void*) d_all, (void*) d_qpos, (void*) d_sel, scr, (void*) o32,
+                    (void*) oa, (void*) ob, q8_fused, q8_ref})
+        cudaFree(p);
 }
