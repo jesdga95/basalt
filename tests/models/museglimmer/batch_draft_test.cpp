@@ -4,7 +4,8 @@
 // and every slot's draft ids and confidences, must be its twin's bit for bit: the rings the batch wrote are the ones each
 // slot's own commit writes, and a block's path does not depend on the blocks beside it in its pass. A twin's block drafted
 // alone (draft_begin) offers the solo window's tree: its nodes marked by the chance 2, the first the path's first draft.
-// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either.
+// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Pass --split
+// after the pack to run it on two cards: there a lone block offers its path, not a tree.
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
@@ -58,12 +59,28 @@ int main(int argc, char** argv) {
             return 77;
         }
     }
+    const bool split = argc > 2 && std::string(argv[2]) == "--split";
+    if (split && devices < 2) return 77;
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 1024;
     req.sessions = 2 * kSlots;
     req.draft = true;
     req.spec = 16;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) return 1;
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) return 1;
+    }
     model::Started started;
     need(a->start(req, started), "start");
     check((int) started.sessions.size() == 2 * kSlots, "eight slots start");
@@ -117,27 +134,27 @@ int main(int argc, char** argv) {
                   std::memcmp(conf[i], conf[t], sizeof conf[i]) == 0,
               "slot " + std::to_string(i) + "'s drafts in the pass of four are its twin's in a pass of two, bit for bit");
     }
-    // Two passes with unequal prefixes. Compare one full head window and one row over its capacity
-    // with the same blocks scored a pass at a time.
-    for (int extra : {0, 1}) {
-        int want[] = {1, 9, 7, 15, 3, 12, 5, 12 + extra};
+    // Eight blocks against the same ones in two calls of four. A call's longest ask sets its blocks' rows, so both fours have the
+    // same one: two passes with unequal prefixes, one full head window and one row over its capacity, then short blocks in one pass.
+    for (const std::vector<int>& want : {std::vector<int>{1, 9, 7, 15, 3, 9, 5, 15}, {1, 9, 7, 15, 3, 10, 5, 15}, {4, 2, 3, 1, 1, 4, 2, 3}}) {
+        int32_t ref[2 * kSlots][16] = {};
+        float ref_conf[2 * kSlots][16] = {};
+        int len[2 * kSlots] = {};
         for (int i = 0; i < 2 * kSlots; i += kSlots) {
-            need(s[i]->draft_batch(s.data() + i, next + i, pos + i, want + i, kSlots), "reference pass");
-            for (int j = i; j < i + kSlots; ++j)
-                need(s[j]->draft_end(ids[j], conf[j], kDrafts, n[j], {}), "reference drafts");
+            need(s[i]->draft_batch(s.data() + i, next + i, pos + i, want.data() + i, kSlots), "four blocks");
+            for (int j = i; j < i + kSlots; ++j) need(s[j]->draft_end(ref[j], ref_conf[j], kDrafts, len[j], {}), "four blocks' drafts");
         }
-        need(s[0]->draft_batch(s.data(), next, pos, want, 2 * kSlots), "two draft passes");
+        need(s[0]->draft_batch(s.data(), next, pos, want.data(), 2 * kSlots), "eight blocks");
         for (int i = 0; i < 2 * kSlots; ++i) {
             int32_t got[16] = {};
             float prob[16] = {};
-            int len = 0;
-            need(s[i]->draft_end(got, prob, kDrafts, len, {}), "two-pass drafts");
-            check(len == want[i] && n[i] == len && std::memcmp(got, ids[i], len * sizeof(*got)) == 0 &&
-                      std::memcmp(prob, conf[i], len * sizeof(*prob)) == 0,
-                  "two-pass draft ids and confidences match for slot " + std::to_string(i));
+            int k = 0;
+            need(s[i]->draft_end(got, prob, kDrafts, k, {}), "eight blocks' drafts");
+            check(k == want[(size_t) i] && len[i] == k && std::memcmp(got, ref[i], sizeof got) == 0 && std::memcmp(prob, ref_conf[i], sizeof prob) == 0,
+                  "slot " + std::to_string(i) + "'s " + std::to_string(k) + " drafts beside seven blocks are those beside three, bit for bit");
         }
     }
-    // each twin alone: the solo window's tree
+    // each twin alone: the solo window's tree, or over a split the path of a whole block
     for (int i = kSlots; i < 2 * kSlots; ++i) {
         int32_t tids[16] = {};
         float tconf[16] = {};
@@ -145,9 +162,9 @@ int main(int argc, char** argv) {
         need(s[(size_t) i]->draft_begin(next[i], pos[i], kDrafts), "draft_begin");
         need(s[(size_t) i]->draft_end(tids, tconf, kDrafts, tn, {}), "draft_end");
         bool marked = tn == kDrafts;
-        for (int k = 0; k < tn; ++k) marked = marked && tconf[k] == 2.0f;
-        check(marked && tids[0] == ids[i][0],
-              "slot " + std::to_string(i) + " alone offers a tree of " + std::to_string(kDrafts) + " marked nodes led by its path's first draft");
+        for (int k = 0; k < tn; ++k) marked = marked && (tconf[k] == 2.0f) == !split;
+        check(marked && tids[0] == ids[i][0], "slot " + std::to_string(i) + " alone offers " + std::to_string(kDrafts) +
+                                              (split ? " drafts" : " marked nodes of a tree") + " led by its path's first draft");
     }
     // Fill all 64 rows, then vary the offsets and mix in a sampled request. Even with one greedy draw over
     // the whole head each slot must retain its own last row for a logprob query and a later redraw.
