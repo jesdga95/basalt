@@ -29,6 +29,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         s.mx_gu = f(2 * R * g.n_ff);
     } else {
         s.act_h = a(wg::act_bytes(g.n_ff));
+        if (g.mlp_bits) {
+            s.mx_gu = f(2 * R * g.n_ff);
+            s.grouped_tiles = a(wg::act_bytes(std::max(E, (int64_t) g.n_ff)));
+        }
     }
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;

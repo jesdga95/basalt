@@ -128,3 +128,20 @@ A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 
   conversion and compares every text tensor with it, and compares the tower and the drafter with their releases byte for
   byte. `tools/convert/test_checkpoint_museglimmer_mx8.py` converts and verifies a small synthetic checkpoint, checks
   every code against the nearest E4M3 value and shows that a changed byte is refused.
+
+## Grouped integer packs
+
+The embedding and head are BF16 (30). The stacked gate/up and down matrices are G6_32 (220) or G8_32 (221).
+The stacked Q/gate/K/V and output projections are either BF16 or G8_32 throughout. `general.file_type` records
+the MLP type. The reader gets the two precisions from the first block and checks each matrix's type, dimensions
+and byte count. DFlash and vision keep their own layouts.
+
+Each row has one binary16 scale per 32 values. Take the maximum absolute value in the group, divide by 31 or
+127 and round to binary16. Round each BF16 weight divided by that scale to the nearest even integer, clamp
+symmetrically and add 32 or 128. A zero scale decodes to zero. A group costs 26 or 34 bytes including scale.
+
+Tiles cover eight output rows by 32 input columns, in row-tile then column-tile order. Lane `4*r + p` holds
+the four pairs at columns `2*p + {0,8,16,24}` of row `r`. G8_32 stores the 32 lanes' eight bytes each.
+G6_32 stores four bytes per lane holding codes 0..3 in the low nibble and 4..7 in the high nibble, then two
+bytes per lane with the high two bits of the even and odd codes respectively, in increasing bit order.
+Eight little-endian scales in row order end the tile. Verification repeats the conversion against the source.

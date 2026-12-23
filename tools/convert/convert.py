@@ -702,12 +702,16 @@ def main():
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default) or to NVFP4")
-    ap.add_argument("--mlp-nvfp4", action="store_true",
-                    help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--mlp-nvfp4", action="store_true", help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
+    ap.add_argument("--mlp-bits", type=int, choices=(6, 8), default=0, help="Muse Glimmer BF16: quantize MLP weights")
+    ap.add_argument("--attention-int8", action="store_true", help="Muse Glimmer grouped MLP: include the Q, gate, K, V and O weights")
     a = ap.parse_args()
+    if a.attention_int8 or a.mlp_bits:
+        import checkpoint_museglimmer
+        checkpoint_museglimmer.check_grouped_options(a, ap, checkpoint_model_type)
     if a.vision_from and not Path(a.vision_from).is_dir():
         ap.error(f"missing input: {a.vision_from}")
     if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):

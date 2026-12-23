@@ -228,4 +228,9 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
+void embed_bf16(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream, bool norm);
+void grouped_gemm(const uint8_t* w, int bits, int N, int K, const void* x, int rows, float* y, void* scratch, void* st);
+void grouped_unpack(const uint8_t* w, int bits, int N, int K, uint16_t* out, void* st);
+void grouped_swiglu(const float* gu, int F, int rows, void* out, int stride, void* st);
+
 }  // namespace basalt::models::museglimmer

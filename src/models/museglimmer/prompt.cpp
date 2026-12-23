@@ -5,6 +5,7 @@
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -38,6 +39,8 @@ struct PromptPath::Carve {
     }
 };
 
+static constexpr int kStripe = 2048;
+
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
@@ -57,7 +60,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
-    if (mx8) {
+    if (g.mlp_bits) {
+        in16_ = c.take<uint16_t>(C * std::max(E, qd));
+        h16_ = c.take<uint16_t>(C * F);
+        gu_ = c.take<float>(C * 2 * kStripe);
+    } else if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
         h16_ = c.take<uint16_t>(C * F);
@@ -93,8 +100,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         stq_ = StqPromptScratch{};
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
-    if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+    if (use_draft || g.mlp_bits) {
+        wb_ = c.take<uint16_t>(g.mlp_bits ? std::max(E * E, kStripe * std::max(2 * E, F)) : E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
         blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
         zero_ = c.take<float>(1);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
@@ -140,7 +147,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft) {
+    if (use_draft || m.geo().mlp_bits) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
@@ -258,10 +265,34 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
-        if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
+        if (g.mlp_bits || mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
     if (l0 == 0) attn_input(0);
+    // Keep the model compressed. Only a stripe of an MLP matrix is expanded for prefill.
+    const auto bf = [&](const void* weights, int n, int k, const void* act, float* y, int ld) {
+        auto h = (cublasHandle_t) blas_;
+        const float one = 1.f, zero = 0.f;
+        cublasSetStream(h, st);
+        cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+        cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);
+        const auto status = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &one, weights, CUDA_R_16BF, k,
+                                         act, CUDA_R_16BF, k, &zero, y, CUDA_R_32F, ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);
+        if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("Muse Glimmer BF16 prompt product failed");
+    };
+    const auto attention_product = [&](const Mat& mat, float* dst) {
+        const int n = (int) mat.rows, k = (int) mat.K;
+        if (!g.attention_int8) {
+            bf(mat.w, n, k, in16_, dst, n);
+            return;
+        }
+        for (int j = 0; j < n; j += kStripe) {
+            const int len = std::min(kStripe, n - j);
+            grouped_unpack(mat.w + grouped_bytes(8, j, k), 8, len, k, wb_, st);
+            bf(wb_, len, k, in16_, dst + j, n);
+        }
+    };
     // an 8-bit pack: the rows of this call as the one dense matrix of the block-scaled product, its plan written when
     // the rows change
     if (mx8 && rows != plan_rows_) {
@@ -285,7 +316,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        if (mx8) {
+        if (g.mlp_bits) {
+            bk::to_bf16(tmp_, in16_, (int64_t) rows * E, st);
+            attention_product(w.qgkv, qg_);
+        } else if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
@@ -307,7 +341,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             a.stage_bytes = stage_bytes_;
         }
         attn_prompt(a, rows, st);
-        if (mx8) {
+        if (g.mlp_bits) {
+            bk::to_bf16(att_, in16_, (int64_t) rows * qd, st);
+            attention_product(w.o, out);
+        } else if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);
             p.dst = out, p.ld_dst = E;
@@ -319,7 +356,22 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
         }
         add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
-        if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
+        if (g.mlp_bits) {
+            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+            bk::to_bf16(tmp_, in16_, (int64_t) rows * E, st);
+            for (int j = 0; j < F; j += kStripe) {
+                const int n = std::min(kStripe, (int) F - j);
+                grouped_unpack(w.gate_up.w + grouped_bytes(g.mlp_bits, j, E), g.mlp_bits, n, E, wb_, st);
+                grouped_unpack(w.gate_up.w + grouped_bytes(g.mlp_bits, F+j, E), g.mlp_bits, n, E, wb_ + n * E, st);
+                bf(wb_, 2*n, E, in16_, gu_, 2*n);
+                grouped_swiglu(gu_, n, rows, h16_ + j, (int) F, st);
+            }
+            for (int j = 0; j < E; j += kStripe) {
+                const int n = std::min(kStripe, E - j);
+                grouped_unpack(w.down.w + grouped_bytes(g.mlp_bits, j, F), g.mlp_bits, n, (int) F, wb_, st);
+                bf(wb_, n, (int) F, h16_, mlp_ + j, E);
+            }
+        } else if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product gu = one(w.gate_up, mxa_);
@@ -341,7 +393,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+        const bool next_stq = (l + 1 < g.n_layers) && (g.mlp_bits || mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);

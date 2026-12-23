@@ -17,15 +17,31 @@ bool text_table(Pack& p, std::string& err) {
     const Geometry& g = p.geo;
     const TensorRef* embd = p.find("token_embd.weight");
     p.mx8 = embd && embd->type == kTypeMxfp8;
-    if (!p.mx8) return true;
+    p.geo.attention_int8 = false;
+    p.geo.mlp_bits = 0;
+    if (embd && embd->type == 30) {
+        const TensorRef* w = p.find("blk.0.ffn_gate_up.weight");
+        if (!w || (w->type != kGroup6 && w->type != kGroup8)) {
+            err = "BF16 embedding requires grouped weights in blk.0.ffn_gate_up.weight";
+            return false;
+        }
+        p.geo.mlp_bits = w->type == kGroup6 ? 6 : 8;
+        const TensorRef* q = p.find("blk.0.attn_qgkv.weight");
+        p.geo.attention_int8 = q && q->type == kGroup8;
+    }
+    if (!p.mx8 && !g.mlp_bits) return true;
     const int64_t E = g.n_embd, F = g.n_ff, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const auto want = [&](const std::string& name, int64_t rows, int64_t K) {
         const TensorRef* t = p.find(name + ".weight");
-        if (t && t->type == kTypeMxfp8 && K % 128 == 0 && rows % 16 == 0 && t->shape.size() == 2 && (int64_t) t->shape[0] == K &&
-            (int64_t) t->shape[1] == rows && t->bytes == mx8_bytes(rows, K))
+        const int bits = name.find(".ffn_") != std::string::npos ? g.mlp_bits :
+                         g.attention_int8 && name.find(".attn_") != std::string::npos ? 8 : 0;
+        const int type = p.mx8 ? kTypeMxfp8 : !bits ? 30 : bits == 6 ? kGroup6 : kGroup8;
+        const auto bytes = p.mx8 ? mx8_bytes(rows, K) : bits ? grouped_bytes(bits, rows, K) : (uint64_t) rows * K * 2;
+        if (t && t->type == type && K % 128 == 0 && rows % 16 == 0 && t->shape.size() == 2 && (int64_t) t->shape[0] == K &&
+            (int64_t) t->shape[1] == rows && t->bytes == bytes)
             return true;
-        err = "an 8-bit pack's " + name + ".weight" +
-              (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        err = (p.mx8 ? "an 8-bit pack's " : "a grouped pack's ") + name + ".weight" +
+              (t ? (p.mx8 ? " is not MXFP8 [" : " has unexpected type or shape [") + std::string() + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     };
     if (!want("token_embd", g.vocab_rows(), E) || !want("output", g.vocab_rows(), E)) return false;
