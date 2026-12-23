@@ -20,6 +20,7 @@ import sys
 
 from serve.config import (build_parser, check_engine_flags, check_engine_values, engine_flags_of, engine_groups,
                           load_config_file, model_settings)
+from serve.tls import tls_mode
 
 # a message that starts with the setting it is about: server.port, engine.kv, models[1].gpu, models[0]
 # or an option the command-line parser refused: argument --port: invalid int value: 'abc'
@@ -45,9 +46,15 @@ def problems(path: str, engine_bin: str | None = None, text: str | None = None) 
         cfg = load_config_file(path, ap, messages, text)
         if not messages:
             try:
-                model_settings(ap, ["--config", path], text=text)  # the values, as the command-line parser reads them
+                settings = model_settings(ap, ["--config", path], text=text)  # the values, as the command-line parser reads them
             except ValueError as e:
                 messages.append(str(e))
+            else:
+                a = settings[0][0]
+                try:
+                    tls_mode(a.tls, a.tls_cert, a.tls_key)
+                except ValueError as e:
+                    messages.append(f"server.tls: {e}")
         known = engine_flags_of(engine_bin) if engine_bin else None
         # the "engine" flags are the same in every entry: say each unknown one once
         shared = list(dict.fromkeys(tuple(g) for entry in cfg.models for g in engine_groups(entry.shared_words)))

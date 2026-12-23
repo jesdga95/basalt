@@ -109,6 +109,33 @@ class ConfigCheck(unittest.TestCase):
             self.assertEqual(config_check.main([path]), 1)
         self.assertEqual(err.getvalue().splitlines(), [f'{path}: server.nope: not a server option (engine flags go under "engine")'])
 
+    def test_tls_settings_the_server_accepts(self):
+        good = ({"tls": "auto"},
+                {"tls-cert": "c.pem", "tls-key": "k.pem"},
+                {"tls": "on", "tls-cert": "c.pem", "tls-key": "k.pem"},
+                {"tls": "off", "tls-cert": "c.pem"})
+        for server in good:
+            with self.subTest(server=server):
+                self.assertEqual(self.check({"version": 2, "server": server,
+                                             "models": [{"model": "m.basalt"}]}), [])
+
+    def test_tls_settings_the_server_refuses(self):
+        bad = (({"tls": "on"}, "--tls on needs --tls-cert FILE and --tls-key FILE"),
+               ({"tls-cert": "c.pem"}, "--tls-cert needs --tls-key FILE"),
+               ({"tls-key": "k.pem"}, "--tls-key needs --tls-cert FILE"),
+               ({"tls": "auto", "tls-cert": "c.pem"}, "not both"))
+        for server, why in bad:
+            with self.subTest(server=server):
+                errors = self.check({"version": 2, "server": server, "models": [{"model": "m.basalt"}]})
+                self.assertEqual([e["path"] for e in errors], ["server.tls"])
+                self.assertIn(why, errors[0]["message"])
+
+    def test_an_unknown_tls_mode_is_named_by_its_flag(self):
+        errors = self.check({"version": 2, "server": {"tls": "bogus"}, "models": [{"model": "m.basalt"}]})
+        self.assertEqual([e["path"] for e in errors], ["--tls"])
+        self.assertTrue(errors[0]["message"].startswith("invalid choice"), errors[0]["message"])
+        self.assertIn("bogus", errors[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

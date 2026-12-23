@@ -22,28 +22,33 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
             out.args.insert(out.args.end(), {flag, real});
             return;
         }
-        const bool model = std::strcmp(flag, "--model") == 0;
-        out.problems.push_back("the path '" + path + "' (" + flag + ") cannot be made absolute: give the path of " +
-                               (model ? "a .basalt model file" : "a basalt_config.json"));
+        const char* kind = std::strcmp(flag, "--model") == 0 ? "a .basalt model file"
+                         : std::strcmp(flag, "--config") == 0 ? "a basalt_config.json"
+                         : std::strcmp(flag, "--tls-cert") == 0 ? "a PEM certificate file" : "a PEM private key file";
+        out.problems.push_back("the path '" + path + "' (" + flag + ") cannot be made absolute: give the path of " + kind);
     };
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
-        // the `--config=FILE` and `--model=FILE` spellings take the same path handling as the two-word forms
+        // the `=FILE` spellings of the path options take the same path handling as the two-word forms
         auto joined = [&](const char* flag) -> const char* {
             const size_t n = std::strlen(flag);
             return a.size() > n && a.compare(0, n, flag) == 0 && a[n] == '=' ? a.c_str() + n + 1 : nullptr;
         };
-        const bool takes_value = a == "--python" || a == "--model" || a == "--config";
+        const bool takes_value = a == "--python" || a == "--model" || a == "--config" || a == "--tls-cert" || a == "--tls-key";
         if (takes_value && i + 1 >= argc) {
             basalt::log::error(tag.c_str(), "%s needs a value", a.c_str());
             return false;
         }
         if (const char* v = joined("--model")) { path_arg("--model", v); have_model = true; }
         else if (const char* v = joined("--config")) path_arg("--config", v);
+        else if (const char* v = joined("--tls-cert")) path_arg("--tls-cert", v);
+        else if (const char* v = joined("--tls-key")) path_arg("--tls-key", v);
         else if (a == "--python") out.python = value();
         else if (a == "--model") { path_arg("--model", value()); have_model = true; }
         else if (a == "--config") path_arg("--config", value());
+        else if (a == "--tls-cert") path_arg("--tls-cert", value());
+        else if (a == "--tls-key") path_arg("--tls-key", value());
         // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
         else if (i == 2 && !have_model && !a.empty() && a[0] != '-') { path_arg("--model", a); have_model = true; }
         else out.args.push_back(a);

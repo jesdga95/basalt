@@ -7,11 +7,19 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve import ROOT, doctor
+from serve import ROOT, doctor, handler
+from serve.engine.mock import MockEngine
+from serve.frontend import ChatTemplate
+from serve.router import Router
+from serve.service import Service
+from serve.startup import Registry, Shared
+from serve.tls import generate_self_signed_cert, load_tls_context
+from serve.util.text import ByteTokenizer
 import serve.server  # noqa: F401  # imported before a test captures stderr: it enables faulthandler on the real one
 
 
@@ -389,6 +397,155 @@ class JsonReport(Settings):
             code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
         self.assertEqual(code, 0)
         self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)
+
+
+class TlsSettings(unittest.TestCase):
+    """--tls* through the settings checks: auto, a pair that loads, and flags that cannot work. The interpreter's
+    own packages are not what this is about, so `run` sees no environment problems."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.here = Path(self.dir.name)
+        self.model = self.here / "m.basalt"
+        self.model.write_bytes(b"x")
+        self.engine = self.here / "basalt"
+        self.engine.write_bytes(b"")
+
+    def args(self, *more: str) -> list[str]:
+        return ["--tag", "basalt doctor", "--engine-bin", str(self.engine),
+                "--model", str(self.model), "--port", str(free_port()), *more]
+
+    def settings(self, *more: str) -> list:
+        return doctor.settings_checks(["--engine-bin", str(self.engine), "--model", str(self.model),
+                                       "--port", str(free_port()), *more])
+
+    def test_auto_passes_and_writes_nothing(self):
+        cache = self.here / "cache"
+        with mock.patch("serve.tls.cache_root", return_value=cache), \
+                mock.patch.object(doctor, "environment_problems", return_value=[]):
+            checks = [c for c in self.settings("--tls", "auto") if c[0] == "tls"]
+            code, lines = run(self.args("--tls", "auto"))
+        self.assertEqual(checks, [("tls", True, f"tls: auto ({cache / 'tls'})")])
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: tls: auto ({cache / 'tls'})", lines)
+        self.assertFalse(cache.exists())                                # neither the check nor a run made a folder
+        self.assertEqual(sorted(p.name for p in self.here.iterdir()), ["basalt", "m.basalt"])
+
+    def test_auto_fails_when_an_ancestor_of_the_cache_path_is_a_file(self):
+        blocker = self.here / "blocker"
+        blocker.write_text("not a folder")
+        deep = blocker / "deep"
+        with mock.patch("serve.tls.cache_root", return_value=deep), \
+                mock.patch.object(doctor, "environment_problems", return_value=[]):
+            checks = [c for c in self.settings("--tls", "auto") if c[0] == "tls"]
+            code, lines = run(self.args("--quiet", "--tls", "auto"))
+        self.assertEqual(checks, [("tls", False, f"--tls auto: cannot write to {deep / 'tls'}")])
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertEqual(lines, [f"basalt doctor: error: --tls auto: cannot write to {deep / 'tls'}"])
+
+    def test_auto_fails_when_the_cached_cert_is_a_directory(self):
+        cache = self.here / "cache"
+        (cache / "tls").mkdir(parents=True)
+        (cache / "tls" / "cert.pem").mkdir()
+        with mock.patch("serve.tls.cache_root", return_value=cache), \
+                mock.patch.object(doctor, "environment_problems", return_value=[]):
+            checks = [c for c in self.settings("--tls", "auto") if c[0] == "tls"]
+            code, lines = run(self.args("--quiet", "--tls", "auto"))
+        self.assertEqual(checks, [("tls", False, f"--tls auto: {cache / 'tls' / 'cert.pem'} is a directory")])
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertEqual(lines, [f"basalt doctor: error: --tls auto: {cache / 'tls' / 'cert.pem'} is a directory"])
+
+    def test_a_pair_that_loads_passes(self):
+        cert, key = generate_self_signed_cert()
+        cert_path, key_path = self.here / "cert.pem", self.here / "key.pem"
+        cert_path.write_bytes(cert)
+        key_path.write_bytes(key)
+        flags = ("--tls", "on", "--tls-cert", str(cert_path), "--tls-key", str(key_path))
+        with mock.patch.object(doctor, "environment_problems", return_value=[]):
+            self.assertEqual([c for c in self.settings(*flags) if c[0] == "tls"],
+                             [("tls", True, f"tls: {cert_path}")])
+            code, lines = run(self.args(*flags))
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: tls: {cert_path}", lines)
+
+    def test_tls_flags_that_cannot_work_fail_the_check(self):
+        cert, key = generate_self_signed_cert()
+        cert_path, key_path = self.here / "cert.pem", self.here / "key.pem"
+        cert_path.write_bytes(cert)
+        key_path.write_bytes(key)
+        _, other_key = generate_self_signed_cert()
+        other = self.here / "other.key"
+        other.write_bytes(other_key)
+        gone = self.here / "gone.pem"
+        cases = (
+            (("--tls", "on"), "--tls on needs --tls-cert FILE and --tls-key FILE"),
+            (("--tls-cert", str(gone), "--tls-key", str(key_path)), "--tls-cert: file not found"),
+            (("--tls-cert", str(cert_path), "--tls-key", str(gone)), "--tls-key: file not found"),
+            (("--tls", "on", "--tls-cert", str(cert_path), "--tls-key", str(other)), "--tls-cert / --tls-key:"),
+        )
+        for flags, why in cases:
+            with self.subTest(flags=flags):
+                checks = [c for c in self.settings(*flags) if c[0] == "tls"]
+                self.assertEqual([c[0] for c in checks], ["tls"])
+                self.assertFalse(checks[0][1])
+                self.assertIn(why, checks[0][2])
+                with mock.patch.object(doctor, "environment_problems", return_value=[]):
+                    code, lines = run(self.args("--quiet", *flags))
+                self.assertEqual(code, doctor.PROBLEMS)
+                self.assertEqual(lines, [f"basalt doctor: error: {checks[0][2]}"])
+
+    def test_tls_off_emits_no_tls_check(self):
+        for flags in ((), ("--tls", "off"), ("--tls", "off", "--tls-cert", str(self.here / "x.pem"))):
+            with self.subTest(flags=flags):
+                self.assertEqual(sorted(c[0] for c in self.settings(*flags)), ["model", "port"])
+
+
+class ServesBasaltOverTls(unittest.TestCase):
+    """doctor.serves_basalt reads a listener's /health: http first, then https without checking the certificate,
+    so a self-signed Basalt reads as this server while it answers 200 or its starting 503."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.here = Path(self.dir.name)
+        cert, key = generate_self_signed_cert()
+        (self.here / "cert.pem").write_bytes(cert)
+        (self.here / "key.pem").write_bytes(key)
+        self.context = load_tls_context(self.here / "cert.pem", self.here / "key.pem").context
+
+    def serve_tls(self, target) -> int:
+        httpd = handler.serve(target, host="127.0.0.1", port=0, tls_context=self.context)
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        return httpd.server_address[1]
+
+    def test_a_loaded_basalt_answers_over_https(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "Hi."), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.assertTrue(doctor.serves_basalt("127.0.0.1", self.serve_tls(svc)))
+
+    def test_a_starting_basalt_is_basalt_too(self):
+        router = Router([], shared=Shared(None), registry=Registry([("Alpha", "a.basalt")]))
+        self.assertTrue(doctor.serves_basalt("127.0.0.1", self.serve_tls(router)))
+
+    def test_another_service_is_not_basalt(self):
+        from http.server import BaseHTTPRequestHandler
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"service": "other"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        httpd = handler.Server(("127.0.0.1", 0), Other, tls_context=self.context)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        self.assertFalse(doctor.serves_basalt("127.0.0.1", httpd.server_address[1]))
 
 
 if __name__ == "__main__":

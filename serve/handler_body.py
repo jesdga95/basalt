@@ -13,7 +13,11 @@ from serve.engine.process import WakeEvent
 
 
 def _client_gone(sock) -> bool:
-    if sock.recv(1, socket.MSG_PEEK) == b"":
+    # An SSLSocket refuses MSG_PEEK, and its decrypting recv must not run beside the request thread's: peek the OS
+    # descriptor through the plain socket's method; a fake socket keeps its own recv.
+    peeked = (socket.socket.recv(sock, 1, socket.MSG_PEEK) if isinstance(sock, socket.socket)
+              else sock.recv(1, socket.MSG_PEEK))
+    if peeked == b"":
         return True
     # A peek keeps returning the same trailing byte even after FIN. Look behind it
     # without consuming a pipelined request or changing the socket's blocking mode.
@@ -106,9 +110,12 @@ def body_reading(shared):
             return te.split(",")[-1].strip().lower() == "chunked"
 
         def setup(self):
-            """The request's reads carry the head's deadline until its headers are in (parse_request)."""
+            """The request's reads carry the head's deadline until its headers are in (parse_request). The server
+            computes it as the connection began when a TLS handshake spends part of the budget; else it starts here."""
             super().setup()
-            self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, time.monotonic() + HTTP_HEAD_S))
+            deadline = getattr(self.server, "_head_deadlines", {}).pop(id(self.connection), None) \
+                or time.monotonic() + HTTP_HEAD_S
+            self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, deadline))
 
         def parse_request(self):
             try:

@@ -533,6 +533,15 @@ web-host.doc = {type = "address", default = "`127.0.0.1`", text = "The page's li
 web-port.flag = {type = "int", by_hand = false}
 web-port.help = "give the page a port of its own: the page, its data, /status and the model controls listen on --web-host/--web-port, the client APIs (/v1, Anthropic, Kobold, /metrics) on --host/--port, and each port answers 404 for the other's routes (/health answers on both). Must differ from --port. Omitted: one port serves everything"
 web-port.doc = {type = "integer, not `port`", default = "none (one port)", text = "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"}
+tls.flag = {choices = ["off", "on", "auto"]}
+tls.help = "serve HTTPS instead of HTTP: auto makes and reuses a self-signed certificate in ~/.cache/basalt/tls, on uses --tls-cert and --tls-key, off serves plain HTTP (giving --tls-cert and --tls-key turns TLS on without --tls)"
+tls.doc = {type = "`off`, `on`, `auto`", default = "off", text = "Serve HTTPS (`on` too when `tls-cert` and `tls-key` are given). `auto` makes and reuses a self-signed certificate in `~/.cache/basalt/tls`; `off` serves plain HTTP. [TLS](tls.md)"}
+tls-cert.flag = {value = "FILE", default = "", path = true, by_hand = true}
+tls-cert.help = "PEM certificate chain file for HTTPS (with --tls-key; relative paths in a config file resolve against it)"
+tls-cert.doc = {type = "path", default = "none", text = "PEM certificate chain file for HTTPS; needs `tls-key`."}
+tls-key.flag = {value = "FILE", default = "", path = true, by_hand = true}
+tls-key.help = "PEM private key file for --tls-cert"
+tls-key.doc = {type = "path", default = "none", text = "PEM private key file for `tls-cert`."}
 gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
 gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
@@ -810,3 +819,5 @@ help.flag = {section = "output"}
 python.flag = {value = "PY", type = "string"}
 model.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
 config.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
+tls-cert.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
+tls-key.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}

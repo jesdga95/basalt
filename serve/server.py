@@ -57,6 +57,7 @@ from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.tls import load_tls_context, resolve_tls, tls_mode                # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
@@ -649,6 +650,11 @@ def main() -> int:
         shared.allowed_hosts = allowed_hosts_of(a.allowed_host)
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
+    try:                                                # bad --tls* flags fail before a busy port can mask them
+        tls_now = tls_mode(a.tls, a.tls_cert, a.tls_key)
+        tls_cfg = load_tls_context(a.tls_cert, a.tls_key) if tls_now == "on" else None
+    except ValueError as e:
+        fail(str(e))
     listen = None
     try:
         if a.listen_fd is not None:                     # a socket passed in: its address replaces --host and --port
@@ -668,6 +674,11 @@ def main() -> int:
     except ValueError as e:
         fail(str(e))
     split = a.web_port is not None
+    if tls_now == "auto":                               # resolved after the listeners: a failed start writes no cache
+        try:
+            tls_cfg = resolve_tls(a, web_host=web_host if split else None, allowed_hosts=shared.allowed_hosts)
+        except ValueError as e:
+            fail(str(e))
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
@@ -679,6 +690,9 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
+    if tls_cfg is not None:
+        print(tagged("tls", f"{'auto ' if tls_cfg.auto else ''}cert={tls_cfg.cert_path} sha256={tls_cfg.fingerprint}"),
+              flush=True)
     registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
                           Path(m.model).name if m.model else "basalt",
                           configured_max_context(cli_engine, file_engine))
@@ -688,18 +702,20 @@ def main() -> int:
     shared.config_text = ConfigText(shared.config_editor)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
-    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen,
+                  tls_context=tls_cfg.context if tls_cfg else None)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
-    here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
+    scheme = "https" if tls_cfg else "http"
+    here, page = url_host(a.host), f"{scheme}://{url_host(page_host)}:{page_port}/"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
+    print(tagged("ready", f"{scheme}://{here}:{a.port}/v1  openai+anthropic  stats {page}"
                  + (" api-key=on" if shared.api_key else "") + (f" listen-fd={a.listen_fd}" if listen else "")), flush=True)
     # reachable from other devices: print the addresses
     listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
     for host, port, path in [x for x in listeners if x[0] not in LOOPBACK_NAMES]:
         ips = lan_addresses()
         for ip in ips:
-            print(tagged("network", f"http://{url_host(ip)}:{port}{path}"), flush=True)
+            print(tagged("network", f"{scheme}://{url_host(ip)}:{port}{path}"), flush=True)
         if not ips:
             print(tagged("network", f"port={port}"), flush=True)
     if any(exposed_without_key(host, shared.api_key) for host, _, _ in listeners):

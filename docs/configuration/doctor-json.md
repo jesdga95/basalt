@@ -49,6 +49,7 @@ exists. With a model file in the settings, its own folder is the one reported; `
 | `python` | the interpreter and the packages `uv.lock` pins | never |
 | `config`, `model`, `port` | the config file reads, the model files exist, the server's port is free or held by a running Basalt server | never |
 | `web_port` | the separate web listener is configured correctly and its port is free | never |
+| `tls` | the TLS certificate and key load, or the `--tls auto` cache folder is writable (omitted when TLS is off) | never |
 | `disk` | free space where the models are | less than 10 GiB free |
 | `arguments` | the command line could be read | never |
 
