@@ -15,9 +15,9 @@
 // A failed wait: every thread leaves its wait by itself, the row's threads agree on it, and a row with a value missing
 // leaves every output as it was. The host drops the window and resets the pair (tp_sync_recover).
 //   host link  one signal covers the row, so it agrees at the barrier after the wait, before any store;
-//   P2P        the streams are stored early, while other words are on the way. A thread whose own word came stores its new
-//              stream values at once; a thread whose word did not come stores nothing, so no value made of an empty word
-//              reaches memory. The row agrees at the norm's barrier. If it failed, the threads that stored put the old
+//   P2P        the streams are stored early, while other words are on the way. A thread whose own word came stores its
+//              new stream values at once; a thread whose word did not come stores nothing, so no value made of an empty
+//              word reaches memory. The row agrees at the norm's barrier. If it failed, the threads that stored put the old
 //              bits back before the kernel ends. The reads and their Q8_1 copies are stored only after the row agreed.
 //              Until then a failing row's streams are part new: nothing may read them before this kernel ends (a
 //              dependent kernel waits for that in pdl_wait).

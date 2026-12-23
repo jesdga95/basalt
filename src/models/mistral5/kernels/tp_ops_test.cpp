@@ -4,9 +4,9 @@
 // over P2P, the masked latent partial with NaNs in the slots it must skip, and the fused exchanges over both links
 // (P2P and host memory), direct and as captured CUDA graphs replayed with fresh inputs past the 4-slot ring's wrap. The
 // exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN, and the decode
-// stream step and the drafter's fused all-reduce must leave their outputs as they were when the peer's values do not come. The decode
-// stream step's wires, the vocab-sharded head in contiguous and striped layouts and draft-in-verify's kernels
-// (tp_ops_test_wire.inc); `--bench-ar` adds their latency, `--soak N` replays the step chain N times.
+// stream step and the drafter's fused all-reduce must leave their outputs as they were when the peer's values do not
+// come. The decode stream step's wires, the vocab-sharded head in contiguous and striped layouts and draft-in-verify's
+// kernels (tp_ops_test_wire.inc); `--bench-ar` adds their latency, `--soak N` replays the step chain N times.
 // Also on one card: relu2_q8_1 without y, the up projection's fused ReLU^2 q8_1 epilogue and the router fused with the
 // latent projection (tp_ops_test_d3.inc), stream_step's BF16 reads, the BF16 3072 x 512 router (logits and top-k).
 #include "basalt/kernels/bf16_gemv.hpp"
