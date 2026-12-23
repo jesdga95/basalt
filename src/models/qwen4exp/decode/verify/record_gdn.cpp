@@ -53,7 +53,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         goto gdn_done;
     }
     using basalt::models::qwen4exp::Proj;
-    if (v_.batch_rec_ && (batch_gdn_in_place(N) || adapted)) {
+    if (v_.batch_rec_ ? batch_gdn_in_place(N) || adapted : touched_gdn(l)) {
         // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
         // the gated norm with the output's q8_1, then the out projection
         const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
@@ -64,7 +64,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
-        ra.o = v_.y_; ra.single_in_place = batch_gdn_in_place(N);
+        ra.o = v_.y_; ra.single_in_place = v_.batch_rec_ && batch_gdn_in_place(N);
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         if (touched(l, Proj::Alpha) || touched(l, Proj::Beta)) {   // the gates are made of the sums, so what they gain comes first
             cudaMemsetAsync(v_.ad_ab_, 0, (size_t) n * 2 * HV * sizeof(float), cs);
@@ -82,8 +82,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         }
         adapt(l, {{Proj::Qkv, qkv, C}, {Proj::Z, v_.z_, ZV}}, xm, N, kAdMain, cs);
-        dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, v_.batch_seg_max_), n, cs, nullptr, 0, 0,
-                              v_.gab_);
+        dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, v_.batch_rec_ ? std::min(n, v_.segf_cap_) : 1,
+                              v_.batch_rec_ ? std::min(n, v_.batch_seg_max_) : n, n, cs, nullptr, 0, 0, v_.gab_);
         out_proj();
         adapt(l, {{Proj::Out, v_.bo_, N}}, v_.ad_y_, ZV, kAdMain, cs);
         return true;

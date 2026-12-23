@@ -26,7 +26,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 bool Verifier::head_adapted() const {
-    return last_batch_ && adapted_ && g_->adapters->touches(models::qwen4exp::head_place(*g_));
+    return (last_batch_ ? adapted_ : ss_->adapter >= 0) && g_->adapters->touches(models::qwen4exp::head_place(*g_));
 }
 
 int Verifier::head_keep() const {

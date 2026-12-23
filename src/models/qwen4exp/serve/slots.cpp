@@ -78,6 +78,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.ple_token = t.ple_token;
     v.ple.token = &v.ple_token;
     v.ple.prev = v.ple_prev;
+    v.adapter = adapter_of(b);
 }
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage

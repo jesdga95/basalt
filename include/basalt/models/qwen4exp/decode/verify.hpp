@@ -420,8 +420,10 @@ public:
                 if (commit_exec_[f][b] != nullptr) return true;
         return exec_[1] != nullptr;
     }
-    /// The sets of solo graphs held for sessions other than init's.
-    int solo_set_count() const;
+    /// The sets of solo graphs held for sessions other than init's; with `like`, those it could take over.
+    int solo_set_count(const SessionState* like = nullptr) const;
+    /// The rows a solo window of session `s` may hold: a segment's for an adapter's.
+    int solo_max_t(const SessionState& s) const { return s.adapter >= 0 ? std::min(solo_max_t(), basalt::kernels::kSegMaxT) : solo_max_t(); }
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
 
@@ -721,6 +723,7 @@ private:
     struct SoloGraphs {
         cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
         bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        std::vector<uint8_t> in_place[2];   // in_place_
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;

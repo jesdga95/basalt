@@ -285,7 +285,8 @@ private:
     bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
-    std::vector<basalt::core::SessionState> rviews{};
+    std::vector<basalt::core::SessionState> rviews{};   ///< a slot's state under the solo path, then with adapters the same slots' for adapted requests (graphs are keyed by it)
+    basalt::core::SessionState& rview(int b) { return rviews[(size_t) (adapter_of(b) >= 0 ? b + std::max(o.batch, 1) : b)]; }
     std::vector<basalt::core::SessionState> tp_rviews{};
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};

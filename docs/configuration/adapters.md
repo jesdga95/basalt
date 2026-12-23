@@ -81,7 +81,8 @@ wrong one.
   not hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, each card holds a copy, except that the factors for routed
   experts are only on the card that has their layers.
 - **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher
-  rank. A single request with an adapter also does not use the fastest path the plain model has when it runs alone.
+  rank. With `gpu-mode` `peer`, a single request with an adapter also does not use the fastest path the plain model has when it
+  runs alone.
 - **Plain and adapted requests take turns.** They run at the same time, but not in one batch, so a mix of both is slower than the same
   number of either. Requests with different adapters do share a batch.
 - **With `gpu-mode` `peer`, an adapter that changes routed experts slows down every adapter on that model**, also those that leave the

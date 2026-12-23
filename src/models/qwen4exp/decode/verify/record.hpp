@@ -39,6 +39,7 @@ struct Verifier::WindowRecorder {
     void adapt(int64_t l, std::initializer_list<AdStep> places, const float* x, int64_t in, int region, cudaStream_t on, int t0 = 0,
                int rows = 0);
     bool touched(int64_t l, basalt::models::qwen4exp::Proj at) const;
+    bool touched_gdn(int64_t l) const;   // one of the DeltaNet's projections
     /// The residual streams change after layer l (a vector's layer), so its write is not left to the next read.
     bool steered(int64_t l) const { return kernels::cvec().covers(l) || touched(l, basalt::models::qwen4exp::Proj::Stream); }
     /// What changes them; `write`: the layer's own write first.
@@ -87,7 +88,7 @@ struct Verifier::WindowRecorder {
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
-    const bool adapted = v_.batch_rec_ && v_.adapted_;
+    const bool adapted = v_.batch_rec_ ? v_.adapted_ : ss.adapter >= 0;
     // the chain's kernels let their dependents in early (pdl.hpp), which stage their weights
     const bool pdl2 = pdl && kernels::pdl2_requested();
 

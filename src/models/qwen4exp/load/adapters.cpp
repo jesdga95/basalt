@@ -13,7 +13,7 @@ namespace basalt::models::qwen4exp::generate {
 
 int read_adapters(const Options& o, bool split_same, bool tensor, bool multi_gpu, core::ModelGeometry& g, basalt::adapter::Bank& bank) {
     if (o.adapters.empty()) return 0;
-    // an adapter's rows run in batch windows, which are its own; the solo windows are the base model's
+    // requests of several adapters run side by side in batch windows
     const char* off = tensor ? "--gpu-mode tensor does not take adapters"
                       : !o.cvec_files.empty() ? "it does not go with --control-vector: name the vector as an adapter"
                       : !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident) ? "this --kv has no batch windows (fp16 in VRAM, int8, k8v5 and nvfp4 have)"

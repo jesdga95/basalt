@@ -94,8 +94,6 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const bool do_ple = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
@@ -127,7 +125,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             }
             h_qseg_[t] = QsaSeg{slots[sg], r0, n, 0};
             SegRow& e = h_segb_[t];   // the state of layer 0 of the slot's session
-            e.gdn = (float*) ((uintptr_t) sx.gdn_state - (uintptr_t) sx.gdn_ord0 * gdn_floats * sizeof(float));
+            e.gdn = gdn_layer0(g, sx);
             e.row0 = r0; e.j = j; e.n = n; e.n_keep = n; e.slot = slots[sg]; e.pos = (int32_t) pos;
             e.tree_parent = nullptr;   // a chain, not a tree
             last_rows_[t] = slots[sg];

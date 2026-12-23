@@ -13,6 +13,9 @@ using basalt::models::qwen4exp::adapter_place;
 
 bool Verifier::WindowRecorder::touched_place(int place) const { return adapted && g.adapters->touches(place); }
 bool Verifier::WindowRecorder::touched(int64_t l, Proj at) const { return touched_place(adapter_place(l, at)); }
+bool Verifier::WindowRecorder::touched_gdn(int64_t l) const {
+    return touched(l, Proj::Qkv) || touched(l, Proj::Z) || touched(l, Proj::Alpha) || touched(l, Proj::Beta) || touched(l, Proj::Out);
+}
 
 void Verifier::WindowRecorder::steer(int64_t l, bool write) {
     if (kernels::cvec().covers(l)) {
