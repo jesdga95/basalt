@@ -146,7 +146,8 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   model always reasons first; `none` asks for `low`.
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
-  call for the model; `none` leaves the tools out of the prompt. In a stream, each call is sent when the next call
+  call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
+  thinking or answer as text. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
   to answer text. This includes a JSON string that swallows a second call header made of the actual
   `[TOOL_CALLS]` and `[ARGS]` control tokens. Quoting the same characters as ordinary text is fine.
