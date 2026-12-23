@@ -563,11 +563,12 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         // ram_cap > homes_.ram implies a discrete (non-unified) tier, so ram_avail_for(usable, homes_.main) is usable.
         const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
         const int cap = std::min(ram_cap, n_expert_);
+        // a layer no second card takes holds every expert in RAM (land_ram): its copy slots need no duplicate
         int most_base = 0;
-        for (int l = 0; l < n_layers_; ++l) most_base = std::max(most_base, (int) base_n(l));
+        for (int l = 0; l < peer_layer_end(); ++l) most_base = std::max(most_base, (int) base_n(l));
         const auto dup_bytes = [&](int places) {
             uint64_t sum = 0;
-            for (int l = 0; l < n_layers_; ++l) {
+            for (int l = 0; l < peer_layer_end(); ++l) {
                 const int n = core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, places);
                 for (int r = homes_.ram; r < homes_.ram + n; ++r) sum += blob_bytes_at(l, ranked(l, r));
             }

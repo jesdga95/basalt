@@ -60,7 +60,8 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)) ||
+    // a layer no second card takes (ExpertTierSpec::peer_layers) has no second-card slot to move into
+    if (homes_.peer == 0 || layer >= peer_layer_end() || exact_places(layer) || (peer_compact_ && has_per_expert(layer)) ||
         (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_places_[(size_t) layer].empty()))
         return false;
     uint64_t oldest = ~0ull;
