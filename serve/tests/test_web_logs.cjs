@@ -150,11 +150,33 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     hardware_static: { cpu_name: "Test CPU", driver: "570", cuda: "12.8", gpus: [{ index: 0, name: "NVIDIA Test GPU" }] },
   };
   for (const tabName of ["req", "stats", "slots", "hw", "logs"]) {
-    const pageCtx = vm.createContext({ ...ctx, location: { hash: "#tab=" + tabName, host: "localhost" } });
+    let finishDraw;  // Flush the console's 120 ms redraw window between snapshots.
+    const pageCtx = vm.createContext({ ...ctx, setTimeout(fn, ms) { if (ms === 120) finishDraw = fn; return 1; }, location: { hash: "#tab=" + tabName, host: "localhost" } });
     for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), pageCtx, { filename: f });
     vm.runInContext(`BTViews.console.start(); BTViews.console.state(${JSON.stringify(snapshot)});`, pageCtx);
     const pane = { req: "#p-req", stats: "#p-stats", slots: "#p-slots", hw: "#p-hw" }[tabName];
     if (pane) assert.ok(getEl(pane).innerHTML.length > 100, `${tabName}: the pane was not drawn`);
+    if (tabName === "slots") {
+      assert.doesNotMatch(getEl(pane).innerHTML, /class="reps"/);
+      // The same offloaded share on two cards, first as peers and then as independent replicas with their own slots.
+      const moe = { ...snapshot, engine: { expert_slots: 8, expert_total: 16 }, hardware: { gpus: [{ index: 0 }, { index: 1 }] },
+        requests: [{ ...req, hit_rate: .9, pcie_share: .019 }],
+        slots: [{ ...slot(0, true), hit: { vram: .883, peer: .019, cpu: .098 } }, slot(1, false)] };
+      pageCtx.BTViews.console.state(moe);
+      finishDraw();
+      assert.match(getEl("#exp-leg").innerHTML, /Peer card <b>1\.9%/);
+      assert.match(getEl(pane).innerHTML, /Peer card<\/dt><dd>1\.9%/);
+      pageCtx.BTViews.console.state({ ...moe, replicas: [
+        { gpu: 0, state: "generating", tok_s: 41.2, slots: { total: 2, active: 1, queue_depth: 0 } },
+        { gpu: 1, state: "idle", tok_s: null, slots: { total: 2, active: 0, queue_depth: 0 } },
+      ] });
+      assert.match(getEl("#exp-leg").innerHTML, /Over PCIe <b>1\.9%/);
+      assert.doesNotMatch(getEl(pane).innerHTML, /Peer card/);
+      assert.match(getEl(pane).innerHTML, /PCIe<\/dt><dd>1\.9%/);
+      assert.match(getEl(pane).innerHTML, /<div class="slp"><div class="reps">/);
+      assert.match(getEl(pane).innerHTML, /<span class="gp">GPU 0<\/span><span class="st hot">Generating<\/span><span class="sb">2 slots · 1 busy<\/span><span class="rt">41\.2 tok\/s<\/span>/);
+      assert.match(getEl(pane).innerHTML, /<span class="gp">GPU 1<\/span><span class="st">Idle<\/span><span class="sb">2 slots · idle<\/span><span class="rt">-<\/span>/);
+    }
   }
 }
 

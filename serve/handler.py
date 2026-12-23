@@ -18,7 +18,7 @@ from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting, WakeBlocked)
-from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
+from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
@@ -79,6 +79,12 @@ OWN_PAGE_ROUTES = {
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
+    "/api/salty/propose": "a config change can be proposed",
+    "/api/salty/save": "the config can be changed",
+    "/api/config/read": "the config can be read",
+    "/api/config/check": "a config can be checked",
+    "/api/config/merge": "a config edit can be merged",
+    "/api/config/save": "the config can be changed",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -103,6 +109,8 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
+    "/api/config/merge", "/api/config/save",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -161,10 +169,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
 
-        # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
-        # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
-        # its conversations with x-grok-conv-id / x-grok-session-id on every request, to any base URL.  Deliberately
-        # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
+        # Conversation headers precede the body; per-request IDs cannot preserve slot affinity across turns.
         SESSION_HEADERS = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
                            "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
 
@@ -237,7 +242,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
@@ -257,7 +262,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, forced=forced)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -435,9 +440,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.wfile.write(body)
                 return
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
-                shown = router.shown() if router.services else None
-                version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
-                return self._json(200, openapi_spec(str(version) if version else None))
+                build = router.build()
+                return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
@@ -493,7 +497,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
                 if self._authorized():
-                    stream_state(self, self.server.ui_state)
+                    stream_state(self, self.server.ui_state,
+                                 may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
@@ -561,7 +566,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self._authorized():
                     status = router.shown().v1_status() if router.services else {"service": "basalt"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
-                    self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup,
+                    build = router.build()
+                    self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
                                      **router.extra_fields()})
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
@@ -622,6 +628,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path in ("/api/salty/propose", "/api/salty/save"):
+                    return self._salty_change(path, req)
+                if path.startswith("/api/config/"):
+                    return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     allowed = {"model", "gpu"} if path == "/wake" else {"model"}
                     if set(req) - allowed:
@@ -638,8 +648,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         result = router.sleep_model(target, wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}))
                     else:                                       # every loaded model, held until POST /wake
                         result = router.sleep_control(wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}))
-                    code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
-                            else 501 if result == "unsupported" else 503)
+                    code = {"asleep": 200, "awake": 200, "busy": 409, "unsupported": 501}.get(result, 503)
                     body = {"status": str(result)}
                     if code == 200 and gpu is not None:
                         body["gpu"] = gpu
@@ -690,7 +699,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         finally:
                             target.fifo.release()
                         result = "loaded"
-                    self._json(200, {"status": result, **target.v1_status()})
+                    build = router.build()
+                    self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
                 if path == "/api/pricing":
                     shown = router.shown()
@@ -922,10 +932,44 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
+def listen_socket(fd: int) -> socket.socket:
+    """The listening TCP socket already open on descriptor `fd` (--listen-fd), as systemd socket activation passes
+    one. ValueError when the descriptor holds something else."""
+    if fd < 0:
+        raise ValueError(f"--listen-fd {fd}: not a socket")
+    try:
+        sock = socket.socket(fileno=fd)
+    except OSError as e:
+        raise ValueError(f"--listen-fd {fd}: not a socket ({e.strerror or e})") from None
+    why = ""
+    try:
+        listening = (sock.family in (socket.AF_INET, socket.AF_INET6) and sock.type == socket.SOCK_STREAM
+                     and sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+    except OSError as e:                # a state that can't be read is refused, never assumed
+        listening, why = False, f" ({e.strerror or e})"
+    if not listening:
+        sock.detach()
+        raise ValueError(f"--listen-fd {fd}: not a listening TCP socket{why}")
+    sock.set_inheritable(False)     # systemd passes it inheritable; no process the server starts may hold the API's socket
+    return sock
+
+
+def _server(address, handler, sock: socket.socket | None) -> Server:
+    """A Server bound to `address`, or on `sock` when one is given (bound and listening already)."""
+    if sock is None:
+        return Server(address, handler)
+    httpd = Server(address, handler, bind_and_activate=False)
+    httpd.socket.close()
+    httpd.socket, httpd.server_address = sock, sock.getsockname()
+    return httpd
+
+
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
+          sock: socket.socket | None = None) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Without `web_port`: one socket."""
+    page-side one, and both end with it. Without `web_port`: one socket. `sock` (--listen-fd), when given, is the
+    API-side socket in place of binding `host`:`port`."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
     split = web_port is not None
@@ -936,12 +980,12 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0
     if router.services:                                 # with models still to register, they start it
         router.start_telemetry()
     if not split:
-        httpd = Server((host, port), make_handler(router))
+        httpd = _server((host, port), make_handler(router), sock)
         httpd.ui_state = UIState(router)
     else:
         # the API on an address of its own is named to the page; on any address or the page's, the page uses its own host
         api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
-        httpd = Server((host, port), make_handler(router, surface="api", web_port=web_port))
+        httpd = _server((host, port), make_handler(router, surface="api", web_port=web_port), sock)
         try:
             web = Server((web_host, web_port), make_handler(router, surface="web",
                                                             api_script=api_origin_script(api_host, port)))

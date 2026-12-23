@@ -3,12 +3,14 @@
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
-//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows.
+//     kernels read them; a pair's rows are bitwise the same alone and in windows of 2 to 160 rows, under PDL, and at the
+//     F=256 tensor-parallel shard width.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -290,41 +292,55 @@ int main() {
         std::vector<unsigned long long> tb(E);
         for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
         unsigned long long* dtb = up(tb);
-        const int RW = 128, PW = RW * K;
+        const int RW = 128, RW_EXT = 160, PW = RW_EXT * K;
         std::vector<float> gx((size_t) RW * H);
         for (float& v : gx) v = nd(rng);
         for (int t = 0; t < RW; ++t) gx[(size_t) t * H + rng() % H] *= 12.0f;
         float* dgx = up(gx);
         uint16_t *xh, *th; float* ty; unsigned long long* tptr; int32_t *tst, *tng, *tdst, *ttok;
-        CK(cudaMalloc(&xh, (size_t) RW * H * 2)); CK(cudaMalloc(&th, (size_t) PW * F * 2)); CK(cudaMalloc(&ty, (size_t) PW * H * 4));
+        CK(cudaMalloc(&xh, (size_t) RW_EXT * H * 2)); CK(cudaMalloc(&th, (size_t) PW * F * 2)); CK(cudaMalloc(&ty, (size_t) PW * H * 4));
         CK(cudaMalloc(&tptr, (size_t) PW * 8)); CK(cudaMalloc(&tst, (size_t) (PW + 2) * 4)); CK(cudaMalloc(&tng, 4));
         CK(cudaMalloc(&tdst, (size_t) PW * 4)); CK(cudaMalloc(&ttok, (size_t) PW * 4));
-        // rows t0 .. t0 + n of gx with the choices gi: y [n * K][H], h by pair [n * K][F] (unscrambled)
-        auto run = [&](int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp) {
+        // rows t0 .. t0 + n of x_dev with the choices gi: y [n * K][H], h by pair [n * K][ff_cur] (unscrambled)
+        auto run_for = [&](const moe::Experts& ex_cur, const unsigned long long* dtb_cur, const float* x_dev, int ff_cur,
+                           int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp,
+                           bool pdl = false, bool first_plain = false) {
             int32_t* dgi = up(gi);
-            basalt::kernels::moe_plan(dgi, n, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
+            CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
+            CK(cudaMemsetAsync(th, 0, (size_t) n * K * ff_cur * 2, nullptr));
+            CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));
+            basalt::kernels::moe_plan(dgi, n, K, E, dtb_cur, tptr, tst, tng, tdst, ttok, nullptr);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K};
-            moe::gate_up_tile(ex, tp, dgx + (size_t) t0 * H, n, xh, th, nullptr);
-            moe::down_tile(ex, tp, th, ty, nullptr);
+            {
+                basalt::kernels::PdlScope ps(pdl, first_plain);
+                moe::gate_up_tile(ex_cur, tp, x_dev + (size_t) t0 * H, n, xh, th, nullptr);
+                moe::down_tile(ex_cur, tp, th, ty, nullptr);
+            }
             CK(cudaDeviceSynchronize());
             y = down_(ty, (size_t) n * K * H);
-            const auto h16 = down_(th, (size_t) n * K * F);
+            const auto h16 = down_(th, (size_t) n * K * ff_cur);
             const auto dst = down_(tdst, (size_t) n * K);
-            hp.assign((size_t) n * K * F, 0.0f);
+            hp.assign((size_t) n * K * ff_cur, 0.0f);
             for (int en = 0; en < n * K; ++en)
-                for (int r = 0; r < F; ++r) hp[(size_t) dst[(size_t) en] * F + r] = __half2float(__ushort_as_half(h16[(size_t) en * F + basalt::kernels::xt::xh_pos(r)]));
+                for (int r = 0; r < ff_cur; ++r)
+                    hp[(size_t) dst[(size_t) en] * ff_cur + r] =
+                        __half2float(__ushort_as_half(h16[(size_t) en * ff_cur + basalt::kernels::xt::xh_pos(r)]));
             cudaFree(dgi);
         };
-        auto choices = [&](int n, int spread) {
+        auto run = [&](int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp) {
+            run_for(ex, dtb, dgx, F, t0, n, gi, y, hp);
+        };
+        auto choices_from = [&](std::mt19937& gen, int n, int spread) {
             std::vector<int32_t> gi((size_t) n * K);
             for (int t = 0; t < n; ++t) {
                 std::vector<int> all(E);
                 std::iota(all.begin(), all.end(), 0);
-                std::shuffle(all.begin(), all.begin() + spread, rng);
+                std::shuffle(all.begin(), all.begin() + spread, gen);
                 for (int k = 0; k < K; ++k) gi[(size_t) t * K + k] = all[(size_t) k];
             }
             return gi;
         };
+        auto choices = [&](int n, int spread) { return choices_from(rng, n, spread); };
         // accuracy: 12 rows, against double with the activations rounded to f16 as the kernel reads them
         {
             const int n = 12;
@@ -374,14 +390,12 @@ int main() {
             }
         }
         fails += bad_t != 0;
-        std::printf("microbench, tile (moe_plan included), per call:\n");
-        for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {64, 24}}) {
-            const auto gi = choices(rows, spread);
+        auto bench_tile = [&](int rows, int spread, const std::vector<int32_t>& gi, const float* x_dev) {
             int32_t* dgi = up(gi);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
             auto fn = [&] {
                 basalt::kernels::moe_plan(dgi, rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
-                moe::gate_up_tile(ex, tp, dgx, rows, xh, th, nullptr);
+                moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr);
                 moe::down_tile(ex, tp, th, ty, nullptr);
             };
             for (int i = 0; i < 5; ++i) fn();
@@ -406,13 +420,182 @@ int main() {
                 cudaEventElapsedTime(&t, a, b);
                 return 10.0 * t;
             };
-            const double tg = time1([&] { moe::gate_up_tile(ex, tp, dgx, rows, xh, th, nullptr); });
+            const double tg = time1([&] { moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr); });
             const double td = time1([&] { moe::down_tile(ex, tp, th, ty, nullptr); });
             std::printf("  %3d rows, experts from %3d: %8.1f us  %7.1f GB/s of expert weights (gate_up %.1f us %.0f GB/s, down %.1f us %.0f GB/s)\n",
                         rows, spread, 10.0 * ms, distinct * 3 * mat_bytes / (10.0 * ms) * 1e-3, tg, distinct * 2 * mat_bytes / tg * 1e-3, td,
                         distinct * mat_bytes / td * 1e-3);
+            cudaEventDestroy(a); cudaEventDestroy(b);
             cudaFree(dgi);
+        };
+        std::printf("microbench, tile (moe_plan included), per call:\n");
+        for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {64, 24}}) {
+            bench_tile(rows, spread, choices(rows, spread), dgx);
         }
+        // extended checks & 160-row microbench use an isolated RNG so the original microbench draws never drift
+        std::mt19937 rng_ext(0x5A17C0DEu);
+        std::normal_distribution<float> nd_ext(0.0f, 1.0f);
+        std::vector<float> gx_ext((size_t) RW_EXT * H);
+        for (float& v : gx_ext) v = nd_ext(rng_ext);
+        for (int t = 0; t < RW_EXT; ++t) gx_ext[(size_t) t * H + rng_ext() % H] *= 12.0f;
+        float* dgx_ext = up(gx_ext);
+        bench_tile(160, E, choices_from(rng_ext, 160, E), dgx_ext);
+        int dev = 0, integrated = 0, sms = 0;
+        CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
+        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
+        // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
+        std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
+        {
+            int bad_ext = 0;
+            for (const int spread : {E, 12}) {
+                const auto all = choices_from(rng_ext, RW_EXT, spread);
+                std::vector<float> y1, h1;
+                run_for(ex, dtb, dgx_ext, F, 5, 1, std::vector<int32_t>(all.begin() + 5 * K, all.begin() + 6 * K), y1, h1);
+                for (const auto& [t0, n] : {std::pair<int, int>{4, 2}, {2, 8}, {0, 31}, {0, 64}, {0, 128}, {0, 160}}) {
+                    std::vector<float> yy, hh;
+                    run_for(ex, dtb, dgx_ext, F, t0, n,
+                            std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);
+                    const int row = 5 - t0;
+                    const bool same = !std::memcmp(&yy[(size_t) row * K * H], y1.data(), (size_t) K * H * 4) &&
+                                      !std::memcmp(&hh[(size_t) row * K * F], h1.data(), (size_t) K * F * 4);
+                    std::printf("  experts from %3d, window of %3d rows, token at row %d: h and y %s\n", spread, n, row,
+                                same ? "bitwise equal" : "DIFFER");
+                    bad_ext += !same;
+                }
+            }
+            fails += bad_ext != 0;
+        }
+        // PDL parity: PdlScope(true) and PdlScope(true, true) must match plain bit for bit with exact pdl_count()
+        std::printf("tile PDL parity (PdlScope(true) and PdlScope(true, true) vs plain, spread %d and 12):\n", E);
+        {
+            int bad_pdl = 0;
+            for (const int spread : {E, 12}) {
+                const auto all = choices_from(rng_ext, RW_EXT, spread);
+                for (const int n : {1, 2, 8, 31, 64, 128, 160}) {
+                    const std::vector<int32_t> gi(all.begin(), all.begin() + (size_t) n * K);
+                    std::vector<float> y_plain, h_plain, y_pdl, h_pdl, y_fp, h_fp;
+                    run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_plain, h_plain, false, false);
+                    basalt::kernels::pdl_count() = 0;
+                    run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_pdl, h_pdl, true, false);
+                    const long c_pdl = basalt::kernels::pdl_count();
+                    basalt::kernels::pdl_count() = 0;
+                    run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_fp, h_fp, true, true);
+                    const long c_fp = basalt::kernels::pdl_count();
+                    const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                    const long exp_fp = exp_pdl - 1;
+                    const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
+                                        !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
+                    const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
+                                       !std::memcmp(h_fp.data(), h_plain.data(), h_plain.size() * 4);
+                    std::printf("  spread %3d, %3d rows (%4d pairs): PdlScope(true) %s (%ld/%ld pdl), "
+                                "PdlScope(true, true) %s (%ld/%ld pdl)\n",
+                                spread, n, n * K, eq_pdl ? "bitwise equal" : "DIFFER", c_pdl, exp_pdl,
+                                eq_fp ? "bitwise equal" : "DIFFER", c_fp, exp_fp);
+                    bad_pdl += !eq_pdl + !eq_fp;
+                }
+            }
+            fails += bad_pdl != 0;
+        }
+        // TP shard width F = 256: accuracy vs double ref, bitwise width invariance, and PDL parity (Down256 / DownWide256)
+        std::printf("tile TP shard width F=256 (accuracy, width invariance, and PDL parity):\n");
+        {
+            constexpr int F256 = 256;
+            const size_t blob256 = moe::blob_bytes(H, F256), tail256 = moe::tail_offset(H, F256);
+            const size_t mat256 = (size_t) F256 * (H / 64) * 36;
+            const size_t drow512 = (size_t) (F / 64) * 36, drow256 = (size_t) (F256 / 64) * 36;
+            std::vector<uint8_t> hexp256((size_t) E * blob256, 0);
+            for (int e = 0; e < E; ++e) {
+                uint8_t* b = &hexp256[(size_t) e * blob256];
+                std::memcpy(b, gate[e].bytes.data(), mat256);
+                std::memcpy(b + mat256, upm[e].bytes.data(), mat256);
+                for (int r = 0; r < H; ++r)
+                    std::memcpy(b + 2 * mat256 + (size_t) r * drow256, &dn[e].bytes[(size_t) r * drow512], drow256);
+                const float tail[4] = {(float) sg[e], (float) su[e], (float) sd[e], 0.0f};
+                std::memcpy(b + tail256, tail, 16);
+            }
+            uint8_t* dexp256 = up(hexp256);
+            const moe::Experts ex256{dexp256, blob256, E, H, F256};
+            std::vector<unsigned long long> tb256(E);
+            for (int e = 0; e < E; ++e) tb256[(size_t) e] = (unsigned long long) (uintptr_t) (dexp256 + (size_t) e * blob256);
+            unsigned long long* dtb256 = up(tb256);
+            const auto all256 = choices_from(rng_ext, RW_EXT, E);
+            {
+                const int n = 8;
+                const std::vector<int32_t> gi(all256.begin(), all256.begin() + (size_t) n * K);
+                std::vector<float> y256, h256;
+                run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y256, h256);
+                Stat sh, sy;
+                double hmax = 0, ymax = 0;
+                for (int p = 0; p < n * K; p += 3) {
+                    const int t = p / K, e = gi[(size_t) p];
+                    std::vector<double> xr(H);
+                    for (int c = 0; c < H; ++c) xr[(size_t) c] = __half2float(__float2half_rn(gx_ext[(size_t) t * H + c]));
+                    for (int r = 0; r < F256; ++r) {
+                        double g = 0, u = 0;
+                        for (int c = 0; c < H; ++c) {
+                            g += gate[e].at(r, c) * xr[(size_t) c];
+                            u += upm[e].at(r, c) * xr[(size_t) c];
+                        }
+                        const double ref = g / (1 + std::exp(-g)) * u;
+                        hmax = std::max(hmax, std::fabs(ref));
+                        sh.add(h256[(size_t) p * F256 + r], ref);
+                    }
+                    for (int c = 0; c < H; c += 3) {
+                        double a = 0;
+                        for (int r = 0; r < F256; ++r) a += dn[e].at(c, r) * h256[(size_t) p * F256 + r];
+                        ymax = std::max(ymax, std::fabs(a));
+                        sy.add(y256[(size_t) p * H + c], a);
+                    }
+                }
+                report("gate_up_tile (F=256)", "double, f16 activations", sh, 2e-3, hmax);
+                report("down_tile (F=256)", "double, the kernel's f16 h", sy, 1e-4, ymax);
+            }
+            int bad_256 = 0;
+            {
+                std::vector<float> y1, h1;
+                run_for(ex256, dtb256, dgx_ext, F256, 5, 1,
+                        std::vector<int32_t>(all256.begin() + 5 * K, all256.begin() + 6 * K), y1, h1);
+                for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 128}, {0, 160}}) {
+                    std::vector<float> yy, hh;
+                    run_for(ex256, dtb256, dgx_ext, F256, t0, n,
+                            std::vector<int32_t>(all256.begin() + (size_t) t0 * K, all256.begin() + (size_t) (t0 + n) * K),
+                            yy, hh);
+                    const int row = 5 - t0;
+                    const bool same = !std::memcmp(&yy[(size_t) row * K * H], y1.data(), (size_t) K * H * 4) &&
+                                      !std::memcmp(&hh[(size_t) row * K * F256], h1.data(), (size_t) K * F256 * 4);
+                    std::printf("  F=256 window of %3d rows, token at row %d: h and y %s\n", n, row,
+                                same ? "bitwise equal" : "DIFFER");
+                    bad_256 += !same;
+                }
+            }
+            for (const int n : {1, 8, 128, 160}) {
+                const std::vector<int32_t> gi(all256.begin(), all256.begin() + (size_t) n * K);
+                std::vector<float> y_plain, h_plain, y_pdl, h_pdl, y_fp, h_fp;
+                run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_plain, h_plain, false, false);
+                basalt::kernels::pdl_count() = 0;
+                run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_pdl, h_pdl, true, false);
+                const long c_pdl = basalt::kernels::pdl_count();
+                basalt::kernels::pdl_count() = 0;
+                run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_fp, h_fp, true, true);
+                const long c_fp = basalt::kernels::pdl_count();
+                const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                const long exp_fp = exp_pdl - 1;
+                const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
+                                    !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
+                const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
+                                   !std::memcmp(h_fp.data(), h_plain.data(), h_plain.size() * 4);
+                std::printf("  F=256 %3d rows (%4d pairs): PdlScope(true) %s (%ld/%ld pdl), "
+                            "PdlScope(true, true) %s (%ld/%ld pdl)\n",
+                            n, n * K, eq_pdl ? "bitwise equal" : "DIFFER", c_pdl, exp_pdl,
+                            eq_fp ? "bitwise equal" : "DIFFER", c_fp, exp_fp);
+                bad_256 += !eq_pdl + !eq_fp;
+            }
+            fails += bad_256 != 0;
+            cudaFree(dtb256); cudaFree(dexp256);
+        }
+        cudaFree(dgx_ext);
         cudaFree(dtb); cudaFree(dgx); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr); cudaFree(tst); cudaFree(tng);
         cudaFree(tdst); cudaFree(ttok);
     }

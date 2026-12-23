@@ -142,17 +142,29 @@ bool Shared::init(const Gemma4Model& m, int rows, bool main, std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (moe_stream_) cudaStreamSynchronize(moe_stream_);
     graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (fork_ev_) cudaEventDestroy(fork_ev_);
+    if (join_ev_) cudaEventDestroy(join_ev_);
+    if (moe_stream_) cudaStreamDestroy(moe_stream_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
 bool Session::init(std::string& err) {
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create a stream";
+        return false;
+    }
+    if (g_.moe() &&
+        (cudaStreamCreateWithFlags(&moe_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+         cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+        cudaGetLastError();
+        err = "cannot create the MoE branch stream";
         return false;
     }
     bool ok = true;

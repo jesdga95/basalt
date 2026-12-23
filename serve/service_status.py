@@ -36,10 +36,10 @@ class ServiceStatus:
         return self._rate_of(s, rate)
 
     @staticmethod
-    def _rate_of(s, rate):
+    def _rate_of(s, rate, now=None):
         if not s.get("busy") or not s.get("first_token"):
             return 0.0
-        now = time.time()
+        now = time.time() if now is None else now
         newest = rate[-1] if rate else None
         oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
@@ -264,7 +264,10 @@ class ServiceStatus:
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "started": int(self.started_at), "totals": totals,
-                "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                # the configured tier sizes under the engine's reported figures: the panel shows a tier as off
+                # from the start, and the engine's CONV lines overwrite the figures when they arrive
+                "conversation": {**(getattr(self.engine, "conv_cfg", None) or {}),
+                                 **(getattr(self.engine, "conversation", None) or {})},
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -343,7 +346,6 @@ class ServiceStatus:
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
-            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)

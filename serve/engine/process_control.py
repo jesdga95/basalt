@@ -630,7 +630,7 @@ class EngineControl:
                     f = line.split()
                     # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
                     # first window makes it); 0: done
-                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
+                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"))
                     return
                 elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
                     f = line.split()

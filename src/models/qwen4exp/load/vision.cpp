@@ -1,6 +1,8 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -39,6 +41,25 @@ int vision(Context& context) {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (has_ple) {
+        if (!o.ple_io_given && basalt::core::current_device_integrated()) {
+            const uint64_t table_b = basalt::kernels::PleTable::table_bytes(o.model);
+            size_t own_free = 0, own_total = 0;
+            if (!basalt::core::nvml_device_memory(own_free, own_total)) own_free = 0;
+            AutoPleInputs ap;
+            ap.integrated = true;
+            ap.ple_io_given = o.ple_io_given;
+            ap.table_bytes = table_b;
+            ap.expert_bytes = context.expert_total_bytes != nullptr ? *context.expert_total_bytes : 0;
+            ap.carveout_free = own_free;
+            ap.ram_available = basalt::platform::available_memory();
+            ap.commit_available = basalt::platform::available_commit();
+            ap.ram_reserve = basalt::platform::ram_reserve();
+            if (auto_ple_in_ram(ap)) {
+                o.ple_io = "ram";
+                basalt::log::info("basalt generate", "n-gram table: auto-selected --ple-io ram on integrated GPU (%.2f GiB)",
+                                  (double) table_b / 1073741824.0);
+            }
+        }
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
@@ -187,9 +208,8 @@ int vision(Context& context) {
         }
     }
 
-    // ---- --vision: the image encoder's weights staged in pinned host memory, its stream and product handle made,
-    // and one full-size encode run in a temporary region (the product library loads its kernels on first use), all
-    // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots
+    // Warm the encoder in a temporary arena before sizing the expert cache. A request borrows cache slots
+    // or, in tensor mode, allocates its own arena on the second card.
     basalt::vision::CudaEncoder vis_enc;
     const int vis_max_tokens = vision_geometry().max_tokens;
     const bool tp_on = context.tp != nullptr && context.tp->active;
@@ -223,11 +243,17 @@ int vision(Context& context) {
             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
             return 1;
         }
-        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
-                             "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                     (double) vis_enc.weights_bytes() / 1048576.0,
-                     vis_enc.weights_pinned() ? "pinned" : "pageable", (double) tmp_bytes / 1073741824.0,
-                     std::chrono::duration<double>(Clock::now() - t0).count());
+        const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
+        const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
+        const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        if (tp_on)
+            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
+                              "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
+                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
+        else
+            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
+                              "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
+                              weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
     }
 
     float* d_parts = nullptr;

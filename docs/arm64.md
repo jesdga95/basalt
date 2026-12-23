@@ -64,8 +64,8 @@ memory, so the page cache counts as used: right after a large download or file r
 system has available. Its allocations take the page cache back on demand, so where NVML gives the card no size the planners read an
 integrated GPU's free memory as the host's available RAM (`core/gpu_mem_info.hpp`), at most the pool's total: `MemAvailable` on
 Linux, and on Windows `GlobalMemoryStatusEx`, which holds the file cache out of what it calls available and so gives the room the OS
-counts rather than the room an allocation could win back by eviction. Where NVML does report a size, each figure is at most NVML's
-and the host's is only logged. At start Basalt logs one line per integrated card with the driver's own figure beside the host's:
+counts rather than the room an allocation could win back by eviction. Where NVML also reports a carve-out size, see
+below. At start Basalt logs one line per integrated card with the driver's own figure beside the host's:
 
 ```
 basalt: gpu 0 is integrated: cudaMemGetInfo <free> MiB free of <total> MiB; host RAM <avail> MiB available of <total> MiB; --vram-reserve-mib <n>
@@ -75,11 +75,21 @@ The planner sizes the weights and caches from what is available and keeps the re
 comes out of the same pool, so `--vram-reserve-mib` and `--ram-reserve-mib` together are the room left for the rest of the system.
 The reserve has no integrated-GPU default: set it to what the OS and anything else on the machine need (a few GiB).
 
-Under Windows the GPU has memory of its own: a carve-out sized in the NVIDIA Control Panel, which Windows does not see; a larger
-one holds more experts on the GPU and leaves Windows less RAM. `cudaMemGetInfo` adds a shared segment of Windows' RAM to the
-carve-out and leaves out what the virtual memory API maps (the elastic KV, a segmented expert cache), so the planners read each
-figure as at most NVML's, which counts the carve-out alone. The GPU has no DXGI non-local budget: host registrations take what the
-driver grants, as on Linux.
+Under Windows the GPU also has a dedicated carve-out sized in the NVIDIA Control Panel, which Windows excludes from
+host RAM. When `cudaMemGetInfo` exposes a shared segment beyond that carve-out, the planners span that shared pool
+while bounding free memory by `cudaMemGetInfo`, the carve-out's free bytes plus the host's available RAM (capped at
+the shared segment's size), and the remaining commit charge (floored at the carve-out's own free bytes so an
+unexpanded page file does not shrink the carve-out itself, and catching virtual-memory handles before their backing
+faults in). Without a larger shared segment or host readings, both figures stay within NVML's carve-out. The GPU has
+no DXGI non-local budget: host registrations take what the driver grants, as on Linux.
+
+When an integrated GPU holds every routed expert in device memory and no explicit `--resident-budget-gib` is set, the
+planner skips duplicating lendable expert slots and adaptive swap spares in host RAM (charging only the locked
+checkpoint pool ahead of cache sizing rather than probing `cudaHostAlloc` against unified memory). Evicted or lent slots
+refill directly from the mapped expert file instead of copying back into host RAM homes. When `--ple-io` is omitted on
+an integrated GPU, Basalt selects `--ple-io ram` automatically only when the n-gram table, routed experts (net of any
+dedicated carve-out for physical RAM), `--ram-reserve-mib`, and a 6 GiB safety margin fit within both available physical
+RAM and remaining OS commit charge; passing `--ple-io direct` or `--ple-io ram` always takes precedence.
 
 ## Benchmarks
 
@@ -89,7 +99,8 @@ to the missing NVML memory size when `basalt-device` is absent. `basalt-bench --
 an Arm CPU is named by its core types from `/proc/cpuinfo` (`10x Cortex-A725 + 10x Cortex-X925`); Windows names it from the
 registry instead (`NVIDIA RTX Spark N1X, 20 cores`). A `--community` row records the machine's unified memory (host RAM plus any
 carve-out the OS excludes) as both `ram_gib` and the GPU's `vram_gib`, and takes its power from `--power-label W`, which it
-requires on an integrated GPU (the SoC's limit is the system's, not the GPU's) and refuses beside a discrete card.
+requires on an integrated GPU (the SoC's limit is the system's, not the GPU's) and refuses beside a discrete card. Give the
+number alone. It must round to a positive whole number of watts.
 
 ## Quality
 
