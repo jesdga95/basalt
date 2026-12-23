@@ -120,6 +120,15 @@ void serving_session_edges() {
         Fixture ram_copy(false, 16 << 20);
         check(ram_copy.runtime->prefix_min() > 0,
               "enabling the RAM tier advertises coalescing when direct slot copy is absent");
+        Fixture gated(true, 16 << 20);
+        gated.options.prompt_cache = 6;
+        gated.hold(leader);
+        gated.hold(single);
+        gated.sessions[0]->sharing_prefixes = false;
+        check(gated.runtime->slots_copy_checkpoints(),
+              "gating mid-prompt prefix sharing keeps ordinary checkpoint copying enabled");
+        check(gated.runtime->prefix_min() == 0 && gated.runtime->shared_prompt_cuts(leader).empty(),
+              "adapters with shares_prompt_prefixes() == false disable coalescing even with copy and RAM tier enabled");
     }
     {
         Fixture fixture(true);

@@ -149,6 +149,9 @@ public:
     bool slots_copy_checkpoints() const override {
         return sessions_[0]->copies_cells() || (conversations && conversations->enabled());
     }
+    bool slots_share_prefixes() const override {
+        return slots_copy_checkpoints() && sessions_[0]->shares_prompt_prefixes();
+    }
     bool slot_copy_possible(int b, int64_t positions) override;
     bool checkpoint_copies(int b, int64_t positions) const override {
         if (b < 0 || (size_t) b >= bs.size() || bs.size() <= 1 || bs[(size_t) b].swapped || positions <= 0) return false;
