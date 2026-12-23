@@ -30,6 +30,13 @@ Modes:
              phase wall time, per-read first-token times, and completed
              generations per slot: overlap shows up here as more
              measured reads (and background generations) per unit time.
+  queue      No injection. Prompt-path saturation with no decode
+             contention: a fixed total of identical reads (same prompt
+             sequence every arm, max_tokens=1) submitted through a fixed
+             client concurrency so the prompt path never idles. The
+             baseline pays each read's loan-return copies on the prompt
+             path; the candidate overlaps them with the next queued
+             read. Prints aggregate phase wall time and reads/s.
 
 Usage:
     loan_return_harness.py failure --bin BIN --model PACK --gpu 2
@@ -332,16 +339,50 @@ def mode_sustained(args):
         server.stop()
 
 
+def mode_queue(args):
+    import concurrent.futures
+    import statistics
+    workdir = pathlib.Path(args.workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    server = Server(args.bin, args.model, args.gpu, free_port(), workdir, fail_batch=None)
+    try:
+        server.wait_ready()
+        warmup = server.chat(4096, 1, seed=3, timeout=300)
+        if warmup["error"] is not None:
+            print(json.dumps({"label": args.label, "error": f"warmup: {warmup['error']}"}))
+            return 1
+
+        def one(i):
+            return server.chat(args.prompt_tokens, 1, seed=1000 + i, timeout=600)
+
+        start = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+            results = list(ex.map(one, range(args.reads)))
+        phase_s = time.time() - start
+        errors = [str(r["error"])[:120] for r in results if r["error"] is not None]
+        firsts = [r["first_token_s"] for r in results if r["first_token_s"] is not None]
+        print(json.dumps({"label": args.label, "bin": str(args.bin), "reads": args.reads,
+                          "concurrency": args.concurrency, "prompt_tokens": args.prompt_tokens,
+                          "phase_s": round(phase_s, 3), "reads_per_s": round(args.reads / phase_s, 4),
+                          "first_token_median_s": round(statistics.median(firsts), 3) if firsts else None,
+                          "errors": errors[:2]}))
+        return 1 if errors else 0
+    finally:
+        server.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode", required=True)
-    for name in ("failure", "latency", "sustained"):
+    for name in ("failure", "latency", "sustained", "queue"):
         p = sub.add_parser(name)
         p.add_argument("--bin", required=True)
         p.add_argument("--model", required=True)
         p.add_argument("--gpu", required=True)
         p.add_argument("--label", default="")
         p.add_argument("--reads", type=int, default=6)
+        p.add_argument("--prompt-tokens", type=int, default=16384)
+        p.add_argument("--concurrency", type=int, default=8)
         p.add_argument("--workdir", default="/tmp/loan-return-harness")
     args = parser.parse_args()
     args.gpu = int(args.gpu)
@@ -349,6 +390,8 @@ def main():
         return mode_failure(args)
     if args.mode == "sustained":
         return mode_sustained(args)
+    if args.mode == "queue":
+        return mode_queue(args)
     return mode_latency(args)
 
 
