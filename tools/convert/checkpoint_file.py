@@ -91,7 +91,8 @@ bounded_imap = S.bounded_imap
 SKIP = re.compile(r"^(mtp\.|model\.visual\.|model\.language_model\.layers\.\d+\.(mlp\.experts\.|ple\.ple_embedding\.))")
 # some checkpoints shard a few hyper-connection tensors into a file beside the shards; they join the visit order so
 # Dense reads them by name like any other tensor (HcFp8 looks them up in Checkpoint.t regardless)
-HCSIDE = re.compile(r"^model\.language_model\.(?:layers\.\d+\.(?:attn|mlp)_hyper_connection|hyper_connection_mixer)\.")
+HCSIDE = re.compile(r"^model\.language_model\.(?:layers\.\d+\.(?:attn|mlp)_hyper_connection|hyper_connection_mixer)\."
+                    r"|^model\.layers\.\d+\.linear_attn\.(?:conv_right_weight|bd_softmax_)")   # a clover_moe draft pass's
 
 
 def f32(v) -> float:

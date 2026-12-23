@@ -932,6 +932,10 @@ def main():
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "clover_moe":
+            import checkpoint_clovermoe as CM
+            CM.build(a, Job, fingerprint, die)
+            return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
         return
