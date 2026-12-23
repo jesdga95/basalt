@@ -75,6 +75,10 @@ def from_checkpoint(a) -> None:
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
+        if a.no_checkpoint_mtp:
+            # The dense int8 copy also picks up draft projections directly from the checkpoint.
+            ck.t = {n: t for n, t in ck.t.items() if not n.startswith("mtp.")}
+            ck.order = [n for n in ck.order if n in ck.t]
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
@@ -127,8 +131,10 @@ def from_checkpoint(a) -> None:
     draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
     if vision:
         import checkpoint_qwen35 as Q35
-        if not (ck.dir / "preprocessor_config.json").is_file():
-            die(f"{ck.dir} has a vision tower and no preprocessor_config.json (its image mean and std); --no-vision leaves the tower out")
+        try:
+            Q35.image_processor(ck)
+        except S.ConvertError as e:
+            die(f"{e}; --no-vision leaves the tower out")
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -223,7 +229,15 @@ def from_checkpoint(a) -> None:
             for pn, ple in zip(ple_names, ples):
                 tens[pn] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
                             "bytes": ple.nbytes, "offset": tensor_offsets[pn]}
-            ck_files = sorted(set(ck.shards) | {p for ple in ples for p in ple.paths})
+            ck_files = (set(ck.shards) | {ck.t[t.src][0] for t in dense_src.tensors.values()}
+                        | {p for ple in ples for p in ple.paths})
+            if experts is not None or mx8 is not None:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.language_model.") and ".mlp.experts." in k}
+            if ck_mtp is not None:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("mtp.")}
+            if vision:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.visual.")}
+            ck_files = sorted(ck_files)
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -403,7 +417,8 @@ def from_exl3(a) -> None:
     ngram = None
     if (ck.dir / E.NGRAM_FILE).is_file() and not a.ngram_from_base:
         try:
-            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(base_tensors[E.NGRAM_NAME]["shape"][1]))
+            shape = base_tensors[E.NGRAM_NAME]["shape"]
+            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(shape[1]), int(shape[0]))
         except S.ConvertError as e:
             die(str(e))
     print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)

@@ -373,6 +373,48 @@ class ControlReaderTest(unittest.TestCase):
         self.assertEqual(eng._ctl_result, ("done", None))
         self.assertEqual(lines.drains, 0, "the stale latch must not enter the drain branch")
 
+    def test_a_prompt_read_that_moves_is_shared_progress(self):
+        # A slot preempted for a long read's KV room gets no window until the read ends (#3462): the read's own PP and
+        # PL past their high-water positions are what the waiting slots' deadlines see.
+        clock = FakeClock()
+        lines = FakeQueue(["PL 100 1000", "PP 200 1000 1 100.0"], tick=0.1, clock=clock)
+        eng = self._engine(lines)
+        with mock.patch("time.monotonic", clock):
+            gen = eng._control(threading.Event(), lambda t: None)
+            next(gen)
+            self.assertEqual(eng.batch_progress, clock.now)
+            clock.tick(0.15)
+            next(gen)
+            self.assertEqual(eng.batch_progress, clock.now)
+
+    def test_a_prompt_read_that_repeats_its_position_is_not_shared_progress(self):
+        clock = FakeClock()
+        lines = FakeQueue(["PP 100 1000 1 100.0", "PL 120 1000", "PP 100 1000 1 100.0", "PP 50 1000 1 100.0",
+                           "PL 120 1000", "PL 110 1000"], tick=0.05, clock=clock)
+        eng = self._engine(lines)
+        with mock.patch("time.monotonic", clock):
+            gen = eng._control(threading.Event(), lambda t: None)
+            next(gen)
+            next(gen)
+            moved = eng.batch_progress
+            for _ in range(4):
+                clock.tick(0.01)
+                next(gen)
+        self.assertEqual(eng.batch_progress, moved, "a repeated or lower position must not keep the slots alive")
+
+    def test_a_waiting_slot_outlives_a_read_longer_than_its_allowance(self):
+        # The slot's own deadline (silence 0.2 s here) would pass during a 2 s read; the read's progress carries it.
+        clock = FakeClock()
+        lines = FakeQueue([f"PL {i * 10} 1000" for i in range(1, 21)], tick=0.1, clock=clock)
+        eng = self._engine(lines)
+        slot = ProgressDeadline(eng.silence_s, now=clock)
+        with mock.patch("time.monotonic", clock):
+            for _ in eng._control(threading.Event(), lambda t: None):
+                self.assertFalse(slot.expired(clock.now, eng.batch_progress))
+                if lines.gets >= 20:
+                    break
+        self.assertGreaterEqual(clock.now - slot.progress_at, 9 * eng.silence_s)
+
     def test_an_engine_error_is_still_raised(self):
         clock = FakeClock()
         lines = FakeQueue(["ERR the prompt does not fit"], tick=0.1, clock=clock)
@@ -458,7 +500,7 @@ class BatchReaderTest(unittest.TestCase):
 
         e._take_control = take
         e._control = control
-        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None: 0
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: 0
         e._may_go_solo = lambda *a, **k: False
         e._release_control = lambda: None
         e._hold = lambda slot, size, **k: None
@@ -478,7 +520,7 @@ class BatchReaderTest(unittest.TestCase):
 
     def test_bt_across_the_old_deadline_then_a_short_idle_completes(self):
         clock = FakeClock()
-        q = IdleThenQueue(["BT 0 90", "BDONE 0 10 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
+        q = IdleThenQueue(["BT 0 90", "BDONE 0 1 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
         e = self._engine(q)
         e.batch_progress = 0.0                 # the per-request clock.window(), not shared progress, must clear the latch
         with mock.patch("time.monotonic", clock):
@@ -556,6 +598,15 @@ class SlotReaderProgressTest(unittest.TestCase):
         self.assertAlmostEqual(e.batch_progress, 1000.15)
         self.assertFalse(deadline.expired(1000.3, e.batch_progress))
         self.assertTrue(deadline.expired(1000.3, 0.0))
+
+    def test_a_wait_heartbeat_refreshes_batch_progress(self):
+        clock = FakeClock(1000.0)
+        e = self._reader_engine(["WAIT 0 1234"])
+        self._pump(e, clock)
+        self.assertEqual(e.batch_progress, 1000.0)
+        deadline = ProgressDeadline(0.2, now=clock)
+        self.assertFalse(deadline.expired(1000.15, e.batch_progress))
+        self.assertTrue(deadline.expired(1000.25, 0.0))
 
 
 if __name__ == "__main__":

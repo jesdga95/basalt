@@ -259,7 +259,7 @@ inline const Shape kShapes[] = {
     {4096, {}, (17u << 20) + 5},                  // one whole block, no tail; a live state over two write buffers
     {8191, {4096, 8191}, 0},                      // a checkpoint at the live end
     {300, {7}, 0},                                // no whole block
-    {13001, {1000, 2048, 4096, 6000, 9500}, 0},   // only the last three turn ends' states written
+    {13001, {1000, 2048, 4096, 6000, 9500}, 0},   // five checkpoint boundaries
 };
 
 inline SavedConversation shaped(const Shape& c, std::vector<int32_t>& ids) {
@@ -363,6 +363,8 @@ void written_from_source(const std::string& dir, uint64_t id);
 void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
 void index_before_name(const std::string& dir, uint64_t id);
+void failed_allocation_in_load(const std::string& dir, uint64_t id);
+void failed_allocation_in_writer(const std::string& dir, uint64_t id);
 void stale_match(const std::string& dir, uint64_t id);
 void touched_evicted_last(const std::string& dir, uint64_t id);
 void written_within_budget(const std::string& dir, uint64_t id);
@@ -373,6 +375,7 @@ void same_name_again(const std::string& dir, uint64_t id);
 void interrupted_write(const std::string& dir, uint64_t id);
 void write_within_a_write(const std::string& dir, uint64_t id);
 void ram_tier_to_store(const std::string& dir, uint64_t id);
+void put_room_names_the_check(const std::string& dir, uint64_t id);
 void kv_left_in_files(const std::string& dir, uint64_t id);
 void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);

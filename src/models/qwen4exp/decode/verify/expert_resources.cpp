@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
@@ -42,9 +43,9 @@ int Verifier::tile_format(int64_t l) const {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
     const auto& f = lay.fmt[(size_t) l];
-    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
+    if (f.n_embd != 2048 || (f.n_ff != 512 && f.n_ff != 256) || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return 40;
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, (int) f.n_ff) + 16) return 40;
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
     return 0;
 }
@@ -99,7 +100,11 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
+    // the tail holds every row of the windows this verifier takes (max_t_), up to its own cap; a window of more rows
+    // than the tail holds stays host-planned (stage_batch), and the mixer split stays whole on CUDA0 instead of
+    // cutting its rows below kDmMixMaxT (gs_init)
     dm_rows_ = std::min(max_t_, rows);
+    if (allow_series_) series_rows_ = basalt::models::qwen4exp::series::rows(dm_rows_, solo_max_t());
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);

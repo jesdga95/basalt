@@ -24,8 +24,9 @@ python3 tools/convert/convert.py --checkpoint gemma4-31b --drafter gemma4-31b-as
   to nearest; the down rows padded with zero columns to whole 128-value blocks; the per_expert_scale folded into the down
   weights before rounding. `meta` notes those layers (`checkpoint.experts_mxfp8`).
 - `gguf`: the attention and MLP projections `F8_E4M3` (type 44) with one FP32 scale per matrix (amax / 448, `<name>.scale`), the
-  MLP's inner width zero-padded to a multiple of 128; `token_embd.weight` BF16 as stored; `output.weight` the tied embedding as
-  `F8_E4M3` rows with `output.scale` per row; `ffn_gate_inp.weight` the router F32 with its input scale and 1 / sqrt(hidden)
+  MLP's inner width zero-padded to a multiple of 128; `token_embd.weight` BF16 as stored; `output.weight` the tied embedding
+  (or `lm_head.weight` when untied) as `F8_E4M3` rows with `output.scale` per row; `ffn_gate_inp.weight` the router F32 with
+  its input scale and 1 / sqrt(hidden)
   folded in; norms and `layer_scalar` F32. The drafter's tensors as `assistant.*`, rounded the same way. With `--mlp-nvfp4`
   the MLP's `ffn_gate`, `ffn_up` and `ffn_down` are `NVFP4_PLANES` (type 45, unpadded: the widths must be multiples of 256),
   rounded as the experts are, the tensor scale as `<name>.scale`.

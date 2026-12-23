@@ -21,6 +21,8 @@
 #else
 #include <fcntl.h>
 #include <spawn.h>
+#include <linux/ioprio.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -29,6 +31,13 @@ extern "C" { extern char** environ; }
 #endif
 
 namespace basalt::platform {
+
+void low_priority_thread_io() {
+#if defined(SYS_ioprio_set)
+    // A zero IOPRIO_WHO_PROCESS target selects only the calling thread.
+    (void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7));
+#endif
+}
 
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr) {
     if (argv.empty()) return std::nullopt;
@@ -249,6 +258,9 @@ ProcessMemory process_memory() {
         m.commit_mib = pmc.PrivateUsage > pmc.WorkingSetSize ? (pmc.PrivateUsage - pmc.WorkingSetSize) >> 20 : 0;
         m.footprint_mib = pmc.PrivateUsage >> 20;
     }
+    PERFORMANCE_INFORMATION pi{};
+    pi.cb = sizeof pi;
+    if (K32GetPerformanceInfo(&pi, sizeof pi)) m.file_cache_mib = (unsigned long long) pi.SystemCache * pi.PageSize >> 20;
     return m;
 }
 

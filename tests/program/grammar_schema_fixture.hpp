@@ -3,6 +3,7 @@
 
 #include "tool_form_fixture.hpp"
 #include "basalt/program/grammar/grammar.hpp"
+#include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/schema.hpp"
 
 #include <cstdio>
@@ -41,8 +42,12 @@ inline bool call_ok(const std::shared_ptr<const Grammar>& g, const std::string& 
 void test_json_args();
 void test_ernie55_tool_form();
 void test_shared_block_tool_form();
+void test_message_per_call_form();
+void test_answer_header_form();
 void test_open_parameters();
+void test_empty_invoke_close();
 void test_optional_after_undeclared();
 void test_unordered_nested_objects();
 void test_mixed_union_and_param_close_exclusion();
+void test_pattern_shorthand_classes();
 }  // namespace grammar_schema_test

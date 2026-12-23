@@ -80,6 +80,8 @@ public:
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
+    virtual bool ensure_staging(std::string& err) { (void) err; return true; }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
     /// Backs the per-position state (the compressed caches) for positions below `positions`; the layer calls need it
@@ -97,8 +99,14 @@ public:
     virtual void trim_to(int64_t positions) { (void) positions; }
     /// The device bytes the caches map now.
     virtual uint64_t kv_backing() const { return 0; }
+    /// The bytes trim_to(0) returns to this card's KV pool.
+    virtual uint64_t kv_pool_held() const { return kv_backing(); }
+    /// The pool bytes ensure_positions(positions) would add beyond what is backed now.
+    virtual uint64_t kv_growth(int64_t positions) const { (void) positions; return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
+    /// Copy the completed compressed rows of another slot on the same card.
+    virtual bool copy_prefix(const LayerOps&, int64_t, void*, void*, std::string& err) { (void) err; return false; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.

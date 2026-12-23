@@ -9,6 +9,7 @@ from serve import frontend
 from serve.models import dialect_for
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import MARK, TAG_OF, Qwen4, _as_text, is_qwen4_template
+from serve.models.qwen4_encoding import Qwen4ChatEncoder
 
 
 class TestQwen4ForcedOpening(unittest.TestCase):
@@ -120,6 +121,17 @@ class EffortTest(unittest.TestCase):
 
 
 class ParserTest(unittest.TestCase):
+    def test_orphan_controls_at_the_end_of_prose(self):
+        tools = [{"name": "read", "parameters": {"type": "object"}}]
+        tail = "\n</parameter>\n</function>\n</tool_call>"
+        for cuts in ((), tuple(range(1, 55))):
+            for end in (tail, tail + "\n", "<tool_call>"):
+                self.assertEqual(split(events("Story." + end, False, tools, cuts)), ("", "Story.", []))
+            for text in ("Example:" + tail + "\nMore", "Example:\n```" + tail):
+                self.assertEqual(split(events(text, False, tools, cuts)), ("", text, []))
+        parser = Qwen4().parser(False, tools)
+        self.assertEqual(split(parser.feed("Literal" + tail) + parser.finish())[1], "Literal" + tail)
+
     def test_compact_thinking_then_the_answer(self):
         for cuts in ((), (5, 9), tuple(range(1, 40, 3))):
             r, c, calls = split(events("let me see</think>The answer is 4.", cuts=cuts))
@@ -128,6 +140,18 @@ class ParserTest(unittest.TestCase):
     def test_thinking_off_is_all_content(self):
         r, c, _ = split(events("Hello.", thinking=False))
         self.assertEqual((r, c), ("", "Hello."))
+
+    def test_native_calls_are_text_without_tools(self):
+        call = "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+        for tools in (None, []):
+            for thinking, reasoning, content in ((False, "", "Before\n" + call + "\nAfter"),
+                                                 (True, "checking\n" + call, "Answer."),
+                                                 (True, "checking", call + "\nDone.")):
+                text = reasoning + "</think>" + content if thinking else content
+                for cuts in ((), range(1, len(controls(text)))):
+                    evs = events(text, thinking, tools, cuts)
+                    self.assertTrue(all(e.kind in ("reasoning", "content") for e in evs), evs)
+                    self.assertEqual(split(evs), (reasoning, content, []), cuts)
 
     def test_a_call_straight_after_the_thinking(self):
         text = ("need the file</think><tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n"
@@ -316,6 +340,56 @@ class RealTemplateTest(unittest.TestCase):
                            {"role": "tool", "tool_call_id": "b", "content": "B"}, {"role": "tool", "tool_call_id": "a", "content": "A"}],
                           add_generation_prompt=False)
         self.assertLess(out.index("<|im_start|>tool\nA\n"), out.index("<|im_start|>tool\nB\n"))
+
+
+class TerseKwargTest(unittest.TestCase):
+    """chat_template_kwargs.terse reaches the Qwen4 encoder; a non-bool is a request error."""
+
+    def kwargs(self, **req):
+        return frontend.openai_to_messages({"messages": [{"role": "user", "content": "hi"}], **req})[2]
+
+    def test_terse_kwarg_passes_through(self):
+        self.assertEqual(self.kwargs(chat_template_kwargs={"terse": False}), {"terse": False})
+        self.assertEqual(self.kwargs(chat_template_kwargs={"terse": True}), {"terse": True})
+
+    def test_a_non_bool_terse_is_a_request_error(self):
+        with self.assertRaises(ValueError):
+            self.kwargs(chat_template_kwargs={"terse": "no"})
+
+
+class TerseServerDefaultTest(unittest.TestCase):
+    """The server's `terse` option (config "terse": true): the block is on for Qwen4 requests that set no
+    chat_template_kwargs.terse; a request's own value wins and other models ignore it."""
+
+    def service(self, dialect, terse):
+        from serve.engine.mock import MockEngine
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, dialect.template(""), model_name="m", dialect=dialect)
+        svc.terse = terse
+        return svc
+
+    def prompt(self, svc, **kwargs):
+        return svc.render_text([{"role": "user", "content": "hi"}], None, svc.thinking_kwargs(kwargs))[0]
+
+    def test_flag_is_on_unless_the_request_names_terse(self):
+        block = Qwen4ChatEncoder.TERSE_INSTRUCTIONS
+        svc = self.service(Qwen4(), True)
+        self.assertIn(block, self.prompt(svc))
+        self.assertNotIn(block, self.prompt(svc, terse=False))
+        self.assertNotIn(block, self.prompt(self.service(Qwen4(), False)))
+
+    def test_other_models_ignore_the_flag(self):
+        dialect = Qwen4()
+        dialect.terse_block = False
+        self.assertEqual(self.prompt(self.service(dialect, True)), self.prompt(self.service(Qwen4(), False)))
+
+    def test_server_flag_parses(self):
+        from serve.config import build_parser
+        ap = build_parser()
+        self.assertIs(ap.parse_args([]).terse, False)
+        self.assertIs(ap.parse_args(["--terse"]).terse, True)
 
 
 if __name__ == "__main__":

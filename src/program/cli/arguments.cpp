@@ -212,6 +212,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
+    case Flag::conversation_cache_page_lock: o.conversation_cache_page_lock = text == "on"; break;
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
@@ -223,6 +224,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
         o.conversation_cache_eviction = text == "lru" ? CommonOptions::ConversationEviction::Lru : CommonOptions::ConversationEviction::Value;
+        break;
+    case Flag::conversation_cache_park_mode:
+        o.conversation_cache_park_mode = text == "stream" ? CommonOptions::ConversationParkMode::Stream
+                                        : text == "image" ? CommonOptions::ConversationParkMode::Image
+                                                          : CommonOptions::ConversationParkMode::Auto;
         break;
     case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
@@ -257,6 +263,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             return 2;
         }
         o.peer_reserve_mib = vals[0];
+        o.peer_reserve_given = true;
         o.peer_reserves_mib.clear();
         if (vals.size() > 1) o.peer_reserves_mib = std::move(vals);
         break;
@@ -276,8 +283,26 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     }
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
-    case Flag::kv_resident: o.kv_resident = v.number; break;
-    case Flag::ple_io: o.ple_io = text; break;
+    case Flag::kv_resident: {
+        const std::string val = args.next(row.name);
+        if (val == "host") {
+            o.kv_resident = 0;
+            o.kv_host_vmm = true;
+            break;
+        }
+        int64_t n = -1;
+        const char* const b = val.data();
+        const char* const e = b + val.size();
+        const auto [ptr, ec] = std::from_chars(b, e, n);
+        if (val.empty() || ec != std::errc{} || ptr != e || n < 0) {
+            basalt::log::error("basalt", "--kv-resident needs a nonnegative integer or 'host' (got '%s')", val.c_str());
+            return 2;
+        }
+        o.kv_resident = n;
+        o.kv_host_vmm = false;
+        break;
+    }
+    case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
@@ -348,6 +373,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)
         o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
+    if (adapter != nullptr && o.kv_host_vmm && !adapter->kv_resident_host()) {
+        basalt::log::error("basalt", "%s", basalt::core::refuse_settings(
+            std::string("--kv-resident host is not supported by ") + adapter->arch()).c_str());
+        return 2;
+    }
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {

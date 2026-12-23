@@ -84,6 +84,9 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
 /// STQ PAIR1 activation prep: quantizes H (suh * x) directly to signed 15-bit q15 (`|qi| <= 16384`, `d = amax / 16384`)
 /// and skips unused EXL3 `a.qp`/`qs`/`off`. Bit-exact across scalar, AVX2 and NEON.
 void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+/// stq_prep over the 128-element blocks [b0, b1) only. Blocks are independent, so preps of disjoint block ranges
+/// together give the same `a` as one stq_prep.
+void stq_prep_blocks(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
 /// out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the matrix's trellis.
 void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
                int r0, int r1);
@@ -94,22 +97,37 @@ void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1);
 //
 // PAIR1 is the same trellis architecture with two differences: one codeword decodes to a PAIR of weights (the odd
 // weight's 16-bit window), and the tiles are stored pair-major, [OT/2][IT][2][n], so an output pair's whole K range
-// is one run.  The rate is the halfword count n (even, 24 .. 64) and a type id is kStqPairTypeBase + (n - 24) / 2.
+// is one run.  The rate is the halfword count n (even, 16 .. 64) and a type id is kStqPairTypeBase + (n - 24) / 2 for
+// n >= 24, or kStqPairExtTypeBase + (n - 16) / 2 for n < 24 (appended, so 192 .. 212 keep their meaning).
 //
 // decodePair(cw, row): product = cw * mult (uint32 wrap); w0 = halfSum(product & mask0); w1 = halfSum(rotl(product,
 // rot) & mask1); halfSum(h) = f16(f16(h & 0xffff) + f16(h >> 16)), then * 4096 and one more f16 rounding.  The
 // constants are Sushi's PAIR1_ROWS (expert_exl3.zig) verbatim; every ISA produces the same fp16 bits.
 inline constexpr int kStqPairTypeBase = 192;
-inline constexpr int kStqPairMinN = 24;
+inline constexpr int kStqPairMinN = 16;
 inline constexpr int kStqPairMaxN = 64;
+inline constexpr int kStqPairExtTypeBase = 213;
+inline constexpr int kStqPairExtCount = 4;
 
-/// Types kStqPairTypeBase + (n - 24) / 2, n even in 24 .. 64.
+/// Types kStqPairTypeBase + (n - 24) / 2 for even n in 24 .. 64, and kStqPairExtTypeBase + (n - 16) / 2 for
+/// even n in 16 .. 22.
 inline bool stq_pair_supported(int type) noexcept {
-    if (type < kStqPairTypeBase || type > kStqPairTypeBase + (kStqPairMaxN - kStqPairMinN) / 2) return false;
-    return true;
+    if (type >= kStqPairTypeBase && type <= kStqPairTypeBase + (kStqPairMaxN - 24) / 2) return true;
+    return type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount;
 }
 /// The halfword count n of a PAIR1 type; 0 for any other type.
-inline int stq_pair_n(int type) noexcept { return stq_pair_supported(type) ? kStqPairMinN + 2 * (type - kStqPairTypeBase) : 0; }
+inline int stq_pair_n(int type) noexcept {
+    if (type >= kStqPairTypeBase && type <= kStqPairTypeBase + (kStqPairMaxN - 24) / 2)
+        return 24 + 2 * (type - kStqPairTypeBase);
+    if (type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount)
+        return kStqPairMinN + 2 * (type - kStqPairExtTypeBase);
+    return 0;
+}
+/// The type id of an even PAIR1 rate n in 16 .. 64; 0 for any other n.
+inline int stq_pair_type_from_n(int n) noexcept {
+    if (n < kStqPairMinN || n > kStqPairMaxN || n % 2) return 0;
+    return n < 24 ? kStqPairExtTypeBase + (n - kStqPairMinN) / 2 : kStqPairTypeBase + (n - 24) / 2;
+}
 /// Bytes of a matrix's pair-major trellis: (n_in/16) * (n_out/16) tiles of 2*n bytes = n_in * n_out * n / 128.
 inline size_t stq_pair_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept {
     return (size_t) (n_in * n_out * stq_pair_n(type) / 128);
@@ -146,11 +164,33 @@ void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, c
                          const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1);
 void stq_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
                            float* const* out, int r0, int r1);
+/// The gate (`up` false) or the up matrix of stq_gu_rows_prepped alone: the same rows and values.
+void stq_gu_rows_prepped_one(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* act, int nt,
+                             float* const* out, int r0, int r1, bool up);
+/// stq_down_rows_prepped in two steps: the rows [r0, r1), both rounded up to 32, before the output's Hadamard; then,
+/// once all their rows are there, the finish of the 128-row output blocks [b0, b1).
+void stq_down_rows_prepped_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                               float* const* out, int r0, int r1);
+void stq_down_finish_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* out, int b0,
+                            int b1);
 void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
                           float* const* u_buf, float* const* ff);
+/// For an expert whose down projection is STQ too: stq_gu_finish_swiglu with ff = g_buf, then the down projection's
+/// stq_prep of ff into d_act, over the 128-row blocks [b0, b1) of the intermediate only. A block needs only its own gate
+/// and up rows, and the values are those of the whole-expert calls.
+void stq_gu_finish_prep_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
+                               float* const* u_buf, Exl3Act* const* d_act, int b0, int b1);
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); the same contract as exl3_down_rows.
 void stq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                    float* const* out, int r0, int r1);
+/// Double-precision dense PAIR1 reference for arbitrary n_in, n_out (multiples of 128, no kExl3MaxN cap):
+/// y[t * ld_y + r] = (H_128 (inner^T (H_128 (suh * x[t]))))_r * svh[r].
+void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16, int n_in,
+                       int n_out, const float* x, int ld_x, int nt, float* y, int ld_y);
+/// Dense PAIR1 product on CPU ISA `isa` for arbitrary n_in, n_out (multiples of 128, no kExl3MaxN cap): chunks n_in
+/// in slices of at most kExl3MaxN so matrices wider than kExl3MaxN (such as K = 19968) match the SIMD path.
+void stq_dense_rows_cpu(Exl3Isa isa, int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16,
+                        int n_in, int n_out, const float* x, int ld_x, int nt, float* y, int ld_y);
 
 /// Gate, up and SwiGLU of one expert blob: ff[t][r] = silu(g) * u over the 128-row blocks that start in [r0, r1);
 /// x[t] is the token's n_embd floats.
@@ -178,9 +218,9 @@ void rows_avx2_vnni(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a,
 void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 // the same values as the plain C++ in exl3_cpu.cpp
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
-void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
-void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_stq_neon(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
 void prep_exl3_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void rows_neon(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void finish_neon(float* v, const uint8_t* svh_f16, int r0, int r1);

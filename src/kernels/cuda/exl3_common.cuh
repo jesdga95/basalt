@@ -26,7 +26,7 @@ constexpr int kHad = cpu::kExl3Had;
 
 // The two fp16 weights of a PAIR1 codeword, low half first, scaled by 4096.0h (0x6c00) into normal fp16 range so
 // HMMA never hits FP16 subnormal inputs (e == 0 happens on ~25% of halves before scaling).
-// All 21 PAIR1 rates have rot in {3, 19}; pre-swapping mask1's 16-bit halves for rot == 19 collapses all rates to
+// All 25 PAIR1 rates have rot in {3, 19}; pre-swapping mask1's 16-bit halves for rot == 19 collapses all rates to
 // an immediate rot = 3 because __hadd2(lo, hi) is commutative in the two halves.
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
@@ -45,11 +45,16 @@ __device__ __forceinline__ uint32_t pair_bits(uint32_t cw, uint32_t mult, uint32
     return pair_bits_rot3(cw, mult, mask0, m1);
 }
 
-// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64).
+// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64), with
+// n = 16, 18, 20, 22 prepended reusing the n24/n26 row.
 struct PairRow {
     uint32_t mult, rot, mask0, mask1;
 };
-constexpr PairRow kPairRows[21] = {
+constexpr PairRow kPairRows[25] = {
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n16
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n18
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n20
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n22
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n24
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n26
     {0x7AA2BE15u, 3, 0x8ED78C13u, 0x8ECE8C03u},   // n28
@@ -72,7 +77,7 @@ constexpr PairRow kPairRows[21] = {
     {0xE2C7FC0Du, 19, 0x8F408FA0, 0x8F118FC9u},   // n62
     {0xE2C7FC0Du, 19, 0x8F408FA0, 0x8F118FC9u},   // n64
 };
-__host__ __device__ constexpr PairRow pair_row(int n) { return kPairRows[(n - 24) / 2]; }
+__host__ __device__ constexpr PairRow pair_row(int n) { return kPairRows[(n - cpu::kStqPairMinN) / 2]; }
 __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
     return p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
 }

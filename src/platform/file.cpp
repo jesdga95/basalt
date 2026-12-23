@@ -23,6 +23,7 @@
 #include <unordered_set>
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
+#include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
@@ -221,13 +222,13 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
 }
 
 bool file_size(const std::string& path, uint64_t& out) {
-    WIN32_FILE_ATTRIBUTE_DATA d{};
-    if (!GetFileAttributesExW(to_wide_path(path).c_str(), GetFileExInfoStandard, &d)) return false;
-    if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;   // stat's S_ISREG, in the form Windows gives
-    ULARGE_INTEGER sz;
-    sz.HighPart = d.nFileSizeHigh;
-    sz.LowPart = d.nFileSizeLow;
-    out = sz.QuadPart;
+    // Both calls follow a symbolic link, as the opens do; file attributes describe the link itself.
+    const std::filesystem::path p(to_wide_path(path));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) return false;   // file_size alone also answers for a directory
+    const uint64_t bytes = std::filesystem::file_size(p, ec);
+    if (ec) return false;
+    out = bytes;
     return true;
 }
 
@@ -300,6 +301,39 @@ namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(to_wide_path(utf8)); }
 std::string fs_name(const std::filesystem::path& p) { return to_utf8(p.filename().wstring().c_str()); }
 }  // namespace
+
+namespace {
+bool lock_file_with(const std::string& path, FileLock& out, DWORD flags) {
+    const HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.handle = (intptr_t) h;
+    return true;
+}
+}  // namespace
+
+bool lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, 0);
+}
+
+bool try_lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, LOCKFILE_FAIL_IMMEDIATELY);
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    const HANDLE h = (HANDLE) lock.handle;
+    OVERLAPPED ov{};
+    UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle(h);
+    lock.handle = -1;
+}
 
 bool make_dirs(const std::string& path) {
     // the new directories take the parent's inherited access list
@@ -432,6 +466,38 @@ namespace {
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(utf8); }
 std::string fs_name(const std::filesystem::path& p) { return p.filename().string(); }
 }  // namespace
+
+namespace {
+bool lock_file_with(const std::string& path, FileLock& out, int flags) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    // flock locks the open file description: a second open in the same process waits like another process does
+    int r;
+    do r = ::flock(fd, LOCK_EX | flags);
+    while (r != 0 && errno == EINTR);
+    if (r != 0) {
+        ::close(fd);
+        return false;
+    }
+    out.handle = fd;
+    return true;
+}
+}  // namespace
+
+bool lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, 0);
+}
+
+bool try_lock_file(const std::string& path, FileLock& out) {
+    return lock_file_with(path, out, LOCK_NB);
+}
+
+void unlock_file(FileLock& lock) {
+    if (lock.handle == -1) return;
+    const int fd = (int) lock.handle;
+    ::close(fd);
+    lock.handle = -1;
+}
 
 bool make_dirs(const std::string& path) {
     // each missing directory is made owner-only; existing ones keep their mode

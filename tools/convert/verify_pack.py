@@ -206,9 +206,9 @@ def parse_index(text: bytes) -> dict:
 
 
 def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
-    """`max_ram` (bytes): budget the standard verifier's worker buffers, besides interpreter and metadata overhead.
-    With this option, ordinary reads replace file mappings, dense conversions run in chunks, and worker count is
-    lowered to fit (RAM_PER_WORKER each). On Windows the process working set also gets that hard maximum."""
+    """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
+    `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
+    process working set also gets that hard maximum."""
     if max_ram is not None and max_ram < RAM_PER_WORKER:
         raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
     m = ModelFile(pack)
@@ -225,8 +225,7 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
 def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -> bool:
     t0 = time.time()
     w = max(1, int(workers))
-    bounded = max_ram is not None
-    if bounded:
+    if max_ram is not None:
         w = min(w, int(max_ram) // RAM_PER_WORKER)
     problems: list[str] = []
 
@@ -251,33 +250,21 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
-    # Pre-warm shard memmaps on the main thread so worker threads only read src._maps.
-    if not bounded:
-        for name, (_, _, p) in src.where.items():
-            if name not in src.short and p not in src._maps:
-                src._maps[p] = np.asarray(np.memmap(p, dtype=np.uint8, mode="r"))
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
-    file_maps = {} if bounded else {q: np.asarray(np.memmap(q, dtype=np.uint8, mode="r")) for q in m.parts}
     print(f"{pack}: {len(m.names())} sections in {len(m.parts)} file(s), {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
     print("sections:")
     with ThreadPoolExecutor(max(1, min(len(m.names()), w))) as ex:
-        sums = dict(zip(m.names(), ex.map(lambda n: m.verify(n, CMP_CHUNK) if bounded else m.verify(n), m.names())))
+        sums = dict(zip(m.names(), ex.map(lambda n: m.verify(n, CMP_CHUNK), m.names())))
     for name in m.names():
         off, size = m.section(name)
         ok = sums[name] and off % SECTION_ALIGN == 0
         print(f"  {name:<24} {off:>16} {size:>16}  {'sha256 ok' if sums[name] else 'sha256 MISMATCH'}")
         if not ok:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
-
-    section_views = {} if bounded else \
-        {n: file_maps[q][off:off + size] for n in m.sections for q, off, size in [m.at(n)]}
-
-    def section_view(name):
-        return section_views[name]
 
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
@@ -370,34 +357,12 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
 
-    # bytes: one task per tensor
-    def pack_bytes_equal(raw: np.ndarray, loc) -> bool:
-        sec = section_view(loc[0])
-        if loc[0] in ("experts", "mtp/experts"):
-            _, off, blob, n_exp, ro, per = loc
-            if off < 0 or blob < 0 or n_exp < 0 or ro < 0 or per < 0 or raw.size != n_exp * per:
-                return False
-            if n_exp == 0 or per == 0:
-                return True
-            raw_2d = raw.reshape(n_exp, per)
-            if ro + per <= blob and off + n_exp * blob <= sec.size:
-                pack_2d = sec[off:off + n_exp * blob].reshape(n_exp, blob)[:, ro:ro + per]
-                return _bytes_equal_2d(raw_2d, pack_2d)
-            for e in range(n_exp):
-                a = off + e * blob + ro
-                if a + per > sec.size or not _bytes_equal(raw_2d[e], sec[a:a + per]):
-                    return False
-            return True
-        off, n = loc[1], loc[2]
-        if off < 0 or n < 0 or raw.size != n or off + n > sec.size:
-            return False
-        return _bytes_equal(raw, sec[off:off + n])
-
-    reader = _Reader() if bounded else None
-    file_size = {}
+    # Read native tensor bytes in bounded windows rather than retaining mappings of both files.
+    reader = _Reader()
+    file_size = dict(zip(src.paths, src.sizes))
 
     def source_range(name):
-        """The bounded path's stand-in for src.bytes(name): (shard, offset, the bytes the shard really holds)."""
+        """(shard, offset, the bytes the shard really holds) for a source tensor."""
         p, a, n = src.abs_range(name)
         if p not in file_size:
             file_size[p] = Path(p).stat().st_size
@@ -434,8 +399,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             return False
         return reader.equal((raw[0], raw[1]), (q, sec_off + off), n)
 
-    def one_bounded(name):
-        if name in src.short:
+    def one(name):
+        if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
             return name, None
         rng = source_range(name)
         t = src.where[name][1]
@@ -456,14 +421,20 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             path, offset, size = rng
             if size % block_bytes:
                 return name, False
-            source_hash = hashlib.sha256()
+            src_sha = converted[name].get("source_sha256")
+            single_chunk = size <= chunk
+            source_hash = hashlib.sha256() if (src_sha is not None and not single_chunk) else None
+            got_sha = None
             out_at = 0
             for i in range(0, max(1, size), chunk):
                 n = min(chunk, size - i)
                 raw = reader.read(path, offset + i, n)
                 if raw.size != n:
                     return name, False
-                source_hash.update(raw)
+                if source_hash is not None:
+                    source_hash.update(raw)
+                elif src_sha is not None and single_chunk:
+                    got_sha = sha(raw)
                 got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
                 if isinstance(got, str):
                     return name, False
@@ -473,39 +444,13 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                             not reader.equal(exp_bytes, (q, at + out_at), exp_bytes.size):
                         return name, False
                 out_at += exp_bytes.size
-            src_sha = converted[name].get("source_sha256")
-            if any(out_at != length for _, _, length, _ in converted_locs) or \
-                    (src_sha is not None and src_sha != source_hash.hexdigest()):
+            if any(out_at != length for _, _, length, _ in converted_locs):
                 return name, False
-        return name, True
-
-    def one(name):
-        if bounded:
-            return one_bounded(name)
-        if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
-            return name, None
-        raw = np.asarray(src.bytes(name), dtype=np.uint8).reshape(-1)
-        t = src.where[name][1]
-        conv_res = None
-        raw_sha = None
-        for loc in where[name]:
-            if loc[0] in ("dense", "mtp/dense") and name in converted:
-                if conv_res is None:
-                    got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
-                    if isinstance(got, str):
-                        return name, False
-                    conv_res = (got[0], len(got[1]), np.frombuffer(got[1], dtype=np.uint8))
-                exp_k, exp_len, exp_bytes = conv_res
-                if loc[3] != exp_k or loc[2] != exp_len or not pack_bytes_equal(exp_bytes, loc):
+            if src_sha is not None:
+                if source_hash is not None:
+                    got_sha = source_hash.hexdigest()
+                if src_sha != got_sha:
                     return name, False
-                src_sha = converted[name].get("source_sha256")
-                if src_sha is not None:
-                    if raw_sha is None:
-                        raw_sha = sha(raw)
-                    if src_sha != raw_sha:
-                        return name, False
-            elif not pack_bytes_equal(raw, loc):
-                return name, False
         return name, True
 
     todo = [n for n in where if n in src.where]
@@ -524,8 +469,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                 if done % 200 == 0:
                     print(f"  {done}/{len(todo)} tensors checked", flush=True)
     finally:
-        if reader is not None:
-            reader.close()
+        reader.close()
+        src.close()
     print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
 
     # summary by role
@@ -582,8 +527,7 @@ def _main(argv=None) -> int:
                     help="the source GGUF file(s), in shard order (repeat per shard)")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
-                         "tensor at a time). Without --max-ram the pack and the source GGUFs are mapped whole, and on "
-                         "Windows the pages read stay in the process's memory until the run ends")
+                         "tensor at a time in bounded slices)")
     ap.add_argument("--max-ram", type=parse_size, metavar="SIZE",
                     help="comparison-buffer budget, e.g. 4G (minimum 64M): read tensors in slices, with at most "
                          "one worker per 64 MiB. Metadata and interpreter overhead are additional; on Windows "

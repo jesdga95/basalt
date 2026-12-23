@@ -138,7 +138,7 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
     std::vector<int32_t> old_ids(300);
     for (size_t i = 0; i < old_ids.size(); ++i) old_ids[i] = (int32_t) (i * 3 + 1);
     const SavedConversation old = chat(old_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
-    const SavedConversation same = image(old_ids, {});
+    const SavedConversation same = chat(old_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
     std::vector<int32_t> longer_ids = old_ids;
     longer_ids.resize(5000, 19);
     const SavedConversation longer = chat(longer_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
@@ -198,8 +198,8 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
         const auto updated = d.best(prompt.data(), prompt.size(), {}, true);
         SavedConversation replacement;
         CHECK(updated.tokens == (int64_t) old_ids.size() && d.load(updated, replacement, err));
-        CHECK(same_state(replacement.live, same.live) && same_kv(replacement.kv, same.kv));
-        CHECK(d.stats().files == 2 && files_of(dir, 0).size() == 2 && files_of(dir, 's').empty());
+        CHECK(same_state(replacement.live, same.checkpoints[0]) && same_kv(replacement.kv, same.kv));
+        CHECK(d.stats().files == 2 && files_of(dir, 0).size() == 2 && files_of(dir, 's').size() == 1);
     }
     remove_dir(dir);
     // what a write that was cut short left behind goes at open once it is an hour old; a newer one may be in progress
@@ -260,6 +260,87 @@ void index_before_name(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// A host allocation that fails while a conversation is read back (Windows refuses one at its commit limit, whatever
+// RAM is free) ends that load with an error, not with an exception out of the store: the file stays, and the next load
+// of the same match reads it.
+void failed_allocation_in_load(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.write(source(x), err));
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    CHECK(m.tokens == (int64_t) ids.size());
+    SavedConversation got;
+    fail_new_of = ids.size() * sizeof(int32_t);   // the entry's tokens, copied at the start of the read
+    CHECK(!st.load(m, got, err) && err == "conversation store: allocation failed");
+    CHECK(fail_new_of == 0 && st.stats().files == 1);
+    fail_new_of = 0;
+    CHECK(st.load(m, got, err));
+    CHECK(same_state(got.live, x.live) && same_kv(got.kv, x.kv));
+    remove_dir(dir);
+}
+
+// A host allocation that fails inside the background writer() thread drops the queued write cleanly instead of
+// terminating the process; the store stays usable and a later write succeeds and reloads.
+void failed_allocation_in_writer(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    uint64_t table_bytes = 0;
+    {
+        Store probe;
+        CHECK(probe.open(dir + "-probe", id, 1ull << 30, err));
+        CHECK(probe.write(source(x), err));
+        const std::vector<std::string> files = files_of(dir + "-probe", 0);
+        CHECK(files.size() == 1);
+        if (!files.empty()) {
+            const std::string path = dir + "-probe/" + files[0];
+            uint64_t file_bytes = 0;
+            conversation_store_format::ReadFd rf(path);
+            conversation_store_format::Header h{};
+            std::vector<conversation_store_format::Section> tab;
+            std::vector<uint64_t> hashes;
+            CHECK(rf.fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
+                  conversation_store_format::read_index(rf.fd, file_bytes, h, tab, hashes, err));
+            table_bytes = h.table_bytes;
+        }
+        remove_dir(dir + "-probe");
+    }
+    CHECK(table_bytes > 0);
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        CHECK(st.put(SavedConversation(x), 1ull << 30));
+        fail_new_of = x.kv.size() * 5 * sizeof(uint64_t);   // fails rates(img.kv.size()) inside write_job()
+    }
+    st.flush();
+    CHECK(fail_new_of == 0);
+    fail_new_of = 0;
+    CHECK(st.stats().dropped == 1 && st.stats().files == 0 && st.queued_bytes() == 0 && files_of(dir, 0).empty());
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        CHECK(st.put(SavedConversation(x), 1ull << 30));
+        fail_new_of = table_bytes;   // fails table.resize() inside writer()'s post-write read_index()
+    }
+    st.flush();
+    CHECK(fail_new_of == 0);
+    fail_new_of = 0;
+    CHECK(st.stats().dropped == 2 && st.stats().files == 0 && st.queued_bytes() == 0 && files_of(dir, 0).empty());
+    CHECK(st.put(SavedConversation(x), 1ull << 30));
+    st.flush();
+    CHECK(st.stats().files == 1);
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    SavedConversation got;
+    CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
+    CHECK(same_state(got.live, x.live) && same_kv(got.kv, x.kv));
+    remove_dir(dir);
+}
+
 // A match names its entry: once the index has changed under it, a load reads that entry where it is now, and refuses
 // once it has left the index, never reading the conversation that took its place.
 void stale_match(const std::string& dir, uint64_t id) {
@@ -271,11 +352,6 @@ void stale_match(const std::string& dir, uint64_t id) {
     };
     const std::vector<int32_t> a_ids = ids_of(9001, 1), b_ids = ids_of(9001, 2);
     const SavedConversation b = image(b_ids, {1000});
-    const auto next_turn = [](std::vector<int32_t> ids) {
-        const size_t turn = ids.size();
-        for (int i = 0; i < 5000; ++i) ids.push_back(11 + i);
-        return image(ids, {1000, turn});
-    };
     Store st;
     CHECK(st.open(dir, id, 1ull << 30, err));
     CHECK(st.put(image(a_ids, {1000}), 1ull << 30) && st.put(SavedConversation(b), 1ull << 30));
@@ -283,17 +359,17 @@ void stale_match(const std::string& dir, uint64_t id) {
     const std::vector<int32_t> p = prompt_at(b_ids, b_ids.size());
     const auto m = st.best(p.data(), p.size(), {}, true);
     CHECK(m.tokens == (int64_t) b_ids.size());
-    // a's next turn takes a's place: b's moves
-    CHECK(st.put(next_turn(a_ids), 1ull << 30));
+    // Rewriting a replaces its entry and shifts b.
+    CHECK(st.put(image(a_ids, {1000}), 1ull << 30));
     st.flush();
     SavedConversation got;
     CHECK(st.load_bytes(m) > 0 && st.load(m, got, err));
     CHECK(got.live.ids == b_ids && same_state(got.live, b.live) && same_kv(got.kv, b.kv));
-    // b's next turn takes b's: the match is gone
-    CHECK(st.put(next_turn(b_ids), 1ull << 30));
+    // Rewriting b invalidates its old match.
+    CHECK(st.put(SavedConversation(b), 1ull << 30));
     st.flush();
     CHECK(st.load_bytes(m) == 0 && !st.load(m, got, err));
-    CHECK(st.stats().files == 2 && st.stats().dropped == 2);
+    CHECK(st.stats().files == 2 && st.stats().evicted == 0);
     remove_dir(dir);
 }
 

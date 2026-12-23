@@ -23,7 +23,7 @@ needs 3.24.
 ## The server's Python environment
 
 The `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
-packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12+ when the machine has none.
+packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12-3.14 when the machine has none.
 `basalt serve` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
 again after `pyproject.toml` or `uv.lock` changes, or when `.venv` is deleted.
 
@@ -81,6 +81,42 @@ compile takes up to about 1 GB); give the number, as in `cmake --build build -j 
 
 The generator is fixed when a build folder is first configured: to change it, configure into a new folder or delete the old one.
 
+## Optional host optimizations
+
+These three settings are disabled by default and work independently on Linux with GCC for C, C++ and the nvcc host passes.
+Use a separate worktree for each build that needs its own `bin/`. Replace `PACK` with the model file.
+
+- `-DBASALT_HOST_TUNE=<cpu>` passes `-mtune=<cpu>` to C, C++ and the nvcc host compiler. For example, use
+  `-DBASALT_HOST_TUNE=znver5` or `-DBASALT_HOST_TUNE=skylake`. CMake checks that all three accept the target.
+  Tuning preserves the baseline ISA, per-file vector flags and runtime CPU checks. To restore the compiler default,
+  reconfigure with `-DBASALT_HOST_TUNE=`.
+- `-DBASALT_PGO=GENERATE` instruments C and C++ with thread-safe counters. Train on representative requests and
+  reconfigure the same build folder with `-DBASALT_PGO=USE` to read its `pgo/` profiles. Keep the source, compiler,
+  paths and other options fixed between stages. Use a fresh build folder when any of them change.
+
+```sh
+cmake -S . -B build-pgo -G Ninja -DBASALT_MODELS=mistral5 -DBASALT_PGO=GENERATE
+cmake --build build-pgo --target basalt-bench
+bin/basalt-bench --model PACK -t conv,struct,prose
+cmake -S . -B build-pgo -DBASALT_PGO=USE
+cmake --build build-pgo --target basalt-bench
+```
+
+- `-DBASALT_BOLT=ON` keeps relocations in `basalt` and adds two targets. Install `llvm-bolt` and its instrumentation
+  runtime. The instrumented engine writes `basalt.fdata` in the build folder at exit. Train it in one session and
+  optimize the same binary before rebuilding. The optimized copy leaves `bin/basalt` in place.
+
+```sh
+cmake -S . -B build-bolt -G Ninja -DBASALT_MODELS=mistral5 -DBASALT_BOLT=ON
+cmake --build build-bolt --target basalt-bench bolt-instrument
+bin/basalt-bench --engine bin/basalt-instrument --model PACK -t conv,struct,prose
+cmake --build build-bolt --target bolt-optimize
+bin/basalt-bench --engine bin/basalt-bolt --model PACK -t conv,struct,prose
+```
+
+To combine all three, add `-DBASALT_HOST_TUNE=znver5 -DBASALT_BOLT=ON` to the first PGO configure. After the `USE` build,
+run the BOLT steps starting with the `bolt-instrument` build, replacing `build-bolt` with `build-pgo`.
+
 ## Building only some models
 
 `-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, the default, which builds every model, including any added later. A model left out is not compiled at
@@ -120,7 +156,7 @@ model).
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 
 - Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
-- Server tests: `uv sync --group test`, then `.venv/bin/python -m pytest serve/tests -q`.
+- Python tests: `uv sync --group test`, then `.venv/bin/python -m pytest -q` from the repository root. `pytest.ini` names `serve/tests` and `tools`, so the server, tool, converter and migration tests run in one pass. CTest runs drivers that take a native executable as an argument.
 - Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
 
 A tail over-read is a read past the last byte a tensor owns, and the driver hands out device memory in slabs, so a plain

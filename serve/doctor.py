@@ -37,8 +37,9 @@ def serves_basalt(host: str, port: int) -> bool:
     """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
     target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(url, timeout=2) as r:
+        with opener.open(url, timeout=2) as r:
             body = r.read(1 << 16)
     except urllib.error.HTTPError as e:
         body = e.read(1 << 16)
@@ -128,7 +129,8 @@ Check = tuple[str, bool, str]               # (id, ok, text)
 def settings_checks(argv: list[str]) -> list[Check]:
     """The model files and listeners, read the way the server reads them, one check per line."""
     from serve.config import build_parser, model_settings
-    from serve.server import check_listener, check_web_listener, model_file_problems
+    from serve.server import check_listener, check_web_listener
+    from serve.start_checks import model_file_problems
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
     if config and not os.path.isfile(config):
@@ -142,18 +144,21 @@ def settings_checks(argv: list[str]) -> list[Check]:
     if not checks:
         checks = [("model", True, f"model: {m.model}") for m, *_rest in settings if m.model]
     a = settings[0][0]
-    try:
-        check_listener(a.host, a.port, "--port")
-    except ValueError as e:
-        checks.append(("port", False, str(e)))
-    except OSError as e:
-        if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
-            checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
-        else:
-            checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
-                                          "or give another with --port N"))
+    if a.listen_fd is not None:                         # the socket is passed in at start: no port to bind
+        checks.append(("port", True, f"--listen-fd {a.listen_fd}: the socket is passed in, no port is bound"))
     else:
-        checks.append(("port", True, f"port {a.port} on {a.host} is free"))
+        try:
+            check_listener(a.host, a.port, "--port")
+        except ValueError as e:
+            checks.append(("port", False, str(e)))
+        except OSError as e:
+            if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
+                checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
+            else:
+                checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
+                                              "or give another with --port N"))
+        else:
+            checks.append(("port", True, f"port {a.port} on {a.host} is free"))
     try:
         web_host = check_web_listener(a)
     except ValueError as e:

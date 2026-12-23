@@ -136,6 +136,50 @@ size_t KernelOps::cache_bytes(int64_t positions) const {
     return total;
 }
 
+// A checkpoint carries the window ring and the unfinished compressor group.
+// Only complete rows below `positions` belong to the prefix (the spare row in
+// cache_rows may already contain tokens from the source slot's next turn).
+// Ordering: `src_stream` is synchronized before copying and `dst_stream` is
+// drained before returning so neither slot races on the copied rows.
+bool KernelOps::copy_prefix(const LayerOps& from, int64_t positions, void* src_stream, void* dst_stream, std::string& err) {
+    const auto* src = dynamic_cast<const KernelOps*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || src->card_ != card_ || positions <= 0 ||
+        positions > src->backed_positions_ || positions > backed_positions_) {
+        err = "deepseek41: invalid slot prefix copy geometry";
+        return false;
+    }
+    core::OnDevice here(dev_);
+    cudaError_t ce = cudaStreamSynchronize((cudaStream_t) src_stream);
+    if (ce != cudaSuccess) {
+        err = std::string("deepseek41: copy_prefix src sync: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    const auto st = (cudaStream_t) dst_stream;
+    for (size_t il = 0; il < pk_.size(); ++il) {
+        if (pk_[il].empty()) continue;
+        const uint64_t rows = (uint64_t) positions / (uint64_t) g_.compress_ratio[il];
+        if (!rows) continue;
+        ce = cudaMemcpyAsync(comp_kv_[il], src->comp_kv_[il], rows * lat_b_, cudaMemcpyDeviceToDevice, st);
+        if (ce != cudaSuccess) {
+            err = std::string("deepseek41: copy_prefix comp_kv: ") + cudaGetErrorString(ce);
+            break;
+        }
+        ce = cudaMemcpyAsync(comp_ik_[il], src->comp_ik_[il], rows * idx_b_, cudaMemcpyDeviceToDevice, st);
+        if (ce != cudaSuccess) {
+            err = std::string("deepseek41: copy_prefix comp_ik: ") + cudaGetErrorString(ce);
+            break;
+        }
+    }
+    // Drain even a partial copy before either session can run again.
+    const cudaError_t se = cudaStreamSynchronize(st);
+    if (ce != cudaSuccess) return false;
+    if (se != cudaSuccess) {
+        err = std::string("deepseek41: copy_prefix dst sync: ") + cudaGetErrorString(se);
+        return false;
+    }
+    return true;
+}
+
 // Each kv-source layer as a K/V entry: its latents and index keys by row, a row being `ratio` cells, tagged with
 // the rows' format.
 bool KernelOps::save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) {
@@ -433,6 +477,20 @@ void KernelOps::trim_to(int64_t keep) {
 uint64_t KernelOps::kv_backing() const {
     uint64_t n = fixed_.backing();
     for (const core::PooledKv& p : pk_) n += p.backing();
+    return n;
+}
+
+uint64_t KernelOps::kv_pool_held() const {
+    uint64_t n = fixed_.pool_held();
+    for (const core::PooledKv& p : pk_) n += p.pool_held();
+    return n;
+}
+
+uint64_t KernelOps::kv_growth(int64_t positions) const {
+    if (positions <= backed_positions_) return 0;
+    uint64_t n = fixed_.growth(1);
+    for (int il = 0; il < g_.n_layers; ++il)
+        if (!pk_[(size_t) il].empty()) n += pk_[(size_t) il].growth(rows_of(il, positions));
     return n;
 }
 

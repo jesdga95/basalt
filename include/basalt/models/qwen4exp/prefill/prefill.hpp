@@ -16,15 +16,18 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/weights.hpp"
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <algorithm>
 #include <vector>
 
 namespace basalt::core { class PeerExperts; }
+namespace basalt::kernels { struct TpSync; }
 namespace basalt::kernels::cpu { class ExpertPool; }
 
 namespace basalt::prefill {
@@ -45,6 +48,23 @@ struct PrefillStats {
 }  // namespace basalt::prefill
 namespace basalt::core { class MtpDrafter; }
 namespace basalt::prefill {
+
+/// Host-side double-buffered PLE row handoff from TP=2 Rank 0 to Rank 1 so only Rank 0 reads the SSD.
+struct TpPleShare {
+    std::mutex mu;
+    std::condition_variable cv;
+    const float* r0_ptr[2] = {nullptr, nullptr};
+    int64_t r0_ready_c0[2] = {-1, -1};
+    int64_t r1_done_c0[2] = {-1, -1};
+    bool r0_ok[2] = {false, false};
+    bool aborted = false;
+
+    void abort() {
+        std::lock_guard<std::mutex> lk(mu);
+        aborted = true;
+        cv.notify_all();
+    }
+};
 
 class Prefill {
 public:
@@ -109,14 +129,39 @@ public:
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
 
+    /// Tensor mode: this rank's half of every layer, its FP32 partials summed with the other rank's over `sync`.
+    void set_tp(const kernels::TpSync* sync);
+    /// Share Rank 0's gathered PLE host rows with Rank 1 so TP=2 never double-reads the PLE table from SSD.
+    void set_tp_ple_share(TpPleShare* share);
+
+    /// Host-to-device copy rate in GB/s for pricing streamed KV history staging. When unset (or <= 0), `init` uses
+    /// the card's fixed driver link estimate (`device_rates`).
+    void set_link_gbps(double gbps);
+
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
     static void set_pinned_share(double share);
 
     /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
-    /// computes the rows of its own); before init, which sizes the buffers by it.  One card: every expert is routed
-    /// from a few hundred tokens on, so streaming them all costs the same as staging the routed ones and spares each
-    /// layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it keep the peer's share.
+    /// computes the rows of its own); before init, which sizes the buffers by it.
+    ///
+    /// Choosing it.  The two modes cost, for a chunk of T tokens:
+    ///   streamed:  t_s(T) = max(B / P, g * T + f)
+    ///              every expert not resident in VRAM crosses the link once per layer whatever T is (B bytes over a
+    ///              link of P bytes/s), and the fused v2 kernels compute them at g per token beside the copies
+    ///   staged:    t_r(T) ~= t_r(T0) + s * (T - T0)
+    ///              only the routed experts are copied and the CPU computes a share of them (cpu_share_now); the GPU
+    ///              runs MMQ on the rest.  At a few thousand tokens nearly every expert of a layer is routed
+    ///              anyway, so this saves link bytes only through the CPU's share, and its cost grows with T at a slope
+    ///              s set by the CPU, its RAM and MMQ - not by the link.
+    /// Streaming pays from the T where the staged cost reaches the streamed floor B / P:
+    ///   T* ~= T0 + (B / P - t_r(T0)) / s
+    /// B / P follows from the resident set and the link's probed speed; s and t_r(T0) must be measured.  The default is
+    /// the first measured chunk size past T*.  T* moves with B and P: a larger expert cache lowers B and T*, a slower
+    /// link raises B / P and T*, and a faster CPU or GPU MMQ lowers s and raises T*.
+    /// One card: every expert is routed from a few hundred tokens on, so streaming them all costs the same as staging
+    /// the routed ones and spares each layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it
+    /// keep the peer's share.
     static constexpr int64_t kStreamAllMinDefault = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
     /// One card on a slow link raises the size with the link's time per pass (load/helpers' stream_all_min_for_gbps),
@@ -132,14 +177,16 @@ public:
     static double pinned_share();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    /// `tp`: use the TP=2 shared scratch layout and omit the staging ring for resident experts.
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                 bool tp = false);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity);
+                            uint64_t* used, uint64_t* capacity, bool tp = false);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
@@ -241,6 +288,7 @@ public:
 private:
     struct Run;
     friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
+    friend struct PrefillCancelStreamSyncTest;   // inspects history_copy directly for deterministic drain tests
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);

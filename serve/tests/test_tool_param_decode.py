@@ -57,6 +57,13 @@ class ParseToolCall(unittest.TestCase):
                 "<parameter=one>\n42\n</parameter>\n</function>")
         self.assertEqual(parse_tool_call(body, TOOL).arguments, {"path": "notes/x.txt", "one": "42"})
 
+    def test_non_dict_properties_does_not_crash(self):
+        from serve.tool_calls import _tool_properties
+        for bad in (["a"], "foo", 1, True):
+            with self.subTest(properties=bad):
+                self.assertEqual(_tool_properties({"name": "f", "parameters": {"type": "object", "properties": bad}}),
+                                 {})
+
 
 class StreamedCall(unittest.TestCase):
     def run_parser(self, text, step):
@@ -189,6 +196,98 @@ class UnionParameters(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"name": "123", "every": 8}, step)
 
 
+REFS = {"name": "pin", "parameters": {"type": "object", "properties": {
+    "plain": {"type": "string"},
+    "sibling": {"$ref": "#/properties/plain"},
+    "chained": {"$ref": "#/$defs/alias"},
+    "choice": {"$ref": "#/$defs/choice"},
+    "any_null": {"anyOf": [{"$ref": "#/$defs/text"}, {"type": "null"}]},
+    "one_null": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/alias"}]},
+    "nullable": {"$ref": "#/$defs/nullable"},
+    "all": {"allOf": [{"$ref": "#/$defs/text"}]},
+    "types": {"anyOf": [{"$ref": "#/$defs/plain"}, {"$ref": "#/$defs/int"}]},
+    "int": {"$ref": "#/$defs/int"},
+    "object": {"$ref": "#/$defs/object"},
+    "empty": {"$ref": "#/$defs/empty"},
+    "true": {"$ref": "#/$defs/true"},
+    "dangling": {"$ref": "#/$defs/missing"},
+    "loop": {"$ref": "#/$defs/loop"},
+    "choice_null": {"anyOf": [{"$ref": "#/$defs/choice"}, {"type": "null"}]},
+    "choices": {"anyOf": [{"$ref": "#/$defs/choice"}, {"const": "3"}]},
+    "enums": {"anyOf": [{"$ref": "#/$defs/choice"}, {"$ref": "#/$defs/choice"}]},
+    "consts": {"oneOf": [{"$ref": "#/$defs/one"}, {"$ref": "#/$defs/two"}]},
+    "all_null": {"allOf": [{"$ref": "#/$defs/type_list"}]},
+}, "$defs": {
+    "plain": {"type": "string"},
+    "text": {"type": "string", "minLength": 1},
+    "alias": {"$ref": "#/$defs/text"},
+    "choice": {"type": "string", "enum": ["1", "2"]},
+    "one": {"type": "string", "const": "1"},
+    "two": {"type": "string", "const": "2"},
+    "type_list": {"type": ["string", "null"]},
+    "nullable": {"anyOf": [{"$ref": "#/$defs/text"}, {"type": "null"}]},
+    "int": {"type": "integer"},
+    "object": {"type": "object", "properties": {"x": {"type": "integer"}}},
+    "empty": {},
+    "true": True,
+    "loop": {"$ref": "#/$defs/loop"},
+}}}
+
+
+class RefParameters(unittest.TestCase):
+    """A parameter declared through a $ref decodes as the grammar writes it: raw text where the target is a string."""
+
+    def check(self, name, value, want, tool=REFS):
+        body = f"<function=pin>\n<parameter={name}>\n{value}\n</parameter>\n</function>"
+        text = "<tool_call>\n" + body + "\n</tool_call>"
+        with self.subTest(name=name, value=value):
+            self.assertEqual(parse_tool_call(body, tool).arguments, {name: want})
+            for step in (1, 7, len(text)):
+                p = OutputParser(thinking=False, tools=[tool], stream_tools=True)
+                events = []
+                for i in range(0, len(text), step):
+                    events += p.feed(text[i:i + step])
+                events += p.finish()
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {name: want})
+                self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{name: want}])
+
+    def test_ref_to_a_string_stays_text(self):
+        for name in ("sibling", "chained", "any_null", "one_null", "nullable", "all", "all_null", "types"):
+            for value in ("1.10", "1187654321098765433", "true", '"quoted"'):
+                self.check(name, value, value)
+        self.check("choice", "1", "1")
+
+    def test_null_is_null_only_where_null_is_a_type(self):
+        for name in ("any_null", "one_null", "nullable", "all_null"):
+            self.check(name, "null", None)
+        for name in ("sibling", "chained", "all"):
+            self.check(name, "null", "null")
+
+    def test_other_refs_stay_json(self):
+        self.check("object", '{"x": 1}', {"x": 1})
+        from serve.tool_calls import _tool_properties
+        for name in ("int", "empty", "true", "dangling", "loop"):
+            self.check(name, "7", 7)
+            self.assertEqual(_tool_properties(REFS)[name], REFS["parameters"]["properties"][name])
+
+    def test_choices_behind_a_union_ref_are_quoted(self):
+        for name in ("choice_null", "choices", "enums", "consts"):
+            self.check(name, '"1"', "1")
+        self.check("choice_null", "null", None)
+
+    def test_union_parameters_resolve_the_refs_the_grammar_keeps(self):
+        # The flattened variants keep the definitions but not the union, so a ref into the union is any JSON value.
+        tool = {"name": "pin", "parameters": {"oneOf": [{"properties": {
+            "id": {"type": "string"},
+            "kept": {"anyOf": [{"$ref": "#/$defs/text"}, {"type": "null"}]},
+            "older": {"anyOf": [{"$ref": "#/definitions/text"}, {"type": "null"}]},
+            "lost": {"anyOf": [{"$ref": "#/oneOf/0/properties/id"}, {"type": "null"}]}}}],
+            "$defs": {"text": {"type": "string"}}, "definitions": {"text": {"type": "string"}}}}
+        for name in ("kept", "older"):
+            self.check(name, "1.10", "1.10", tool)
+        self.check("lost", '"1.10"', "1.10", tool)
+
+
 class StringOrObjectUnion(unittest.TestCase):
     SCHEMA = {"name": "Send", "parameters": {"type": "object", "properties": {"message": {"anyOf": [
         {"type": "string"}, {"oneOf": [
@@ -196,14 +295,14 @@ class StringOrObjectUnion(unittest.TestCase):
             {"$ref": "#/$defs/approve"}]}]}},
         "$defs": {"approve": {"type": "object", "properties": {"type": {"const": "approve"}}}}}}
 
-    def check(self, values, expected):
+    def check(self, values, expected, schema=SCHEMA):
         params = "".join(f"<parameter=message>\n{v}\n</parameter>\n" for v in values)
         body = f"<function=Send>\n{params}</function>"
         wanted = {"message": expected}
-        self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, wanted)
+        self.assertEqual(parse_tool_call(body, schema).arguments, wanted)
         wire = "<tool_call>\n" + body + "\n</tool_call>"
         for step in (1, 7, len(wire)):
-            parser = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+            parser = OutputParser(thinking=False, tools=[schema], stream_tools=True)
             events = []
             for i in range(0, len(wire), step):
                 events += parser.feed(wire[i:i + step])
@@ -213,15 +312,30 @@ class StringOrObjectUnion(unittest.TestCase):
             self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted], step)
 
     def test_raw_text_keeps_type(self):
-        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}", ""):
+        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}",
+                      "{", "{ and } are\nbraces", "{draft} the README is out of date", "{{name}}", ""):
             self.check([value], value)
         self.check(['"{text}"'], "{text}")
+
+    def test_brace_leading_raw_text_keeps_reopened_tag(self):
+        self.check(["{draft}", "second"], "{draft}\n</parameter>\n<parameter=message>\nsecond")
 
     def test_object_keeps_type(self):
         self.check(['{"type": "stop"}'], {"type": "stop"})
         self.check(['{"type": "approve"}'], {"type": "approve"})
         # Repeated objects close separately, preserving the final object's type.
         self.check(['{"type": "stop"}', '{"type": "approve"}'], {"type": "approve"})
+        self.check(['{ "type": "stop" }', '{ "type": "approve" }'], {"type": "approve"})
+
+    def test_escaped_ref_resolves_to_decoded_key(self):
+        for ref, name in (("a~1b", "a/b"), ("a~0b", "a~b"), ("a~01b", "a~1b")):
+            schema = {"name": "Send", "parameters": {
+                "type": "object",
+                "$defs": {ref: {"type": "integer"},
+                          name: {"type": "object", "properties": {"ok": {"type": "integer"}}}},
+                "properties": {"message": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/" + ref}]}}}}
+            self.check(["42"], "42", schema)
+            self.check(['{"ok": 1}'], {"ok": 1}, schema)
 
 
 class RepeatedNonStringParameters(unittest.TestCase):
