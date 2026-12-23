@@ -917,16 +917,14 @@ def engine_args(cfg: dict) -> list[str]:
 
 
 def offload_gpu_card(cfg: dict, flag: str) -> int | None:
-    """The nvidia-smi card of an engine offload flag (`--drafter-gpu`); None when unset."""
+    """The nvidia-smi card of an engine offload flag; None when unset."""
     from serve.engine.flags import flag_int
     value = flag_int(list(cfg.get("args") or []), flag)
     return value if value is not None and value >= 0 else None
 
-
 def drafter_gpu_card(cfg: dict) -> int | None:
-    """The nvidia-smi card of the engine's --drafter-gpu flag (the drafter's card); None when unset."""
+    """The nvidia-smi card of --drafter-gpu; None when unset."""
     return offload_gpu_card(cfg, "--drafter-gpu")
-
 
 def child_env(cfg: dict) -> dict:
     """The engine environment: the --gpu cards are visible, plus the --drafter-gpu card when one is set."""
