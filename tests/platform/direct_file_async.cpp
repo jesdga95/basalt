@@ -18,6 +18,7 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 using basalt::platform::DirectFile;
@@ -375,7 +376,7 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     f.close();
 }
 
-/// Batch submission past ring capacity (600 pages > 512 SQ entries), partial validation failure, and immediate wake poll.
+/// Batch submission past the ring capacity (600 pages), partial validation failure, and immediate wake poll.
 static void test_submit_batch_and_overflow() {
     using basalt::platform::ReadRequest;
     const uint32_t page = DirectFile::alignment();
@@ -438,6 +439,91 @@ static void test_submit_batch_and_overflow() {
     check(f.wait(&w, 1, 0) == 0, "extra wake after non-blocking poll");
     f.close();
 }
+
+/// Large reads are handed out although small ones submitted after them keep completing.
+static void test_large_reads_beside_small_ones() {
+    using basalt::platform::ReadRequest;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned batch = 4, singles = 4;
+    const unsigned span = (256u << 10) / page, slots = batch * span + singles;   // pages of a large read, and in all
+    Fixture fx(slots, 0);
+    {
+        std::ofstream out(fx.name, std::ios::binary | std::ios::trunc);
+        const std::string bytes((size_t) page * slots, 'x');
+        out.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) out, "cannot write mixed fixture");
+    }
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error), error, "open for mixed reads");
+    std::vector<ReadRequest> reqs(batch);
+    for (unsigned i = 0; i < batch; ++i)
+        reqs[i] = ReadRequest{(uint64_t) i * span * page, fx.at(i * span), span * page, i};
+    check(f.submit_batch(reqs.data(), batch, error) == batch, "large reads rejected");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // its reads land before the first wait
+    auto single = [&](uint64_t tag) {
+        const unsigned at = batch * span + (unsigned) tag - batch;
+        call_ok(f.submit((uint64_t) at * page, fx.at(at), page, tag, error), error, "single read");
+    };
+    for (unsigned i = 0; i < singles; ++i) single(batch + i);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // and so do these
+    unsigned landed = 0, open = singles;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (landed < batch || open > 0) {
+        check(std::chrono::steady_clock::now() < deadline, "a landed read was held back by later ones");
+        Completion c;
+        check(f.wait(&c, 1, 5000) == 1 && c.ok, "mixed read failed");
+        check(c.bytes == (c.tag < batch ? span * page : page), "mixed read has the wrong length");
+        if (c.tag < batch) { ++landed; continue; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));   // the other single reads land meanwhile
+        if (landed < batch) single(c.tag);
+        else --open;
+    }
+    f.close();
+}
+
+#if defined(__linux__)
+/// A deep load completes when the process may not open another descriptor for it.
+static void test_deep_batch_without_descriptors() {
+    using basalt::platform::ReadRequest;
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned batch = 600;   // more than the caller's ring holds
+    Fixture fx(batch, 0);
+    {
+        std::ofstream out(fx.name, std::ios::binary | std::ios::trunc);
+        const std::string bytes((size_t) page * batch, 'x');
+        out.write(bytes.data(), (std::streamsize) bytes.size());
+        check((bool) out, "cannot write descriptor fixture");
+    }
+    for (rlim_t spare : {0, 1, 5}) {
+        DirectFile f;
+        std::string error;
+        call_ok(f.open(fx.name, error), error, "open before the limit");
+        struct Limit {
+            rlimit was{};
+            Limit() { check(getrlimit(RLIMIT_NOFILE, &was) == 0, "getrlimit"); }
+            ~Limit() { (void) setrlimit(RLIMIT_NOFILE, &was); }
+        } limit;
+        const int next = ::dup(0);
+        check(next >= 0, "dup");
+        ::close(next);
+        rlimit low = limit.was;
+        low.rlim_cur = (rlim_t) next + spare;
+        check(setrlimit(RLIMIT_NOFILE, &low) == 0, "setrlimit");
+        std::vector<ReadRequest> reqs(batch);
+        for (unsigned i = 0; i < batch; ++i) reqs[i] = ReadRequest{(uint64_t) i * page, fx.at(i), page, i};
+        check(f.submit_batch(reqs.data(), batch, error) == batch, "deep batch rejected at the limit");
+        std::vector<bool> seen(batch, false);
+        for (unsigned got = 0; got < batch; ++got) {
+            Completion c;
+            check(f.wait(&c, 1, 5000) == 1 && c.ok && c.bytes == page, "read failed at the limit");
+            check(c.tag < batch && !seen[c.tag], "wrong or repeated completion at the limit");
+            seen[c.tag] = true;
+        }
+        f.close();
+    }
+}
+#endif
 
 #if !defined(_WIN32)
 /// On file systems that reject O_DIRECT with EINVAL (such as tmpfs under /dev/shm), DirectFile falls back to buffered
@@ -601,6 +687,10 @@ int main() {
         const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
         for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
         test_submit_batch_and_overflow();
+        test_large_reads_beside_small_ones();
+#if defined(__linux__)
+        test_deep_batch_without_descriptors();
+#endif
 #if defined(_WIN32)
         test_unbuffered_descriptor();
 #else

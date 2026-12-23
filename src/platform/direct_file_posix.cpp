@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -43,8 +44,8 @@ using direct_file_detail::valid_aligned_io;
 using direct_file_detail::valid_request;
 using direct_file_detail::valid_workers;
 // ------------------------------------------------------------------------------------------------ POSIX
-// Linux submits reads through io_uring in batches (no worker threads); other POSIX hosts and restricted Linux
-// environments where io_uring_setup is unavailable fall back to a pool of threads issuing blocking preads.
+// Linux submits reads through io_uring in batches, a deep queue over several rings; other POSIX hosts and restricted
+// Linux environments where io_uring_setup is unavailable fall back to a pool of threads issuing blocking preads.
 struct DirectFile::Impl {
     int fd = -1;
     bool no_buffering = false;
@@ -220,15 +221,30 @@ struct DirectFile::Impl {
             }
         }
 
-        void drain_evfd() {
-            if (evfd < 0) return;
+        void nudge() {
+            const uint64_t one = 1;
+            ssize_t r;
+            do { r = ::write(evfd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+        }
+
+        void clear_nudge() {
             uint64_t cnt = 0;
             ssize_t r;
             do { r = ::read(evfd, &cnt, sizeof cnt); } while (r < 0 && errno == EINTR);
-            if (r == (ssize_t) sizeof cnt && cnt > 0) {
-                for (uint64_t i = 0; i < cnt; ++i)
-                    ready.push_back(Completion{DirectFile::WAKE_TAG, 0, true, 0});
+        }
+
+        void queue_read(const Pending& p) {
+            uint32_t id = 0;
+            if (!free_ids.empty()) {
+                id = free_ids.back();
+                free_ids.pop_back();
+            } else {
+                id = (uint32_t) reqs.size();
+                reqs.emplace_back();
             }
+            reqs[id] = Req{p.offset, p.buffer, p.length, 0, p.tag};
+            if (submit_error != 0) fail(id);
+            else overflow.push_back(id);
         }
 
         void pump_overflow(int fd) {
@@ -318,7 +334,133 @@ struct DirectFile::Impl {
             ready.clear();
             active = false;
         }
-    } uring;
+    } uring;   // the caller's own ring
+
+    /// A ring with a thread that submits to it and reaps it. The kernel completes a read, and on a dm-crypt volume may
+    /// decrypt it, on the CPU that submitted it, so one submitting thread would hold a deep queue to one core.
+    struct Shard {
+        Uring ring;
+        std::mutex mu;
+        std::vector<Pending> in;
+        bool stop = false;
+        std::atomic<bool> failed{false};   // its ring no longer takes reads
+        std::thread thread;
+    };
+    static constexpr unsigned kShards = 8;
+    static constexpr uint32_t kShardDepth = 64;
+    static constexpr size_t kOwnDepth = 16;              // reads in flight up to which the caller's own ring takes them:
+                                                         // a shard costs a thread switch, a long one on a busy machine
+    static constexpr size_t kShardBatch = 8;             // fewer small reads than this are not worth another shard
+    static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself
+    std::vector<std::unique_ptr<Shard>> shards;          // started by the first load that wants them
+    bool shards_tried = false;
+    size_t next_shard = 0;
+    size_t outstanding = 0;                              // accepted and not yet handed out by `wait`
+
+    void shard_loop(Shard& s) {
+        Uring& u = s.ring;
+        std::vector<Pending> take;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (s.stop) return;   // close_ring drains what the kernel still holds
+                take.swap(s.in);
+            }
+            for (const Pending& p : take) u.queue_read(p);
+            take.clear();
+            u.reap_cqes(no_buffering, false);
+            u.pump_overflow(fd);
+            u.submit_pending();
+            if (u.submit_error != 0) s.failed.store(true, std::memory_order_relaxed);
+            if (!u.ready.empty()) {
+                bool was_empty;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    was_empty = done.empty();
+                    done.insert(done.end(), u.ready.begin(), u.ready.end());
+                }
+                u.ready.clear();
+                if (was_empty) uring.nudge();
+            }
+            if (*u.cq_head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) continue;
+            struct pollfd pfds[2]{{u.ring_fd, POLLIN, 0}, {u.evfd, POLLIN, 0}};
+            (void) ::poll(pfds, 2, -1);
+            u.clear_nudge();
+        }
+    }
+
+    /// Starts as many shards as descriptors and threads allow. With none, the caller's ring takes every read.
+    void start_shards() {
+        if (shards_tried) return;
+        shards_tried = true;
+        try {
+            shards.reserve(kShards);
+            while (shards.size() < kShards) {
+                auto s = std::make_unique<Shard>();
+                if (!s->ring.init(kShardDepth)) return;
+                shards.push_back(std::move(s));
+                Shard* p = shards.back().get();
+                p->thread = std::thread([this, p] { shard_loop(*p); });
+            }
+        } catch (const std::exception&) {
+            if (!shards.empty() && !shards.back()->thread.joinable()) {
+                shards.back()->ring.close_ring(no_buffering);
+                shards.pop_back();
+            }
+        }
+    }
+
+    void stop_rings() {
+        for (auto& s : shards) {
+            { std::lock_guard<std::mutex> lk(s->mu); s->stop = true; }
+            s->ring.nudge();
+        }
+        for (auto& s : shards) {
+            s->thread.join();
+            s->ring.close_ring(no_buffering);
+        }
+        shards.clear();
+        shards_tried = false;
+        next_shard = 0;
+        outstanding = 0;
+        uring.close_ring(no_buffering);
+    }
+
+    Shard* live_shard() {
+        for (size_t i = 0; i < shards.size(); ++i) {
+            Shard& s = *shards[next_shard++ % shards.size()];
+            if (!s.failed.load(std::memory_order_relaxed)) return &s;
+        }
+        return nullptr;
+    }
+
+    /// Hands the reads to the shards when that is the faster way. False: they are the caller's ring's.
+    bool submit_to_shards(const ReadRequest* reqs, size_t count) {
+        const bool large = std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
+        if (!large && outstanding + count <= kOwnDepth) return false;
+        start_shards();
+        Shard* s = live_shard();
+        if (s == nullptr) return false;
+        const size_t part = std::max<size_t>(large ? 1 : kShardBatch, (count + shards.size() - 1) / shards.size());
+        for (size_t at = 0; at < count; at += part) {
+            if (at > 0)
+                if (Shard* next = live_shard()) s = next;   // a failed one still completes its reads, as failed
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                for (size_t i = at; i < std::min(count, at + part); ++i)
+                    s->in.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            }
+            s->ring.nudge();
+        }
+        return true;
+    }
+
+    /// Moves what the shards and `wake` left behind the caller's own completions.
+    void take_done() {
+        std::lock_guard<std::mutex> lk(mu);
+        uring.ready.insert(uring.ready.end(), done.begin(), done.end());
+        done.clear();
+    }
 #endif
 
     void worker() {
@@ -450,7 +592,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
 
 void DirectFile::close() {
 #if defined(BASALT_HAS_IO_URING)
-    impl_->uring.close_ring(impl_->no_buffering);
+    impl_->stop_rings();
 #endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
@@ -486,18 +628,11 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
             err = "DirectFile: io_uring submission failed (" + os_error_text((uint32_t) u.submit_error) + ")";
             return 0;
         }
-        for (size_t i = 0; i < accepted; ++i) {
-            uint32_t id = 0;
-            if (!u.free_ids.empty()) {
-                id = u.free_ids.back();
-                u.free_ids.pop_back();
-            } else {
-                id = (uint32_t) u.reqs.size();
-                u.reqs.emplace_back();
-            }
-            u.reqs[id] = Impl::Uring::Req{reqs[i].offset, reqs[i].buffer, reqs[i].length, 0, reqs[i].tag};
-            u.overflow.push_back(id);
-        }
+        const bool sharded = impl_->submit_to_shards(reqs, accepted);
+        impl_->outstanding += accepted;
+        if (sharded) return accepted;
+        for (size_t i = 0; i < accepted; ++i)
+            u.queue_read(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
         u.pump_overflow(impl_->fd);
         u.submit_pending();
         return accepted;
@@ -551,20 +686,15 @@ bool DirectFile::truncate(uint64_t bytes, std::string& err) {
 }
 
 void DirectFile::wake() {
-#if defined(BASALT_HAS_IO_URING)
     {
-        std::lock_guard<std::mutex> lk(impl_->uring.wake_mu);
-        if (impl_->uring.evfd >= 0) {
-            const uint64_t one = 1;
-            ssize_t r;
-            do { r = ::write(impl_->uring.evfd, &one, sizeof one); } while (r < 0 && errno == EINTR);
-            return;
-        }
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->done.push_back(Completion{WAKE_TAG, 0, true});
     }
-#endif
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->done.push_back(Completion{WAKE_TAG, 0, true});
     impl_->cv_done.notify_all();
+#if defined(BASALT_HAS_IO_URING)
+    std::lock_guard<std::mutex> lk(impl_->uring.wake_mu);
+    if (impl_->uring.evfd >= 0) impl_->uring.nudge();
+#endif
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
@@ -578,10 +708,15 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             u.reap_cqes(impl_->no_buffering, false);
             u.pump_overflow(impl_->fd);
             u.submit_pending();
-            if (u.ready.empty()) u.drain_evfd();
+            impl_->take_done();
+            if (u.ready.empty()) {
+                u.clear_nudge();   // before another look, so a later arrival nudges again
+                impl_->take_done();
+            }
             if (!u.ready.empty()) {
                 int n = 0;
                 while (n < max && !u.ready.empty()) {
+                    if (u.ready.front().tag != WAKE_TAG) --impl_->outstanding;
                     out[n++] = u.ready.front();
                     u.ready.pop_front();
                 }
