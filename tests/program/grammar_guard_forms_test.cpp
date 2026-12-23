@@ -396,5 +396,60 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
             CHECK(r.pruned && r.added && r.kept == 3 && drafts[0] == 5 && drafts[1] == 9 && drafts[2] == 6 && drafts[3] == 0);
         }
     }
+    {   // Message-per-call forced tool choice (Muse Glimmer): call_head + think=false activates eagerly from gprompt0.
+        // ids: 0 " to="  1 "fact"  2 "ping"  3 "user"  4 "self"  5 "commentary"
+        //      6 "<|message|>"  7 "<|eom|>"  8 "<|start|>"  9 "assistant"  10 "<|eot|>"
+        //      11 "<atem:function_calls>\n"  12 "<atem:invoke name=\""  13 "\">\n"
+        //      14 "</atem:invoke>\n"  15 "</atem:function_calls>"  16 "plan"
+        std::string merr;
+        const char* mv =
+            "{\"\xC4\xA0to=\": 0, \"fact\": 1, \"ping\": 2, \"user\": 3, \"self\": 4, \"commentary\": 5, "
+            "\"<|message|>\": 6, \"<|eom|>\": 7, \"<|start|>\": 8, \"assistant\": 9, \"<|eot|>\": 10, "
+            "\"<atem:function_calls>\xC4\x8A\": 11, \"<atem:invoke\xC4\xA0name=\\\"\": 12, \"\\\">\xC4\x8A\": 13, "
+            "\"</atem:invoke>\xC4\x8A\": 14, \"</atem:function_calls>\": 15, \"plan\": 16}";
+        const char* mt = "[1, 1, 1, 1, 1, 1, 3, 3, 3, 1, 3, 1, 1, 1, 1, 1, 1]";
+        ToolForm saved_tf = tool_form();
+        ToolForm mtf;
+        mtf.call_open = "<atem:function_calls>\n";
+        mtf.call_close = "</atem:function_calls>";
+        mtf.fn_open = "<atem:invoke name=\"";
+        mtf.fn_mid = "\">\n";
+        mtf.fn_close = "</atem:invoke>\n";
+        mtf.param_open = "<atem:parameter name=\"";
+        mtf.param_mid_text = mtf.param_mid_value = "\">";
+        mtf.param_close = "</atem:parameter>\n";
+        mtf.text_end = "</atem:parameter>";
+        mtf.trigger = "<atem:function_calls>";
+        mtf.call_head = " to=";
+        mtf.call_join = "<|eom|><|start|>assistant to=";
+        mtf.call_join_end = "<|message|>";
+        set_tool_form(mtf);
+        PackVocab mpv;
+        const bool v_ok = vocab_from_pack(mv, mt, 17, {10}, mpv, merr);
+        CHECK(v_ok);
+        if (v_ok) {
+            const int64_t prompt[] = {8, 9, 0};   // <|start|>assistant to=
+            const std::string req_no_think =
+                R"({"kind":"tools","tools":[{"type":"function","function":{"name":"fact"}},{"type":"function","function":{"name":"ping"}}],"tool_choice":"required","think":false})";
+            Guard g(mpv);
+            CHECK(g.begin(req_no_think, prompt, 2, merr) && g.on());
+            const int32_t head[] = {0};
+            CHECK(g.scan(head, 1, 0) == -1);
+            Draws d{{1, 2}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 1);
+            CHECK(d.allows(1) && d.allows(2) && !d.allows(3) && !d.allows(4) && !d.allows(5) && !d.allows(10));
+            const int32_t call[] = {6, 11, 12, 1, 13, 14, 15, 10};   // after redraw committed token 1 ("fact")
+            CHECK(g.scan(call, 8, 0) == -1);
+
+            const std::string req_think =
+                R"({"kind":"tools","tools":[{"type":"function","function":{"name":"fact"}},{"type":"function","function":{"name":"ping"}}],"tool_choice":"required"})";
+            Guard gl(mpv);
+            CHECK(gl.begin(req_think, prompt, 2, merr) && gl.on());
+            const int32_t think_first[] = {0, 4, 6, 16};   // " to=self<|message|>plan" stays legal before trigger
+            CHECK(gl.scan(think_first, 4, 0) == -1);
+        }
+        set_tool_form(saved_tf);
+    }
 }
 }  // namespace grammar_guard_test

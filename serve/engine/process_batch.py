@@ -113,7 +113,7 @@ class EngineBatch:
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
-        slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
+        slot, slot_gen, reserved, reserved_gen = None, None, None, None
         solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
@@ -321,7 +321,11 @@ class EngineBatch:
                         while not self.slot_q[slot].empty():
                             self.slot_q[slot].get_nowait()
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
-                            more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
+                            # A peer handing its prompt to the engine has not joined _take_control yet.
+                            # Include it in the first admission without delaying a lone request.
+                            incoming = (not out and self.info.get("continuous") and self.batch > 1
+                                        and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
+                            more = " more=1" if self.waiting or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._reset_read()
@@ -395,6 +399,8 @@ class EngineBatch:
                             sync_resume(admit0)
                         self._note_first_reused(first, last0)
                         phase = "slot" if cont else "none"
+                        # Count this admission's T before another request takes the control channel.
+                        received = len(out) - admit0 + len(pending)
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -416,8 +422,6 @@ class EngineBatch:
                     self._carry_run(carry, first, last0, True)
                     stamp_eff()
                     return
-                notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
-                gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
                 going_solo = False
                 slot_lp: list = []                       # BP lines waiting for their BT line
                 proc, q = self.proc, self.slot_q[slot]
@@ -452,6 +456,7 @@ class EngineBatch:
                     if line.startswith("BT "):
                         f = line.split()
                         tokens = f[2:]
+                        received += len(tokens)   # the consumer can close partway through this window
                         clock.window(len(tokens))           # a window with tokens: genuine progress
                         self._count_window(len(tokens))
                         lps, slot_lp[:] = list(slot_lp), []
@@ -473,12 +478,12 @@ class EngineBatch:
                         f = line.split()
                         self._note_bdone(slot, f)
                         self._bdone_last(f)
+                        self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
                         # the slot holds the prompt and every token fed (all but the last)
-                        self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
-                                   cancelled=cancel.is_set())
+                        self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
                         note(slot)
                         self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
-                        again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < cap_limit
+                        again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
                                  and not (out and out[-1] in self.eos_ids())
                                  and not (stop_soon is not None and stop_soon.is_set()))
                         self._carry_run(carry, first, last0, not again)
@@ -491,7 +496,7 @@ class EngineBatch:
                                 with self.slot_cv:
                                     self.slot_busy[slot] = False
                                     self.slot_cv.notify_all()
-                            slot, slot_gen, gen0 = None, None, None
+                            slot, slot_gen = None, None
                             extra, left = list(out), cap_limit - len(out)
                             solo_again += 1
                             break
@@ -513,6 +518,8 @@ class EngineBatch:
                     admit_line = self._drain_control(("BADM", "BWAIT"), born=born)
                     if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
                         sync_resume(admit0)
+                        # The control drain can consume the admission token before BADM.
+                        received = int(admit_line.split()[2] == "1")
                         phase = "slot"
                 if drained and phase != "slot":
                     waited = bool(admit_line and admit_line.startswith("BWAIT")) or bool(
@@ -537,7 +544,7 @@ class EngineBatch:
                 if phase == "slot":
                     self._hold(slot, 0)
                     f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                     born=slot_gen)
+                                                     born=slot_gen, received=received)
                     if f is not None:
                         self._bdone_last(f)
                         self._carry_run(carry, first, last0, True)
