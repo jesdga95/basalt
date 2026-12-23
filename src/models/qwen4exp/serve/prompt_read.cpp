@@ -208,8 +208,18 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
         return;
     }
     const auto& layout = basalt::kernels::cpu::expert_layout();
+    // Test-only failure injection: BASALT_TEST_LOAN_FAIL_BATCH=N fails the copies of batch N
+    // (0-based) as if a fill had errored there, for the multi-slot loan-return regression test.
+    static const long fail_batch = [] {
+        const char* v = std::getenv("BASALT_TEST_LOAN_FAIL_BATCH");
+        return v != nullptr ? std::atol(v) : -1L;
+    }();
     size_t batch = 0;
     for (size_t first = 0; first < job.state.entries.size();) {
+        if (static_cast<long>(batch) == fail_batch) {
+            job.copy_error = "injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)";
+            break;
+        }
         const size_t last = loan_return_batch_end(first, job.state.entries.size());
         for (size_t i = first; i < last; ++i) {
             const auto& [expert, slot] = job.state.entries[i];
