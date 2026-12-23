@@ -14,6 +14,8 @@ const BTShell = (function () {
   function viewOf(pathname) { return /(^|\/)api-monitor\/?$/.test(pathname) ? "requests" : "console"; }
 
   function show(name, focus) {
+    // a hidden Requests page has no view to show: the URL goes back to the Console, the way the bar's menu sends it
+    if (name === "requests" && BTBar.requestsHidden()) { history.replaceState(null, "", "./"); name = "console"; }
     if (name === current) return;
     const was = current && BTViews[current];
     if (was) was.stop();
