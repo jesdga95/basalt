@@ -725,7 +725,7 @@ cost-cache-hit.doc_in = "cost-cache-write"
 
 [bench]
 "-t".flag = {value = "LIST", type = "custom", section = "run"}
-"-t".help = "decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\nunder a matching JSON-array schema and passes --grammar on unless overridden); they\nalways run in that order, because draft state carries across requests: one fixture\nalone does not match a full run"
+"-t".help = "decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs conv.ids\nwith a multi-field JSON-object schema and --grammar on unless overridden); they\nalways run in that order, because draft state carries across requests: one fixture\nalone does not match a full run"
 "-t".doc = {default = "`conv,struct,prose`", text = "Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden."}
 "-p".flag = {value = "LIST", type = "custom", section = "run"}
 "-p".help = "prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)"

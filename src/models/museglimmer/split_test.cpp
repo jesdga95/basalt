@@ -380,6 +380,29 @@ int main() {
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
 
+    Pack pack;
+    pack.geo.n_embd = 6656;
+    cut.n_layers = 52;
+    check(split_ahead(pack, cut, true), "four later taps fit the projection and activation buffers");
+    cut.first[1] = 1;
+    check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
+    cut.first[1] = 26;
+    check(split_ahead(pack, cut, true), "two later taps fit");
+    cut.first[1] = 50;
+    check(split_ahead(pack, cut, true), "no later taps");
+    pack.has_stq = true;
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
+    pack.has_stq = false;
+    pack.mx8 = true;
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");
+    pack.mx8 = false;
+    check(!split_ahead(pack, one, false), "no overlap on one card");
+    cut.devices[1] = 0;
+    check(!split_ahead(pack, cut, false), "no overlap on a repeated device");
+    cut.devices = {0, 1, 2};
+    cut.first = {0, 17, 34};
+    check(!split_ahead(pack, cut, true), "no overlap on three cards");
+
     // STQ dense split & scratch sizing checks (CPU only).
     {
         Pack ps;

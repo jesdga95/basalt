@@ -118,7 +118,7 @@ class RouterStatus:
         snaps = [snap, *(r.prom_snapshot() for r in self.pools[svc][1:])]
         lookups = [s["expert_lookups"] for s in snaps if isinstance(s.get("expert_lookups"), dict)]
         if lookups:
-            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "ram", "ssd")}
+            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "bus", "ram", "ssd")}
         acc = [s["accept_pos"] for s in snaps if s.get("accept_pos")]
         if acc:
             n = max(len(x) for x in acc)
