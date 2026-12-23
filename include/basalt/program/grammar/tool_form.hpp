@@ -2,6 +2,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace basalt::program::grammar {
 
@@ -16,6 +17,9 @@ struct ToolForm {
     std::string param_close_text;                     ///< optional close for text/string parameters (defaults to param_close)
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
     std::string text_end;                             ///< what ends a parameter's free text
+    /// Optional: text no parameter's free text holds beside text_end, the start of a closing tag as the model misspells it. The
+    /// parser would end the value there and the grammar go on in it, so the reply could not end.
+    std::vector<std::string> text_never;
     /// Optional, for a model that writes each call as a message of its own: what ends one call's message and opens the next
     /// up to the tool's name (call_join NAME call_join_end, then the call). The header of the first call is no part of the
     /// grammar, which starts at the trigger.

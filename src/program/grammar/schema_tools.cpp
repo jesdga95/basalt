@@ -192,10 +192,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 }
                 if ((raw || mixed_split) && value.empty()) {
                     if (mixed_split && !split_mids) {
-                        if (object_text_rule.empty()) object_text_rule = free_text_rule(c, form.text_end, form.param_close,
-                                                                                       form.param_open, form.fn_close, false, true);
+                        if (object_text_rule.empty()) object_text_rule = free_text_rule(c, form, false, true);
                     } else if (text_rule.empty()) {
-                        text_rule = free_text_rule(c, form.text_end, form.param_close, form.param_open, form.fn_close);
+                        text_rule = free_text_rule(c, form);
                     }
                     if (raw) value = text_rule;
                 }
@@ -228,8 +227,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     if ((raw && value == text_rule) || mixed_split) {
                         const bool reserve_object = mixed_split && !split_mids;
                         std::string& strict_rule = reserve_object ? object_text_rule_strict : text_rule_strict;
-                        if (strict_rule.empty()) strict_rule = free_text_rule(c, form.text_end, form.param_close,
-                                                                            form.param_open, form.fn_close, true, reserve_object);
+                        if (strict_rule.empty()) strict_rule = free_text_rule(c, form, true, reserve_object);
                         if (strict_rule.empty()) strict_rule = reserve_object ? object_text_rule : text_rule;
                         item_strict = mixed_split
                             ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(tclose) +
@@ -290,7 +288,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                         // json_schema.cpp, a "properties" key (even {}) keeps it closed
         }
         if (extra && (extra_raw || extra_split)) {
-            if (text_rule.empty()) text_rule = free_text_rule(c, form.text_end, form.param_close, form.param_open, form.fn_close);
+            if (text_rule.empty()) text_rule = free_text_rule(c, form);
             if (extra_raw) extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         auto make_extra_param = [&]() {
