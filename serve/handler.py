@@ -97,8 +97,6 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 HTTP_BODY_S = 60.0
 # A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
 DRAIN_BODY_S = 2.0
-# Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
-# post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 # The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
 # listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
 # listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the

@@ -21,8 +21,7 @@ from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens, _clean_log_token
-from serve.handler_body import request_path
+from serve.handler_body import _checked_max_tokens, _clean_log_token, request_path
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
