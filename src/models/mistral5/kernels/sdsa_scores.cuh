@@ -3,8 +3,8 @@
 #pragma once
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
-constexpr int kIdxHeads = 4;
-constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
+constexpr int kIdxHeads = 4;   // the panels' heads (sdsa_panels.cuh)
+constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = 32;   // a wide block's queries: 8 rows a warp, 4 warps
 constexpr int kScoreLd = kIdxDim + 16;
 constexpr int kScoreTilesPerBlock = 8;   // key tiles a wide block runs, at most, when there are many
 
@@ -75,9 +75,10 @@ __device__ __forceinline__ void score_tile_issue(uint8_t (*sb)[kScoreLd], float*
 }
 
 // A block scores kScoreRows query rows against a run of 128 key tiles, one after the other (the grid strides over the tiles).
-// Warp w takes the 8 rows from 8 * (w & 3) and the 64 keys of a tile from 64 * (w >> 2): two MMA tiles of 16 A rows, the first
-// holding heads 0 and 1 of the 8 queries, the second heads 2 and 3. A thread then holds the four heads of one (query, key) in
-// its own accumulators and sums them in the order the shuffles did, (head 0 + head 1) + (head 2 + head 3), with no shuffle.
+// Warp w takes the 8 rows from 8 * (w & 3) and the 64 keys of a tile from 64 * (w >> 2): H / 2 MMA tiles of 16 A rows, tile
+// tau holding heads 2 tau and 2 tau + 1 of the 8 queries. A thread then holds the H heads of one (query, key) in its own
+// accumulators and sums them in the order the shuffles do, pairs of neighbours first ((head 0 + head 1) + (head 2 + head 3),
+// then the next four the same way and the two sums), with no shuffle.
 // Every product and sum is a separate rounding (no fused multiply add), as before. The queries' A fragments stay in registers
 // for all the tiles, and the keys of the next tile are copied in while the MMAs of this one run. kStream: the scores are more
 // than L2 holds, so they go out with evict-first stores (st.global.cs) and leave the indexer keys in L2.
@@ -87,10 +88,21 @@ __device__ __forceinline__ void st_score(float* p, float v) {
     else *p = v;
 }
 
-template <bool kStream>
+// The H products of one (query, key) summed in neighbouring pairs, the shuffles' order.
+template <int H>
+__device__ __forceinline__ float head_sum(const float (&h)[H]) {
+    static_assert(H == 4 || H == 8, "4 or 8 indexer heads");
+    const float s4 = __fadd_rn(__fadd_rn(h[0], h[1]), __fadd_rn(h[2], h[3]));
+    if constexpr (H == 4) return s4;
+    else return __fadd_rn(s4, __fadd_rn(__fadd_rn(h[4], h[5]), __fadd_rn(h[6], h[7])));
+}
+
+template <int H, bool kStream>
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    constexpr int kTau = H / 2;              // MMA tiles of the queries' heads, two heads each
+    constexpr int kJJ = H == 4 ? 2 : 1;      // key groups of 8 a part takes (fewer with more heads: the registers)
     const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3, khalf = warp >> 2;
     const int rq = r0 + (warp & 3) * 8 + g;   // this thread's query row
@@ -113,12 +125,12 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     const bool live = rq < rows && (int64_t) pos[rq] + 1 > top_k;
     const int n_row = live ? pos[rq] + 1 : 0;
     float* row_dst = scores + (size_t) rq * ld;
-    float w[kIdxHeads];
+    float w[H];
 #pragma unroll
-    for (int h = 0; h < kIdxHeads; ++h) w[h] = live ? qw[(size_t) rq * kIdxHeads + h] : 0.f;
-    uint32_t a[2][kIdxDim / 32][4];
+    for (int h = 0; h < H; ++h) w[h] = live ? qw[(size_t) rq * H + h] : 0.f;
+    uint32_t a[kTau][kIdxDim / 32][4];
 #pragma unroll
-    for (int tau = 0; tau < 2; ++tau)
+    for (int tau = 0; tau < kTau; ++tau)
 #pragma unroll
         for (int ks = 0; ks < kIdxDim / 32; ++ks)
 #pragma unroll
@@ -126,7 +138,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
                 uint32_t word = 0;
                 if (rq < rows) {
                     const float4 v = *reinterpret_cast<const float4*>(
-                        qf + ((size_t) rq * kIdxHeads + 2 * tau + (q & 1)) * kIdxDim + ks * 32 + (q >> 1) * 16 + 4 * t);
+                        qf + ((size_t) rq * H + 2 * tau + (q & 1)) * kIdxDim + ks * 32 + (q >> 1) * 16 + 4 * t);
                     word = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
                            (uint32_t) to_e4m3(v.w) << 24;
                 }
@@ -143,27 +155,31 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
             cp_async_commit();
         }
 #pragma unroll 1
-        for (int part = 0; part < 4; ++part) {   // 2 of the warp's 8 key groups at a time: fewer registers, the same order per score
-            float acc[2][2][4] = {};
+        for (int part = 0; part < 8 / kJJ; ++part) {   // kJJ of the warp's 8 key groups at a time: fewer registers, the same order per score
+            float acc[kTau][kJJ][4] = {};
 #pragma unroll
             for (int ks = 0; ks < kIdxDim / 32; ++ks) {
 #pragma unroll
-                for (int jj = 0; jj < 2; ++jj) {
-                    const uint8_t* brow = &sb[buf][khalf * 64 + (part * 2 + jj) * 8 + g][ks * 32 + 4 * t];
+                for (int jj = 0; jj < kJJ; ++jj) {
+                    const uint8_t* brow = &sb[buf][khalf * 64 + (part * kJJ + jj) * 8 + g][ks * 32 + 4 * t];
                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(brow), b1 = *reinterpret_cast<const uint32_t*>(brow + 16);
-                    mma_e4m3(acc[0][jj], a[0][ks], b0, b1);
-                    mma_e4m3(acc[1][jj], a[1][ks], b0, b1);
+#pragma unroll
+                    for (int tau = 0; tau < kTau; ++tau) mma_e4m3(acc[tau][jj], a[tau][ks], b0, b1);
                 }
             }
 #pragma unroll
-            for (int jj = 0; jj < 2; ++jj) {
-                const int kk = khalf * 64 + (part * 2 + jj) * 8 + 2 * t;
+            for (int jj = 0; jj < kJJ; ++jj) {
+                const int kk = khalf * 64 + (part * kJJ + jj) * 8 + 2 * t;
                 float s[2];
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
-                    const float h0 = __fmul_rn(w[0], fmaxf(acc[0][jj][e], 0.0f)), h1 = __fmul_rn(w[1], fmaxf(acc[0][jj][2 + e], 0.0f));
-                    const float h2 = __fmul_rn(w[2], fmaxf(acc[1][jj][e], 0.0f)), h3 = __fmul_rn(w[3], fmaxf(acc[1][jj][2 + e], 0.0f));
-                    s[e] = __fmul_rn(__fadd_rn(__fadd_rn(h0, h1), __fadd_rn(h2, h3)), sks[buf][kk + e]);
+                    float hv[H];
+#pragma unroll
+                    for (int tau = 0; tau < kTau; ++tau) {
+                        hv[2 * tau] = __fmul_rn(w[2 * tau], fmaxf(acc[tau][jj][e], 0.0f));
+                        hv[2 * tau + 1] = __fmul_rn(w[2 * tau + 1], fmaxf(acc[tau][jj][2 + e], 0.0f));
+                    }
+                    s[e] = __fmul_rn(head_sum<H>(hv), sks[buf][kk + e]);
                 }
                 const int key = key0 + kk;
                 float* dst = row_dst + key;
@@ -179,35 +195,39 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     }
 }
 
-template <bool kStream>
-__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const float* __restrict__ qf,
+// Eight heads hold twice the query fragments: one block an SM keeps them in registers.
+template <int H, bool kStream>
+__global__ void __launch_bounds__(kScoreWarps * 32, H == 4 ? 2 : 1) idx_scores_kernel(const float* __restrict__ qf,
                                                                       const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, int64_t cs,
                                                                       float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_wide_stage<kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_wide_stage<H, kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
-constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
+// Narrow (decode) stage: 16 / H rows (16 A rows of their heads) x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM.
+constexpr int kDecScoreWarps = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
+template <int H>
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
                                         int64_t ld) {
+    static_assert(H == 4 || H == 8, "4 or 8 indexer heads");
+    constexpr int kDecScoreRows = 16 / H;
     const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
     const int last = lane < kDecScoreRows && r0 + lane < rows ? pos[r0 + lane] : -1;
     const int64_t s_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
     if (s_n <= top_k || key0 >= s_n) return;
-    __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
+    __shared__ __align__(16) uint8_t sa[kDecScoreRows * H][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
     __shared__ float sks[kDecScoreKeys];
-    for (int i = threadIdx.x; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
+    for (int i = threadIdx.x; i < kDecScoreRows * H * (kIdxDim / 4); i += kDecScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
-        if (r0 + ar / kIdxHeads < rows) {
-            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
+        if (r0 + ar / H < rows) {
+            const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * H + ar) * kIdxDim + 4 * c);
             w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 | (uint32_t) to_e4m3(v.z) << 16 |
                 (uint32_t) to_e4m3(v.w) << 24;
         }
@@ -248,12 +268,13 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
             mma_e4m3(acc[j], a, b0, b1);
         }
     }
-    const int h = g & 3;
+    // A row g holds head g % H of query row g / H, A row g + 8 the same head of the row 8 / H after it
+    const int h = g % H;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        const int r = r0 + (g >> 2) + 2 * half;
+        const int r = r0 + g / H + (8 / H) * half;
         const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
-        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        const float w = live ? qw[(size_t) r * H + h] : 0.f;
         const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
 #pragma unroll
         for (int j = 0; j < kDecWarpKeys / 8; ++j)
@@ -262,15 +283,17 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
                 float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
                 v += __shfl_xor_sync(0xffffffffu, v, 4);
                 v += __shfl_xor_sync(0xffffffffu, v, 8);
+                if constexpr (H == 8) v += __shfl_xor_sync(0xffffffffu, v, 16);
                 const int kk = wbase + j * 8 + 2 * t + e;
                 if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
             }
     }
 }
 
+template <int H>
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
-    idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_decode_stage<H>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
