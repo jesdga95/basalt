@@ -445,10 +445,13 @@ class Router(RouterStatus):
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
             generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
-                if wake and self.paused:    # a pause unloaded everything, the next request can load its model
-                    self.paused = False
-                    self.cv.notify_all()
-                    return "awake"
+                if wake:
+                    if gpu is not None:
+                        raise ValueError("GPU migration requires a sleeping engine")
+                    if self.paused:        # a pause unloaded everything, the next request can load its model
+                        self.paused = False
+                        self.cv.notify_all()
+                        return "awake"
                 return "not loaded"
             svcs = list(self.slept or self.active or [self.front])
             self._sleep_control = True

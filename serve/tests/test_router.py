@@ -460,6 +460,22 @@ class PoolRouting(Base):
 
 
 class Routing(Base):
+    def test_targeted_wake_without_a_sleeping_engine_keeps_admission_paused(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        status, body = self.post("/pause", {"unload": True})
+        self.assertEqual((status, json.loads(body)), (200, {"status": "paused", "unload": "unloaded"}))
+
+        status, body = self.post("/wake", {"gpu": 999})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body)["error"]["message"], "GPU migration requires a sleeping engine")
+        self.assertTrue(self.get("/health")[1]["paused"])
+        self.assertEqual(self.chat("A")[0], 503)
+        self.assertEqual(self.order(), [("start", "A"), ("end", "A")])
+
+        status, body = self.post("/wake", {})
+        self.assertEqual((status, json.loads(body)), (200, {"status": "awake"}))
+        self.assertEqual(self.chat("A")[0], 200)
+
     def test_every_api_routes_by_name(self):
         for path in ROUTES:
             for name in ("A", "B", "A"):
