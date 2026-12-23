@@ -559,11 +559,16 @@ def build(a, Job, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     vision = not a.no_vision
     try:
-        ck = Checkpoint(a.checkpoint)
+        fitq = None
+        if any(pathlib.Path(a.checkpoint).glob("*.fitq")):
+            if any(pathlib.Path(a.checkpoint).glob("consolidated-*.safetensors")):
+                die("ambiguous Mistral 5 checkpoint: separate FITQ and safetensors sources")
+            import mistral5_fitq as fitq
+        ck = fitq.Checkpoint(a.checkpoint) if fitq else Checkpoint(a.checkpoint)
         g = Geometry(ck.params)
-        plan = Plan(ck, g, vision)
-        experts = Experts(ck, g)
-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
+        plan = (fitq.Plan if fitq else Plan)(ck, g, vision)
+        experts = (fitq.Experts if fitq else Experts)(ck, g)
+        name = a.name or ("Mistral-5-Nano FITQ to MXFP4" if fitq else "Mistral-5-Nano-Preview MXFP4")
         kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
         die(str(e))
@@ -571,7 +576,8 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(multiprocessing.Pool(a.workers)) as pool:
+        workers = contextlib.nullcontext() if fitq else drain_on_convert_error(multiprocessing.Pool(a.workers))
+        with tempfile.TemporaryDirectory() as tmp, workers as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
@@ -582,7 +588,7 @@ def build(a, Job, fingerprint, die) -> None:
                     if isinstance(blob, str):
                         raise S.ConvertError(blob)
                     yield blob
-            job.chunks("experts", expert_chunks())
+            job.chunks("experts", experts.chunks() if fitq else expert_chunks())
             job.bytes("experts.layout", experts.layout_text())
             t = time.time()
             parts, tens = [], {}
@@ -594,7 +600,7 @@ def build(a, Job, fingerprint, die) -> None:
                             if isinstance(blob, str):
                                 raise S.ConvertError(f"{tname}: {blob}")
                             yield blob
-                    parts.append(Stream(nbytes, mx_chunks()))
+                    parts.append(Stream(nbytes, plan.mx_chunks(fn) if fitq else mx_chunks()))
                 else:
                     data = fn()
                     if len(data) != nbytes:
@@ -626,6 +632,12 @@ def build(a, Job, fingerprint, die) -> None:
                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
                 },
             }
+            if fitq:
+                info = meta["checkpoint"]
+                del info["mxfp8_release"]
+                info["experts_mxfp4"] = "FITQ v1 decoded, then rounded to E2M1 with power-of-two block scales"
+                info["mxfp8_own"] = "FITQ v1 decoded and rounded to MXFP8"
+                info["fitq_weights_sha256"] = ck.reader.weights_sha256
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True

@@ -25,6 +25,31 @@ python3 tools/convert/convert.py \
 
 `--no-vision` leaves the image encoder out. The pack is 55.15 GiB with vision.
 
+### Import a Nano FITQ checkpoint (experimental)
+
+The checkpoint converter also accepts a separate directory containing one NemoChonk FITQ 1.0 file and all its
+hash-bound companion files (including `params.json` and `tekken.json`). Do not mix it with consolidated shards.
+This is **offline, lossy transcoding** to the existing pack format, not a FITQ runtime. It preserves neither the
+source bit rate nor necessarily the source model's accuracy. Prefer the original release when available.
+
+Use a trusted checkout of [FITQ reader2](https://github.com/Morrowmake/fitq/tree/231bc88e20e3c3f49fb6e76bb116a91d6ab42cad/reader2)
+on `PYTHONPATH` and install PyTorch in the converter environment. The reference reader imports the POSIX `resource`
+module for its CLI memory report; on Windows move `import resource` into `_maxrss_mb` in that checkout.
+Never add the model directory itself to `PYTHONPATH`.
+
+```sh
+export PYTHONPATH=/path/to/fitq/reader2
+export BASALT_FITQ_NANO=/path/to/nano-fitq
+python3 -m unittest discover -s tools/convert -p 'test*mistral5*.py'
+python3 tools/convert/convert.py --checkpoint "$BASALT_FITQ_NANO" --out nano-import.basalt --no-vision
+```
+
+Use `--spec 0` when serving. Only exports without a drafter are supported; the original `params.json` can still
+mention one. Routed matrices must be `packed` t2, t2p5 or t3. The importer recovers their original basis on the
+conversion GPU, then rounds blocks of 32 to MXFP4. Dense projections use computed MXFP8 scales. Validation reads
+the entire source before writing. Budget space for both files; the output can be substantially larger. The
+safetensors-specific `--verify` command does not verify this source format.
+
 - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
   one blob of its up rows and its down rows (no gate).
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
