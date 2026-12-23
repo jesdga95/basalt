@@ -1,6 +1,8 @@
 // src/prefill/q8_gemm.cu - see include/basalt/prefill/q8_gemm.hpp.
 // Blackwell TMA + int8 tensor-core GEMM for block-32 Q8_0 matrices in planes:
-// - Large shapes (>= 12 waves at 128x128): 16-warp unified 128x128 double-buffered TMA kernel (70 KiB SMEM, 128 regs, 0 spills).
+// - Large shapes (from 1024 tokens and K 512, 128x128 tiles that fill the SMs' rounds): a persistent CTA an SM over
+//   128x128 tiles, a producer warp and 8 consumer warps through a 5-stage TMA + mbarrier ring of 64 K values a stage
+//   (persist_stage).
 // - Smaller / narrower shapes: 2-CTA/SM warp-specialized 64x64 TMA kernel (35 KiB SMEM, ldmatrix.x4 A & B, 0 spills).
 // - Quantizer: vectorized 128-element warp quantizer (4 blocks of 32 floats per warp via float4/char4).
 #include "basalt/prefill/q8_gemm.hpp"
@@ -10,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -55,6 +58,7 @@ struct Args {
     Seg seg[MAX_SEG];
     const float* a_scale;
     int nseg, ntok, tok_tiles, total_tiles, k_tiles, k_blocks, a_sc_ld, epi;
+    int zero;   // 0, unknown to the compiler: the persistent kernel's issue order (persist_stage)
 };
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -97,6 +101,44 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r,
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
 }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+
+// a warp's accumulators into the segment's output (Store, Add or StoreBF16): the lane's tokens are tok0 + t_off + 16 mt
+// + (0, 8), its row pairs row0 + r_off + 8 mr, as the m16n8 mma lays them out
+template <int MT, int MR>
+__device__ __forceinline__ void store_tile(const Args& p, const Seg& seg, const float (&acc)[MT][MR][4], int tok0,
+                                           int row0, int t_off, int r_off) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + t_off + mt * 16 + h * 8;
+            if (tk >= p.ntok) continue;
+            float* orow = seg.dst + (int64_t) tk * seg.ld;
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                const int r = row0 + r_off + mr * 8;
+                if (r < seg.rows) {
+                    if (p.epi == (int) Epilogue::StoreBF16) {
+                        // the FP32 sums rounded once to BF16, two neighbours as one word (ld in BF16 elements)
+                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld +
+                                                           r) = b2;
+                        continue;
+                    }
+                    float2* dst = reinterpret_cast<float2*>(orow + r);
+                    if (p.epi == (int) Epilogue::Add) {
+                        float2 v = *dst;
+                        v.x += acc[mt][mr][2 * h];
+                        v.y += acc[mt][mr][2 * h + 1];
+                        *dst = v;
+                    } else {
+                        *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                    }
+                }
+            }
+        }
+    }
+}
 
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
@@ -236,197 +278,221 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
     if (full_kt < p.k_tiles) {
         stage.template operator()<2>(full_kt & 1, (unsigned) ((full_kt / 2) & 1));
     }
-
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int tk = tok0 + t_off + mt * 16 + h * 8;
-            if (tk >= p.ntok) continue;
-            float* orow = seg.dst + (int64_t) tk * seg.ld;
-#pragma unroll
-            for (int mr = 0; mr < MR; ++mr) {
-                const int r = row0 + r_off + mr * 8;
-                if (r < seg.rows) {
-                    if (p.epi == (int) Epilogue::StoreBF16) {
-                        // the FP32 sums rounded once to BF16, two neighbours as one word (ld in BF16 elements)
-                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
-                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld + r) = b2;
-                        continue;
-                    }
-                    float2* dst = reinterpret_cast<float2*>(orow + r);
-                    if (p.epi == (int) Epilogue::Add) {
-                        float2 v = *dst;
-                        v.x += acc[mt][mr][2 * h];
-                        v.y += acc[mt][mr][2 * h + 1];
-                        *dst = v;
-                    } else {
-                        *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
-                    }
-                }
-            }
-        }
-    }
+    store_tile(p, seg, acc, tok0, row0, t_off, r_off);
 }
 
-__global__ __launch_bounds__(512, 1)
-void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
-    constexpr int BT = 128, BR = 128, WR = 4;
-    constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
-    constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
+// The large shapes: a persistent CTA an SM, looping over 128 x 128 output tiles (the token tiles of eight row tiles at
+// a time). One producer warp streams 64-byte-swizzled TMA tiles of 64 K values (two Q8_0 blocks) of the activations and
+// the weights through a PST-deep mbarrier ring and copies each stage's block scales beside them as fp32, laid out so a
+// consumer lane reads its tokens' and its rows' scales of a block in four 16-byte loads. Eight consumer warps (2 token
+// x 4 row warps, a 64 x 32 tile each) meet only the ring, never each other. A block's mma starts its int32 sums from
+// kMmaBias (1.5 * 2^23), so a sum c lands in a float's mantissa and one FADD takes (float) c out exactly (|c| < 2^22: a
+// block is at most 32 x 128 x 128). Every output still takes acc = fmaf((float) c, da * db, acc) block by block in K
+// order from 0, as the 64 x 64 kernel does: the same bits wherever the tile lies. The scaling is several FP32
+// instructions an mma, so a row of mmas waits for the scaling three rows back (Args::zero): the tensor pipe runs while
+// the warp scales the rows before.
+constexpr int PBK = 64, PST = 5, PBT = 128, PBR = 128;
+constexpr int PWT = 2, PWR = 4, P_THREADS = PWT * PWR * 32 + 32;   // 2 x 4 consumer warps and the producer warp
+constexpr int P_ACT = PBT * PBK, P_WGT = PBR * PBK;
+constexpr int P_STAGE = P_ACT + P_WGT + 2 * (PBT + PBR) * (int) sizeof(float);   // codes, then two blocks' scales
+constexpr int P_SMEM = PST * P_STAGE + 2 * PST * 8;
+static_assert(P_STAGE % 1024 == 0, "every stage's TMA tiles start on the swizzle's period");
+static_assert(P_SMEM <= 99 * 1024, "the ring fits one SM's shared memory");
 
-    extern __shared__ __align__(1024) unsigned char raw[];
-    unsigned char* act = raw;
-    unsigned char* wt = raw + ACT_B;
-    float* asc = reinterpret_cast<float*>(wt + W_B);
-    __half* wsc = reinterpret_cast<__half*>(asc + ST * 4 * BT);
-    unsigned long long* full = reinterpret_cast<unsigned long long*>(wsc + ST * 4 * BR);
-    unsigned long long* full_sc = full + ST;
+constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits
 
-    if (threadIdx.x == 0) {
-        for (int s = 0; s < ST; ++s) {
-            mb_init(full + s, 1);
-            mb_init(full_sc + s, 64);
+__device__ __forceinline__ unsigned sreg_tid() {
+    unsigned v;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(v));
+    return v;
+}
+
+// the TMA 64-byte swizzle of a [rows][64] tile
+__device__ __forceinline__ int sw64(int row, int byte) { return row * PBK + (byte ^ (((row >> 1) & 3) << 4)); }
+
+// an mma of one block whose int32 sums start from kMmaBias: __int_as_float(c) - 1.5 * 2^23 is the sum, exactly
+__device__ __forceinline__ void mma_s8_m(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kMmaBias));
+}
+__device__ __forceinline__ float block_sum(int c) { return __int_as_float(c) - __int_as_float(kMmaBias); }
+
+// CTA `cta` of `ncta` over the tiles cta, cta + ncta, ...; P_THREADS threads, `raw` the CTA's P_SMEM bytes of shared
+// memory
+__device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, unsigned char* raw) {
+    const int tid = (int) threadIdx.x;
+    constexpr int WTOK = PBT / PWT, WROW = PBR / PWR, MT = WTOK / 16, MR = WROW / 8;
+    constexpr int NJ = WTOK / 32, NJJ = WROW / 16;   // a lane's float4s of token scales, of row scales, a block
+    static_assert(MT % 2 == 0 && MR % 2 == 0);
+
+    unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + PST * P_STAGE);
+    unsigned long long* empty = full + PST;
+
+    if (tid == 0) {
+        for (int s = 0; s < PST; ++s) {
+            mb_init(full + s, 1 + 32);   // the producer's expect_tx, then every producer lane once its scales are in
+            mb_init(empty + s, PWT * PWR);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
 
-    constexpr int G = 8;
-    const int gsz = G * p.tok_tiles;
-    const int grp = (int) blockIdx.x / gsz;
-    const int rem = (int) blockIdx.x - grp * gsz;
-    const int rg = (grp + 1) * G <= p.total_tiles ? G : (p.total_tiles - grp * G);
-    const int rt = grp * G + rem % rg;
-    const int tt = rem / rg;
-    int si = 0;
-    for (int i = 1; i < p.nseg; ++i) if (rt >= p.seg[i].tile0) si = i;
-    const Seg& seg = p.seg[si];
-    const int row0 = (rt - seg.tile0) * BR;
-    const int tok0 = tt * BT;
-    const int full_kt = p.k_blocks >> 2;
-
-    const auto issue_stage = [&](int kt) {
-        const int st = kt & 1;
-        if (threadIdx.x == 0) {
-            mb_expect(full + st, (BT + BR) * BK);
-            tma2d(act + st * BT * BK, &p.tm[0], kt * BK, tok0, full + st);
-            tma2d(wt + st * BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
-        }
-        if (threadIdx.x < 64) {
-            const int tid = (int) threadIdx.x;
-            const int kb = kt * 4;
-            float* ad = asc + st * 4 * BT;
-            __half* wd = wsc + st * 4 * BR;
-            const int ks_a0 = tid >> 5, off_a = (tid & 31) * 4;
-            const int ks_w  = tid >> 4, off_w = (tid & 15) * 8;
-            if (kb + ks_a0 < p.k_blocks)
-                cp16(ad + ks_a0 * BT + off_a, p.a_scale + (int64_t) (kb + ks_a0) * p.a_sc_ld + tok0 + off_a);
-            if (kb + ks_a0 + 2 < p.k_blocks)
-                cp16(ad + (ks_a0 + 2) * BT + off_a, p.a_scale + (int64_t) (kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a);
-            if (kb + ks_w < p.k_blocks)
-                cp16(wd + ks_w * BR + off_w, seg.w_scale + (int64_t) (kb + ks_w) * seg.w_sc_ld + row0 + off_w);
-            cp_mb_arrive(full_sc + st);
-        }
+    const int tiles = p.tok_tiles * p.total_tiles, ks = p.k_blocks >> 1;
+    struct Tile {
+        int si, row0, tok0;
+    };
+    // tile b: groups of eight row tiles, row tiles fastest inside a group, then its token tiles
+    const auto tile_of = [&](int b) {
+        constexpr int G = 8;
+        const int gsz = G * p.tok_tiles, grp = b / gsz, rem = b - grp * gsz;
+        const int rg = (grp + 1) * G <= p.total_tiles ? G : (p.total_tiles - grp * G);
+        const int rt = grp * G + rem % rg, tt = rem / rg;
+        int si = 0;
+        for (int i = 1; i < p.nseg; ++i) if (rt >= p.seg[i].tile0) si = i;
+        return Tile{si, (rt - p.seg[si].tile0) * PBR, tt * PBT};
     };
 
-    const int tid = (int) threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    const int wtk = warp / WR, wrw = warp % WR;
+    if (tid < 32) {
+        // the producer: stage n of the CTA's tiles in ring slot n % PST; a lane's scales of the next stage are loaded
+        // while it waits for that slot
+        const int lane = tid;
+        float4 ra[2];
+        uint2 rw[2];
+        const auto fetch = [&](const Tile& t, int s) {
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                const int64_t k = 2 * s + kb;
+                ra[kb] = *reinterpret_cast<const float4*>(p.a_scale + k * p.a_sc_ld + t.tok0 + 4 * lane);
+                rw[kb] = *reinterpret_cast<const uint2*>(p.seg[t.si].w_scale + k * p.seg[t.si].w_sc_ld + t.row0 +
+                                                         4 * lane);
+            }
+        };
+        int b = cta, s = 0;
+        Tile t{};
+        if (b < tiles) {
+            t = tile_of(b);
+            fetch(t, 0);
+        }
+        for (int n = 0; b < tiles; ++n) {
+            const int st = n % PST;
+            unsigned char* stage = raw + st * P_STAGE;
+            mb_wait(empty + st, 1u ^ ((unsigned) (n / PST) & 1u));
+            if (lane == 0) {
+                mb_expect(full + st, P_ACT + P_WGT);
+                tma2d(stage, &p.tm[0], s * PBK, t.tok0, full + st);
+                tma2d(stage + P_ACT, &p.tm[1 + t.si], s * PBK, t.row0, full + st);
+            }
+            // token tk of block kb at float ((((kb * PWT + tk / WTOK) * NJ + tk % WTOK / 32) * 8 + tk % 8) * 4 +
+            // tk / 8 % 4): a consumer lane's tokens (g + 16 mt + 8 h) of a block are NJ float4s. Row r at float
+            // ((((kb * PWR + r / WROW) * NJJ + r % WROW / 16) * 4 + r / 2 % 4) * 4 + r % 2 + 2 * (r / 8 % 2)): its rows
+            // NJJ float4s.
+            float* sa = reinterpret_cast<float*>(stage + P_ACT + P_WGT);
+            float* swr = sa + 2 * PBT;
+            const int t4 = 4 * lane;
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                const int ab =
+                    ((((kb * PWT + t4 / WTOK) * NJ + (t4 % WTOK) / 32) * 8 + (t4 & 7)) << 2) + ((t4 >> 3) & 3);
+                sa[ab] = ra[kb].x;
+                sa[ab + 4] = ra[kb].y;
+                sa[ab + 8] = ra[kb].z;
+                sa[ab + 12] = ra[kb].w;
+                const int wb = ((((kb * PWR + t4 / WROW) * NJJ + (t4 % WROW) / 16) * 4 + ((t4 >> 1) & 3)) << 2) +
+                               ((t4 >> 3) & 1) * 2;
+                *reinterpret_cast<float2*>(swr + wb) = __half22float2(*reinterpret_cast<const __half2*>(&rw[kb].x));
+                *reinterpret_cast<float2*>(swr + wb + 4) = __half22float2(*reinterpret_cast<const __half2*>(&rw[kb].y));
+            }
+            mb_arrive(full + st);
+            if (++s == ks) {
+                s = 0;
+                b += ncta;
+                if (b < tiles) t = tile_of(b);
+            }
+            if (b < tiles) fetch(t, s);
+        }
+        return;
+    }
+
+    const int ctid = tid - 32;
+    const int lane = ctid & 31, warp = ctid >> 5;
+    const int wtk = warp / PWR, wrw = warp % PWR;
     const int am = lane >> 3;
     const int a_row = (lane & 7) + ((am & 1) << 3);
     const int a_col = (am >> 1) * 16;
-    // ldsm4's four matrices of a pair of 8-row weight blocks: (block, k 0-15), (block, k 16-31), (block + 1, k 0-15), (block + 1, k 16-31),
-    // so each block's B fragment is two adjacent registers
+    // ldsm4's four matrices of a pair of 8-row weight blocks: (block, k 0-15), (block, k 16-31), (block + 1, k 0-15),
+    // (block + 1, k 16-31), so each block's B fragment is two adjacent registers
     const int b_row = (lane & 7) + ((am >> 1) << 3);
     const int b_col = (am & 1) * 16;
-    const int g = lane >> 2, c2 = 2 * (lane & 3);
-    const int t_off = wtk * WTOK + g, r_off = wrw * WROW + c2;
+    const int g = lane >> 2, q = lane & 3;
 
-    float acc[MT][MR][4] = {};
-    if (p.k_tiles > 0) issue_stage(0);
-
-    const auto run_kt = [&]<int NKS>(int kt) {
-        if (kt + 1 < p.k_tiles) issue_stage(kt + 1);
-        const int st = kt & 1;
-        const unsigned ph = (unsigned) ((kt >> 1) & 1);
-        mb_wait(full + st, ph);
-        mb_wait(full_sc + st, ph);
-        const unsigned char* as = act + st * BT * BK;
-        const unsigned char* ws = wt + st * BR * BK;
-        const float* a_sc = asc + st * 4 * BT;
-        const __half* w_sc = wsc + st * 4 * BR;
-        unsigned af[2][MT][4], bf[2][MR][2];
-        auto ld = [&](int ks, unsigned (&a)[MT][4], unsigned (&b)[MR][2]) {
+    int n = 0;
+    for (int b = cta; b < tiles; b += ncta) {
+        float acc[MT][MR][4] = {};
+        for (int s = 0; s < ks; ++s, ++n) {
+            const int st = n % PST;
+            mb_wait(full + st, (unsigned) (n / PST) & 1u);
+            const unsigned char* as = raw + st * P_STAGE;
+            const unsigned char* ws = as + P_ACT;
+            const float4* sa4 = reinterpret_cast<const float4*>(ws + P_WGT);
+            const float4* sw4 = sa4 + PBT / 2;
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt)
-                ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+            for (int kb = 0; kb < 2; ++kb) {
+                unsigned af[MT][4], bf[MR][2];
 #pragma unroll
-            for (int m2 = 0; m2 < MR; m2 += 2)
-                ldsm4(b[m2][0], b[m2][1], b[m2 + 1][0], b[m2 + 1][1], su(ws + sw(wrw * WROW + m2 * 8 + b_row, ks * 32 + b_col)));
-        };
-        ld(0, af[0], bf[0]);
+                for (int mt = 0; mt < MT; ++mt)
+                    ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                          su(as + sw64(wtk * WTOK + mt * 16 + a_row, kb * 32 + a_col)));
 #pragma unroll
-        for (int ks = 0; ks < NKS; ++ks) {
-            const int sl = ks & 1;
-            if constexpr (NKS > 1) { if (ks + 1 < NKS) ld(ks + 1, af[sl ^ 1], bf[sl ^ 1]); }
-            float2 db[MR];
-            const __half* wr = w_sc + ks * BR + r_off;
+                for (int m2 = 0; m2 < MR; m2 += 2)
+                    ldsm4(bf[m2][0], bf[m2][1], bf[m2 + 1][0], bf[m2 + 1][1],
+                          su(ws + sw64(wrw * WROW + m2 * 8 + b_row, kb * 32 + b_col)));
+                // da[j]: tokens g + 32 j + (0, 8, 16, 24); db[j]: rows 2 q + 16 j + (0, 1, 8, 9)
+                float4 da[NJ], db[NJJ];
 #pragma unroll
-            for (int mr = 0; mr < MR; ++mr) db[mr] = __half22float2(*reinterpret_cast<const __half2*>(wr + mr * 8));
-            const float* ar = a_sc + ks * BT + t_off;
+                for (int j = 0; j < NJ; ++j) da[j] = sa4[((kb * PWT + wtk) * NJ + j) * 8 + g];
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                const float da0 = ar[mt * 16], da1 = ar[mt * 16 + 8];
+                for (int j = 0; j < NJJ; ++j) db[j] = sw4[((kb * PWR + wrw) * NJJ + j) * 4 + q];
 #pragma unroll
-                for (int mr = 0; mr < MR; ++mr) {
-                    int c0, c1, c2i, c3;
-                    mma_s8(c0, c1, c2i, c3, af[sl][mt][0], af[sl][mt][1], af[sl][mt][2], af[sl][mt][3],
-                           bf[sl][mr][0], bf[sl][mr][1]);
-                    acc[mt][mr][0] = fmaf((float) c0, da0 * db[mr].x, acc[mt][mr][0]);
-                    acc[mt][mr][1] = fmaf((float) c1, da0 * db[mr].y, acc[mt][mr][1]);
-                    acc[mt][mr][2] = fmaf((float) c2i, da1 * db[mr].x, acc[mt][mr][2]);
-                    acc[mt][mr][3] = fmaf((float) c3, da1 * db[mr].y, acc[mt][mr][3]);
-                }
-            }
-        }
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        __syncthreads();
-    };
-
-    for (int kt = 0; kt < full_kt; ++kt) run_kt.template operator()<4>(kt);
-    if (full_kt < p.k_tiles) run_kt.template operator()<2>(full_kt);
-
+                for (int mt = 0; mt < MT; ++mt) {
+                    const float da0 = (mt & 1) ? da[mt >> 1].z : da[mt >> 1].x;
+                    const float da1 = (mt & 1) ? da[mt >> 1].w : da[mt >> 1].y;
+                    // the issue order: row mt's mmas wait for row mt - 3's last FMA (one IMAD by a zero the compiler
+                    // cannot see), so a warp scales the last rows' sums while the next row's mmas run, rather than
+                    // issuing every mma of the step first and then idling the tensor pipe through the scaling
+                    unsigned a[4] = {af[mt][0], af[mt][1], af[mt][2], af[mt][3]};
+                    a[0] += __float_as_uint(acc[(mt + MT - 3) % MT][MR - 1][3]) * (unsigned) p.zero;
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int tk = tok0 + t_off + mt * 16 + h * 8;
-            if (tk >= p.ntok) continue;
-            float* orow = seg.dst + (int64_t) tk * seg.ld;
-#pragma unroll
-            for (int mr = 0; mr < MR; ++mr) {
-                const int r = row0 + r_off + mr * 8;
-                if (r < seg.rows) {
-                    if (p.epi == (int) Epilogue::StoreBF16) {
-                        // the FP32 sums rounded once to BF16, two neighbours as one word (ld in BF16 elements)
-                        const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
-                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<uint16_t*>(seg.dst) + (int64_t) tk * seg.ld + r) = b2;
-                        continue;
-                    }
-                    float2* dst = reinterpret_cast<float2*>(orow + r);
-                    if (p.epi == (int) Epilogue::Add) {
-                        float2 v = *dst;
-                        v.x += acc[mt][mr][2 * h];
-                        v.y += acc[mt][mr][2 * h + 1];
-                        *dst = v;
-                    } else {
-                        *dst = make_float2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                    for (int mr = 0; mr < MR; ++mr) {
+                        const float dbx = (mr & 1) ? db[mr >> 1].z : db[mr >> 1].x;
+                        const float dby = (mr & 1) ? db[mr >> 1].w : db[mr >> 1].y;
+                        int c[4];
+                        mma_s8_m(c, a, bf[mr][0], bf[mr][1]);
+                        acc[mt][mr][0] = fmaf(block_sum(c[0]), da0 * dbx, acc[mt][mr][0]);
+                        acc[mt][mr][1] = fmaf(block_sum(c[1]), da0 * dby, acc[mt][mr][1]);
+                        acc[mt][mr][2] = fmaf(block_sum(c[2]), da1 * dbx, acc[mt][mr][2]);
+                        acc[mt][mr][3] = fmaf(block_sum(c[3]), da1 * dby, acc[mt][mr][3]);
                     }
                 }
             }
+            // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncwarp();
+            if (lane == 0) mb_arrive(empty + st);
         }
+        // the lane's place in the tile from the thread index read afresh, so no register holds it across the stages
+        const int el = (int) sreg_tid() - 32, ew = el >> 5;
+        const Tile t = tile_of(b);
+        store_tile(p, p.seg[t.si], acc, t.tok0, t.row0, (ew / PWR) * WTOK + ((el & 31) >> 2),
+                   (ew % PWR) * WROW + 2 * (el & 3));
     }
+}
+
+__global__ __launch_bounds__(P_THREADS, 1)
+void gemm_persist_kernel(const __grid_constant__ Args p) {
+    extern __shared__ __align__(1024) unsigned char raw[];
+    persist_stage(p, (int) blockIdx.x, (int) gridDim.x, raw);
 }
 
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -558,14 +624,16 @@ EncodeFn encode_fn() {
     return f;
 }
 
-void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows) {
+void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows, int box_k) {
     const EncodeFn f = encode_fn();
     CUtensorMap m{};
     const cuuint64_t dim[2] = {(cuuint64_t) cols, (cuuint64_t) rows}, str[1] = {(cuuint64_t) cols};
-    const cuuint32_t box[2] = {(cuuint32_t) BK, (cuuint32_t) box_rows}, es[2] = {1, 1};
+    const cuuint32_t box[2] = {(cuuint32_t) box_k, (cuuint32_t) box_rows}, es[2] = {1, 1};
+    // the swizzle spans the box's K bytes: 64 (the persistent kernel's stages) or 128
+    const CUtensorMapSwizzle swz = box_k == 64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B;
     const CUresult rc =
         f ? f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
-              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+              CU_TENSOR_MAP_INTERLEAVE_NONE, swz, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE)
           : CUDA_ERROR_NOT_FOUND;
     if (rc != CUDA_SUCCESS) {
@@ -574,6 +642,21 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
         std::exit(1);
     }
     std::memcpy(out, &m, sizeof m);
+}
+
+// the SMs of the card the kernel runs on, which a persistent grid is sized by (core::plan_sms gives the planning
+// card's, for work whose bits depend on the split; the route and the grid here leave the bits as they are)
+int sm_count(int dev) {
+    static std::atomic<int> cached[64];
+    int v = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : 0;
+    if (v == 0) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
+            cudaGetLastError();
+            v = 1;
+        }
+        if (dev >= 0 && dev < 64) cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
 
 }  // namespace
@@ -661,7 +744,7 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream) {
     if (rows <= 0 || nseg < 1) return;
-    if (nseg > MAX_SEG || w_cols % 64 != 0) {
+    if (nseg > MAX_SEG || w_cols <= 0 || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
@@ -670,7 +753,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     cudaGetDevice(&dev);
     if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
         cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
-        cudaFuncSetAttribute(gemm_128x128_u16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
+        cudaFuncSetAttribute(gemm_persist_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, P_SMEM);
         configured[dev].store(true, std::memory_order_release);
     }
     int tiles_128 = 0;
@@ -686,16 +769,22 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         tiles_128 += (int) ((s.rows + 127) / 128);
     }
     const int tok_128 = (int) ((rows + 127) / 128);
-    const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
+    const int sms = sm_count(dev);
+    // the persistent kernel from 1024 tokens and 512 columns, where its 128 x 128 tiles give every SM one and fill the
+    // SMs' rounds to at least three quarters (an SM idle in the last round waits for that round's tiles); the 64 x 64
+    // kernel, two CTAs an SM over four times the tiles, otherwise
+    const int tiles_p = tok_128 * tiles_128, rounds = (tiles_p + sms - 1) / sms;
+    const bool use_128 = rows >= 1024 && w_cols >= 512 && tiles_p >= sms && 4 * tiles_p >= 3 * rounds * sms;
     const int bt = use_128 ? 128 : 64;
     const int br = use_128 ? 128 : 64;
 
+    const int box_k = use_128 ? PBK : BK;
     Args p{};
-    tmap(&p.tm[0], act, rows, w_cols, bt);
+    tmap(&p.tm[0], act, rows, w_cols, bt, box_k);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, br);
+        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, br, box_k);
         p.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
                     (int) scale_plane_ld(s.rows), tiles};
         tiles += (int) ((s.rows + br - 1) / br);
@@ -709,9 +798,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     p.k_blocks = (int) (w_cols >> 5);
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
+    p.zero = 0;
     const unsigned grid = (unsigned) (p.tok_tiles * p.total_tiles);
     if (use_128) {
-        gemm_128x128_u16_kernel<<<grid, 512, smem_bytes<128, 128>(), (cudaStream_t) stream>>>(p);
+        gemm_persist_kernel<<<std::min<unsigned>(grid, (unsigned) sms), P_THREADS, P_SMEM, (cudaStream_t) stream>>>(p);
     } else {
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);
     }

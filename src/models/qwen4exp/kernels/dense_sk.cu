@@ -27,23 +27,21 @@ namespace {
 constexpr int kRowsPerCta = 8;   // a warp a row
 constexpr int kQ81B = 36;        // q8_1 block: half2 (d, sum), 32 codes
 
-// The lanes' share of a row: CH 16-byte chunks (NBL = CH / 2 blocks).  K = 4096: lane L holds logical warp
-// (q, h)'s chunk c = L / 4 (h = L % 4) whole; K = 2048: lanes 2 G and 2 G + 1 split chunk-quarter G's four blocks.
-// A logical warp's chain runs through its lanes in order: step(L) is the lane's place in it, pred(L) the lane before.
+// A row's chunks of 512 bytes (16 blocks): Q logical-warp chains per quarter h (Q = 2 at K = 2048, 6 at K = 4096).
+// After coalesced 512-byte-chunk loads and an in-warp shared transpose, lane L holds NBL = CH / 2 contiguous blocks.
 template <int CH>
 struct Chain {
     static constexpr int K = CH * 512, NB = K / 32, NBL = CH / 2, Q = CH == 8 ? 6 : 2, NC = K / 512;
     static constexpr int kSteps = CH == 8 ? 2 : 4;
     __device__ static int step(int L) { return CH == 8 ? (L >> 2 >= Q ? 1 : 0) : ((L >> 3) >> 1) * 2 + (L & 1); }
     __device__ static int pred(int L) { return CH == 8 ? L - 4 * Q : ((L & 1) ? L - 1 : L - 15); }
-    // the lane ending logical warp (q, h)'s chain
     __device__ static int last(int q, int h) {
-        const int c = q + (NC - 1 - q) / Q * Q;   // its last chunk
+        const int c = q + (NC - 1 - q) / Q * Q;
         return CH == 8 ? 4 * c + h : 2 * (4 * c + h) + 1;
     }
-    // shared-memory offset of lane run L's 16-byte chunk j: the chunks swizzled within the run, so a quarter warp's
-    // reads of one chunk index fall in distinct banks
-    __device__ static int chunk_off(int L, int j) { return L * CH * 16 + 16 * (j ^ (CH == 8 ? (L & 7) : ((L >> 1) & 3))); }
+    // Bijection on 16-byte chunk index [0 .. 32*CH - 1] so both coalesced writes (c*32 + lane) and strided reads
+    // (lane*CH + j) hit distinct shared-memory bank groups.
+    __device__ static int swz(int idx) { return CH == 8 ? (idx ^ ((idx >> 3) & 7)) : (idx ^ ((idx >> 2) & 7)); }
 };
 static_assert(Chain<4>::K == 2048 && Chain<8>::K == 4096, "chain shapes");
 
@@ -54,11 +52,11 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
     using C = Chain<CH>;
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
-    __shared__ __align__(16) int8_t codes[T][K];
-    __shared__ float dsc[T][NB];
-    // Lane t finishes column t by reading the same logical lane in
-    // each column. Offset successive columns by one bank for that read.
-    __shared__ float part[kRowsPerCta][T][T == 1 ? 32 : 33];
+    __shared__ __align__(16) union {
+        uint4 wtmp[kRowsPerCta][32 * CH];
+        uint4 codes[T][32 * CH];
+    } sm;
+    __shared__ __align__(16) float dsc[T][NB];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     // blockIdx.y: the window's tile of T columns (a column's dots and sums are its own: its bits do not depend on the tile)
     x += (size_t) blockIdx.y * T * NB * kQ81B;
@@ -66,15 +64,26 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     const bool second = g >= n0;
     const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
+    // Load each 512-byte chunk coalesced across the warp (16 bytes per lane, contiguous across lanes 0..31).
     uint4 wv[CH];
     if (g < n0 + n1) {
-        const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * CH * 16;
+        const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * 16;
 #pragma unroll
-        for (int i = 0; i < CH; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
+        for (int c = 0; c < CH; ++c) wv[c] = __ldg(reinterpret_cast<const uint4*>(wr + (size_t) c * 512));
     }
     const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
     pdl_wait();
     pdl_launch_dependents();
+    // Transpose the warp's coalesced chunks into contiguous per-lane runs (NBL blocks a lane) in the shared union
+    // before staging x into the same memory.
+    if (g < n0 + n1) {
+#pragma unroll
+        for (int c = 0; c < CH; ++c) sm.wtmp[warp][C::swz(c * 32 + lane)] = wv[c];
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < CH; ++j) wv[j] = sm.wtmp[warp][C::swz(lane * CH + j)];
+    }
+    __syncthreads();
     float* y = (second ? y1 : y0) + (size_t) blockIdx.y * T * n_out;   // the output pointers only after the wait (pdl_order)
     // stage the window: block b of token t -> its 32 codes and its scale
     for (int u = tid; u < T * NB; u += kRowsPerCta * 32) {
@@ -85,19 +94,20 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
         uint4 a0, a1;
         a0.x = q[0]; a0.y = q[1]; a0.z = q[2]; a0.w = q[3];
         a1.x = q[4]; a1.y = q[5]; a1.z = q[6]; a1.w = q[7];
-        *reinterpret_cast<uint4*>(&codes[t][C::chunk_off(b / NBL, 2 * (b % NBL))]) = a0;
-        *reinterpret_cast<uint4*>(&codes[t][C::chunk_off(b / NBL, 2 * (b % NBL) + 1)]) = a1;
+        sm.codes[t][C::swz(b * 2)] = a0;
+        sm.codes[t][C::swz(b * 2 + 1)] = a1;
     }
     __syncthreads();
     if (g >= n0 + n1) return;
-    // the exact dots of the lane's blocks
-    int dot[T][NBL];
+    const int my_step = C::step(lane), pred = C::pred(lane) & 31, h_me = lane & 3;
+    const int src_q0 = C::last(0, h_me);
 #pragma unroll
-    for (int t = 0; t < T; ++t)
+    for (int t = 0; t < T; ++t) {
+        int dot[NBL];
 #pragma unroll
         for (int k = 0; k < NBL; ++k) {
-            const uint4 a0 = *reinterpret_cast<const uint4*>(&codes[t][C::chunk_off(lane, 2 * k)]);
-            const uint4 a1 = *reinterpret_cast<const uint4*>(&codes[t][C::chunk_off(lane, 2 * k + 1)]);
+            const uint4 a0 = sm.codes[t][C::swz(lane * CH + 2 * k)];
+            const uint4 a1 = sm.codes[t][C::swz(lane * CH + 2 * k + 1)];
             const uint4 b0 = wv[2 * k], b1 = wv[2 * k + 1];
             int s = __dp4a((int) b0.x, (int) a0.x, 0);
             s = __dp4a((int) b0.y, (int) a0.y, s);
@@ -107,40 +117,26 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
             s = __dp4a((int) b1.y, (int) a1.y, s);
             s = __dp4a((int) b1.z, (int) a1.z, s);
             s = __dp4a((int) b1.w, (int) a1.w, s);
-            dot[t][k] = s;
+            dot[k] = s;
         }
-    // each logical warp's chain, lane after lane
-    const int my_step = C::step(lane), pred = C::pred(lane) & 31;
-    float acc[T];
+        float acc = 0.0f;
 #pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-#pragma unroll
-    for (int st = 0; st < C::kSteps; ++st) {
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float in = __shfl_sync(0xffffffffu, acc[t], pred);
+        for (int st = 0; st < C::kSteps; ++st) {
+            const float in = st == 0 ? 0.0f : __shfl_sync(0xffffffffu, acc, pred);
             if (my_step == st) {
-                float a = st == 0 ? 0.0f : in;
+                float a = in;
 #pragma unroll
-                for (int k = 0; k < NBL; ++k) a = fmaf(dsc[t][lane * NBL + k], (float) dot[t][k], a);
-                acc[t] = a;
+                for (int k = 0; k < NBL; ++k) a = fmaf(dsc[t][lane * NBL + k], (float) dot[k], a);
+                acc = a;
             }
         }
-    }
+        // Sum each quarter h = chain(0, h) + chain(1, h) + .. in lanes 0..3, then ((h0 + h1) + (h2 + h3)) * rscale.
+        float v = __shfl_sync(0xffffffffu, acc, src_q0);
 #pragma unroll
-    for (int t = 0; t < T; ++t) part[warp][t][lane] = acc[t];
-    __syncwarp();
-    if (lane < T) {   // the logical warps' sums: h = w(0, h) + w(1, h) + .., then (h0 + h1) + (h2 + h3)
-        const float* pw = part[warp][lane];
-        float h[4];
-#pragma unroll
-        for (int hb = 0; hb < 4; ++hb) {
-            float v = pw[C::last(0, hb)];
-#pragma unroll
-            for (int q = 1; q < C::Q; ++q) v += pw[C::last(q, hb)];
-            h[hb] = v;
-        }
-        y[(size_t) lane * n_out + row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
+        for (int q = 1; q < C::Q; ++q) v += __shfl_sync(0xffffffffu, acc, C::last(q, h_me));
+        const float h01 = v + __shfl_down_sync(0xffffffffu, v, 1);
+        const float tot = h01 + __shfl_down_sync(0xffffffffu, h01, 2);
+        if (lane == 0) y[(size_t) t * n_out + row] = __fmul_rn(tot, rscale);
     }
 }
 
