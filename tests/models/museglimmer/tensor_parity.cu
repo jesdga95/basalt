@@ -252,12 +252,16 @@ void cpu_ffn_end(const float* x, const float* p0, const float* p1, const float* 
 
 // The exchange beside the product that makes its partials (TpEarly): each card's own NVFP4 product, then its rows' sum, launched as
 // a decode layer launches them, against the same two one after the other. Both cards' residuals and next inputs, bit for bit, over
-// `kTimes` runs a shape (what could differ is what the exchange reads too early).
-void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
+// `kTimes` runs a shape (what could differ is what the exchange reads too early). Both cards plan their products as card `plan`, as the
+// engine makes them plan as its main one: planned each by its own size, unlike cards would wait for early values the other never sends.
+// Returns the most early values a product had.
+int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan) {
     namespace wg = bk::wgemm;
     namespace np = bk::nvfp4p;
     constexpr int kTimes = 12, kMost = 64;
     static uint32_t seq = 0;
+    int most_early = 0;
+    wg::plan_device(plan);
     for (const int64_t K : {(int64_t) 2048, (int64_t) 9984}) {   // the attention's output, the MLP's down
         uint8_t* w[2];
         void* act[2];
@@ -324,6 +328,7 @@ void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
                     if (t > 0) {
                         c.ready = ready[r], c.ready_seq = ++seq;
                         early = (int) (wg::early_rows(c) / 256 * 256);
+                        most_early = std::max(most_early, early);
                         e = {c.ready, c.ready_seq, early, t % 3 * 1500};
                     }
                     wg::gemm(c, act[r], rows, ws[r], st[r]);
@@ -343,8 +348,8 @@ void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
                 if (!t) sym = want_x[0] == want_x[1] && want_a[0] == want_a[1] && want_x[0] != h_x;
             }
             if (!same || !sym) ++fails;
-            std::printf("%s exchange beside its product     int8 rows=%3d K=%5lld early values=%4d sym=%d bitwise=%d over %d runs\n", same && sym ? "ok" : "FAIL",
-                        rows, (long long) K, early, sym, same, kTimes);
+            std::printf("%s exchange beside its product     int8 rows=%3d K=%5lld planned as card %d early values=%4d sym=%d bitwise=%d over %d runs\n",
+                        same && sym ? "ok" : "FAIL", rows, (long long) K, plan, early, sym, same, kTimes);
         }
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(r);
@@ -353,6 +358,8 @@ void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
                 if (p) cudaFree(p);
         }
     }
+    wg::plan_device(-1);
+    return most_early;
 }
 
 int main(int argc, char** argv) {
@@ -794,7 +801,13 @@ int main(int argc, char** argv) {
             fails += !ok;
             prev_x = g0;
         }
-    beside_product(tl, st, rng);
+    {   // unlike cards plan as either one: a large one's products may have no early values, a smaller one's do
+        int sms[2] = {};
+        for (int r = 0; r < 2; ++r) check_cuda(cudaDeviceGetAttribute(&sms[r], cudaDevAttrMultiProcessorCount, r), "SM count");
+        int early = beside_product(tl, st, rng, 0);
+        if (sms[1] != sms[0]) early = std::max(early, beside_product(tl, st, rng, 1));
+        if (early == 0) std::printf("note: no product had early values on these cards\n");
+    }
 
     if (bench) {
             // a whole prompt chunk in buffers of its own, one launch a sync: past the L2 and with no launch beside it
