@@ -11,7 +11,9 @@ configuration of the PR's concurrent evidence:
 
 Modes:
   failure  BASALT_TEST_LOAN_FAIL_BATCH=1 fails the second 64-slot batch
-           of the measured read's loan return. Asserts: the measured
+           of the measured read's loan return (requires a
+           -DBASALT_TEST_INJECTION=ON build; malformed values are unset).
+           Asserts: the measured
            request terminates with an error and no generated content
            (no window proceeds with missing experts), background
            requests terminate without hanging, the same engine keeps
@@ -21,6 +23,13 @@ Modes:
            first content token and admission -> completion. Run once
            per binary (baseline/candidate) in ABBA order to compare
            client-visible latency under the four-slot workload.
+  sustained  No injection. Fixed initial placement (cold start plus an
+             identical discarded warmup request per arm), then the
+             measured slot runs a fixed number of back-to-back reads
+             while three background slots decode continuously. Prints
+             phase wall time, per-read first-token times, and completed
+             generations per slot: overlap shows up here as more
+             measured reads (and background generations) per unit time.
 
 Usage:
     loan_return_harness.py failure --bin BIN --model PACK --gpu 2
@@ -273,19 +282,74 @@ def mode_latency(args):
         server.stop()
 
 
+def mode_sustained(args):
+    import statistics
+    workdir = pathlib.Path(args.workdir).mkdir(parents=True, exist_ok=True) or pathlib.Path(args.workdir)
+    server = Server(args.bin, args.model, args.gpu, free_port(), workdir, fail_batch=None)
+    try:
+        server.wait_ready()
+        warmup = server.chat(2048, 64, seed=3, timeout=300)
+        if warmup["error"] is not None:
+            print(json.dumps({"label": args.label, "error": f"warmup: {warmup['error']}"}))
+            return 1
+        stop = threading.Event()
+        counts = {"bg": 0}
+        errors = []
+
+        def background(i):
+            while not stop.is_set():
+                r = server.chat(20480, 1200, seed=100 + i, timeout=600)
+                if r["error"] is not None:
+                    errors.append(str(r["error"])[:120])
+                    return
+                counts["bg"] += 1
+
+        threads = [threading.Thread(target=background, args=(i,), daemon=True) for i in range(3)]
+        for t in threads:
+            t.start()
+        time.sleep(0.5)
+        firsts, totals = [], []
+        phase_start = time.time()
+        for k in range(args.reads):
+            r = server.chat(12288, 256, seed=20 + k, timeout=300)
+            if r["error"] is not None:
+                print(json.dumps({"label": args.label, "error": f"read {k}: {r['error']}"}))
+                stop.set()
+                return 1
+            firsts.append(r["first_token_s"])
+            totals.append(r["total_s"])
+        phase_s = time.time() - phase_start
+        stop.set()
+        for t in threads:
+            t.join(timeout=120)
+        print(json.dumps({"label": args.label, "bin": str(args.bin), "reads": args.reads,
+                          "phase_s": round(phase_s, 3),
+                          "first_token_median_s": round(statistics.median(firsts), 3),
+                          "first_token_s": [round(x, 3) for x in firsts],
+                          "bg_completions": counts["bg"], "bg_errors": errors[:2]}))
+        return 0
+    finally:
+        server.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode", required=True)
-    for name in ("failure", "latency"):
+    for name in ("failure", "latency", "sustained"):
         p = sub.add_parser(name)
         p.add_argument("--bin", required=True)
         p.add_argument("--model", required=True)
         p.add_argument("--gpu", required=True)
         p.add_argument("--label", default="")
+        p.add_argument("--reads", type=int, default=6)
         p.add_argument("--workdir", default="/tmp/loan-return-harness")
     args = parser.parse_args()
     args.gpu = int(args.gpu)
-    return mode_failure(args) if args.mode == "failure" else mode_latency(args)
+    if args.mode == "failure":
+        return mode_failure(args)
+    if args.mode == "sustained":
+        return mode_sustained(args)
+    return mode_latency(args)
 
 
 if __name__ == "__main__":
