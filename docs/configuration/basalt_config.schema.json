@@ -88,7 +88,7 @@
     "media-cache": {"type": "boolean", "description": "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."},
     "gpu": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": "number"}}], "description": "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"},
     "gpu-mode": {"type": ["string", "number"], "description": "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"},
-    "gpu-share": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": "number"}}], "description": "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"},
+    "gpu-share": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": "number"}}], "description": "Relative shares, one positive number per card in the order of `gpu`; refused with `tensor`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"},
     "fit-max-tokens": {"type": "boolean", "description": "Clamp `max_tokens` to the remaining context instead of a 400."},
     "grammar": {"type": "boolean", "description": "Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400."},
     "idle-unload": {"type": ["string", "number"], "description": "Unload after this long idle. Frees VRAM for other programs."},
