@@ -53,6 +53,16 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
         basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
+    // A prompt can fill the drafter's ring more than once. Blocks for rows one turn apart
+    // would race for the same cell. A KV-only write needs just the last turn, at its original positions.
+    if (n_head == 0 && !cell0_dev && cap > 0 && T > cap) {
+        const int64_t skip = T - cap;
+        k += skip * n_kv * hd;
+        v += skip * n_kv * hd;
+        pos += skip * 3;
+        cell0 += skip;
+        T = cap;
+    }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
     const int qs = gated ? 2 * hd : hd;
     const RopeSpec r = rope_tables(rope);

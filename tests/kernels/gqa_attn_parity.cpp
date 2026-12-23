@@ -10,6 +10,52 @@
 
 using namespace gqa_attn_parity_test;
 
+// A drafter prompt chunk can exceed its ring. Compare each surviving K and V with the
+// same row written to a linear cache. A nonzero start checks both the cell and the rotation.
+static bool prompt_ring() {
+    constexpr int rows = 4096, heads = 8, hd = 128, width = heads * hd, start = 24576;
+    std::vector<float> x(rows * width), norm(hd, 1.f);
+    std::vector<int32_t> pos(rows * 3);
+    std::mt19937 gen(812);
+    std::normal_distribution<float> dist;
+    for (float& v : x) v = dist(gen);
+    for (int i = 0; i < rows * 3; ++i) pos[i] = start + i / 3;
+    float *k = dev<float>(x.size()), *v = dev<float>(x.size()), *kn = dev<float>(hd);
+    int32_t* p = dev<int32_t>(pos.size());
+    ck(cudaMemcpy(k, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "ring keys");
+    for (float& f : x) f = dist(gen);
+    ck(cudaMemcpy(v, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "ring values");
+    ck(cudaMemcpy(kn, norm.data(), hd * sizeof(float), cudaMemcpyHostToDevice), "ring norm");
+    ck(cudaMemcpy(p, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "ring positions");
+    basalt::kernels::RopeSpec rope;
+    rope.rot = hd;
+    rope.theta = 10000000.f;
+    uint16_t *kc = dev<uint16_t>(x.size()), *vc = dev<uint16_t>(x.size());
+    const auto read = [&](int cap, std::vector<uint16_t>& keys, std::vector<uint16_t>& values) {
+        basalt::kernels::attn_qk_prepare(nullptr, k, v, nullptr, kn, 1e-6f, rope, p, rows, 0, heads, nullptr, kc, vc,
+                                         cap ? start : 0, nullptr, hd, false, cap);
+        ck(cudaMemcpy(keys.data(), kc, keys.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "read ring keys");
+        ck(cudaMemcpy(values.data(), vc, values.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "read ring values");
+    };
+    std::vector<uint16_t> keys(x.size()), values(x.size());
+    read(0, keys, values);
+    bool ok = true;
+    for (const int cap : {4096, 2304, 17}) {
+        std::vector<uint16_t> dk(cap * width), dv(cap * width);
+        read(cap, dk, dv);
+        int errors = 0;
+        for (int t = rows - cap; t < rows; ++t) {
+            const int cell = (start + t) % cap;
+            for (int i = 0; i < width; ++i)
+                errors += dk[cell * width + i] != keys[t * width + i] || dv[cell * width + i] != values[t * width + i];
+        }
+        std::printf("drafter prompt ring: %d rows, %d cells, %d different K/V pairs\n", rows, cap, errors);
+        ok &= errors == 0;
+    }
+    cudaFree(k); cudaFree(v); cudaFree(kn); cudaFree(p); cudaFree(kc); cudaFree(vc);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
@@ -19,6 +65,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     int fails = 0;
+    if (!prompt_ring()) ++fails;
 
     // ---- attn_qk_prepare: q/k norm, partial rope with M-RoPE axes, cache write; unscaled, then under YaRN x2 past the
     // trained 262,144 against transformers' YaRN (_compute_yarn_parameters: the frequency blend by pair index, cos and sin
