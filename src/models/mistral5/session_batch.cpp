@@ -131,6 +131,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
     head_rows_ = h;
+    head_exact_ = true;
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
     cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
