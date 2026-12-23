@@ -411,6 +411,26 @@ class GpuChoice(unittest.TestCase):
         self.assertIsNone(vision_card("off"))
         self.assertEqual(vision_card("3"), 3)
 
+    def test_drafter_gpu_reaches_the_engine_environment(self):
+        from serve.engine.vision import child_env, drafter_gpu_card
+        base = {"gpu": "0", "args": ["--model", "m.basalt", "--drafter-gpu", "1"]}
+        env = child_env(base)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
+        self.assertEqual(env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(drafter_gpu_card(base), 1)
+        # A card already in gpu is not repeated; a different main card keeps its own position.
+        listed = {"gpu": "2,1", "args": ["--drafter-gpu", "1"]}
+        self.assertEqual(child_env(listed)["CUDA_VISIBLE_DEVICES"], "2,1")
+        other = {"gpu": "2", "args": ["--drafter-gpu", "3"]}
+        self.assertEqual(child_env(other)["CUDA_VISIBLE_DEVICES"], "2,3")
+        # Unset or negative offload flags leave the model's list alone.
+        plain = {"gpu": "2", "args": ["--drafter-gpu", "-1"]}
+        self.assertEqual(child_env(plain)["CUDA_VISIBLE_DEVICES"], "2")
+        self.assertIsNone(drafter_gpu_card(plain))
+        # The last occurrence wins, as the engine parser decides.
+        last = {"gpu": "0", "args": ["--drafter-gpu", "1", "--drafter-gpu", "2"]}
+        self.assertEqual(child_env(last)["CUDA_VISIBLE_DEVICES"], "0,2")
+
     def test_inherited_flag_probe_stops_before_gpu_planning(self):
         from serve.engine.vision import flag_refused
 
