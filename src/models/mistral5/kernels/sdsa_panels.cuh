@@ -46,22 +46,6 @@ __global__ void idx_query_panels_kernel(const float4* __restrict__ src, uint4* _
     }
 }
 
-enum class PanelMode { Full, Sample, Filter };
-constexpr int kStripes = 16;
-constexpr int kSampleKeys = 8192;
-constexpr int kPanelTop = 2048;
-static_assert(kPanelTop == 2 * kTopThreads && kSampleKeys == 8 * kTopThreads);
-
-struct TopCut {
-    uint32_t key;
-    int equal_end;
-};
-struct PanelScreen {
-    const TopCut* cuts;
-    uint32_t* counts;
-    uint64_t* kept;
-};
-
 // Load one 128-key panel tile (4096 uint32 codes + 128 fp32 scales) into SMEM.
 __device__ __forceinline__ void cp_async4_full(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
