@@ -4,6 +4,7 @@
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test
   tests/platform/memory_test.cpp
+  tests/platform/memory_commit_test.cpp
   tests/platform/memory_thp_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
@@ -74,6 +75,10 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_seed_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
   set_tests_properties(bench_seed_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME device_cli_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/device_cli_test.py
+                          $<TARGET_FILE:basalt-device>)
+  set_tests_properties(device_cli_test PROPERTIES TIMEOUT 30)
 endif()
 
 # An explicit dynamic runtime selection intentionally imports the redistributable DLLs.
