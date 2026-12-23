@@ -59,7 +59,7 @@ void test_idx_select_screened(cudaStream_t st, int heads) {
         ck(cudaMemsetAsync(sel, 0xff, (size_t) rows * k * sizeof(*sel), st), "clear selection");
         ck(cudaMemsetAsync(scores, 0xff, (size_t) rows * kb * sizeof(*scores), st), "clear scores");
         ck(cudaMemsetAsync(scratch, 0xff, scratch_bytes, st), "clear scratch");
-        expect(idx_select_screened(qf, qw, d_pos, rows, heads, k, c, kb, scores, kb, sel, scratch, st),
+        expect(idx_select_screened(qf, qw, d_pos, rows, heads, k, c, kb, cs.live - rows + 1, scores, kb, sel, scratch, st),
                "screened selection taken");
         ck(cudaStreamSynchronize(st), "screen");
         const auto got = host(sel, (size_t) rows * k);
@@ -74,12 +74,14 @@ void test_idx_select_screened(cudaStream_t st, int heads) {
         cudaFree(d_pos);
         cudaFree(c.idx);
     }
-    expect(!idx_select_screened(qf, qw, sel, 33, heads, k, SdsaCache{}, ld, scores, ld, sel, scratch, st),
+    expect(!idx_select_screened(qf, qw, sel, 33, heads, k, SdsaCache{}, ld, ld, scores, ld, sel, scratch, st),
            "a partial group is refused");
-    expect(!idx_select_screened(qf, qw, sel, 32, heads, 1024, SdsaCache{}, ld, scores, ld, sel, scratch, st),
+    expect(!idx_select_screened(qf, qw, sel, 32, heads, 1024, SdsaCache{}, ld, ld, scores, ld, sel, scratch, st),
            "another top_k is refused");
-    expect(!idx_select_screened(qf, qw, sel, 32, heads, k, SdsaCache{}, ld, scores, 8192, sel, scratch, st),
+    expect(!idx_select_screened(qf, qw, sel, 32, heads, k, SdsaCache{}, ld, ld, scores, 8192, sel, scratch, st),
            "a bound past ld is refused");
+    expect(!idx_select_screened(qf, qw, sel, 32, heads, k, SdsaCache{}, ld, 2 * 8192 - 1, scores, ld, sel, scratch, st),
+           "a first row shorter than two samples is refused");
 
     // One-hot queries (head h reads dimension 128 h / heads): every score is an exact sum, so an FP64 CPU top-k is the
     // reference. The edge case interleaves rows of all-equal scores, short lists and a stripe that overflows (as
@@ -125,7 +127,7 @@ void test_idx_select_screened(cudaStream_t st, int heads) {
         ck(cudaStreamSynchronize(st), "one-hot dense");
         const auto dense = host(sel, (size_t) r32 * k);
         ck(cudaMemsetAsync(sel, 0xff, (size_t) r32 * k * sizeof(*sel), st), "clear selection");
-        expect(idx_select_screened(d_q, d_w, d_pos, r32, heads, k, c, ld, scores, ld, sel, scratch, st),
+        expect(idx_select_screened(d_q, d_w, d_pos, r32, heads, k, c, ld, live - r32 + 1, scores, ld, sel, scratch, st),
                "one-hot screen taken");
         ck(cudaStreamSynchronize(st), "one-hot screen");
         const auto got = host(sel, (size_t) r32 * k);
@@ -162,7 +164,7 @@ void test_idx_select_screened(cudaStream_t st, int heads) {
                "move weights");
             ck(cudaMemcpyAsync(d_q + (size_t) (r32 - 1) * heads * kIdxDim, d_q, heads * kIdxDim * sizeof(*d_q),
                                cudaMemcpyDeviceToDevice, st), "move query");
-            expect(idx_select_screened(d_q, d_w, d_pos, r32, heads, k, c, ld, scores, ld, sel, scratch, st),
+            expect(idx_select_screened(d_q, d_w, d_pos, r32, heads, k, c, ld, end - r32 + 1, scores, ld, sel, scratch, st),
                    "shifted group taken");
             ck(cudaStreamSynchronize(st), "shifted group");
             expect(host(sel + (size_t) (r32 - 1) * k, k) == single, "selection independent of the row's place in its group");
@@ -222,7 +224,7 @@ void test_idx_select_retry(cudaStream_t st, int heads) {
         const auto dense = host(sel, (size_t) cs.rows * k);
         ck(cudaMemsetAsync(sel, 0xff, (size_t) cs.rows * k * sizeof(*sel), st), "clear selection");
         ck(cudaMemsetAsync(scratch, 0xff, scratch_bytes, st), "clear scratch");
-        expect(idx_select_screened(qf, qw, d_pos, cs.rows, heads, k, c, kb, scores, kb, sel, scratch, st),
+        expect(idx_select_screened(qf, qw, d_pos, cs.rows, heads, k, c, kb, cs.live - cs.rows + 1, scores, kb, sel, scratch, st),
                "retry pass screened");
         ck(cudaStreamSynchronize(st), "retry screen");
         const auto got = host(sel, (size_t) cs.rows * k);
@@ -295,7 +297,7 @@ void bench_idx_select_screened(cudaStream_t st, int heads, int64_t only = 0) {
             for (int r0 = 0; r0 < rows; r0 += pass) {
                 const int n = std::min(pass, rows - r0);
                 idx_select_screened(qf + (size_t) (r0 % kMaxPass) * heads * kIdxDim, qw + (size_t) (r0 % kMaxPass) * heads,
-                                    d_pos + r0, n, heads, k, c, kb, scores, kb, sel, scratch, st);
+                                    d_pos + r0, n, heads, k, c, kb, live - rows + r0 + 1, scores, kb, sel, scratch, st);
             }
         });
         ck(cudaStreamSynchronize(st), "bench screen");

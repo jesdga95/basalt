@@ -499,7 +499,7 @@ inline void select_idx_subrange(const Geometry& g, const Work& w, const SdsaCach
     int screened = heads == 8 && pos_end - nr + row_off + 1 >= kIdxScreenMinKeys ? nn / 32 * 32 : 0;
     if (screened > 0 &&
         !idx_select_screened(w.qf + (size_t) row_off * heads * g.idx_dim, w.qw + (size_t) row_off * heads, pos + row_off,
-                             screened, heads, g.top_k, sc, kb, w.scores, kb, sel, w.top_scr, st))
+                             screened, heads, g.top_k, sc, kb, pos_end - nr + row_off + 1, w.scores, kb, sel, w.top_scr, st))
         screened = 0;
     if (screened == nn) return;
     score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, row_off + screened, nn - screened, heads, g.top_k, pos_end,
@@ -557,7 +557,7 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
         idx_panel_scores(qpan, qw, pos, SR, TK, kpan, (int) KB, scores, KB, st);
         idx_panel_scores(qpan, qw, pos, 32, TK, kpan, (int) KB, scores, KB, st);
     }
-    if (H == 8) idx_select_screened(qf, qw, pos, 32, H, TK, sc, KB, scores, 4 * KB, sel, tscr, st);
+    if (H == 8) idx_select_screened(qf, qw, pos, 32, H, TK, sc, KB, KB, scores, 4 * KB, sel, tscr, st);
     cudaMemsetAsync(scores, 0, (size_t) SR * KB * 4, st);
     idx_topk(scores, KB, pos, 16, TK, KB, sel, nullptr, st);
     idx_topk(scores, 4 * KB, pos + SR, 1, TK, 4 * KB, sel, tscr, st);

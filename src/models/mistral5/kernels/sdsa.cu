@@ -590,9 +590,10 @@ size_t idx_screen_bytes(int rows) {
 }
 
 bool idx_select_screened(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
-                         const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, int32_t* sel, void* topk_scratch,
-                         void* stream) {
+                         const SdsaCache& c, int64_t max_keys, int64_t first_keys, float* scores, int64_t ld, int32_t* sel,
+                         void* topk_scratch, void* stream) {
     if (rows <= 0 || rows % 32 != 0 || (heads != 4 && heads != 8) || top_k != kPanelTop || ld < max_keys ||
+        first_keys < 2 * kSampleKeys ||
         max_keys > (1 << 20) ||
         idx_screen_bytes(rows) + (size_t) rows * sizeof(int32_t) > (size_t) rows * (size_t) ld * sizeof(float) ||
         ((uintptr_t) scores & 15u) != 0)
