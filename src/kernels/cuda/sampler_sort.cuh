@@ -256,7 +256,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, row_counter(p, t));
+        const float u = philox_uniform(row_seed(p, t), row_counter(p, t));
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         bool found = false;
         ordered_scan(ts.e2, n_keep, [&](int i, double cum) {

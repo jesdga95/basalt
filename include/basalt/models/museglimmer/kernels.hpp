@@ -129,6 +129,7 @@ struct Prep {
     KvType kv_type = KvType::F16;
     float* q_out = nullptr;              ///< out: [rows][n_head][hd]
     KvSegs kv;
+    const KvSegs* kv_dev = nullptr;      ///< device-staged KvSegs (when non-null, overrides kv)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     /// decode: the keys a segment's last row reads before its own position (its window's, at most this many, the
     /// latest) are prefetched into L2 before the wait, so the attention after the prep finds them there (0: none)
@@ -149,6 +150,7 @@ struct Attn {
     LayerShape sh;
     KvType kv_type = KvType::F16;
     KvSegs kv;
+    const KvSegs* kv_dev = nullptr;      ///< device-staged KvSegs (when non-null, overrides kv)
     int64_t max_keys = 0;
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)

@@ -32,6 +32,7 @@ struct MmaArgs {
     const int32_t* pos = nullptr;
     LayerShape sh;
     KvSegs kv;
+    const KvSegs* kv_dev = nullptr;
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
@@ -151,7 +152,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int r = r0 + rg < rows ? r0 + rg : r0;
     const bool wact = r0 + rg < rows && whi >= 0;   // this warp's row has this chunk
     const int wt0 = wlo / kKeys, wt1 = whi / kKeys;   // and these tiles of it
-    const SegKv cache = a.kv.c[a.kv.at.n > 0 ? bk::seg_of(a.kv.at, r) : 0];
+    const KvSegs& kv = a.kv_dev ? *a.kv_dev : a.kv;
+    const SegKv cache = kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, r) : 0];
     // this thread's rows g and g + 8 of the group: (query head, row) and their keys [rlo, rhi]; a padding row reads a
     // real one and is not stored
     int rlo[2], rhi[2], rrow[2], rhead[2];
@@ -461,11 +463,11 @@ void check_shape(const LayerShape& sh) {
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
     MmaArgs a;
-    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
+    a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_dev = d.kv_dev, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
-    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
+    const int rg = rows > 1 && !d.tree && !d.kv_dev && d.kv.at.n == 0 ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);

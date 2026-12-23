@@ -72,6 +72,15 @@ struct Shared {
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    KvSegs* kv_segs = nullptr;                                           // [n_layers] device-staged batch segment caches
+    uint64_t* draw_ids = nullptr;                                        // [2 * kBatchRows] per-row seeds and counters
+    uint64_t* draw_ids_h = nullptr;                                      // [2 * kBatchRows] pinned host staging
+    KvSegs* kv_segs_h = nullptr;                                         // [kStage][n_layers] pinned host staging
+    kernels::PrepSegs* pseg_h = nullptr;                                 // [kStage][draft.layers] pinned host staging
+    cudaEvent_t kv_ev[kStage] = {};
+    uint64_t kv_stage_n = 0;
+    enum class BatchDraw : uint8_t { None, Greedy, Shared, Sorted } draw_mode = BatchDraw::None;
+    bk::SamplerParams rows_p[kBatchRows];
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
@@ -123,6 +132,8 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string&) override;
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
+    bool batch_key_per_seg() const override { return false; }
+    bool batch_key_sessions() const override { return false; }
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
@@ -223,7 +234,7 @@ private:
                  bool tree = false);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
-    void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
+    void attn_rows(const Attn& a, int64_t qd, int rows, int group, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, float* logits, bool tree = false);
@@ -233,7 +244,7 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    core::HeadRows head_rows() const { return {const_cast<float*>(logits_src_), stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
@@ -274,6 +285,7 @@ private:
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
+    const float* logits_src_ = nullptr;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)

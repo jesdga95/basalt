@@ -37,6 +37,8 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ const KvSegs& kv_of(const KvSegs& h, const KvSegs* d) { return d ? *d : h; }
+
 __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
     return kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, row) : 0];
 }
@@ -68,13 +70,14 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     const int r = blockIdx.y;
     if (r >= rows) return;
-    if (r + 1 < rows && (p.kv.at.n == 0 || bk::seg_of(p.kv.at, r + 1) == bk::seg_of(p.kv.at, r))) return;
+    const KvSegs& kv = kv_of(p.kv, p.kv_dev);
+    if (r + 1 < rows && (kv.at.n == 0 || bk::seg_of(kv.at, r + 1) == bk::seg_of(kv.at, r))) return;
     const int64_t pos = p.pos[r];
     int64_t lo = p.sh.window > 0 ? pos - p.sh.window + 1 : 0;
     if (lo < pos - p.warm_keys) lo = pos - p.warm_keys;
     if (lo < 0) lo = 0;
     if (lo >= pos) return;
-    const SegKv& c = seg_kv(p.kv, r);
+    const SegKv& c = seg_kv(kv, r);
     const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
     const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
     const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
@@ -99,7 +102,8 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     const LayerShape& sh = p.sh;
     if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
     const int pos = p.pos[r];
-    const SegKv& c = seg_kv(p.kv, r);
+    const KvSegs& kv = kv_of(p.kv, p.kv_dev);
+    const SegKv& c = seg_kv(kv, r);
     const int64_t cell = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos) % c.cap;
     float x[D];
     const float* src;

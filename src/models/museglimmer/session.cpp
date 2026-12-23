@@ -7,6 +7,11 @@ namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
     if (draft_done) cudaEventDestroy(draft_done);
+    for (cudaEvent_t e : kv_ev)
+        if (e) cudaEventDestroy(e);
+    if (kv_segs_h) cudaFreeHost(kv_segs_h);
+    if (pseg_h) cudaFreeHost(pseg_h);
+    if (draw_ids_h) cudaFreeHost(draw_ids_h);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -30,11 +35,13 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     } else {
         s.act_h = a(wg::act_bytes(g.n_ff));
     }
-    s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
+    s.attn_scr = f((int64_t) attn_scratch_floats((int) R, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    if (blog || !head) s.kv_segs = (KvSegs*) a((size_t) g.n_layers * sizeof(KvSegs));
+    if (blog) s.draw_ids = (uint64_t*) a((size_t) 2 * kBatchRows * sizeof(uint64_t));
     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
@@ -119,6 +126,15 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && main && m.sessions() > 1) {
+        if (cudaMallocHost((void**) &kv_segs_h, (size_t) kStage * m.geo().n_layers * sizeof(KvSegs)) != cudaSuccess) ok = false;
+        if (ok && cudaMallocHost((void**) &draw_ids_h, (size_t) 2 * kBatchRows * sizeof(uint64_t)) != cudaSuccess) ok = false;
+        if (ok && m.has_drafter() &&
+            cudaMallocHost((void**) &pseg_h, (size_t) kStage * m.geo().draft.layers * sizeof(kernels::PrepSegs)) != cudaSuccess)
+            ok = false;
+        for (cudaEvent_t& e : kv_ev)
+            if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the forward's scratch";
@@ -188,6 +204,7 @@ bool Session::init(std::string& err) {
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
     logits_ = (float*) fixed;
+    logits_src_ = logits_;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });

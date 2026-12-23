@@ -27,6 +27,7 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
                       bool tree) {
+    logits_src_ = logits_;
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
@@ -68,11 +69,11 @@ KvSegs Session::kv_segs(int l) const {
     return s;
 }
 
-// The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
+// The attention of `rows` rows in groups of up to `group` (its split scratch holds `group` rows), each group's segments
 // those of its rows: a row's arithmetic does not depend on the rows beside it.
-void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    for (int r0 = 0; r0 < rows; r0 += kRows) {
-        const int n = std::min(kRows, rows - r0);
+void Session::attn_rows(const Attn& a, int64_t qd, int rows, int group, cudaStream_t st) {
+    for (int r0 = 0; r0 < rows; r0 += group) {
+        const int n = std::min(group, rows - r0);
         Attn g = a;
         g.q = a.q + (size_t) r0 * qd;
         g.pos = a.pos + r0;
@@ -161,13 +162,18 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.sh = s;
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
-        p.kv = kv_segs(l);
+        if (view_ && x.kv_segs) {
+            p.kv_dev = x.kv_segs + l;
+        } else {
+            p.kv = kv_segs(l);
+        }
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
+        a.kv_dev = p.kv_dev;
         // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
@@ -181,7 +187,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
-        attn_rows(a, qd, rows, st);
+        attn_rows(a, qd, rows, x.R, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
@@ -220,7 +226,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
-            else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+            else if (sh_->split->tap[(size_t) j] && !(view_ && no_context(*view_)))
+                bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
         }
     }
 }
@@ -250,7 +257,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    bk::sample_tokens(logits_src_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

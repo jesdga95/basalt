@@ -33,6 +33,10 @@ struct DevPrepSegs {
     const AttnSegKv* kv = nullptr;
     int kv_stride = 1;
 };
+// device-resident PrepSegs struct
+struct PtrPrepSegs {
+    const PrepSegs* s = nullptr;
+};
 template <int HDW, class In = float, class QO = float, class Segs = NoPrepSegs>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
 __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
@@ -64,14 +68,18 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
             q8 = kv.q8;
             far_kv = kv.far_kv;
         } else {
-            while (sk + 1 < segs.n && t >= segs.row0[sk + 1]) ++sk;
-            seg_t = t - segs.row0[sk];
-            k_cache = (__half*) segs.kc[sk];
-            v_cache = (__half*) segs.vc[sk];
-            cell0_dev = segs.cell0[sk];
-            seg_cell0 = segs.cell_host[sk];
-            q8 = segs.q8[sk];
-            far_kv = segs.far_kv[sk];
+            const PrepSegs& ps = [&]() -> const PrepSegs& {
+                if constexpr (std::is_same_v<Segs, PtrPrepSegs>) return *segs.s;
+                else return segs;
+            }();
+            while (sk + 1 < ps.n && t >= ps.row0[sk + 1]) ++sk;
+            seg_t = t - ps.row0[sk];
+            k_cache = (__half*) ps.kc[sk];
+            v_cache = (__half*) ps.vc[sk];
+            cell0_dev = ps.cell0[sk];
+            seg_cell0 = ps.cell_host[sk];
+            q8 = ps.q8[sk];
+            far_kv = ps.far_kv[sk];
         }
     }
     const int j = blockIdx.y, d = threadIdx.x;

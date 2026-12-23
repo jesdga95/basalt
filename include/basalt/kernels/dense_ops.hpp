@@ -98,6 +98,10 @@ struct PrepSegs {
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
                           const PrepSegs& segs, void* stream, int hd = 256, bool gated = true, int64_t cap = 0);
+/// attn_qk_prepare_segs reading `PrepSegs` from device memory (`segs_dev`), avoiding host-struct graph-key baking.
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs* segs_dev, int rows, void* stream, int hd = 256, bool gated = true, int64_t cap = 0);
 /// The prompt chunk's form: BF16 q_full (gated, hd 256), k and v; BF16 q_out; the cache at cells cell0 + t.
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
