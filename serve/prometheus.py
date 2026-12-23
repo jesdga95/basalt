@@ -322,7 +322,9 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add("basalt_decode_seconds_total", "counter", "Total time spent in token generation in seconds.",
               ml, float(totals.get("decode_ms") or 0.0) / 1000.0)
         b.add("basalt_energy_joule_total", "counter", "GPU energy of this model's finished requests in joules: each "
-              "second of measured card draw split across the requests running in it; idle seconds are no request's.",
+              "second of measured card draw split across the requests running in it; idle seconds are no request's. "
+              "A snapshot estimate: a request that finished entirely between two samples is charged nothing, and a "
+              "share whose request settled or whose status was reused before the credit lands is dropped.",
               ml, float(totals.get("energy_j") or 0.0))
         spill = engine.get("spill")
         spill_bytes = spill.get("bytes") if isinstance(spill, dict) else None
