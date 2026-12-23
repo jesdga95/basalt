@@ -167,6 +167,10 @@ void Session::kv_trim(int64_t positions) {
         kv_trim_tp2(positions);
         return;
     }
+    if (m_.vram_loan()) {
+        if (positions <= 0) stale_ = false;
+        return;   // keep the backing promised to this slot for the duration of the loan
+    }
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
@@ -193,7 +197,7 @@ bool Session::evict_graphs(int64_t keep_keys) {
             }
         }
         for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();) {
-            if ((int64_t) (it->first >> 8) != keep_keys) {
+            if (draft_graph_keys(it->first) != keep_keys) {
                 it = ds_.graphs.erase(it);
                 removed = true;
             } else {

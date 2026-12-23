@@ -58,13 +58,23 @@ struct KvDiskDoorbell {
 };
 
 /// What one KvDiskBacking::init takes, in one place so the memory plan and the allocation cannot drift apart.
-/// `pinned` is what CUDA maps (doorbell, miss arrays, page-aligned staging codes, staging scales, flushed counts);
-/// `pageable` is ordinary RAM (the per-layer scale tables and the aligned flush buffer); `vram` is the two ring
-/// index buffers.  The per-layer host rings belong to the layer state, not to the backing store.
+/// `pinned` is what cudaHostAlloc maps (doorbell, miss arrays, staging codes/scales, flushed counts); `pageable`
+/// is ordinary RAM (the per-layer scale tables and the aligned I/O and flush buffers); `vram` is the two ring
+/// index buffers plus the device-side control block.  The per-layer host rings belong to the layer state, not to the backing store.
 struct KvDiskBytes {
     uint64_t pinned = 0;
     uint64_t pageable = 0;
     uint64_t vram = 0;
+};
+/// Device-side control state: `resolve_disk_kernel` writes all fields before releasing dependents; those prepare
+/// fields stay immutable throughout `disk_ring_wait_kernel`, which publishes wait failures solely to `wait_failed`
+/// for `disk_copy_staging_kernel` so concurrent CTAs never race on `prep_failed` / `ring_count`.
+struct KvDiskDevCtl {
+    uint64_t active_seq = 0;
+    int32_t ring_count = 0;
+    int32_t miss_count = 0;
+    int32_t prep_failed = 0;
+    int32_t wait_failed = 0;
 };
 inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks) {
     const uint64_t scale_elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP);
@@ -75,13 +85,14 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                (uint64_t) staging_blocks * 2 * half_scale_bytes + (uint64_t) n_layers * sizeof(int64_t);
     b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables
                  (uint64_t) kKvDiskFlushBatchBlocks * kKvDiskPageBytes;                  // h_flush_buf_
-    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t);                            // ring index buffers
+    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl);     // ring index buffers + dev ctl
     return b;
 }
 
 /// Plain device-side descriptor passed by value to kv_stream disk kernels.
 struct KvDiskDev {
     KvDiskDoorbell* doorbell = nullptr;
+    KvDiskDevCtl* dev_ctl = nullptr;
     int32_t* miss_blocks = nullptr;    ///< mapped host [staging_blocks]
     int32_t* miss_slots = nullptr;     ///< mapped host [staging_blocks]
     int32_t* ring_blocks = nullptr;    ///< device [staging_blocks]
@@ -230,9 +241,10 @@ private:
     int64_t* h_flushed_blocks_ = nullptr;
     int64_t* d_flushed_blocks_ = nullptr;
 
-    // Device-only scratch for in-ring copy indices.
+    // Device-only scratch for in-ring copy indices and per-call control state.
     int32_t* d_ring_blocks_ = nullptr;
     int32_t* d_ring_slots_ = nullptr;
+    KvDiskDevCtl* d_dev_ctl_ = nullptr;
 
     // 4KB-aligned host buffer for DirectFile write batching (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
     uint8_t* h_flush_buf_ = nullptr;
