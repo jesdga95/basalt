@@ -150,12 +150,52 @@ class RetryRejectedCall(Base):
         self.assertEqual(self.streamed(self.body), ("", bad2, [], "stop"))
         self.assertEqual(self.engine.turns, 2)
 
-    def test_no_retry_after_a_valid_call_or_prose(self):
-        self.serve(CALL + "time[ARGS]{}" + self.bad, self.good)
-        self.assertEqual(self.streamed(self.body), ("", self.bad, [("time", "{}")], "tool_calls"))
-        self.assertEqual(self.engine.turns, 1)
-        self.serve("Here " + self.bad, self.good)
+    def test_retry_preserves_progress_and_drops_all_rejected_calls(self):
+        malformed = CALL + "time[ARGS]bad"
+        for note, calls in (("Here ", self.bad), ("", self.bad * 2), ("Checking. ", self.bad * 2),
+                            ("", self.bad + malformed), ("", malformed + self.bad), ("", self.bad + CALL + "time")):
+            for stream in (False, True):
+                with self.subTest(note=note, calls=calls, stream=stream):
+                    self.serve(note + calls, self.good)
+                    if stream:
+                        self.assertEqual(self.streamed(self.body),
+                                         ("", note, [("get_weather", '{"city":"Rome"}')], "tool_calls"))
+                    else:
+                        choice = self.post(self.body)["choices"][0]
+                        self.assertEqual(choice["finish_reason"], "tool_calls")
+                        self.assertEqual(choice["message"].get("content") or "", note)
+                        (call,) = choice["message"]["tool_calls"]
+                        self.assertEqual(call["function"]["name"], "get_weather")
+                        self.assertEqual(json.loads(call["function"]["arguments"]), {"city": "Rome"})
+                    self.assertEqual(self.engine.turns, 2)
+                    self.assertIn(note + calls + EOS + "[INST]", self.prompt())
+
+    def test_any_valid_call_prevents_a_retry(self):
+        valid = CALL + "time[ARGS]{}"
+        for reply in (valid + self.bad, self.bad + valid, self.bad + valid + self.bad):
+            with self.subTest(reply=reply):
+                self.serve("Here " + reply, self.good)
+                self.assertEqual(self.streamed(self.body),
+                                 ("", "Here " + reply.replace(valid, ""), [("time", "{}")], "tool_calls"))
+                self.assertEqual(self.engine.turns, 1)
+
+    def test_progress_and_rejections_without_retry_room_keep_the_fallback_in_order(self):
+        reply = "Here " + self.bad * 2
+        for opts in ({"max_tokens": 170}, {"stop": ["STOP"]}):
+            with self.subTest(opts=opts):
+                self.serve(reply, self.good)
+                self.assertEqual(self.streamed({**self.body, **opts}), ("", reply, [], "stop"))
+                self.assertEqual(self.engine.turns, 1)
+
+    def test_repeated_rejection_after_progress_does_not_retry_again(self):
+        self.serve("Here " + self.bad * 2, self.bad, self.good)
         self.assertEqual(self.streamed(self.body), ("", "Here " + self.bad, [], "stop"))
+        self.assertEqual(self.engine.turns, 2)
+
+    def test_plain_malformed_calls_do_not_trigger_a_retry(self):
+        reply = CALL + "time[ARGS]bad" + CALL + "time[ARGS]also bad"
+        self.serve(reply, self.good)
+        self.assertEqual(self.streamed(self.body), ("", reply, [], "stop"))
         self.assertEqual(self.engine.turns, 1)
 
     def test_retry_keeps_the_requests_thinking_budget(self):
@@ -185,6 +225,29 @@ class RetryRejectedCall(Base):
         self.assertEqual(choice["message"]["reasoning_content"], "First.")
         self.assertEqual(choice["message"]["content"], "No call.")
         self.assertEqual("".join(e["token"] for e in choice["logprobs"]["content"]), "No call.")
+
+    def test_progress_logprobs_survive_two_rejections(self):
+        self.serve("Here " + self.bad * 2, "No call.")
+        run = self.engine.generate
+        self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
+        choice = self.post({**self.body, "logprobs": True})["choices"][0]
+        self.assertEqual(choice["message"]["content"], "Here No call.")
+        self.assertEqual("".join(e["token"] for e in choice["logprobs"]["content"]), "Here No call.")
+
+    def test_fallback_logprobs_match_the_text_when_a_retry_is_skipped(self):
+        for reply, cap, expected in ((self.bad + self.good, 1024, self.bad),
+                                     (self.good + self.bad, 1024, self.bad),
+                                     (self.bad * 2, 170, self.bad * 2)):
+            with self.subTest(reply=reply):
+                self.serve("Here " + reply, "No call.")
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (
+                    t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
+                choice = self.post({**self.body, "max_tokens": cap, "logprobs": True})["choices"][0]
+                text = choice["message"]["content"]
+                self.assertEqual(text, "Here " + expected)
+                self.assertEqual("".join(e["token"] for e in choice["logprobs"]["content"]), text)
+                self.assertEqual(self.engine.turns, 1)
 
     def test_keep_the_fallback_without_room_or_with_a_stop_string(self):
         for opts in ({"max_tokens": 90}, {"stop": ["STOP"]}):
