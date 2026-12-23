@@ -306,7 +306,7 @@ window.BASALT_LOCALES.ko = {
   "cfg.more": "{n}개 더",
   "cfg.title": "설정",
   "cfg.close": "닫기",
-  "cfg.discard": "취소",
+  "cfg.discard": "저장 안 함",
   "cfg.edit": "편집",
   "cfg.leave": "편집 내용을 저장하지 않고 닫을까요?",
   "chat.statTokens": "{n} 토큰",

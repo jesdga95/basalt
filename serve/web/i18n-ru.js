@@ -306,7 +306,7 @@ window.BASALT_LOCALES.ru = {
   "cfg.more": "ещё {n}",
   "cfg.title": "Конфигурация",
   "cfg.close": "Закрыть",
-  "cfg.discard": "Отменить",
+  "cfg.discard": "Не сохранять",
   "cfg.edit": "Изменить",
   "cfg.leave": "Закрыть без сохранения правок?",
   "chat.statTokens": "{n} ток.",
