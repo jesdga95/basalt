@@ -4,11 +4,15 @@
 // dequantize_row_q6_K, MXFP8 blocks against their definition, and IQ4_NL rows equal to the block dequantizer they
 // always took. No GPU.
 #include "models/deepseek41/engram_rows.hpp"
+#include "models/deepseek41/engram_external.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace basalt::models::deepseek41;
@@ -78,9 +82,141 @@ void ref_dequantize_row_q6_K(const uint8_t* x, float* y) {
     }
 }
 
+struct TestTensor {
+    std::string name;
+    uint32_t type;
+    std::vector<uint64_t> shape;
+    uint64_t offset;
+};
+
+uint64_t write_test_gguf(const std::filesystem::path& path, const std::vector<TestTensor>& tensors,
+                         uint64_t payload_bytes) {
+    std::vector<uint8_t> buf;
+    auto put_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) buf.push_back((uint8_t) (v >> (i * 8)));
+    };
+    auto put_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) buf.push_back((uint8_t) (v >> (i * 8)));
+    };
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    put_u32(3);
+    put_u64((uint64_t) tensors.size());
+    put_u64(0);
+    for (const auto& t : tensors) {
+        put_u64((uint64_t) t.name.size());
+        buf.insert(buf.end(), t.name.begin(), t.name.end());
+        put_u32((uint32_t) t.shape.size());
+        for (uint64_t d : t.shape) put_u64(d);
+        put_u32(t.type);
+        put_u64(t.offset);
+    }
+    while (buf.size() % 32 != 0) buf.push_back(0);
+    const uint64_t data_start = (uint64_t) buf.size();
+    buf.resize(buf.size() + (size_t) payload_bytes, 0);
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write((const char*) buf.data(), (std::streamsize) buf.size());
+    return data_start;
+}
+
+bool test_external_engram_gguf() {
+    const std::vector<int> layers{1, 14};
+    const std::vector<uint64_t> offsets{0, 3, 8, 13}, primes{3, 5, 5, 7};
+    const auto tmp = std::filesystem::temp_directory_path() / "basalt_engram_ext_test.gguf";
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } cleanup{tmp};
+
+    // All 5 supported Engram row types must pass validation with exact data_start.
+    const int types[5] = {kEngramQ5K, kEngramQ6K, kEngramIq4Nl, kEngramMxfp4, kEngramMxfp8};
+    for (int ty : types) {
+        const uint32_t rb = (uint32_t) engram_row_bytes(ty, 256);
+        const uint64_t ds = write_test_gguf(
+            tmp,
+            {{"blk.1.engram_embd.weight", (uint32_t) ty, {256, 8}, 0},
+             {"blk.14.engram_embd.weight", (uint32_t) ty, {256, 12}, 8ULL * rb}},
+            20ULL * rb);
+        uint64_t got_off = 0;
+        std::string err;
+        if (!external_engram_offset(tmp.string(), 20, rb, 256, ty, layers, offsets, primes, 2, got_off, err) ||
+            got_off != ds) {
+            std::printf("external GGUF type %d: FAIL (%s)\n", ty, err.c_str());
+            return false;
+        }
+    }
+
+    const uint32_t rb = (uint32_t) engram_row_bytes(kEngramIq4Nl, 256);
+    uint64_t off = 0;
+    std::string err;
+
+    // Wrong tensor type vs pack metadata.
+    write_test_gguf(tmp,
+                    {{"blk.1.engram_embd.weight", (uint32_t) kEngramMxfp4, {256, 8}, 0},
+                     {"blk.14.engram_embd.weight", (uint32_t) kEngramMxfp4, {256, 12}, 8ULL * rb}},
+                    20ULL * rb);
+    if (external_engram_offset(tmp.string(), 20, rb, 256, kEngramIq4Nl, layers, offsets, primes, 2, off, err))
+        return false;
+
+    // Unsupported type id (8 = Q8_0).
+    write_test_gguf(tmp,
+                    {{"blk.1.engram_embd.weight", 8, {256, 8}, 0},
+                     {"blk.14.engram_embd.weight", 8, {256, 12}, 8ULL * 272}},
+                    20ULL * 272);
+    if (external_engram_offset(tmp.string(), 20, 272, 256, 8, layers, offsets, primes, 2, off, err)) return false;
+
+    // Wrong layer tensor name.
+    write_test_gguf(tmp,
+                    {{"blk.1.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 8}, 0},
+                     {"blk.2.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 12}, 8ULL * rb}},
+                    20ULL * rb);
+    if (external_engram_offset(tmp.string(), 20, rb, 256, kEngramIq4Nl, layers, offsets, primes, 2, off, err))
+        return false;
+
+    // Non-adjacent second tensor offset.
+    write_test_gguf(tmp,
+                    {{"blk.1.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 8}, 0},
+                     {"blk.14.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 12}, 8ULL * rb + 32}},
+                    20ULL * rb + 32);
+    if (external_engram_offset(tmp.string(), 20, rb, 256, kEngramIq4Nl, layers, offsets, primes, 2, off, err))
+        return false;
+
+    // Trailing unexpected byte.
+    write_test_gguf(tmp,
+                    {{"blk.1.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 8}, 0},
+                     {"blk.14.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 12}, 8ULL * rb}},
+                    20ULL * rb + 1);
+    if (external_engram_offset(tmp.string(), 20, rb, 256, kEngramIq4Nl, layers, offsets, primes, 2, off, err))
+        return false;
+
+    // Truncated payload.
+    write_test_gguf(tmp,
+                    {{"blk.1.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 8}, 0},
+                     {"blk.14.engram_embd.weight", (uint32_t) kEngramIq4Nl, {256, 12}, 8ULL * rb}},
+                    20ULL * rb - 1);
+    if (external_engram_offset(tmp.string(), 20, rb, 256, kEngramIq4Nl, layers, offsets, primes, 2, off, err))
+        return false;
+
+    // Missing file.
+    if (external_engram_offset((tmp.string() + ".missing"), 20, rb, 256, kEngramIq4Nl, layers, offsets, primes, 2, off,
+                               err))
+        return false;
+
+    std::printf("external GGUF validation (all 5 types + 7 rejections): ok\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
+    const std::vector<uint64_t> offsets{0, 3, 8, 13}, primes{3, 5, 5, 7};
+    if (!external_layer_span(0, 8, offsets, primes, 0, 2) ||
+        !external_layer_span(8, 12, offsets, primes, 1, 2) ||
+        external_layer_span(0, 10, offsets, primes, 0, 2) ||
+        external_layer_span(10, 10, offsets, primes, 1, 2) ||
+        external_layer_span(0, 8, {0, 4}, {3, 5}, 0, 2)) return 1;
     int bad = 0;
     const float e2m1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
     std::mt19937 rng(3);
@@ -201,5 +337,6 @@ int main() {
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
                        engram_row_bytes(8, 256) == 0;
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes ? 1 : 0;
+    const bool ext_ok = test_external_engram_gguf();
+    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes || !ext_ok ? 1 : 0;
 }

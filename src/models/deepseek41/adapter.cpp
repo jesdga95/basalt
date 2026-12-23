@@ -89,6 +89,10 @@ public:
             o.engram_cache_rows = value.number;
             return true;
         }
+        if (row.id == model::Flag::deepseek_engram_gguf) {
+            o.external_engram_gguf = value.text;
+            return true;
+        }
         if (row.id != model::Flag::draft_experts) return false;
         o.draft_experts = (int) value.number;
         return true;
