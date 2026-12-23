@@ -222,7 +222,7 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 

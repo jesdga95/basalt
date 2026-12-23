@@ -466,6 +466,8 @@ public:
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
     int64_t offloaded() const { return fetched_ + peer_hits_; }
+    /// Of `offloaded`, the lookups whose expert a second card held; the rest are bus copies.
+    int64_t peer_lookups() const { return peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
     /// True when every expert of every layer in this tier currently resides on the main card.
