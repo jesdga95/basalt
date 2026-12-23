@@ -37,7 +37,7 @@ The router then needs one config entry. Nothing in the server names a model.
 
 Its entry in [models.json](../models/models.json) states what it supports, under the name of its registry entry (below):
 `type` (`moe` or `dense`), `maxContext` (the trained length), `input` (`text`, `image`, `video`, `audio`), `maxGpus` (the most
-cards any `gpu-mode` takes), `expertsInRam`, `pack` (a Hugging Face URL, or `null`) and `guide`. An entry with a pack also has `recommend`: `kv` (the `--kv` values the model takes, in the order to try) and `context` (at most `maxContext`). An entry may also have `successor`, the id of the newer model that replaces this one (same `type`, with a pack): tools that suggest a model should prefer the successor when it runs.
+cards any `gpu-mode` takes), `expertsInRam`, `pack` (a Hugging Face URL, or `null`) and `guide`. An entry with a pack also has `packs`, the file names of the packs published there (one model's files only, smallest first), and `recommend`: `kv` (the `--kv` values the model takes, in the order to try) and `context` (at most `maxContext`). An entry may also have `successor`, the id of the newer model that replaces this one (same `type`, with a pack): tools that suggest a model should prefer the successor when it runs.
 
 ## What the core holds for a session
 

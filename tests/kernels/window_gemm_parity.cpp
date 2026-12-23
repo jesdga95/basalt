@@ -314,6 +314,17 @@ void parity_packs() {
         const bool ok16 = c1 == c2 && std::memcmp(m1.data(), m2.data(), m1.size() * 4) == 0;
         std::printf("%-24s norm_pack (BF16 rows) == rms_norm_rows + pack: %s\n", "packs", ok16 ? "yes" : "NO  FAIL");
         if (!ok16) ++fails;
+        // The packed-only caller omits the FP32 copy. Poison the
+        // packed output so a missing store cannot reuse the previous row.
+        for (int t : {1, 3, 8, 16}) {
+            cudaMemset(a2, 0xff, (size_t) t * K * 2);
+            wg::norm_pack(d_x16, d_w, 1e-6f, K, t, a2, nullptr, nullptr);
+            const auto packed = down((const uint8_t*) a2, (size_t) t * K * 2);
+            if (std::memcmp(c1.data(), packed.data(), packed.size()) != 0) {
+                std::printf("BF16 norm_pack without FP32 output T=%d FAIL\n", t);
+                ++fails;
+            }
+        }
         cudaFree(d_x16);
     }
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_xn); cudaFree(d_xn2); cudaFree(a1); cudaFree(a2);

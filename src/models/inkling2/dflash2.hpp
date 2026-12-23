@@ -143,6 +143,7 @@ public:
     bool ensure(int64_t positions, std::string& err);
     void trim(int64_t positions);
     uint64_t backing_bytes() const;
+    uint64_t pool_held_bytes() const;
     bool out_of_memory() const;
     bool usable() const;
 

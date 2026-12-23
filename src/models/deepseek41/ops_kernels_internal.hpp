@@ -205,6 +205,7 @@ public:
         }
     }
     size_t cache_bytes(int64_t positions) const override;
+    bool copy_prefix(const LayerOps& from, int64_t positions, void* src_stream, void* dst_stream, std::string& err) override;
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override;
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override;
     size_t turn_bytes() const override;
@@ -242,6 +243,8 @@ public:
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
     uint64_t kv_backing() const override;
+    uint64_t kv_pool_held() const override;
+    uint64_t kv_growth(int64_t positions) const override;
     bool stage_positions(int64_t pos0, int T, void* stream);
     bool attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,
                    std::string& err) override;

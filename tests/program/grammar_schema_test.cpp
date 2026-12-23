@@ -433,12 +433,12 @@ static void test_control_escapes() {
         CHECK(ok(g, head + R"({"input":"hello world","k":"c"})" + "\n</parameter>\n</function>\n</tool_call>"));
         CHECK(!pre(g, head + R"({"input":"bad|pipe")"));   // the pattern excludes |
     }
-    // a schema pattern naming raw control points directly
+    // a schema pattern naming raw control points directly: the value matches only the JSON escape form
     auto p = build(R"({"type":"string","pattern":"^[A\u0000]+$"})");
     CHECK(p);
     if (p) {
         const std::string nul = std::string(1, '\0');
-        CHECK(ok(p, "\"" + nul + "A\"") && ok(p, "\"A\"") && !pre(p, "\"x\""));
+        CHECK(ok(p, "\"\\u0000A\"") && ok(p, "\"A\"") && !ok(p, "\"" + nul + "A\"") && !pre(p, "\"x\""));
     }
     // Grammar::parse says what a raw NUL is instead of "unexpected end of input"
     err.clear();
@@ -561,7 +561,7 @@ static void test_schema_regressions() {
         CHECK(esc && ok(esc, "\"foo.\"") && ok(esc, "\"foo...\"") && !ok(esc, "\"foo.foo.\"") && !ok(esc, "\"foo\""));
 
         auto qt = build(R"({"type":"string","pattern":"^a\"+$"})");
-        CHECK(qt && ok(qt, "\"a\"\"") && ok(qt, "\"a\"\"\"") && !ok(qt, "\"a\"a\"\""));
+        CHECK(qt && ok(qt, "\"a\\\"\"") && ok(qt, "\"a\\\"\\\"\"") && !ok(qt, "\"a\"\"") && !ok(qt, "\"a\\\"a\""));
 
         auto lp = build(R"({"type":"string","pattern":"^a+?$"})");
         CHECK(lp && ok(lp, "\"a\"") && ok(lp, "\"aaa\"") && !ok(lp, "\"\""));
@@ -867,7 +867,7 @@ static void test_schema_regressions() {
             err.clear();
             CHECK(json_schema_to_gbnf(bad_ref, err).empty() && !err.empty());
         }
-        // RFC 6901 unescaping in schema.cpp deref() (tool parameter $ref to key with '/' and '~')
+        // RFC 6901 unescaping in schema_tool_params.cpp deref() (tool parameter $ref to key with '/' and '~')
         std::string dg = tool_call_gbnf(R"([{
             "name": "f",
             "parameters": {
@@ -963,6 +963,7 @@ int run_grammar_schema_test() {
     test_tools();
     test_ernie55_tool_form();
     test_message_per_call_form();
+    test_answer_header_form();
     test_shared_block_tool_form();
     test_text_unions();
     test_bare_type_unions();
@@ -971,6 +972,7 @@ int run_grammar_schema_test() {
     test_empty_invoke_close();
     test_optional_after_undeclared();
     test_control_escapes();
+    test_pattern_shorthand_classes();
     test_multibyte_text_end();
     test_boolean_schemas();
     test_schema_regressions();
