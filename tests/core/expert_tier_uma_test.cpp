@@ -111,6 +111,15 @@ int main() {
         CHECK(ok);
         if (ok) {
             CHECK(tier.ram_bytes() == 0);
+            // The shared RAM reserve can raise the opening floor without an external loan.
+            const uint64_t start = tier.free_floor();
+            CHECK(start > ((uint64_t) s.vram_reserve_mib << 20));
+            CHECK(!tier.above_start_floor());
+            tier.set_free_floor((int64_t) (start >> 20) + 1);
+            CHECK(tier.above_start_floor());
+            tier.set_free_floor(-1);
+            CHECK(tier.free_floor() == start);
+            CHECK(!tier.above_start_floor());
             const int64_t full_slots = tier.slots();
             CHECK(full_slots >= (int64_t) kLayers * kSlots && full_slots <= (int64_t) kLayers * 12);
             auto verify_vram = [&](int64_t expect_slots) {
