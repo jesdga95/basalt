@@ -1,0 +1,164 @@
+# Looped Glimmer — recurrent-depth looping for Amuse-Glummer 30B (Muse Glimmer 1.5)
+
+Status: **active**, started 2026-12-23 (Rob).
+Ground truth for this project: this file, plus the branches of this fork (`maplepaladin73/basalt`).
+Upstream: `jesdga95/basalt` — read-only (fetch/merge only; never push).
+Local checkout on robert2: `/home/robert/repos/basalt`.
+Kanban goal: `goal-glimmer-loop` (workspace `queue/goals.json`); task tag `goal-glimmer-loop`.
+Live serving row: `wiki/live-capabilities.md` (**Glimmer** = `robert2-5090/muse-glimmer-1.5-unbound`, `:8011`, `basalt-muse.service`).
+
+## Objective
+
+1. **Primary.** Make Amuse-Glummer 30B v1 ("glummer", TheDrummer's writing tune of Muse Glimmer 1.5 30B,
+   dense) run with recurrent-depth **looping** in Basalt: freeze the base weights, add the loop adapter
+   (gated per-pass LoRAs + cross-pass mixer + LoopCD exit), and iterate until the looped model **beats the
+   unlooped baseline on reasoning benchmarks** and recovers any quality lost to the tune. Maximise capability
+   for this model at the cost of speed.
+2. **Secondary.** Best tools and data around the model: n-gram / PLE memory, MTP / DFlash-2 draft calibration,
+   and any other knowledge boost that fits.
+
+## The model (ground truth from `meta-models/Muse-Glimmer-1.5-30B` config + Basalt docs)
+
+| | Muse Glimmer 1.5 30B | Amuse-Glummer 30B v1 (our pack) |
+|---|---|---|
+| Params | 29.6B dense (text ~27.9B) | text decoder from the tune |
+| Layers | 52 | 52 |
+| Hidden / MLP | 6,656 / 19,968 SwiGLU | same |
+| Attention | GQA 32 q heads, 2 kv heads of 128 | same |
+| Layer pattern | 39 sliding-window (2,048, RoPE θ 500000) + 13 global NoPE | same |
+| Global layers | 0-based indices 3, 7, ..., 51 (every 4th) | same |
+| Vocab / head | 202,048, softcap 20 | same |
+| Context | 1,048,576 | 262,144 × 4 lanes in serving |
+| License | Apache-2.0 | tune's licence (TheDrummer) |
+
+Our pack: `~/basalt/models/Amuse-Glummer-30B-v1-NVFP4.basalt` (17.98 GiB, SHA-256 24cf16df…a186): text
+decoder from `TheDrummer/Amuse-Glummer-30B-v1`, embeddings / lm_head / vision / DFlash-2 drafter from the
+stock Glimmer 1.5 NVFP4 pack. Stock pack kept for rollback: `Muse-Glimmer-1.5-30B-NVFP4.basalt`.
+Serving: Basalt v0.10.0 prebuilt, `spec 16`, `kv nvfp4`, `vision dynamic`, `max-running 4`, `kv-pool full`,
+`vram-reserve-mib 3000`.
+
+**Tune caution.** Amuse-Glummer is a fine-tune, so its benchmark row is not stock Glimmer 1.5's. We must
+measure both packs and keep both rows in this file.
+
+## What Basalt has today (checked 2026-12-23, main `ce19afda4`)
+
+- No loop support in `src/models/museglimmer`. Loop support lives in open upstream PRs, not main.
+- PR **#2534** (open, `chuSS:pr-1845-m-v073`) = "Shared looped-adapter core from #1845, caught up to main":
+  shared core `src/model/loop/` (visit schedule, checkpoint reader, fixed-order row kernels), flags
+  `--loop-adapter`, `--loop-passes`, per-model hooks in `src/models/qwen4exp/loop/hooks.cpp`, LoopCD.
+  1 pass is bit-identical to the build without the adapter; 3 passes ≈ 1.63–1.72× a decode window.
+  Only qwen4exp has hooks; "models without loop hooks refuse it".
+- Related: #1219 (gynchiii, open), #2497 (adaptive gate + 1× cache, open), #1161 (draft), #1845/#1439
+  (closed), #1427 (deepseek41, closed). #1107/#1414 are the tracking issues.
+- We merged #2534 into our branch `loop/shared-core` — one conflict in
+  `src/program/serve/session_engine.cpp`: the PR added `state_identity` to the disk-cache identity text;
+  upstream main now uses `session().disk_identity_extra(extra)`. Resolution: take main's mechanism.
+  **Follow-up:** fold the loop identity into `qwen4exp`'s `disk_identity_extra` so a looped session does
+  not reuse an unlooped disk cache.
+
+## Design inputs (external evidence)
+
+### GLM-5.4 (Z.ai, 2026-11-23) — first flagship loop transformer
+- 78 stored layers → 106 layer applications/token: 26-layer prelude (once) + 28-layer loop block (layers
+  27–54, shared weights, **2 passes**) + 24-layer coda (once).
+- **Added after pre-training by continued training**, not from scratch (tested at 1B/4B/30B first).
+- Per-token gates per pass: `x1 = x0 + β1(h1 − x0)`; pass 1 builds context (small gate), pass 2 opens (full update).
+- KV: pass 2 borrows the pass-1 sparse top-k cache + 128-token sliding window; sparse-attention indices reused.
+- 30B iso-parameter ablation (~10% extra training compute, 200K SFT, thinking on):
+  AIME25 +11.3, GPQA-Diamond +8.7, AA-LCR +7.3, MMLU-Pro +3.4, IFBench +3.3; outputs −2% to −15% tokens.
+- Looping buys **reasoning** (math, science, long context), not knowledge recall.
+
+### Looped Qwen3.8-27B retrofit (2026-11-27 → 12-04) — the closest blueprint
+- Base 100% frozen; **240 MB adapter (0.23%)**: zero-init gated adapters before each pass, cross-pass
+  mixer anchored back to layer 23, **LoopCD-Hidden exit** (extrapolate along the hidden-state delta between
+  the last two passes; zero extra FLOPs), calibrated MTP head (810 MB).
+- Loop block: middle 16 of 64 layers (24–39), 1–4 passes via runtime flag.
+- Frozen-base results: LiveCodeBench v6 72.6→78.9, AIME 2025 73.3→90.0 @24k, AIME 2024 83.3→93.3 @24k,
+  MMLU-Pro 86.0→89.3, GPQA gate-50 68→82 (4 passes); 50–90% fewer tokens; wall-clock 3.7× faster.
+- Also worked on 1.76-bit quantised weights (looping compensates quantisation loss).
+
+### Inkling 2 Mini (Thinking Machines, 2026-11-20)
+- 24 stored layers → 48 applications (middle 12 × 3 passes, prelude/coda 6 once). Loop built into training;
+  learned gate starts closed. "Looping doesn't enable its weights to store more facts."
+
+### Training-free looped transformers (arXiv 2605.23872)
+- Naive block reapplication usually **degrades** performance; only a damped, ODE-like refinement works.
+  +1–3 pp gains without any adapter; the adapter training is what buys the big gains.
+
+### RK: prior art summary
+GLM-5.4's method (post-hoc continued training) was tested at 30B; Qwen3.8's retrofit (frozen base + small
+adapter) is the strongest precedent and the one we follow. No published Glimmer loop retrofit exists (searched
+2026-12-23).
+
+## Design decisions (to be confirmed in the design task)
+
+- Loop block placement: a **middle block of the 52 layers**, aligned to the global-layer boundary
+  (every 4th layer is global NoPE). Candidate: 16–26 layers, e.g. 26 layers = 52→78 applications (~1.5×)
+  or 16 layers = 68 (~1.31×); start small (2 passes), then test 3.
+- Per-pass LoRA targets (Glimmer): attention q/k/v/o + MLP gate/up/down, norms untouched; the shared core
+  applies LoRAs to FP32 product rows with one rounding on exit (qwen4exp contract).
+- Gate + cross-pass mixer: learned per-token gate with zero init (adapter at 0 → identity), mixer anchored
+  to the pre-loop hidden state.
+- LoopCD exit (optional flag), off by default until validated.
+- KV: the prompt runs once; decode passes reuse the frames (sliding layers window 2,048; 13 global layers).
+  Verify per-pass KV layout for museglimmer (dense, no MoE) matches the qwen4exp hook contract.
+- Bit-parity invariant: `--loop-passes 1` (and no adapter) must equal the build without the change.
+
+## Roadmap
+
+### Phase 0 — Setup (2026-12-23)
+- [x] Fork `jesdga95/basalt` → `maplepaladin73/basalt`; clone to `~/repos/basalt`; upstream remote
+      fetch-only (`upstream` push URL `DISABLED`).
+- [x] Fetch PR #2534 head (`loop/shared-core-pr2534`), merge onto our main → branch `loop/shared-core`
+      (`3bf8d15b7`), conflict resolved as above. Not built yet.
+- [x] Kanban goal `goal-glimmer-loop` + roadmap items.
+
+### Phase 1 — Build + baseline
+- [ ] **GATE Rob:** install CUDA 13.0.2+ toolkit on robert2 (only nvcc 12.9 present; release workflow
+      pins CUDA 13.0.2; runtime libs only in `~/basalt/cuda13-debs/ext/usr/local/cuda-13.2`).
+- [ ] Build `loop/shared-core` on robert2 (`cmake --workflow --preset release`), run `ctest -R loop`
+      (expect 5: loop_schedule, loop_checkpoint, loop_kernels_parity, qwen4exp_loop_session, dec_commit_parity_loop);
+      `basalt-bench` smoke.
+- [ ] Baseline: stock Glimmer 1.5 pack vs Amuse-Glummer pack — quality suite / KLD vs BF16, and the
+      benchmark suite at the serving settings; numbers recorded in this file.
+- [ ] Confirm the `disk_identity_extra` follow-up (loop identity in the disk cache key).
+
+### Phase 2 — museglimmer loop hooks (design → implement)
+- [ ] Design doc `docs/roadmaps/looped-glimmer-design.md`: loop block, targets, gate/mixer, KV, prefill-once
+      semantics, memory budget on the 5090 (17.98 GiB pack, 4 × 262K lanes).
+- [ ] Implement `src/models/museglimmer/loop/` hooks + layout staging; `--loop-adapter` / `--loop-passes`
+      accepted (1 pass bit-identical; models without hooks still refuse).
+- [ ] Parity + unit tests for the new hooks; `ctest -R loop` still green.
+
+### Phase 3 — Evaluate training-free loop (Light, no adapter)
+- [ ] Run 2-pass / 3-pass on the frozen base with a zero-init adapter; measure benchmark deltas, token counts,
+      tok/s. Expected small (+1–3 pp) per arXiv 2605.23872 — the point is to confirm the plumbing and the
+      speed penalty.
+
+### Phase 4 — Train the loop adapter
+- [ ] Training harness (PyTorch) that mirrors the Basalt loop contract (per-pass LoRAs, fan-in scale 1/√T,
+      cross-pass mixer) and exports the adapter checkpoint + `loop_config`.
+- [ ] Train v1 adapter on the Sparks (or 5090 offline); evaluate looped vs baseline on the benchmark suite.
+- [ ] Iterate: pass count, block size, targets, gate shape, LoopCD ω.
+
+### Phase 5 — Maximise capability
+- [ ] Repeated evaluation loop; keep only what beats the baseline; report per change.
+- [ ] Update `wiki/live-capabilities.md` and the serving config when the looped model wins.
+
+### Phase 6 — Secondary boosts
+- [ ] DFlash-2 drafter calibration for the looped model (looping shifts final hidden states; MTP acceptance
+      drops, like Looped Qwen3.8's 810 MB MTP calibration).
+- [ ] n-gram / PLE memory: study Qwen3.8-Flash-Next's off-accelerator n-gram embedding tables and the
+      Engram/n-gram branch; evaluate for Glimmer; adopt only with measured gains.
+- [ ] Tool/data support: the best draft, KV and context settings for the looped pack.
+
+## Verification
+
+- Build + loop tests: `cmake --workflow --preset release` in `~/repos/basalt`, then `ctest -R loop`.
+- Every claim in this file names a command, a path or a source.
+- 1-pass identity: `basalt-bench` greedy identity, loop off vs `--loop-passes 1`.
+
+## Log
+
+- 2026-12-23: Fork + clone; PR #2534 merged to `loop/shared-core` (`3bf8d15b7`); roadmap created; kanban
+  goal + tasks posted. Toolchain gap found: no CUDA 13 toolkit (gate for Rob).
