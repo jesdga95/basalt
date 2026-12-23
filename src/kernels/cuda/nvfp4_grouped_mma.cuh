@@ -379,6 +379,8 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
                 }
             }
         }
+        // Order each warp's shared reads before thread zero issues the next bulk copy.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();   // the sums are in, and every warp is done with the tile
         if (tid == 0 && i + NS < i1) request(i + NS, k % NS);   // the tile's slot takes the item NS on
         for (int idx = tid; idx < ne * kNvSubRows; idx += 256) {

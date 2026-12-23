@@ -36,7 +36,7 @@ std::vector<basalt::model::ModelSession::CardExperts> Engine::cards_experts() {
 
 basalt::program::serve::LookupCounts Engine::lookup_counts() {
     const basalt::core::ExpertDispatch& d = drive.d;   // DONE's counts (done_counts)
-    return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
+    return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads(), d.peer_entries};
 }
 
 // an expert's home as the start's tier report (report_expert_tiers) counts it: a card's cache, the peer tier, RAM, the file
@@ -126,13 +126,16 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && cards_idle("SLEEP", verr) && src.complement_ready()) {
-        const auto tu = Clock::now();
-        if (src.unpin_complement(uerr))
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
-                              std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
-        else
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+    if (down && verr.empty() && cards_idle("SLEEP", verr)) {
+        if (df_on) dflash2.destroy_batch_graphs();
+        if (src.complement_ready()) {
+            const auto tu = Clock::now();
+            if (src.unpin_complement(uerr))
+                basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
+                                  std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
+            else
+                basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+        }
     }
     bool any_peer_fail = false;
     for (size_t i = 0; i < all_peers.size(); ++i) {

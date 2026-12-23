@@ -30,10 +30,16 @@ const Kernel& nvfp4_wide(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
-// Above 8 columns the warp owns matching gate and up tiles. At 17..32 columns one pair per warp
-// keeps eight warps working on the 128-row line. The other paired widths use two pairs per warp.
-// Short windows through 8 columns split the line across two 64-row blocks.
-const Kernel& nvfp4_swiglu_wide(int nt) {
+const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K) {
+    // On this wide projection, give each warp one tile through 16 columns. Four gate and four up
+    // warps share a 64-row block. The planning kernel still sets the K slices for every width.
+    if (nt <= 2 && rows == 19968 && K == 6656) {
+        static const Kernel short1 = make_kernel<F, RS_WG, 2, CH, ST, 1, 1, 1, true>(),
+                            short2 = make_kernel<F, RS_WG, 2, CH, ST, 2, 1, 1, true>();
+        return nt == 1 ? short1 : short2;
+    }
+    // A 128-row block pairs gate and up tiles in each warp. At 17..32 columns one pair per warp
+    // keeps eight warps working on the line. The other paired widths use two pairs per warp.
     constexpr int pair_tiles = 4, pair_stages = 2;
     static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
                         k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, true>(),

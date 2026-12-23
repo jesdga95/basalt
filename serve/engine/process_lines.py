@@ -7,6 +7,7 @@ import time
 
 from serve.engine.console import LINES as CONSOLE_LINES
 from serve.engine.errors import EngineError, KvRoomRefused, split_err
+from serve.engine.flags import flag_value
 from serve.prompt import ContextOverflow, kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
@@ -14,10 +15,12 @@ from serve.engine.progress import server_line
 
 
 def conversation_facts(line: str) -> dict:
-    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ locked_mib=N lock_skipped_mib=N][
-    refused_*][ not_stored=N yield_short=N][ restored=N restored_ms=X][ disk_*]`): the cache's figures after a park or,
-    with restored and restored_ms, after a restore; what the page-lock got and what it left skipped; the park path's
-    decisions under their own names; the disk tier's own figures, when it is on, as the `disk_*` keys."""
+    """The facts of a `CONV` line (`CONV parked=N bytes=N retained=N evictions=N dropped=N refused=N[ locked_mib=N
+    lock_skipped_mib=N][ refused_*][ not_stored=N yield_short=N][ restored=N restored_ms=X][ disk_*]`): the cache's
+    figures after a park or, with restored and restored_ms, after a restore; the retained K/V counted in `bytes`, and
+    the evictions lost rather than moved down a tier, beside their own names; what the page-lock got and what it left
+    skipped; the park path's decisions under their own names; the disk tier's own figures, when it is on, as the
+    `disk_*` keys."""
     facts = {}
     for kv in line.split()[1:]:
         k, _, v = kv.partition("=")
@@ -26,6 +29,15 @@ def conversation_facts(line: str) -> dict:
         except ValueError:
             pass
     return facts
+
+
+def conversation_config(args: list[str]) -> dict:
+    """The tiers the engine was started with, as the page reads them: `cache_mib`/`cache_slots` for the RAM tier and
+    `disk_mib` for the disk tier, 0 meaning that tier is off.  An absent flag takes the engine's own default
+    (options.hpp: 0 mib, 4 slots, 0 disk mib), so a config that never mentions the cache reports it off."""
+    return {"cache_mib": int(flag_value(args, "--conversation-cache-mib") or 0),
+            "cache_slots": int(flag_value(args, "--conversation-cache-slots") or 4),
+            "disk_mib": int(flag_value(args, "--conversation-cache-disk-mib") or 0)}
 
 
 def engine_line(line: str) -> str:

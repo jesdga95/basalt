@@ -35,6 +35,7 @@
 #include <vector>
 
 namespace basalt::kernels::cpu {
+namespace sectors { struct Plan; }
 
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
@@ -169,6 +170,9 @@ public:
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx, int jobs = 0);
     void idle_stop();
+    /// Wait for all the submitted idle jobs for ctx. False if they were preempted or never published.
+    /// Use only for bounded jobs that finish without a stop signal. A false result still drains claimed jobs.
+    bool idle_finish(const void* ctx);
     /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -217,8 +221,15 @@ private:
     void run_phase(int mode, int n_tasks);
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
-    void native_gu_range(int e, int r0, int r1);
+    /// `which`: 0 the gate rows only, 1 the up rows only (a fused_stq_ batch), -1 both.
+    void native_gu_range(int e, int r0, int r1, int which = -1);
     void native_quantize(int e);
+    /// After gate/up rows [r0, r1) of expert `e` (`which` as native_gu_range): the task that completes the expert's
+    /// rows quantizes its intermediate, or with `fused_stq_` the task that completes a block's rows finishes that block.
+    void gu_rows_done(int e, int r0, int r1, int which);
+    /// After down rows [r0, r1) of expert `e` in a fused_stq_ batch: the task that completes a 128-row block of the
+    /// output finishes it.
+    void down_rows_done(int e, int r0, int r1);
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
     /// while the gate/up parts finish, stopping early once they have.
     void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
@@ -311,6 +322,15 @@ private:
         std::atomic<int> ready{0};
     };
     std::unique_ptr<FusedExpert[]> fused_;
+    // A batch whose experts are all STQ on both projections, with the same shapes in whole 128-row blocks
+    // (`fused_stq_`), finishes an expert's intermediate a block at a time, and its tasks are finer: the gate and the up
+    // rows of a part are two tasks, and the down rows come in parts smaller than the 128-row output blocks, each block
+    // finished by the part that completes it.  Per expert, the rows each block of the intermediate and of the output
+    // still waits for.
+    struct FusedBlocks;
+    std::unique_ptr<FusedBlocks[]> fused_blocks_;
+    bool fused_stq_ = false;
+    static constexpr int kStqDownRows = 64;   ///< a fused_stq_ batch's down rows per part, before the short tail parts
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
     // task list (epoch << 32 | tasks << 16 | next index); the gate/up and down parts per expert in each list
     int n_groups_ = 0;
@@ -346,6 +366,8 @@ private:
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
+    std::unique_ptr<sectors::Plan[]> sector_plans_;
+    bool sector_plans_tried_ = false;
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
