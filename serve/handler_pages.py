@@ -223,6 +223,15 @@ def page_routes(router, shared):
                                                   "code": "model_not_found"}})
             self._json(200, row)
 
+        def _private_get(self, path: str) -> None:
+            """GET routes of the console's own pages: the model catalog's two listings."""
+            if not self._authorized():
+                return
+            if path == "/api/model-catalog/downloads":
+                self._downloads()
+            else:
+                self._catalog()
+
         def _catalog_body(self) -> dict:
             """The models page's catalog: every model the docs list, the packs found for it, and — for a pack the
             config names — whether the server has it loaded. The config's alias is the model's runtime name."""
@@ -321,6 +330,19 @@ def page_routes(router, shared):
             if not manager_for(shared).cancel(model_id):
                 return self._json(409, {"error": {"message": f"no download for {model_id} is running"}})
             self._json(202, {"status": "cancelling", "model": model_id})
+
+        def _catalog_post(self, path: str, req: dict) -> bool:
+            """The models page's POST routes; False when no such route exists."""
+            routes = {"/api/model-catalog/download": self._catalog_download, "/api/model-catalog/dir": self._catalog_dir,
+                      "/api/model-catalog/download/cancel": self._catalog_cancel,
+                      "/api/model-catalog/download/pause": self._catalog_pause,
+                      "/api/model-catalog/download/resume": self._catalog_resume}
+            action = routes.get(path)
+            if action is None:
+                return False
+            action(req)
+            return True
+
         def _salty(self, path: str) -> None:
             """The read-only routes of the console chat's tools: the docs (search, read) and what the server was started with
             (the --config file and the command line, secrets dropped)."""

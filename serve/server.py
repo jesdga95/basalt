@@ -622,6 +622,9 @@ def main() -> int:
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
     shared.build = engine_build_of(engine_bin) if engine_bin else None   # the console shows it before any model loads
+    if a.config:
+        shared.config_entries = copy.deepcopy(read_config(a.config)["models"])
+        shared.config_dir = str(config_dir(a.config))
     shared.model_dir = model_catalog.load_dir(shared)
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="

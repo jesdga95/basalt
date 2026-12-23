@@ -472,6 +472,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if rid is not None and data is None:
                     return self._json(404, {"error": {"message": "request not found"}})
                 return self._json(200, data)
+            if path in ("/api/model-catalog", "/api/model-catalog/downloads"):
+                return self._private_get(path)
             if path == "/metrics":
                 if self._authorized():
                     qs = parse_qs(urlsplit(self.path).query)
@@ -500,12 +502,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(404, {"error": {"message": "model not found"}})
                     else:
                         self._json(200, router.metrics(shown, combined=name is None))
-            elif path == "/api/model-catalog/downloads":
-                if self._authorized():
-                    self._downloads()
-            elif path == "/api/model-catalog":
-                if self._authorized():
-                    self._catalog()
             elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
                 if self._authorized():
                     self._salty(path)
@@ -673,16 +669,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     build = router.build()
                     self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
-                if path == "/api/model-catalog/download":
-                    return self._catalog_download(req)
-                if path == "/api/model-catalog/dir":
-                    return self._catalog_dir(req)
-                if path == "/api/model-catalog/download/cancel":
-                    return self._catalog_cancel(req)
-                if path == "/api/model-catalog/download/pause":
-                    return self._catalog_pause(req)
-                if path == "/api/model-catalog/download/resume":
-                    return self._catalog_resume(req)
+                if path.startswith("/api/model-catalog/") and self._catalog_post(path, req):
+                    return
                 if path == "/api/pricing":
                     shown = router.shown()
                     updates: dict[str, float | None] = {}
