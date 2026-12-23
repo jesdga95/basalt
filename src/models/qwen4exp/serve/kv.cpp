@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <thread>
+#include <unordered_set>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -28,21 +29,22 @@ void Engine::repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t 
 }
 
 int64_t Engine::tracked_kv_vram(int side) const {
+    std::unordered_set<unsigned long long> seen;
     if (side > 0) {   // a layer split's stage: what its own card maps after the start (no solo sets or drafter rings there)
         const size_t k = (size_t) side;
         const auto& st = *stages[k - 1];
-        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(st.ss);
+        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(st.ss, seen);
         if (k < bslot_ss.size())
             for (const auto& slot : bslot_ss[k])
-                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
         bytes += st.ver.batch_graph_charge() + st.ver_b.batch_graph_charge();
         if (stage_repro_prompt_bytes_) bytes += stage_repro_prompt_bytes_[k - 1].load();
         return (int64_t) bytes + pool_floor_free(side);   // (a held floor's free pages are device memory too)
     }
-    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(ss);
+    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(ss, seen);
     if (!bslot_ss.empty())
         for (const auto& slot : bslot_ss[0])
-            if (slot.get() != &ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+            if (slot.get() != &ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
     bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
@@ -148,19 +150,24 @@ Engine::KvSide Engine::kv_side(int k) {
 // cache's tail down to the floor pay for (kv_fit's test; past it a request is refused) - and the VRAM backing them
 // adds.  -1 cells without an elastic KV.  On a layer split each side has its own figure and the ceiling is the least:
 // a conversation holds the same cells on every card.
-basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
-    if (kv_floor <= 0) return {-1, 0};
+int64_t Engine::kv_spare_bytes(const KvSide& sd, int64_t floor_slots) {
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
     int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t floor = floor_slots >= 0 ? floor_slots : cache_floor_slots_side(sd);
         spare += gran * basalt::program::kv_cache_spare_granules(
-                            sd.cache->mapped_bytes(), gran, std::min<int64_t>(cache_floor_slots_side(sd), sd.cache->full_slots()),
+                            sd.cache->mapped_bytes(), gran, std::min<int64_t>(floor, sd.cache->full_slots()),
                             [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
     }
-    spare = std::max<int64_t>(0, spare) + pool_floor_free(sd.idx);   // (a held KV floor's free pages back cells too)
+    return std::max<int64_t>(0, spare) + pool_floor_free(sd.idx);   // (a held KV floor's free pages back cells too)
+}
+
+basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
+    if (kv_floor <= 0) return {-1, 0};
+    const int64_t spare = kv_spare_bytes(sd);
     // the side's sessions: its solo state, and in a pool every slot's state on that side
     basalt::core::SessionState* solo = sd.idx == 0 ? &ss : &stages[(size_t) (sd.idx - 1)]->ss;
     std::vector<basalt::core::SessionState*> sess = {solo};

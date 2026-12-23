@@ -15,6 +15,14 @@ size_t Session::running_bytes() const {
     return n;
 }
 
+// A checkpoint is each card's rings as they lie, its layers side by side in a cell: over another cut the same number of bytes is
+// another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
+bool Session::disk_identity_extra(std::string& out) const {
+    out = "rings cut";
+    for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    return true;
+}
+
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
     if (save && (int64_t) hist_.size() - pos > kChunk)
@@ -180,6 +188,22 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
                   (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pooled_.empty() || pooled_[0].empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    std::vector<core::KvCardNeed> cards;
+    cards.reserve((size_t) m_.cut().cards());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards.push_back({want > pk.backed() ? pk.growth(want) : 0, shared.pool.free(), other->pooled_[(size_t) c].pool_held()});
+    }
+    return core::kv_pool_fits_after(cards.data(), cards.size());
 }
 
 std::vector<Session::CardKv> Session::kv_by_card() const {

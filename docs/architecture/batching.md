@@ -71,7 +71,15 @@ or another admission is waiting for a separate slot, a fresh short text prompt c
 Its first stop must be the turn checkpoint within `prompt_fold_turn_limit`. A window ends exactly at that checkpoint
 and the slot saves it before reading the reply header. Groups containing these prefix windows split at the model's
 preferred width for one slot (`round_rows(1)`) so the forced rows keep the same expert plan. With all experts
-resident the full batch still fits.
+resident the full batch still fits. A model can set the rows of one forced window (`prompt_fold_rows`; Mistral 5 uses
+its solo read's 16) and ask to fold only beside company (`prompt_fold_with_company`): the read then goes to the slot when
+the server says another request waits (`BGEN ... more=1`) or another slot still reads its prompt, and a request that
+arrives alone reads in one go as before. Only a read that goes to a batch slot folds, and only a prompt that the model's
+own read cuts into windows too (`prompt_fold_read_limit`; Mistral 5 returns the rows its read runs as windows, so a
+longer prompt keeps reading as chunks). A model whose forced rows' picks are never used (`prompt_fold_headless`) asks
+for no head on them, so a window made only of such rows skips the head.
+A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
+first decode window holds it whole, its rows before the last forced and the last one giving the first token.
 
 ## Shared code and what a model provides
 
@@ -147,7 +155,15 @@ back), so the count a refusal names starts. The cache is sized as without a floo
 placement as it is, a larger one takes the cache's tail (`graph_room_side`), as a conversation of that size would. While serving, a grow counts the floor's free
 pages before any device memory (`kv_fresh_bytes`), and so do the ceiling and the reproducible budget. An idle conversation
 does not leave VRAM for a read's buffers while every page out is inside the floor (`park_frees_vram`): its cells would go back
-to the floor, not to the card. A start whose sessions
+to the floor, not to the card. When one slot copies a shared prompt prefix from another (`Engine::slot_copy_cells`), complete
+immutable VMM granules strictly below the prefix boundary are multi-mapped read-only (`CU_MEM_ACCESS_FLAGS_PROT_READ`) into
+the destination's virtual range (`ElasticArray::share_prefix_from` / `KvArena::share_prefix_from`) with zero copy and zero
+extra physical VRAM; empty batch slots defer KV backing until `restore()` checks for a live slot prefix so no temporary
+private VRAM is allocated for the shared span, `conversation_kv_copy` copies only the remaining partial-granule tail, and any
+subsequent rewind or reset into the shared range privatizes affected granules copy-on-write (flipping sole-owner granules back
+to read-write in place). Only shareable ranges and reservoir-backed arrays map per granule; ordinary arrays keep one
+mapping per grow. If teardown cannot establish that a mapping is idle and unmapped, its physical page stays pinned
+rather than becoming available for another slot. A start whose sessions
 hold their whole K/V anyway (KV streaming, `--vram-elastic`, a dense pack, a context the base cells cover) says the floor is
 held already.
 
@@ -276,9 +292,9 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   them and the others only advance their draft K/V. Between rounds the runtime backs each slot's next cells (a slot whose
   cells wait for a prompt read beside it sits the round out, `slot_ready`) and steps the adaptive tier. The runtime's own
   serving (prompt split, peer tier, conversation cache, the solo loop) stays its own.
-- **Cap:** 8 rows a slot (`kVerifySegMaxT`), up to 64 where the host plans a window's experts (`kVerifyHostMaxT`) and 256 with
-  every expert resident (`kVerifyMaxT`). `--max-running 1` with `--kv int8` is one slot (the batch identity
-  tool's reference).
+- **Cap:** Each slot contributes up to 16 rows (`kSegMaxT`) to a batch. A solo window can take up to 32 rows
+  (`kVerifySegMaxT`). A batch holds up to 64 rows with host planning (`kVerifyHostMaxT`) or 256 when every expert
+  is resident (`kVerifyMaxT`). The batch identity tool uses `--max-running 1` with `--kv int8` as its reference.
 - **Checks:** `--diag-batch-check` runs in the serving engine, where the slots exist; a slot reads the check's prompt
   through its own windows.
 - **Row invariance:** a window's CPU experts take a kernel by the window's row count, so a row's bits can depend on the

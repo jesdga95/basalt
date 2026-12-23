@@ -412,6 +412,24 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
+    std::array<core::KvCardNeed, 2> cards{};
+    const int n = m_.cards();
+    for (int c = 0; c < n; ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const uint64_t need = positions > backed_ ? grow_on(c, target, positions) : 0;
+        const uint64_t held = other->pooled_[c].pool_held() + (c == 0 ? other->dspark_.pool_held_bytes() : 0);
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards[(size_t) c] = {need, shared.pool.free(), held};
+    }
+    return core::kv_pool_fits_after(cards.data(), (size_t) n);
+}
+
 // The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.
 uint64_t Session::kv_room_wanted(int64_t positions) {
     const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());

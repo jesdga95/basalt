@@ -53,7 +53,8 @@ void test_attend_h8_parity(cudaStream_t st) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
             } else {
-                const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                float sc[4];
+                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
                 for (int d = 0; d < kSdsaHeadDim; ++d) {
                     const uint8_t cd = row[part * kSdsaHeadDim + d];
                     out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(cd) : (double) (int8_t) cd) * (double) sc[part * 2 + (d >= 128)];

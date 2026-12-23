@@ -273,12 +273,5 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         run_sel += __shfl_sync(0xffffffffu, ps, 31);
     }
 }
-
-
-// Most queries a decode window scores in one call.
-constexpr int MQ = 8;
-
-// Block scores over rows of different sequences: row qi reads its slot's pooled / dead. The queries and the per-row
-// counts are staged once; per (block, row) the arithmetic and its order are block_scores_kernel's.
 }  // namespace
 }  // namespace basalt::kernels

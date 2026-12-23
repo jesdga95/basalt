@@ -25,8 +25,13 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64; scale 4096).
-constexpr StqPair kPairRows[21] = {
+// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64; scale 4096),
+// with n = 16, 18, 20, 22 prepended reusing the n24/n26 row.
+constexpr StqPair kPairRows[25] = {
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n16
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n18
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n20
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n22
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n24
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n26
     {0x7AA2BE15u, 3, 0x8ED78C13u, 0x8ECE8C03u},   // n28
@@ -307,8 +312,8 @@ void stq_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const
     }
 }
 
-void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
-                         const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1) {
+void stq_gu_rows_prepped_one(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* act, int nt,
+                             float* const* out, int r0, int r1, bool up) {
     // Pair-major PAIR1 tiles group two 16-row output bands; align pool slices to 32 rows when n_ff permits so
     // every slice keeps 100% band pairing in stq_pair_avx2.
     if (f.n_ff % 32 == 0) {
@@ -320,11 +325,32 @@ void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, c
     }
     if (r0 >= r1) return;
     const int ne = (int) f.n_embd;
-    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
-        const int n = std::min(nt - t0, kExl3MaxTokens);
-        stq_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
-        stq_rows(isa, f.gu_type, blob + f.up_off, ne, u_act + t0, n, u_out + t0, r0, r1);
-    }
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens)
+        stq_rows(isa, f.gu_type, blob + (up ? f.up_off : 0), ne, act + t0, std::min(nt - t0, kExl3MaxTokens), out + t0,
+                 r0, r1);
+}
+
+void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
+                         const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1) {
+    stq_gu_rows_prepped_one(isa, f, blob, g_act, nt, g_out, r0, r1, false);
+    stq_gu_rows_prepped_one(isa, f, blob, u_act, nt, u_out, r0, r1, true);
+}
+
+void stq_down_rows_prepped_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                               float* const* out, int r0, int r1) {
+    r0 = up32(r0);
+    r1 = up32(r1);
+    if (r0 >= r1) return;
+    const int nf = (int) f.n_ff;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens)
+        stq_rows(isa, f.d_type, blob + f.down_off, nf, d_act + t0, std::min(nt - t0, kExl3MaxTokens), out + t0, r0, r1);
+}
+
+void stq_down_finish_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* out, int b0,
+                            int b1) {
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* svh_d = blob + f.bytes - f.tail + 4 * (ne + nf) + 2 * nf;
+    for (int t = 0; t < nt; ++t) exl3_finish(isa, out[t], svh_d, b0 * kExl3Had, b1 * kExl3Had);
 }
 
 void stq_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
@@ -332,13 +358,8 @@ void stq_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob,
     r0 = up128(r0);
     r1 = up128(r1);
     if (r0 >= r1) return;
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* svh_d = blob + f.bytes - f.tail + 4 * (ne + nf) + 2 * nf;
-    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
-        const int n = std::min(nt - t0, kExl3MaxTokens);
-        stq_rows(isa, f.d_type, blob + f.down_off, nf, d_act + t0, n, out + t0, r0, r1);
-        for (int t = 0; t < n; ++t) exl3_finish(isa, out[t0 + t], svh_d, r0, r1);
-    }
+    stq_down_rows_prepped_raw(isa, f, blob, d_act, nt, out, r0, r1);
+    stq_down_finish_blocks(isa, f, blob, nt, out, r0 / kExl3Had, r1 / kExl3Had);
 }
 
 void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
@@ -352,6 +373,23 @@ void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
         exl3_finish(isa, g_buf[t], svh_g, 0, nf);
         exl3_finish(isa, u_buf[t], svh_u, 0, nf);
         for (int r = 0; r < nf; ++r) ff[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
+    }
+}
+
+void stq_gu_finish_prep_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
+                               float* const* u_buf, Exl3Act* const* d_act, int b0, int b1) {
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* vec = blob + f.bytes - f.tail;
+    const uint8_t* svh_g = vec + 2 * ne;
+    const uint8_t* svh_u = vec + 2 * (2 * ne + nf);
+    const uint8_t* suh_d = vec + 4 * (ne + nf);
+    const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    const int r0 = b0 * kExl3Had, r1 = b1 * kExl3Had;
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, g_buf[t], svh_g, r0, r1);
+        exl3_finish(isa, u_buf[t], svh_u, r0, r1);
+        for (int r = r0; r < r1; ++r) g_buf[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
+        stq_prep_blocks(isa, g_buf[t], suh_d, b0, b1, *d_act[t]);
     }
 }
 
