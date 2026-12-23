@@ -523,8 +523,7 @@ class Vision:
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole
             rows = video_rows(line)
-            self.videos[key] = rows
-            blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            blob, _ = self._remember(key, out, rows.groups * rows.rows, video=rows)
             return self._carried(key, blob)
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
@@ -628,10 +627,12 @@ class Vision:
             self._cleanup_proc()
         return line
 
-    def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None) -> tuple[bytes, int]:
-        """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
-        published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
+    def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None,
+                  video: VideoRows | None = None) -> tuple[bytes, int]:
+        """Publish verified bytes once; the request sends them without reading the Low-writable file again."""
         blob = out.read_bytes()
+        if video is not None:
+            self.videos[key] = video
         self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
         if fit is not None:
             self.__dict__.setdefault("_fits", {})[key] = fit
@@ -691,7 +692,6 @@ class Vision:
             if key not in self.pinned and sizes[tier] > limits[tier]:
                 sizes[tier] -= entry[2]
                 self._forget(key)
-        # Even disk-retained videos must not retain arbitrarily large immutable byte objects.
         blobs = getattr(self, "_verified_blobs", {})
         resident = sum(map(len, blobs.values()))
         for key in list(blobs):

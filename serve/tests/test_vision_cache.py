@@ -698,6 +698,45 @@ if __name__ == "__main__":
     unittest.main()
 
 class VideoDiskCache(unittest.TestCase):
+    def test_failed_video_publish_does_not_poison_later_eviction(self):
+        for name, make in PATHS.items():
+            with self.subTest(path=name):
+                v = make()
+                self.addCleanup(shutil.rmtree, v.dir, True)
+                v.video_cache_bytes = 12
+                calls = []
+
+                def encode(src, out, words):
+                    calls.append(src.read_bytes())
+                    out.write_bytes(SVE)
+                    return 'OK 1 2 2 0 0.0'
+
+                v._encv = encode
+                original = Path.read_bytes
+
+                def failed_publish(path):
+                    if path.suffix == '.sve':
+                        raise OSError('injected publish read failure')
+                    return original(path)
+
+                with mock.patch.object(Path, 'read_bytes', failed_publish):
+                    with self.assertRaisesRegex(OSError, 'injected publish read failure'):
+                        v.encode_media([('video', b'clip', {})])
+                self.assertFalse(v.cache)
+                self.assertFalse(v.videos)
+                self.assertFalse(v.pinned)
+                self.assertEqual(v.cache_bytes, 0)
+                first, _ = v.encode_media([('video', b'clip', {})])
+                self.assertEqual(carried(first), [SVE])
+                v.video_cache_bytes = 0
+                v.cache_limit = 0
+                v._evict()
+                self.assertFalse(v.cache)
+                self.assertFalse(v.videos)
+                second, _ = v.encode_media([('video', b'clip', {})])
+                self.assertEqual(carried(second), [SVE])
+                self.assertEqual(calls, [b'clip', b'clip', b'clip'])
+
     def test_video_budget_preserves_the_configured_image_and_resident_limits(self):
         for name, make in PATHS.items():
             with self.subTest(path=name):
