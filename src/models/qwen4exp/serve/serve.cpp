@@ -91,7 +91,7 @@ void Engine::warm_host_planned_graphs() {
         basalt::core::gpu_mem_info(&f0, &total_b);
         int n = 0, prev = 0;
         std::string err;
-        for (int R = 8; R <= limit; ++R) {
+        for (int R = 1; R <= limit; ++R) {
             const int b = basalt::core::Verifier::batch_graph_dm_bucket(R, limit);
             if (b == prev || b != R) continue;
             prev = b;
