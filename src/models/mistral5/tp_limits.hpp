@@ -129,4 +129,28 @@ inline uint64_t tp_homes_ram_bytes(const LayerVec& layers, int n_expert, const T
     return total;
 }
 
+// Updates an exponential moving average of async promotion copy time per item (ms).
+inline double tp_ema_dma_ms(double prev_ms, double elapsed_ms, size_t items) {
+    if (items == 0 || elapsed_ms <= 0.0) return prev_ms;
+    const double per = elapsed_ms / (double) items;
+    return prev_ms > 0.0 ? 0.75 * prev_ms + 0.25 * per : per;
+}
+
+// Selects the destination card for a promotion when both cards have a valid victim.
+// Empty slots win first, then strictly fewer looks; on equal looks, measured copy-drain time breaks asymmetric
+// ties (within a 15% band, older recency stamp and then shorter queue win).
+inline int tp_pick_promo_rank(bool em0, bool em1, uint16_t vl0, uint64_t vt0, size_t q0, double ms0,
+                              uint16_t vl1, uint64_t vt1, size_t q1, double ms1) {
+    if (em0 != em1) return em0 ? 0 : 1;
+    if (vl0 != vl1) return vl0 < vl1 ? 0 : 1;
+    if (ms0 > 0.0 && ms1 > 0.0) {
+        const double e0 = (double) (q0 + 1) * ms0;
+        const double e1 = (double) (q1 + 1) * ms1;
+        if (e0 < e1 * 0.85) return 0;
+        if (e1 < e0 * 0.85) return 1;
+    }
+    if (vt0 != vt1) return vt0 < vt1 ? 0 : 1;
+    return q0 <= q1 ? 0 : 1;
+}
+
 }  // namespace basalt::models::mistral5

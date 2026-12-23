@@ -103,5 +103,23 @@ int main() {
         tp_reserve_stage_slots(exact_av, 28, 512, false, true, 100, plan_av, st);
         CHECK(st[0] == kAsyncStageSlots && st[1] == kAsyncStageSlots);
     }
+    // Promotion EMA and bandwidth-aware rank tie-breaking.
+    {
+        const double m0 = tp_ema_dma_ms(0.0, 4.0, 4);
+        CHECK(m0 > 0.99 && m0 < 1.01);
+        CHECK(tp_ema_dma_ms(m0, 0.0, 4) == m0 && tp_ema_dma_ms(m0, 4.0, 0) == m0);
+        const double m1 = tp_ema_dma_ms(m0, 8.0, 4);
+        CHECK(m1 > 1.24 && m1 < 1.26);
+        CHECK(tp_pick_promo_rank(true, false, 5, 1, 3, 2.0, 0, 0, 0, 0.5) == 0);
+        CHECK(tp_pick_promo_rank(false, true, 0, 0, 0, 0.5, 5, 1, 3, 2.0) == 1);
+        CHECK(tp_pick_promo_rank(false, false, 1, 99, 3, 5.0, 2, 1, 0, 0.5) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 2, 1, 0, 0.5, 1, 99, 3, 5.0) == 1);
+        // Equal looks: faster link breaks ties when drain estimate beats the 15% band, else older stamp / shorter queue.
+        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 0.6, 2, 10, 0, 1.2) == 0);
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 2, 0.6, 2, 200, 0, 1.2) == 1);
+        CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 1.0, 2, 10, 0, 1.0) == 1);
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 1.0, 2, 10, 0, 1.0) == 1);
+        CHECK(tp_pick_promo_rank(false, false, 2, 10, 0, 0.0, 2, 5, 0, 0.0) == 1);
+    }
     std::puts("tensor expert limits OK");
 }
