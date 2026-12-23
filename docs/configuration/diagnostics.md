@@ -177,7 +177,7 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
-| `--power-label W` | read from the GPU | The power limit to print. |
+| `--power-label W` | read from the GPU | The power limit to print. With `--community`, supply the system limit in watts for an [integrated GPU](../arm64.md). Discrete cards require the limit read by NVML. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
 | `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
