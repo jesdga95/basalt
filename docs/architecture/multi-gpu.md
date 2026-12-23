@@ -182,13 +182,17 @@ pinned host memory; the first card holds half of every expert and runs the draft
 It splits each layer's attention heads, KV heads and MLP width in half (each must be even), repeats the norms and input scales
 on both cards, and gives each card its half of every layer's KV cache. Every sharded projection must be NVFP4 on its tile
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
-multiples of 256 for the prompt products; other shapes are refused. Decode windows capture one graph per card (a tree draft's
-verification over both halves) and exchange partial sums as BF16; prompt chunks run two at a time over sharded W4A4
-projections and exchange partial sums as int8 rows with a BF16 scale per 32 values. With CUDA peer access both ways each
-card writes into the other card's VRAM; otherwise both inboxes are in mapped page-locked memory. At the start it copies test
-data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory. The
-embedding, head, final norm and drafter stay on the main card; the image encoder runs there. Its output is not bitwise against
-one card.
+multiples of 256 for the prompt products; other shapes are refused. Decode windows (a tree draft's too) launch their kernels
+directly, a layer on both cards at a time, and exchange partial sums as int8 rows with a BF16 scale per 32 values; an exchange
+starts while the product that makes its values still runs. Prompts run two chunks at once over the sharded W4A4 projections,
+one computing while the other's rows cross: the attention's heads as the NVFP4 rows its output product reads, for which each
+card holds that whole projection (0.37 GiB more a card), and the MLP's partial sums as int8 rows, in four parts. With CUDA peer
+access both ways each card writes into the other card's VRAM; otherwise the rows go through page-locked memory. At the start it
+copies test data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory.
+The embedding, the head of the model's own rows, the final norm and the drafter's attention stay on the main card, and the image
+encoder runs there. A draft block's MLPs run half on each card, and so does its head: each card scores its part of the
+vocabulary and the main card merges their best. The main card is the first of `--gpu`: with links of different speed, measure
+both orders. Its output is not bitwise against one card ([precision](../precision/museglimmer.md#tensor-parallel)).
 
 ## Which model runs what
 

@@ -339,14 +339,15 @@ and the CPU computing the ones neither card holds ([Mistral 5](../models/mistral
 ### Muse Glimmer 1.5 tensor
 
 The release NVFP4 pack runs tensor on exactly two cards. Each card holds half of every layer's attention heads, KV heads and
-MLP width, and half of its KV cache; the norms and input scales are repeated. The embedding, head, final norm, drafter and
-image encoder stay on the main card. All four `--kv` values (`fp16`, `int8`, `fp8` and `nvfp4`) are supported. The sharded
+MLP width, and half of its KV cache; the norms, input scales and the attention's output projection are whole on both. The
+embedding, head, final norm, drafter and image encoder stay on the main card, but for half of the drafter's MLPs and of the
+head it scores its candidates with. All four `--kv` values (`fp16`, `int8`, `fp8` and `nvfp4`) are supported. The sharded
 projections need the heads, KV heads and MLP width to be even, and `n_embd`, the local query width (`(n_head / 2) * hd`) and
 the local feed-forward width (`(n_ff / 2)`) to be multiples of 256. STQ-Trellis and 8-bit (MXFP8) packs run on one card or with
 `--gpu-mode split` only, not tensor. With CUDA peer access both ways the cards write their partial sums straight into each
-other's VRAM, else through mapped page-locked memory; at the start it copies test data over each pair's direct link first, and
-a pair that returns wrong data is named in a warning and uses host memory. Decode partial sums cross as BF16 and prompt sums
-as int8 rows with a BF16 scale per 32 values. The two cards' partial sums meet with a different rounding, so the output is not
+other's VRAM, else through page-locked memory; at the start it copies test data over each pair's direct link first, and a pair
+that returns wrong data is named in a warning and uses host memory. The partial sums cross as int8 rows with a BF16 scale per
+32 values, a prompt's attention as NVFP4 rows. The two cards' partial sums meet with a different rounding, so the output is not
 bitwise against one card.
 
 ## Two 16 GB cards
