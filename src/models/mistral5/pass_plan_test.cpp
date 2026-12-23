@@ -1,12 +1,13 @@
 // src/models/mistral5/pass_plan_test.cpp - the chunks of a prompt pass: a pass handed more rows than its slots hold takes as many
 // chunks as it has slots (the rest is the next pass's), the short last chunk takes the stream made for it only when it fits that
-// stream, and a window-sized last chunk is left to the window kernels.
+// stream, and a window-sized last chunk is left to the window kernels; the slots are those the room beside the buffers holds.
 #include "models/mistral5/pass_plan.hpp"
 
 #include <cstdio>
 
 namespace {
 using basalt::models::mistral5::pass_chunks;
+using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::staging_need;
 
 int failures = 0;
@@ -86,6 +87,18 @@ int main() {
                     std::printf("FAIL: no chunk for %d rows, %d slots, tail %d\n", rows, cap, tail);
                     ++failures;
                 }
+    // the room beside the buffers (MiB): a floor of 512, buffers that take 1476 of a 3018 budget (their products share 1542) and
+    // 1874 of staging leave 1722 of 5584 free, six streams of 288, and four chunks hold the rows. With the budget in full the
+    // spare is 179 and every chunk is its own pass.
+    constexpr uint64_t M = 1ull << 20;
+    expect(room_chunks(5584 * M, (512 + 1476 + 1874) * M, 288 * M, 4, 64), 4, "the buffers as allocated: the four chunks in one pass");
+    expect(room_chunks(5584 * M, (512 + 3018 + 1874) * M, 288 * M, 4, 64), 1, "the budget in full: one chunk a pass");
+    expect(room_chunks(5584 * M, (512 + 1476 + 1874) * M, 288 * M, 9, 64), 6, "more chunks than the room holds: the streams that fit");
+    expect(room_chunks(5584 * M, (512 + 1476 + 1874) * M, 288 * M, 9, 3), 3, "at most `most` chunks");
+    expect(room_chunks(100 * M, 200 * M, 288 * M, 4, 64), 1, "less free than held: one chunk");
+    expect(room_chunks(287 * M, 0, 288 * M, 4, 64), 1, "a stream short of a second chunk");
+    expect(room_chunks(288 * M, 0, 288 * M, 4, 64), 2, "exactly one more stream");
+    expect(room_chunks(5584 * M, 0, 288 * M, 0, 64), 1, "no chunk count: one");
     // the staging is one block: a loan and the memory beside it that hold it only together do not fit it (MiB, a floor of 512)
     expect_mib(staging_need(3900, 3950, 2300, 512, 3500), 1650 + 3500, "2.2 GiB lent, 1.6 GiB beside: the loan grows to the staging");
     expect_mib(staging_need(3900, 1650, 0, 512, 3500), 1650 + 3500, "nothing lent yet: the first lend holds the staging");

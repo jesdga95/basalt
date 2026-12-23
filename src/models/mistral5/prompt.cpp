@@ -370,11 +370,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+        // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
+        // the other chunks' streams fit beside what the buffers take.
+        const uint64_t held = tier->free_floor() + own - savings() + 2 * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
         free_b += tier->lent_bytes();
-        const uint64_t spare = free_b > need ? free_b - need : 0;
-        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
-                                        (uint64_t) whole()});
+        pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
@@ -448,7 +448,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                         err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
                         return false;
                     }
-                    x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                    x.peer = src.peer, x.card = tier->home_card(l, e), x.bk = nb++;
                 }
                 // Layers 0 and 1 start at the front of each staging half. Store displaced
                 // copies for layers 2 and 3 at the back, clear of the first layer in that half.
@@ -544,26 +544,26 @@ void PromptPath::issue(int l, int rows) {
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
-    // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
-    int card = -1;
+    // a layer's second-card homes are on one card, or on each of them with split homes; where a card reaches the main card its homes
+    // go card to card (below)
+    const size_t n_cards = m_.tier()->peers().size();
+    std::vector<char> on_card(n_cards, 0);
     for (const Staged& x : ram_[(size_t) l])
-        if (!x.host) {
-            card = x.card;
-            break;
-        }
-    const bool direct = card >= 0 && !direct_.empty() && direct_[(size_t) card];
+        if (!x.host) on_card[(size_t) x.card] = 1;
+    const auto direct_of = [&](size_t card) { return !direct_.empty() && direct_[card]; };
     // otherwise a second card's homes go out to the bounce first, on its own link, once the copies in of this half before have landed
-    if (card >= 0 && !direct) {
-        cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
-        cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+    for (size_t card = 0; card < n_cards; ++card) {
+        if (!on_card[card] || direct_of(card)) continue;
+        cudaSetDevice(m_.tier()->peers()[card]->device());
+        cudaStreamWaitEvent(bounce_.st[card], copied_[b], 0);
         for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
+            if (x.host || x.card != (int) card) continue;
             batch_dst_.push_back(bounce_slot(b, x.bk));
             batch_src_.push_back(x.peer);
             batch_len_.push_back(x.bytes);
         }
-        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
-        cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
+        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[card]);
+        cudaEventRecord(bounce_.out[card * 2 + b], bounce_.st[card]);
         cudaSetDevice(m_.device());
     }
     const auto queue = [&](int half, const Staged& x) {
@@ -594,23 +594,26 @@ void PromptPath::issue(int l, int rows) {
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
-    if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
-        for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
-            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
-            batch_src_.push_back(x.peer);
-            batch_len_.push_back(x.bytes);
+    for (size_t card = 0; card < n_cards; ++card) {
+        if (!on_card[card]) continue;
+        if (direct_of(card)) {   // one hop: the second card's memory into the staging, on the main card's copy stream
+            for (const Staged& x : ram_[(size_t) l]) {
+                if (x.host || x.card != (int) card) continue;
+                batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+                batch_src_.push_back(x.peer);
+                batch_len_.push_back(x.bytes);
+            }
+            flush_copies(cudaMemcpyDeviceToDevice, copy_);
+        } else {
+            cudaStreamWaitEvent(copy_, bounce_.out[card * 2 + b], 0);
+            for (const Staged& x : ram_[(size_t) l]) {
+                if (x.host || x.card != (int) card) continue;
+                batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+                batch_src_.push_back(bounce_slot(b, x.bk));
+                batch_len_.push_back(x.bytes);
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
         }
-        flush_copies(cudaMemcpyDeviceToDevice, copy_);
-    } else if (card >= 0) {
-        cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
-        for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
-            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
-            batch_src_.push_back(bounce_slot(b, x.bk));
-            batch_len_.push_back(x.bytes);
-        }
-        flush_copies(cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(copied_[b], copy_);
 }
@@ -765,7 +768,8 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors) {
+                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
+                     const float* rw) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
@@ -796,6 +800,11 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.act_rows = max_pairs;
     dn.ids = nullptr;
     dn.dst_ids = b.dst;
+    if (rw) {
+        cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
+        dn.dst_tok = b.tok;
+        dn.dst_weights = rw;
+    }
     dn.dst = out;
     dn.ld_dst = LT;
     mx::run(dn, st);

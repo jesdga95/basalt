@@ -4,10 +4,18 @@
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test
   tests/platform/memory_test.cpp
+  tests/platform/memory_commit_test.cpp
   tests/platform/memory_thp_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+
+add_executable(ram_table_shared_processes_test
+  tests/platform/ram_table_shared_processes_test.cpp)
+target_link_libraries(ram_table_shared_processes_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(ram_table_shared_processes_test)
+basalt_cpu_test(NAME ram_table_shared_processes_test COMMAND ram_table_shared_processes_test)
+set_tests_properties(ram_table_shared_processes_test PROPERTIES TIMEOUT 900)
 # an integrated GPU's free memory from the host's available memory (CPU only).
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
@@ -67,6 +75,10 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_seed_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
   set_tests_properties(bench_seed_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME device_cli_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/device_cli_test.py
+                          $<TARGET_FILE:basalt-device>)
+  set_tests_properties(device_cli_test PROPERTIES TIMEOUT 30)
 endif()
 
 # An explicit dynamic runtime selection intentionally imports the redistributable DLLs.
@@ -142,6 +154,19 @@ add_executable(tier_policy_test tests/core/tier_policy_test.cpp)
 target_include_directories(tier_policy_test PRIVATE include)
 basalt_embed_manifest(tier_policy_test)
 basalt_cpu_test(NAME tier_policy_test COMMAND tier_policy_test)
+add_executable(tier_homes_test tests/core/tier_homes_test.cpp)
+target_include_directories(tier_homes_test PRIVATE include)
+basalt_embed_manifest(tier_homes_test)
+basalt_cpu_test(NAME tier_homes_test COMMAND tier_homes_test)
+add_executable(tier_split_test tests/core/tier_split_test.cpp)
+target_include_directories(tier_split_test PRIVATE include)
+basalt_embed_manifest(tier_split_test)
+basalt_cpu_test(NAME tier_split_test COMMAND tier_split_test)
+# which copies a lend keeps and a take-back brings back first in a lead-copies tier (no GPU)
+add_executable(lead_keep_test tests/core/lead_keep_test.cpp)
+target_include_directories(lead_keep_test PRIVATE include)
+basalt_embed_manifest(lead_keep_test)
+basalt_cpu_test(NAME lead_keep_test COMMAND lead_keep_test)
 add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)
 target_include_directories(file_reads_test PRIVATE include)
 target_compile_definitions(file_reads_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -461,6 +486,9 @@ target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
+# The llama_schema cases check that unsupported patterns fall back to a string. Also check the diagnostic.
+basalt_cpu_test(NAME grammar_pattern_warning COMMAND grammar_tests --filter llama_schema)
+set_tests_properties(grammar_pattern_warning PROPERTIES PASS_REGULAR_EXPRESSION "basalt grammar: warning: unsupported JSON Schema pattern")
 
 add_executable(script_guard_test tests/program/script_guard_test.cpp)
 target_link_libraries(script_guard_test PRIVATE grammar warnings)
