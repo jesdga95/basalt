@@ -42,6 +42,7 @@ struct SlotWin {
     bool cost_planned = false;   // a DraftCost-priced window: keep its share without own_window() shortening it
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
+    double draft_read_ms = 0;    // the time slot_window_end waited for its drafts (draft_end)
     bool have_parts = false;
     basalt::core::WindowParts parts{};
 };

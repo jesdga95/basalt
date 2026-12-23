@@ -229,6 +229,7 @@ public:
     // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: with routed_experts()
     // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
+    bool adaptive_drafting() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
 

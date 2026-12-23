@@ -250,6 +250,9 @@ public:
     /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
     /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
+    /// True: the batch rounds weigh drafting against plain rounds from their measured tokens a millisecond (SpecPolicy):
+    /// a round without drafts keeps one row a slot and launches no drafter. False keeps the model's fixed round draft rule.
+    virtual bool adaptive_drafting() const { return false; }
     /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
     /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows(int slots) const {

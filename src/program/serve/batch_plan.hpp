@@ -321,10 +321,13 @@ private:
 /// wait before the next, up to kBackoffMax times. A lone slot always takes arm 0.
 class RoundArms {
 public:
-    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
+    static constexpr int kRun = 4, kMinSamples = 4, kRefreshRuns = 32, kBackoffMax = 8;
     RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
     }
+    /// The class of a round of `slots` running slots: 2..15 each their own (a lone slot always drafts; alike slot counts across
+    /// the range share the last class), so a round of two, three or four slots is judged on its own rounds, not another width's.
+    static int slot_class(int slots) { return slots <= 2 ? 0 : slots >= 16 ? GroupPolicy::kClasses - 1 : slots - 2; }
     /// Whether this round of `slots` running slots takes arm 0.
     bool first(int slots) {
         if (slots < 2) {
@@ -332,7 +335,7 @@ public:
             key_ = -1;
             return true;
         }
-        const int key = GroupPolicy::klass(slots);
+        const int key = slot_class(slots);
         if (key != key_ || ++run_ >= kRun) {
             finish_retry();
             if (key != key_) key_ = key;
@@ -345,10 +348,18 @@ public:
     /// The round gave `tokens` tokens in `ms`.
     void observe(int tokens, double ms) {
         if (key_ < 0 || run_ == 0 || tokens < 1 || ms <= 0.0) return;
+        if (retry_) {   // a retry run is judged on its own rounds, so a stale mean cannot keep a recovered arm out
+            retry_tok_ += (double) tokens;
+            retry_ms_ += ms;
+            ++retry_obs_;
+            return;
+        }
         const double v = (double) tokens / ms;
         double& val = value_[key_][arm_];
         int& n = n_[key_][arm_];
-        val = n == 0 ? v : val + kRate * (v - val);
+        // an arm's first rounds weigh 1/(n+1) (one noisy round does not decide it); a settled mean follows at kRate
+        const double a = std::max(kRate, 1.0 / (double) (n + 1));
+        val = n == 0 ? v : val + std::min(1.0, a) * (v - val);
         if (n < 1 << 20) ++n;
     }
     /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured; empty before any.
@@ -363,23 +374,31 @@ public:
         return out;
     }
 private:
-    static constexpr double kRate = 0.15, kClear = 0.05;
+    static constexpr double kRate = 0.15, kClear = 0.05, kPlainMargin = 0.04;
     void finish_retry() {
         if (!retry_) return;
-        if (key_ >= 0) {   // the retried arm's run ended: clearly behind, the next retry waits longer
+        if (key_ >= 0 && retry_obs_ > 0) {
+            const double fresh = retry_tok_ / retry_ms_;
             const double best = value_[key_][1 - arm_];
-            wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
-                                                                                   : kRefreshRuns;
+            value_[key_][arm_] = fresh;   // the retried arm's fresh mean replaces its old one
+            // clearly behind, the next retry waits longer; otherwise it has recovered and is judged afresh
+            wait_[key_] = best > 0.0 && fresh < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
+                                                                       : kRefreshRuns;
             due_[key_] = runs_[key_] + wait_[key_];
         }
         retry_ = false;
+        retry_tok_ = retry_ms_ = 0.0;
+        retry_obs_ = 0;
     }
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
-        const int best = value_[key][1] > value_[key][0] ? 1 : 0;
+        // plain rounds (arm 1) must beat drafted ones by kPlainMargin: a near tie (noise on a small edge) keeps drafting
+        const int best = value_[key][1] > value_[key][0] * (1.0 + kPlainMargin) ? 1 : 0;
         if (runs_[key] < due_[key]) return best;
         retry_ = true;
+        retry_tok_ = retry_ms_ = 0.0;
+        retry_obs_ = 0;
         return 1 - best;
     }
     double value_[GroupPolicy::kClasses][2] = {};
@@ -388,6 +407,8 @@ private:
     int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
     int64_t due_[GroupPolicy::kClasses], wait_[GroupPolicy::kClasses];
     bool retry_ = false;
+    double retry_tok_ = 0.0, retry_ms_ = 0.0;
+    int retry_obs_ = 0;
 };
 
 /// Whether a round's slots draft (arm 0) or run one row a slot (arm 1): a draft row's cost against what it returns depends on
@@ -397,6 +418,13 @@ class SpecPolicy : public RoundArms {
 public:
     bool draft(int slots) { return first(slots); }
 };
+
+/// Whether a batch round follows SpecPolicy's measured whole-round draft switch: a measured_rounds model's bandit path, or
+/// a model that asks for adaptive drafting (Qwen4/Flash-Next, DeepSeek). Not with --reproducible (fixed
+/// rules) nor on a round that also reads prompt rows (its time is not a decode round's).
+inline bool adaptive_draft_round(bool bandits, bool adaptive_model, bool reproducible, bool any_reading) {
+    return bandits || (!reproducible && !any_reading && adaptive_model);
+}
 
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences

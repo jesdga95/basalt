@@ -595,6 +595,68 @@ int run_batch_plan_test() {
         drop.observe(100, 100.0 / 0.28);
         drop.draft(1);
         check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
+        // RoundArms classes each slot count of 2..15 on its own, so two, three and four slot rounds do not share means
+        check(basalt::program::serve::RoundArms::slot_class(2) != basalt::program::serve::RoundArms::slot_class(4) &&
+                  basalt::program::serve::RoundArms::slot_class(4) != basalt::program::serve::RoundArms::slot_class(8),
+              "SpecPolicy: slot counts 2, 4 and 8 each keep their own round measurements");
+        bool each_own = true;
+        for (int s = 2; s <= 15; ++s)
+            each_own = each_own &&
+                       basalt::program::serve::RoundArms::slot_class(s) == s - 2 &&
+                       basalt::program::serve::RoundArms::slot_class(s) != basalt::program::serve::RoundArms::slot_class(s + 1);
+        check(each_own, "SpecPolicy: every slot count from 2 to 15 has its own round class");
+        check(basalt::program::serve::RoundArms::slot_class(16) == basalt::program::serve::GroupPolicy::kClasses - 1 &&
+                  basalt::program::serve::RoundArms::slot_class(64) == basalt::program::serve::RoundArms::slot_class(16),
+              "SpecPolicy: slot counts of 16 and more share the last round class");
+        // A measurement taken at four slots does not decide a three-slot round: the two widths keep separate means
+        basalt::program::serve::SpecPolicy widths;
+        sim(widths, 0.28, 0.35, 4, 640);
+        int drafted3 = 0;
+        for (int i = 0; i < 4; ++i) {
+            const bool d = widths.draft(3);
+            drafted3 += d;
+            widths.observe(100, 100.0 / (d ? 0.28 : 0.35));
+        }
+        check(drafted3 == 4, "SpecPolicy: four-slot measurements do not turn off drafting at three slots");
+        // A near tie (plain only 3% faster) keeps drafting: plain must clearly beat drafting before the switch takes it off
+        basalt::program::serve::SpecPolicy tie;
+        check(sim(tie, 0.29, 0.30, 4, 640) > 640 * 3 / 4,
+              "SpecPolicy: a near tie keeps drafting instead of flapping off from noise");
+        // A retry run is judged on its fresh mean: an arm that recovers during a retry is not locked out by its stale one
+        basalt::program::serve::SpecPolicy recover;
+        int drafted_after = 0;
+        for (int i = 0; i < 700; ++i) {
+            const bool d = recover.draft(4);
+            const double drafted_rate = i < 124 ? 0.28 : 0.44;   // the retried arm recovers from round 124 on
+            recover.observe(100, 100.0 / (d ? drafted_rate : 0.35));
+            if (i >= 129 && d) ++drafted_after;
+        }
+        check(drafted_after > 400, "SpecPolicy: a retry run replaces the arm's stale mean so a recovered arm wins");
+    }
+
+    {   // adaptive_draft_round: adaptive models follow SpecPolicy on decode rounds, fixed models keep drafting every round
+        using basalt::program::serve::SpecPolicy;
+        using basalt::program::serve::adaptive_draft_round;
+        check(adaptive_draft_round(false, true, false, false),
+              "adaptive drafting: an adaptive model's decode round follows SpecPolicy");
+        check(!adaptive_draft_round(false, false, false, false),
+              "adaptive drafting: a fixed model keeps drafting every round");
+        check(!adaptive_draft_round(false, true, true, false),
+              "adaptive drafting: --reproducible keeps the fixed round rule");
+        check(!adaptive_draft_round(false, true, false, true),
+              "adaptive drafting: a prompt-reading round does not switch drafts");
+        check(adaptive_draft_round(true, false, false, true),
+              "adaptive drafting: measured bandits keep their policy on reading rounds");
+        // Eight slots where plain rounds run faster: the adaptive switch turns drafting off and keeps it off.
+        SpecPolicy pol;
+        int drafted = 0;
+        for (int i = 0; i < 640; ++i) {
+            const bool spec =
+                !adaptive_draft_round(false, true, false, false) || pol.draft(8);
+            drafted += spec;
+            pol.observe(100, 100.0 / (spec ? 0.28 : 0.35));
+        }
+        check(drafted < 640 / 4, "adaptive drafting: an adaptive model stops drafting at eight slots where plain rounds win");
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor

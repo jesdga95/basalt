@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -117,6 +118,8 @@ public:
             key.push_back((uint64_t) w.rows);
         }
         BatchShared& sh = batch_shared();
+        batch_window_cold_ = false;
+        batch_capture_ms_ = 0.0;
         if (!batch_captured()) {
             if (!batch_forward(v, err)) {
                 {
@@ -129,13 +132,17 @@ public:
             if (!g->launch(st, err)) return {Status::Error, who + ": " + err};
         } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
             sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
+            batch_window_cold_ = true;   // a composition's first window runs direct, not under its graph yet
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
         } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
+            batch_window_cold_ = *seen != BatchShared::kGraphless;
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
         } else {
+            batch_window_cold_ = true;   // this window builds the graph: its extra launch pass is not a window's cost
             // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
             // the card runs the window
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
+            const auto capture0 = std::chrono::steady_clock::now();
             core::CapturedGraph fresh;
             if (!fresh.begin(st, err)) return {Status::Error, who + ": " + err};
             const auto drop = [&] {   // the stream leaves the capture before the window's end syncs it
@@ -170,6 +177,7 @@ public:
             } else {
                 sh.graphs.insert(std::move(key), std::move(fresh));
             }
+            batch_capture_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - capture0).count();
         }
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
         // each session its rows back, then its draws, all queued; one sync, then the picks
@@ -199,6 +207,10 @@ public:
         return {};
     }
 
+    /// A graph-capture round or an uncaptured first run is reported cold so the round policy leaves it out of its measured
+    /// rates (the capture records the launches a second time; its host time is not a window's cost).
+    bool window_cold() const override { return batch_window_cold_; }
+    double window_capture_ms() const override { return batch_capture_ms_; }
     bool split_pipeline_capable() const override { return batch_stage0_capable() && !batch_captured() && batch_ready(); }
 
     Result decode_batch_stage0(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
@@ -361,6 +373,8 @@ private:
         std::vector<BatchSession*> ss;
         std::vector<int> head;
     } split_stage_;
+    bool batch_window_cold_ = false;
+    double batch_capture_ms_ = 0.0;
 };
 
 }  // namespace basalt::model
