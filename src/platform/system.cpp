@@ -11,12 +11,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY
 #include <io.h>      // _fileno, _setmode
+#include <dwmapi.h>   // DwmSetWindowAttribute
 #include <psapi.h>   // K32GetProcessMemoryInfo
 #else
 #include <fcntl.h>
@@ -185,6 +187,57 @@ bool leave_background_priority() {
     return raised;
 }
 
+namespace {
+
+struct BatteryWindowStart {
+    HANDLE ready;
+    bool* shown;
+};
+
+DWORD WINAPI battery_window_thread(void* arg) {
+    BatteryWindowStart* s = static_cast<BatteryWindowStart*>(arg);
+    HINSTANCE self = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = self;
+    wc.hIcon = LoadIconW(self, MAKEINTRESOURCEW(1));   // the program's icon (src/platform/basalt.rc.in)
+    wc.lpszClassName = L"BasaltBatteryUsage";
+    HWND window = nullptr;
+    if (RegisterClassW(&wc) != 0)
+        window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Basalt", WS_POPUP,
+                                 -32000, -32000, 1, 1, nullptr, nullptr, self, nullptr);
+    if (window != nullptr) {
+        BOOL cloak = TRUE;   // DWM never draws it; it still counts as visible
+        (void) DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof cloak);
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        *s->shown = IsWindowVisible(window) != 0;
+    }
+    SetEvent(s->ready);   // `s` lives on the caller's stack: not used past here
+    if (window == nullptr) return 0;
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    return 0;
+}
+
+}  // namespace
+
+bool show_in_battery_usage() {
+    static std::once_flag once;
+    static bool shown = false;
+    std::call_once(once, [] {
+        HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (ready == nullptr) return;
+        BatteryWindowStart start{ready, &shown};
+        HANDLE h = CreateThread(nullptr, 0, battery_window_thread, &start, 0, nullptr);
+        if (h != nullptr) {
+            WaitForSingleObject(ready, INFINITE);
+            CloseHandle(h);
+        }
+        CloseHandle(ready);
+    });
+    return shown;
+}
+
 bool gpu_memory_pages() { return true; }
 
 bool StayAwake::supported() noexcept { return true; }
@@ -287,6 +340,8 @@ void prefer_oom_victim() {
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
+
+bool show_in_battery_usage() { return false; }   // nothing to show on this OS
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
