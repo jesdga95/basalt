@@ -623,29 +623,36 @@ int main() {
               "growing a block tensor changes only the drafter card's bytes");
         Pack pd3 = pd;
         pd3.tensors["dflash.fc.0.weight"].bytes += 1024 * MiB;
-        check(drafter_main_card_bytes(pd3) == main_w + 1024 * MiB &&
-                  drafter_offload_device_bytes(pd3, 8, 64) == drafter_offload_device_bytes(pd, 8, 64),
-              "growing an fc tensor moves bytes only on the main card");
-        const uint64_t need1 = drafter_offload_device_bytes(pd, 1, 64);
-        const uint64_t need8 = drafter_offload_device_bytes(pd, 8, 64);
-        const uint64_t need16 = drafter_offload_device_bytes(pd, 16, 64);
-        check(drafter_offload_device_bytes(pd, 8, 64) > drafter_offload_device_bytes(pd, 8, 16),
-              "the drafter card's scratch grows with the window rows");
-        check(need8 > need1 + 7 * draft_ring_bytes(g.draft), "each extra slot keeps its own ring on the drafter's card");
-        check(need8 - need1 <= 7 * (draft_ring_bytes(g.draft) + (64u << 10)), "an extra slot costs its ring plus only its tiny state");
-        check(need8 > 2 * GiB && need8 < 3 * GiB, "eight slots need more than a 2 GiB card and fit a 4 GiB one");
-        check(need16 > need8 && need16 < 4 * GiB, "sixteen slots still fit a 4 GiB card");
-        check(need8 < 16 * GiB && need16 < 32 * GiB, "the 16 and 32 GiB cards hold every tested slot count");
-        Pack nodraft = pd;
-        nodraft.geo.draft.layers = 0;
-        check(drafter_offload_device_bytes(nodraft, 8, 64) == 0, "a pack without a drafter needs nothing on the second card");
-        const uint64_t fixed_main = pool_fixed_bytes(g, true, 16), fixed_no_rings = pool_fixed_bytes(g, false, 16);
-        check(fixed_main > fixed_no_rings && fixed_main - fixed_no_rings == draft_ring_bytes(g.draft),
-              "the ring cells leave the main card's fixed region when the drafter is offloaded");
-        const auto f_on = kv_floor_shape(pd, KvType::I8, 4096, 8, true, 16, 0);
-        const auto f_off = kv_floor_shape(pd, KvType::I8, 4096, 8, false, 16, 0);
-        check(f_on.plan.slots == 8 && f_off.plan.slots == 8 && f_on.plan.conv(4096) > f_off.plan.conv(4096),
-              "the KV floor's fixed pages follow the rings' card");
+        check(drafter_main_card_bytes(pd3) == main_w + 1024 * MiB, "growing an fc tensor moves bytes only on the main card");
+        // The device-bytes helper sizes the window-GEMM scratch from the planning device's residency, so run these
+        // checks only when a CUDA device is present.
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            check(drafter_offload_device_bytes(pd3, 8, 64) == drafter_offload_device_bytes(pd, 8, 64),
+                  "an fc tensor's extra bytes are not counted on the drafter card");
+            const uint64_t need1 = drafter_offload_device_bytes(pd, 1, 64);
+            const uint64_t need8 = drafter_offload_device_bytes(pd, 8, 64);
+            const uint64_t need16 = drafter_offload_device_bytes(pd, 16, 64);
+            check(drafter_offload_device_bytes(pd, 8, 64) > drafter_offload_device_bytes(pd, 8, 16),
+                  "the drafter card's scratch grows with the window rows");
+            check(need8 > need1 + 7 * draft_ring_bytes(g.draft), "each extra slot keeps its own ring on the drafter's card");
+            check(need8 - need1 <= 7 * (draft_ring_bytes(g.draft) + (64u << 10)), "an extra slot costs its ring plus only its tiny state");
+            check(need8 > 2 * GiB && need8 < 3 * GiB, "eight slots need more than a 2 GiB card and fit a 4 GiB one");
+            check(need16 > need8 && need16 < 4 * GiB, "sixteen slots still fit a 4 GiB card");
+            check(need8 < 16 * GiB && need16 < 32 * GiB, "the 16 and 32 GiB cards hold every tested slot count");
+            Pack nodraft = pd;
+            nodraft.geo.draft.layers = 0;
+            check(drafter_offload_device_bytes(nodraft, 8, 64) == 0, "a pack without a drafter needs nothing on the second card");
+            const uint64_t fixed_main = pool_fixed_bytes(g, true, 16), fixed_no_rings = pool_fixed_bytes(g, false, 16);
+            check(fixed_main > fixed_no_rings && fixed_main - fixed_no_rings == draft_ring_bytes(g.draft),
+                  "the ring cells leave the main card's fixed region when the drafter is offloaded");
+            const auto f_on = kv_floor_shape(pd, KvType::I8, 4096, 8, true, 16, 0);
+            const auto f_off = kv_floor_shape(pd, KvType::I8, 4096, 8, false, 16, 0);
+            check(f_on.plan.slots == 8 && f_off.plan.slots == 8 && f_on.plan.conv(4096) > f_off.plan.conv(4096),
+                  "the KV floor's fixed pages follow the rings' card");
+        } else {
+            cudaGetLastError();
+        }
     }
 
     return fail ? 1 : 0;
