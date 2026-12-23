@@ -33,6 +33,7 @@ constexpr int kNodes = 104;
 constexpr int kMaxRows = 512;
 constexpr int kRows[] = {1, 16, 64, 512};
 constexpr int kBenchRows[] = {1, 16, 64, 512};
+constexpr double kPackedBytes = 1.0625;   // a value's bytes over the link
 constexpr double kRelFloor = 1e-2;       // relative-error denominator floor; keeps near-zero outputs meaningful
 
 int fails = 0;
@@ -189,14 +190,10 @@ std::vector<float> coded(const std::vector<float>& y, size_t n) {
     return back;
 }
 
-constexpr mg::TpWire kWires[] = {mg::TpWire::Fp32, mg::TpWire::Bf16, mg::TpWire::Packed};
-constexpr const char* kWireNames[] = {"fp32", "bf16", "int8"};
-constexpr double kWireBytes[] = {4.0, 2.0, 1.0625};   // a value
-
-// ---- CPU double references (the BF16 exchange first rounds each card's local partial to BF16, the packed one codes it) ----
+// ---- CPU double references, over the partials as they cross (coded) ----
 
 void cpu_add_norm(const float* x, const float* p0, const float* p1, const float* w, float eps, int rows, int width,
-                  bool bf16, std::vector<double>& out) {
+                  std::vector<double>& out) {
     out.resize((size_t) rows * width);
     std::vector<double> s(width);
     for (int r = 0; r < rows; ++r) {
@@ -204,11 +201,7 @@ void cpu_add_norm(const float* x, const float* p0, const float* p1, const float*
         const float* xr = x + o;
         const float* a = p0 + o;
         const float* b = p1 + o;
-        for (int i = 0; i < width; ++i) {
-            const double va = bf16 ? (double) bk::f32_from_bf16(bk::bf16_from_f32(a[i])) : (double) a[i];
-            const double vb = bf16 ? (double) bk::f32_from_bf16(bk::bf16_from_f32(b[i])) : (double) b[i];
-            s[i] = va + vb;
-        }
+        for (int i = 0; i < width; ++i) s[i] = (double) a[i] + (double) b[i];
         double ss = 0.0;
         for (int i = 0; i < width; ++i) ss += s[i] * s[i];
         const double inv = 1.0 / std::sqrt(ss / (double) width + (double) eps);
@@ -217,9 +210,9 @@ void cpu_add_norm(const float* x, const float* p0, const float* p1, const float*
 }
 
 void cpu_add_norm_pack(const float* x, const float* p0, const float* p1, const float* w, float eps, const float* w_next,
-                       float eps_next, int rows, int width, bool bf16, std::vector<double>& out,
+                       float eps_next, int rows, int width, std::vector<double>& out,
                        std::vector<double>& next) {
-    cpu_add_norm(x, p0, p1, w, eps, rows, width, bf16, out);
+    cpu_add_norm(x, p0, p1, w, eps, rows, width, out);
     next.resize(out.size());
     for (int r = 0; r < rows; ++r) {
         const size_t o = (size_t) r * width;
@@ -231,7 +224,7 @@ void cpu_add_norm_pack(const float* x, const float* p0, const float* p1, const f
 }
 
 void cpu_ffn_end(const float* x, const float* p0, const float* p1, const float* n_post, float eps_post,
-                 const float* next_w, float eps, int rows, int width, bool bf16, std::vector<double>& out,
+                 const float* next_w, float eps, int rows, int width, std::vector<double>& out,
                  std::vector<double>& next) {
     out.resize((size_t) rows * width);
     if (next_w) next.resize(out.size());
@@ -242,11 +235,7 @@ void cpu_ffn_end(const float* x, const float* p0, const float* p1, const float* 
         const float* xr = x + o;
         const float* a = p0 + o;
         const float* b = p1 + o;
-        for (int i = 0; i < width; ++i) {
-            const double va = bf16 ? (double) bk::f32_from_bf16(bk::bf16_from_f32(a[i])) : (double) a[i];
-            const double vb = bf16 ? (double) bk::f32_from_bf16(bk::bf16_from_f32(b[i])) : (double) b[i];
-            s[i] = va + vb;
-        }
+        for (int i = 0; i < width; ++i) s[i] = (double) a[i] + (double) b[i];
         double ss = 0.0;
         for (int i = 0; i < width; ++i) ss += s[i] * s[i];
         const double ip = 1.0 / std::sqrt(ss / (double) width + (double) eps_post);
@@ -473,11 +462,10 @@ int main(int argc, char** argv) {
                 kTileRows, kBroadcastTileRows, p2p ? "the receiving card (P2P)" : "host memory");
     std::printf("  ref = current FP32 fused Basalt kernel, cpu = CPU double reference; max rel denominator floor = %.0e\n",
                 kRelFloor);
-    std::printf("  bf16-exchange cpu rounds each card's local partial to bf16 before summing, int8-exchange cpu codes it as its packed row\n");
+    std::printf("  the partials cross as packed int8 rows; cpu sums them as coded, ref the exact ones\n");
     std::printf("  broadcast has no fused FP32 baseline: its bitwise check is against the input (CPU copy)\n");
-    std::printf("  bounds: fp32 output vs ref abs<=1e-4 rel<=1e-2; bf16 out vs ref abs<=3e-2 rel<=2e-2; bf16-exchange\n");
-    std::printf("          vs fp32 ref abs<=5e-2 rel<=1.5; cpu fp32 output abs<=1e-4 rel<=1e-2; cpu bf16 out abs<=3e-2 rel<=2e-2\n");
-    std::printf("  bf16-exchange rel<=1.5: bf16 partial rounding can move a near-zero output by ~1e-2 with the 1e-2 floor\n");
+    std::printf("  bounds: vs ref abs<=5e-2 rel<=1.5 (a near-zero output moves by ~1e-2 with the 1e-2 floor); vs cpu, fp32 output\n");
+    std::printf("          abs<=1e-4 rel<=1e-2, bf16 out abs<=3e-2 rel<=2e-2\n");
     std::printf("  same = every row shared with the previous width is bitwise equal (1->16->64->512);\n");
     std::printf("  place = the full rows=64 output with rows 0 and 63 swapped matches the main output permuted\n");
 
@@ -532,27 +520,58 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 2. tp_allreduce_add_norm_pack vs add_norm_pack and the CPU reference, FP32, BF16 and packed exchange.
+    // 2. tp_allreduce_add_norm_pack vs add_norm_pack and the CPU reference.
     {
-        for (int variant = 0; variant < 3; ++variant) {
-            const bool bf16 = variant == 1, packed = variant == 2, rounded = variant != 0;
-            mg::TpLink links[2] = {tl.link[0], tl.link[1]};
-            links[0].wire = links[1].wire = kWires[variant];
-            std::vector<float> prev_x;
-            std::vector<uint16_t> prev_act;
-            for (int rows : kRows) {
-                const size_t n = (size_t) rows * kWidth;
-                host_to_device(d_x[0], h_x, rows, 0, st[0], "up x0");
-                host_to_device(d_x[1], h_x, rows, 1, st[1], "up x1");
-                host_to_device(d_p[0], h_y0, rows, 0, st[0], "up p0");
-                host_to_device(d_p[1], h_y1, rows, 1, st[1], "up p1");
-                zero_dev(d_act[0], rows, 0, st[0], "zero act0");
-                zero_dev(d_act[1], rows, 1, st[1], "zero act1");
-                host_to_device(ref_x, h_x, rows, 0, st[0], "up ref x");
-                host_to_device(ref_p, h_ysum, rows, 0, st[0], "up ref p");
-                zero_dev(ref_act, rows, 0, st[0], "zero ref act");
-                check_cuda(cudaSetDevice(0), "dev0");
-                mg::add_norm_pack(ref_x, ref_p, d_w[0], 1e-8f, d_wn[0], 1e-5f, ref_act, rows, kWidth, st[0]);
+        mg::TpLink links[2] = {tl.link[0], tl.link[1]};
+        std::vector<float> prev_x;
+        std::vector<uint16_t> prev_act;
+        for (int rows : kRows) {
+            const size_t n = (size_t) rows * kWidth;
+            host_to_device(d_x[0], h_x, rows, 0, st[0], "up x0");
+            host_to_device(d_x[1], h_x, rows, 1, st[1], "up x1");
+            host_to_device(d_p[0], h_y0, rows, 0, st[0], "up p0");
+            host_to_device(d_p[1], h_y1, rows, 1, st[1], "up p1");
+            zero_dev(d_act[0], rows, 0, st[0], "zero act0");
+            zero_dev(d_act[1], rows, 1, st[1], "zero act1");
+            host_to_device(ref_x, h_x, rows, 0, st[0], "up ref x");
+            host_to_device(ref_p, h_ysum, rows, 0, st[0], "up ref p");
+            zero_dev(ref_act, rows, 0, st[0], "zero ref act");
+            check_cuda(cudaSetDevice(0), "dev0");
+            mg::add_norm_pack(ref_x, ref_p, d_w[0], 1e-8f, d_wn[0], 1e-5f, ref_act, rows, kWidth, st[0]);
+            check_cuda(cudaSetDevice(1), "dev1");
+            mg::tp_allreduce_add_norm_pack(d_x[1], d_p[1], d_w[1], 1e-8f, d_wn[1], 1e-5f, d_act[1], rows, kWidth,
+                                           links[1], st[1]);
+            check_cuda(cudaSetDevice(0), "dev0");
+            mg::tp_allreduce_add_norm_pack(d_x[0], d_p[0], d_w[0], 1e-8f, d_wn[0], 1e-5f, d_act[0], rows, kWidth,
+                                           links[0], st[0]);
+            sync_both(tl.err_h);
+            const std::vector<float> gx0 = device_to_host(d_x[0], rows, 0, st[0], "down x0");
+            const std::vector<float> gx1 = device_to_host(d_x[1], rows, 1, st[1], "down x1");
+            const std::vector<uint16_t> ga0 = device_to_host(d_act[0], rows, 0, st[0], "down act0");
+            const std::vector<uint16_t> ga1 = device_to_host(d_act[1], rows, 1, st[1], "down act1");
+            const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
+            const std::vector<uint16_t> ra = device_to_host(ref_act, rows, 0, st[0], "down ref act");
+            std::vector<double> cx, ca;
+            const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
+            cpu_add_norm_pack(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, h_wn.data(), 1e-5f, rows,
+                              kWidth, cx, ca);
+            const Err x_ref = max_err(gx0, rx), a_ref = max_err(ga0, ra);
+            const Err x_cpu = max_err(gx0, cx), a_cpu = max_err(ga0, ca);
+            const bool sym = std::memcmp(gx0.data(), gx1.data(), n * sizeof(float)) == 0 &&
+                             std::memcmp(ga0.data(), ga1.data(), n * sizeof(uint16_t)) == 0;
+            const bool same = (prev_x.empty() || prefix_matches(gx0, prev_x)) &&
+                              (prev_act.empty() || prefix_matches(ga0, prev_act));
+            bool place = true;
+            if (rows == 64) {
+                const auto px = swapped_rows(h_x, rows, kWidth, 0, 63);
+                const auto p0 = swapped_rows(h_y0, rows, kWidth, 0, 63);
+                const auto p1 = swapped_rows(h_y1, rows, kWidth, 0, 63);
+                host_to_device(d_x[0], px, rows, 0, st[0], "place x0");
+                host_to_device(d_x[1], px, rows, 1, st[1], "place x1");
+                host_to_device(d_p[0], p0, rows, 0, st[0], "place p0");
+                host_to_device(d_p[1], p1, rows, 1, st[1], "place p1");
+                zero_dev(d_act[0], rows, 0, st[0], "place zero act0");
+                zero_dev(d_act[1], rows, 1, st[1], "place zero act1");
                 check_cuda(cudaSetDevice(1), "dev1");
                 mg::tp_allreduce_add_norm_pack(d_x[1], d_p[1], d_w[1], 1e-8f, d_wn[1], 1e-5f, d_act[1], rows, kWidth,
                                                links[1], st[1]);
@@ -560,93 +579,100 @@ int main(int argc, char** argv) {
                 mg::tp_allreduce_add_norm_pack(d_x[0], d_p[0], d_w[0], 1e-8f, d_wn[0], 1e-5f, d_act[0], rows, kWidth,
                                                links[0], st[0]);
                 sync_both(tl.err_h);
-                const std::vector<float> gx0 = device_to_host(d_x[0], rows, 0, st[0], "down x0");
-                const std::vector<float> gx1 = device_to_host(d_x[1], rows, 1, st[1], "down x1");
-                const std::vector<uint16_t> ga0 = device_to_host(d_act[0], rows, 0, st[0], "down act0");
-                const std::vector<uint16_t> ga1 = device_to_host(d_act[1], rows, 1, st[1], "down act1");
-                const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
-                const std::vector<uint16_t> ra = device_to_host(ref_act, rows, 0, st[0], "down ref act");
-                std::vector<double> cx, ca;
-                const std::vector<float> c0 = packed ? coded(h_y0, n) : h_y0, c1 = packed ? coded(h_y1, n) : h_y1;
-                cpu_add_norm_pack(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, h_wn.data(), 1e-5f, rows,
-                                  kWidth, bf16, cx, ca);
-                const Err x_ref = max_err(gx0, rx), a_ref = max_err(ga0, ra);
-                const Err x_cpu = max_err(gx0, cx), a_cpu = max_err(ga0, ca);
-                const bool sym = std::memcmp(gx0.data(), gx1.data(), n * sizeof(float)) == 0 &&
-                                 std::memcmp(ga0.data(), ga1.data(), n * sizeof(uint16_t)) == 0;
-                const bool same = (prev_x.empty() || prefix_matches(gx0, prev_x)) &&
-                                  (prev_act.empty() || prefix_matches(ga0, prev_act));
-                bool place = true;
-                if (rows == 64) {
-                    const auto px = swapped_rows(h_x, rows, kWidth, 0, 63);
-                    const auto p0 = swapped_rows(h_y0, rows, kWidth, 0, 63);
-                    const auto p1 = swapped_rows(h_y1, rows, kWidth, 0, 63);
-                    host_to_device(d_x[0], px, rows, 0, st[0], "place x0");
-                    host_to_device(d_x[1], px, rows, 1, st[1], "place x1");
-                    host_to_device(d_p[0], p0, rows, 0, st[0], "place p0");
-                    host_to_device(d_p[1], p1, rows, 1, st[1], "place p1");
-                    zero_dev(d_act[0], rows, 0, st[0], "place zero act0");
-                    zero_dev(d_act[1], rows, 1, st[1], "place zero act1");
-                    check_cuda(cudaSetDevice(1), "dev1");
-                    mg::tp_allreduce_add_norm_pack(d_x[1], d_p[1], d_w[1], 1e-8f, d_wn[1], 1e-5f, d_act[1], rows, kWidth,
-                                                   links[1], st[1]);
-                    check_cuda(cudaSetDevice(0), "dev0");
-                    mg::tp_allreduce_add_norm_pack(d_x[0], d_p[0], d_w[0], 1e-8f, d_wn[0], 1e-5f, d_act[0], rows, kWidth,
-                                                   links[0], st[0]);
-                    sync_both(tl.err_h);
-                    const std::vector<float> qx = device_to_host(d_x[0], rows, 0, st[0], "down place x");
-                    const std::vector<uint16_t> qa = device_to_host(d_act[0], rows, 0, st[0], "down place act");
-                    place = permuted_matches(qx, gx0, rows, 0, 63) && permuted_matches(qa, ga0, rows, 0, 63);
-                }
-                const bool x_ref_ok = x_ref.abs <= (rounded ? 5e-2 : 1e-4) && x_ref.rel <= (rounded ? 1.5 : 1e-2);
-                const bool a_ref_ok = a_ref.abs <= (rounded ? 5e-2 : 3e-2) && a_ref.rel <= (rounded ? 1.5 : 2e-2);
-                const bool x_cpu_ok = x_cpu.abs <= 1e-4 && x_cpu.rel <= 1e-2;
-                const bool a_cpu_ok = a_cpu.abs <= 3e-2 && a_cpu.rel <= 2e-2;
-                const bool ok = sym && same && place && x_ref_ok && a_ref_ok && x_cpu_ok && a_cpu_ok;
-                const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
-                std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e "
-                            "act.ref=%.2e/%.2e act.cpu=%.2e/%.2e\n",
-                            ok ? "ok" : "FAIL", "tp_allreduce_add_norm_pack", kWireNames[variant], rows, (int) sym,
-                            (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel, a_ref.abs, a_ref.rel,
-                            a_cpu.abs, a_cpu.rel);
-                fails += !ok;
-                prev_x = gx0;
-                prev_act = ga0;
+                const std::vector<float> qx = device_to_host(d_x[0], rows, 0, st[0], "down place x");
+                const std::vector<uint16_t> qa = device_to_host(d_act[0], rows, 0, st[0], "down place act");
+                place = permuted_matches(qx, gx0, rows, 0, 63) && permuted_matches(qa, ga0, rows, 0, 63);
             }
+            const bool x_ref_ok = x_ref.abs <= 5e-2 && x_ref.rel <= 1.5;
+            const bool a_ref_ok = a_ref.abs <= 5e-2 && a_ref.rel <= 1.5;
+            const bool x_cpu_ok = x_cpu.abs <= 1e-4 && x_cpu.rel <= 1e-2;
+            const bool a_cpu_ok = a_cpu.abs <= 3e-2 && a_cpu.rel <= 2e-2;
+            const bool ok = sym && same && place && x_ref_ok && a_ref_ok && x_cpu_ok && a_cpu_ok;
+            const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
+            std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e "
+                        "act.ref=%.2e/%.2e act.cpu=%.2e/%.2e\n",
+                        ok ? "ok" : "FAIL", "tp_allreduce_add_norm_pack", "int8", rows, (int) sym,
+                        (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel, a_ref.abs, a_ref.rel,
+                        a_cpu.abs, a_cpu.rel);
+            fails += !ok;
+            prev_x = gx0;
+            prev_act = ga0;
         }
     }
 
-    // 3. tp_allreduce_add_norm vs add_norm and the CPU reference, FP32, BF16 and packed exchange.
+    // 3. tp_allreduce_ffn_end vs ffn_end and the CPU reference: no next norm, act out, xn out.
     {
-        for (int variant = 0; variant < 3; ++variant) {
-            const bool bf16 = variant == 1, packed = variant == 2, rounded = variant != 0;
-            mg::TpLink links[2] = {tl.link[0], tl.link[1]};
-            links[0].wire = links[1].wire = kWires[variant];
+        mg::TpLink links[2] = {tl.link[0], tl.link[1]};
+        for (int mode = 0; mode < 3; ++mode) {
+            const bool has_next = mode != 0;
             std::vector<float> prev_x;
+            std::vector<float> prev_xn;
+            std::vector<uint16_t> prev_act;
             for (int rows : kRows) {
                 const size_t n = (size_t) rows * kWidth;
                 host_to_device(d_x[0], h_x, rows, 0, st[0], "up x0");
                 host_to_device(d_x[1], h_x, rows, 1, st[1], "up x1");
                 host_to_device(d_p[0], h_y0, rows, 0, st[0], "up p0");
                 host_to_device(d_p[1], h_y1, rows, 1, st[1], "up p1");
+                if (mode == 1) {
+                    zero_dev(d_act[0], rows, 0, st[0], "zero act0");
+                    zero_dev(d_act[1], rows, 1, st[1], "zero act1");
+                    zero_dev(ref_act, rows, 0, st[0], "zero ref act");
+                } else if (mode == 2) {
+                    zero_dev(d_xn[0], rows, 0, st[0], "zero xn0");
+                    zero_dev(d_xn[1], rows, 1, st[1], "zero xn1");
+                    zero_dev(ref_xn, rows, 0, st[0], "zero ref xn");
+                }
                 host_to_device(ref_x, h_x, rows, 0, st[0], "up ref x");
                 host_to_device(ref_p, h_ysum, rows, 0, st[0], "up ref p");
                 check_cuda(cudaSetDevice(0), "dev0");
-                mg::add_norm(ref_x, ref_p, d_w[0], 1e-8f, rows, kWidth, st[0]);
+                mg::FfnEnd rfe;
+                rfe.x = ref_x, rfe.mlp = ref_p, rfe.n_post = d_npost[0], rfe.eps_post = 1e-8f, rfe.eps = 1e-5f;
+                if (has_next) rfe.next_w = d_nextw[0];
+                if (mode == 1) rfe.act = ref_act;
+                if (mode == 2) rfe.xn = ref_xn;
+                mg::ffn_end(rfe, rows, kWidth, st[0]);
+                mg::FfnEnd fe0, fe1;
+                fe0.x = d_x[0], fe0.mlp = d_p[0], fe0.n_post = d_npost[0], fe0.eps_post = 1e-8f, fe0.eps = 1e-5f;
+                fe1.x = d_x[1], fe1.mlp = d_p[1], fe1.n_post = d_npost[1], fe1.eps_post = 1e-8f, fe1.eps = 1e-5f;
+                if (has_next) fe0.next_w = d_nextw[0], fe1.next_w = d_nextw[1];
+                if (mode == 1) fe0.act = d_act[0], fe1.act = d_act[1];
+                if (mode == 2) fe0.xn = d_xn[0], fe1.xn = d_xn[1];
                 check_cuda(cudaSetDevice(1), "dev1");
-                mg::tp_allreduce_add_norm(d_x[1], d_p[1], d_w[1], 1e-8f, rows, kWidth, links[1], st[1]);
+                mg::tp_allreduce_ffn_end(fe1, rows, kWidth, links[1], st[1]);
                 check_cuda(cudaSetDevice(0), "dev0");
-                mg::tp_allreduce_add_norm(d_x[0], d_p[0], d_w[0], 1e-8f, rows, kWidth, links[0], st[0]);
+                mg::tp_allreduce_ffn_end(fe0, rows, kWidth, links[0], st[0]);
                 sync_both(tl.err_h);
                 const std::vector<float> gx0 = device_to_host(d_x[0], rows, 0, st[0], "down x0");
                 const std::vector<float> gx1 = device_to_host(d_x[1], rows, 1, st[1], "down x1");
                 const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
-                std::vector<double> cx;
-                const std::vector<float> c0 = packed ? coded(h_y0, n) : h_y0, c1 = packed ? coded(h_y1, n) : h_y1;
-                cpu_add_norm(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, rows, kWidth, bf16, cx);
+                std::vector<double> cx, cnext;
+                const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
+                cpu_ffn_end(h_x.data(), c0.data(), c1.data(), h_npost.data(), 1e-8f,
+                            has_next ? h_nextw.data() : nullptr, 1e-5f, rows, kWidth, cx, cnext);
                 const Err x_ref = max_err(gx0, rx), x_cpu = max_err(gx0, cx);
-                const bool sym = std::memcmp(gx0.data(), gx1.data(), n * sizeof(float)) == 0;
-                const bool same = prev_x.empty() || prefix_matches(gx0, prev_x);
+                bool sym = std::memcmp(gx0.data(), gx1.data(), n * sizeof(float)) == 0;
+                bool same = prev_x.empty() || prefix_matches(gx0, prev_x);
+                std::vector<float> gn0, gn1, rn;
+                std::vector<uint16_t> ga0, ga1, ra;
+                Err n_ref, n_cpu;
+                if (mode == 1) {
+                    ga0 = device_to_host(d_act[0], rows, 0, st[0], "down act0");
+                    ga1 = device_to_host(d_act[1], rows, 1, st[1], "down act1");
+                    ra = device_to_host(ref_act, rows, 0, st[0], "down ref act");
+                    n_ref = max_err(ga0, ra);
+                    n_cpu = max_err(ga0, cnext);
+                    sym = sym && std::memcmp(ga0.data(), ga1.data(), n * sizeof(uint16_t)) == 0;
+                    same = same && (prev_act.empty() || prefix_matches(ga0, prev_act));
+                } else if (mode == 2) {
+                    gn0 = device_to_host(d_xn[0], rows, 0, st[0], "down xn0");
+                    gn1 = device_to_host(d_xn[1], rows, 1, st[1], "down xn1");
+                    rn = device_to_host(ref_xn, rows, 0, st[0], "down ref xn");
+                    n_ref = max_err(gn0, rn);
+                    n_cpu = max_err(gn0, cnext);
+                    sym = sym && std::memcmp(gn0.data(), gn1.data(), n * sizeof(float)) == 0;
+                    same = same && (prev_xn.empty() || prefix_matches(gn0, prev_xn));
+                }
                 bool place = true;
                 if (rows == 64) {
                     const auto px = swapped_rows(h_x, rows, kWidth, 0, 63);
@@ -656,170 +682,63 @@ int main(int argc, char** argv) {
                     host_to_device(d_x[1], px, rows, 1, st[1], "place x1");
                     host_to_device(d_p[0], p0, rows, 0, st[0], "place p0");
                     host_to_device(d_p[1], p1, rows, 1, st[1], "place p1");
+                    if (mode == 1) {
+                        zero_dev(d_act[0], rows, 0, st[0], "place zero act0");
+                        zero_dev(d_act[1], rows, 1, st[1], "place zero act1");
+                    } else if (mode == 2) {
+                        zero_dev(d_xn[0], rows, 0, st[0], "place zero xn0");
+                        zero_dev(d_xn[1], rows, 1, st[1], "place zero xn1");
+                    }
+                    mg::FfnEnd q0, q1;
+                    q0.x = d_x[0], q0.mlp = d_p[0], q0.n_post = d_npost[0], q0.eps_post = 1e-8f, q0.eps = 1e-5f;
+                    q1.x = d_x[1], q1.mlp = d_p[1], q1.n_post = d_npost[1], q1.eps_post = 1e-8f, q1.eps = 1e-5f;
+                    if (has_next) q0.next_w = d_nextw[0], q1.next_w = d_nextw[1];
+                    if (mode == 1) q0.act = d_act[0], q1.act = d_act[1];
+                    if (mode == 2) q0.xn = d_xn[0], q1.xn = d_xn[1];
                     check_cuda(cudaSetDevice(1), "dev1");
-                    mg::tp_allreduce_add_norm(d_x[1], d_p[1], d_w[1], 1e-8f, rows, kWidth, links[1], st[1]);
+                    mg::tp_allreduce_ffn_end(q1, rows, kWidth, links[1], st[1]);
                     check_cuda(cudaSetDevice(0), "dev0");
-                    mg::tp_allreduce_add_norm(d_x[0], d_p[0], d_w[0], 1e-8f, rows, kWidth, links[0], st[0]);
+                    mg::tp_allreduce_ffn_end(q0, rows, kWidth, links[0], st[0]);
                     sync_both(tl.err_h);
                     const std::vector<float> qx = device_to_host(d_x[0], rows, 0, st[0], "down place x");
                     place = permuted_matches(qx, gx0, rows, 0, 63);
+                    if (mode == 1) {
+                        const std::vector<uint16_t> qa = device_to_host(d_act[0], rows, 0, st[0], "down place act");
+                        place = place && permuted_matches(qa, ga0, rows, 0, 63);
+                    } else if (mode == 2) {
+                        const std::vector<float> qn = device_to_host(d_xn[0], rows, 0, st[0], "down place xn");
+                        place = place && permuted_matches(qn, gn0, rows, 0, 63);
+                    }
                 }
-                const bool x_ref_ok = x_ref.abs <= (rounded ? 5e-2 : 1e-4) && x_ref.rel <= (rounded ? 1.5 : 1e-2);
+                const bool x_ref_ok = x_ref.abs <= 5e-2 && x_ref.rel <= 1.5;
                 const bool x_cpu_ok = x_cpu.abs <= 1e-4 && x_cpu.rel <= 1e-2;
-                const bool ok = sym && same && place && x_ref_ok && x_cpu_ok;
+                bool next_ok = true;
+                if (mode == 1) {
+                    next_ok = n_ref.abs <= 5e-2 && n_ref.rel <= 1.5 &&
+                              n_cpu.abs <= 3e-2 && n_cpu.rel <= 2e-2;
+                } else if (mode == 2) {
+                    next_ok = n_ref.abs <= 5e-2 && n_ref.rel <= 1.5 &&
+                              n_cpu.abs <= 1e-4 && n_cpu.rel <= 1e-2;
+                }
+                const bool ok = sym && same && place && x_ref_ok && x_cpu_ok && next_ok;
                 const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
-                std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e\n",
-                            ok ? "ok" : "FAIL", "tp_allreduce_add_norm", kWireNames[variant], rows, (int) sym, (int) same,
-                            place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel);
+                const char* next_name = mode == 1 ? "act" : "xn";
+                if (mode == 0) {
+                    std::printf("%s %-28s %-4s rows=%3d next=none sym=%d same=%d place=%s x.ref=%.2e/%.2e "
+                                "x.cpu=%.2e/%.2e\n",
+                                ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", "int8", rows, (int) sym,
+                                (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel);
+                } else {
+                    std::printf("%s %-28s %-4s rows=%3d next=%-3s sym=%d same=%d place=%s x.ref=%.2e/%.2e "
+                                "x.cpu=%.2e/%.2e %s.ref=%.2e/%.2e %s.cpu=%.2e/%.2e\n",
+                                ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", "int8", rows, next_name,
+                                (int) sym, (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel,
+                                next_name, n_ref.abs, n_ref.rel, next_name, n_cpu.abs, n_cpu.rel);
+                }
                 fails += !ok;
                 prev_x = gx0;
-            }
-        }
-    }
-
-    // 4. tp_allreduce_ffn_end vs ffn_end and the CPU reference: no next norm, act out, xn out, FP32, BF16 and packed.
-    {
-        for (int variant = 0; variant < 3; ++variant) {
-            const bool bf16 = variant == 1, packed = variant == 2, rounded = variant != 0;
-            mg::TpLink links[2] = {tl.link[0], tl.link[1]};
-            links[0].wire = links[1].wire = kWires[variant];
-            for (int mode = 0; mode < 3; ++mode) {
-                const bool has_next = mode != 0;
-                std::vector<float> prev_x;
-                std::vector<float> prev_xn;
-                std::vector<uint16_t> prev_act;
-                for (int rows : kRows) {
-                    const size_t n = (size_t) rows * kWidth;
-                    host_to_device(d_x[0], h_x, rows, 0, st[0], "up x0");
-                    host_to_device(d_x[1], h_x, rows, 1, st[1], "up x1");
-                    host_to_device(d_p[0], h_y0, rows, 0, st[0], "up p0");
-                    host_to_device(d_p[1], h_y1, rows, 1, st[1], "up p1");
-                    if (mode == 1) {
-                        zero_dev(d_act[0], rows, 0, st[0], "zero act0");
-                        zero_dev(d_act[1], rows, 1, st[1], "zero act1");
-                        zero_dev(ref_act, rows, 0, st[0], "zero ref act");
-                    } else if (mode == 2) {
-                        zero_dev(d_xn[0], rows, 0, st[0], "zero xn0");
-                        zero_dev(d_xn[1], rows, 1, st[1], "zero xn1");
-                        zero_dev(ref_xn, rows, 0, st[0], "zero ref xn");
-                    }
-                    host_to_device(ref_x, h_x, rows, 0, st[0], "up ref x");
-                    host_to_device(ref_p, h_ysum, rows, 0, st[0], "up ref p");
-                    check_cuda(cudaSetDevice(0), "dev0");
-                    mg::FfnEnd rfe;
-                    rfe.x = ref_x, rfe.mlp = ref_p, rfe.n_post = d_npost[0], rfe.eps_post = 1e-8f, rfe.eps = 1e-5f;
-                    if (has_next) rfe.next_w = d_nextw[0];
-                    if (mode == 1) rfe.act = ref_act;
-                    if (mode == 2) rfe.xn = ref_xn;
-                    mg::ffn_end(rfe, rows, kWidth, st[0]);
-                    mg::FfnEnd fe0, fe1;
-                    fe0.x = d_x[0], fe0.mlp = d_p[0], fe0.n_post = d_npost[0], fe0.eps_post = 1e-8f, fe0.eps = 1e-5f;
-                    fe1.x = d_x[1], fe1.mlp = d_p[1], fe1.n_post = d_npost[1], fe1.eps_post = 1e-8f, fe1.eps = 1e-5f;
-                    if (has_next) fe0.next_w = d_nextw[0], fe1.next_w = d_nextw[1];
-                    if (mode == 1) fe0.act = d_act[0], fe1.act = d_act[1];
-                    if (mode == 2) fe0.xn = d_xn[0], fe1.xn = d_xn[1];
-                    check_cuda(cudaSetDevice(1), "dev1");
-                    mg::tp_allreduce_ffn_end(fe1, rows, kWidth, links[1], st[1]);
-                    check_cuda(cudaSetDevice(0), "dev0");
-                    mg::tp_allreduce_ffn_end(fe0, rows, kWidth, links[0], st[0]);
-                    sync_both(tl.err_h);
-                    const std::vector<float> gx0 = device_to_host(d_x[0], rows, 0, st[0], "down x0");
-                    const std::vector<float> gx1 = device_to_host(d_x[1], rows, 1, st[1], "down x1");
-                    const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
-                    std::vector<double> cx, cnext;
-                    const std::vector<float> c0 = packed ? coded(h_y0, n) : h_y0, c1 = packed ? coded(h_y1, n) : h_y1;
-                    cpu_ffn_end(h_x.data(), c0.data(), c1.data(), h_npost.data(), 1e-8f,
-                                has_next ? h_nextw.data() : nullptr, 1e-5f, rows, kWidth, bf16, cx, cnext);
-                    const Err x_ref = max_err(gx0, rx), x_cpu = max_err(gx0, cx);
-                    bool sym = std::memcmp(gx0.data(), gx1.data(), n * sizeof(float)) == 0;
-                    bool same = prev_x.empty() || prefix_matches(gx0, prev_x);
-                    std::vector<float> gn0, gn1, rn;
-                    std::vector<uint16_t> ga0, ga1, ra;
-                    Err n_ref, n_cpu;
-                    if (mode == 1) {
-                        ga0 = device_to_host(d_act[0], rows, 0, st[0], "down act0");
-                        ga1 = device_to_host(d_act[1], rows, 1, st[1], "down act1");
-                        ra = device_to_host(ref_act, rows, 0, st[0], "down ref act");
-                        n_ref = max_err(ga0, ra);
-                        n_cpu = max_err(ga0, cnext);
-                        sym = sym && std::memcmp(ga0.data(), ga1.data(), n * sizeof(uint16_t)) == 0;
-                        same = same && (prev_act.empty() || prefix_matches(ga0, prev_act));
-                    } else if (mode == 2) {
-                        gn0 = device_to_host(d_xn[0], rows, 0, st[0], "down xn0");
-                        gn1 = device_to_host(d_xn[1], rows, 1, st[1], "down xn1");
-                        rn = device_to_host(ref_xn, rows, 0, st[0], "down ref xn");
-                        n_ref = max_err(gn0, rn);
-                        n_cpu = max_err(gn0, cnext);
-                        sym = sym && std::memcmp(gn0.data(), gn1.data(), n * sizeof(float)) == 0;
-                        same = same && (prev_xn.empty() || prefix_matches(gn0, prev_xn));
-                    }
-                    bool place = true;
-                    if (rows == 64) {
-                        const auto px = swapped_rows(h_x, rows, kWidth, 0, 63);
-                        const auto p0 = swapped_rows(h_y0, rows, kWidth, 0, 63);
-                        const auto p1 = swapped_rows(h_y1, rows, kWidth, 0, 63);
-                        host_to_device(d_x[0], px, rows, 0, st[0], "place x0");
-                        host_to_device(d_x[1], px, rows, 1, st[1], "place x1");
-                        host_to_device(d_p[0], p0, rows, 0, st[0], "place p0");
-                        host_to_device(d_p[1], p1, rows, 1, st[1], "place p1");
-                        if (mode == 1) {
-                            zero_dev(d_act[0], rows, 0, st[0], "place zero act0");
-                            zero_dev(d_act[1], rows, 1, st[1], "place zero act1");
-                        } else if (mode == 2) {
-                            zero_dev(d_xn[0], rows, 0, st[0], "place zero xn0");
-                            zero_dev(d_xn[1], rows, 1, st[1], "place zero xn1");
-                        }
-                        mg::FfnEnd q0, q1;
-                        q0.x = d_x[0], q0.mlp = d_p[0], q0.n_post = d_npost[0], q0.eps_post = 1e-8f, q0.eps = 1e-5f;
-                        q1.x = d_x[1], q1.mlp = d_p[1], q1.n_post = d_npost[1], q1.eps_post = 1e-8f, q1.eps = 1e-5f;
-                        if (has_next) q0.next_w = d_nextw[0], q1.next_w = d_nextw[1];
-                        if (mode == 1) q0.act = d_act[0], q1.act = d_act[1];
-                        if (mode == 2) q0.xn = d_xn[0], q1.xn = d_xn[1];
-                        check_cuda(cudaSetDevice(1), "dev1");
-                        mg::tp_allreduce_ffn_end(q1, rows, kWidth, links[1], st[1]);
-                        check_cuda(cudaSetDevice(0), "dev0");
-                        mg::tp_allreduce_ffn_end(q0, rows, kWidth, links[0], st[0]);
-                        sync_both(tl.err_h);
-                        const std::vector<float> qx = device_to_host(d_x[0], rows, 0, st[0], "down place x");
-                        place = permuted_matches(qx, gx0, rows, 0, 63);
-                        if (mode == 1) {
-                            const std::vector<uint16_t> qa = device_to_host(d_act[0], rows, 0, st[0], "down place act");
-                            place = place && permuted_matches(qa, ga0, rows, 0, 63);
-                        } else if (mode == 2) {
-                            const std::vector<float> qn = device_to_host(d_xn[0], rows, 0, st[0], "down place xn");
-                            place = place && permuted_matches(qn, gn0, rows, 0, 63);
-                        }
-                    }
-                    const bool x_ref_ok = x_ref.abs <= (rounded ? 5e-2 : 1e-4) && x_ref.rel <= (rounded ? 1.5 : 1e-2);
-                    const bool x_cpu_ok = x_cpu.abs <= 1e-4 && x_cpu.rel <= 1e-2;
-                    bool next_ok = true;
-                    if (mode == 1) {
-                        next_ok = n_ref.abs <= (rounded ? 5e-2 : 3e-2) && n_ref.rel <= (rounded ? 1.5 : 2e-2) &&
-                                  n_cpu.abs <= 3e-2 && n_cpu.rel <= 2e-2;
-                    } else if (mode == 2) {
-                        next_ok = n_ref.abs <= (rounded ? 5e-2 : 1e-4) && n_ref.rel <= (rounded ? 1.5 : 1e-2) &&
-                                  n_cpu.abs <= 1e-4 && n_cpu.rel <= 1e-2;
-                    }
-                    const bool ok = sym && same && place && x_ref_ok && x_cpu_ok && next_ok;
-                    const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
-                    const char* next_name = mode == 1 ? "act" : "xn";
-                    if (mode == 0) {
-                        std::printf("%s %-28s %-4s rows=%3d next=none sym=%d same=%d place=%s x.ref=%.2e/%.2e "
-                                    "x.cpu=%.2e/%.2e\n",
-                                    ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", kWireNames[variant], rows, (int) sym,
-                                    (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel);
-                    } else {
-                        std::printf("%s %-28s %-4s rows=%3d next=%-3s sym=%d same=%d place=%s x.ref=%.2e/%.2e "
-                                    "x.cpu=%.2e/%.2e %s.ref=%.2e/%.2e %s.cpu=%.2e/%.2e\n",
-                                    ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", kWireNames[variant], rows, next_name,
-                                    (int) sym, (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel,
-                                    next_name, n_ref.abs, n_ref.rel, next_name, n_cpu.abs, n_cpu.rel);
-                    }
-                    fails += !ok;
-                    prev_x = gx0;
-                    if (mode == 1) prev_act = ga0;
-                    else if (mode == 2) prev_xn = gn0;
-                }
+                if (mode == 1) prev_act = ga0;
+                else if (mode == 2) prev_xn = gn0;
             }
         }
     }
@@ -859,7 +778,7 @@ int main(int argc, char** argv) {
             const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
             const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
             std::vector<double> cx;
-            cpu_add_norm(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, rows, kWidth, false, cx);
+            cpu_add_norm(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, rows, kWidth, cx);
             const Err to_ref = max_err(g0, rx), to_cpu = max_err(g0, cx);
             const bool sym = std::memcmp(g0.data(), g1.data(), n * sizeof(float)) == 0;
             const bool same = prev_x.empty() || prefix_matches(g0, prev_x);
@@ -875,7 +794,6 @@ int main(int argc, char** argv) {
             fails += !ok;
             prev_x = g0;
         }
-        for (int r = 0; r < 2; ++r) tl.link[r].wire = mg::TpWire::Packed;
     beside_product(tl, st, rng);
 
     if (bench) {
@@ -976,7 +894,7 @@ int main(int argc, char** argv) {
                     kBroadcastTileRows);
         std::printf("  us/call = median graph replay of 16 calls (allreduce), one call per replay (broadcast), both cards synced;\n");
         std::printf("  GB/s = slab bytes / time, counting a write and a read of every exchanged payload on both cards:\n");
-        std::printf("    allreduce: 4*rows*H*(4 fp32, 2 bf16, 1.0625 int8)   broadcast: 2*rows*H*(4+2)\n");
+        std::printf("    allreduce: 4*rows*H*1.0625   broadcast: 2*rows*H*(4+2)\n");
 
         {
             mg::TpLink links[2] = {bl.link[0], bl.link[1]};
@@ -989,39 +907,29 @@ int main(int argc, char** argv) {
                 print_bench("tp_broadcast_send_recv", "fp32/bf16", rows, bytes, bench_us(bl.err_h, 1, 50, launch));
             }
         }
-        for (int variant = 0; variant < 3; ++variant) {
+        {
             mg::TpLink links[2] = {tl.link[0], tl.link[1]};
-            links[0].wire = links[1].wire = kWires[variant];
-            const double elem = kWireBytes[variant];
             for (int rows : kBenchRows) {
-                const double bytes = 4.0 * rows * kWidth * elem;
+                const double bytes = 4.0 * rows * kWidth * kPackedBytes;
                 const auto launch_pack = [&](int r, cudaStream_t s) {
                     mg::tp_allreduce_add_norm_pack(d_x[r], d_p[r], d_w[r], 1e-8f, d_wn[r], 1e-5f, d_act[r], rows, kWidth,
                                                    links[r], s);
                 };
-                print_bench("tp_allreduce_add_norm_pack", kWireNames[variant], rows, bytes,
+                print_bench("tp_allreduce_add_norm_pack", "int8", rows, bytes,
                             bench_us(tl.err_h, 16, 7, launch_pack));
-                const auto launch_norm = [&](int r, cudaStream_t s) {
-                    mg::tp_allreduce_add_norm(d_x[r], d_p[r], d_w[r], 1e-8f, rows, kWidth, links[r], s);
-                };
-                print_bench("tp_allreduce_add_norm", kWireNames[variant], rows, bytes,
-                            bench_us(tl.err_h, 16, 7, launch_norm));
                 const auto launch_ffn = [&](int r, cudaStream_t s) {
                     mg::FfnEnd fe{d_x[r], d_p[r], d_npost[r], 1e-8f, 1e-5f, d_nextw[r], d_act[r], nullptr};
                     mg::tp_allreduce_ffn_end(fe, rows, kWidth, links[r], s);
                 };
-                print_bench("tp_allreduce_ffn_end", kWireNames[variant], rows, bytes,
+                print_bench("tp_allreduce_ffn_end", "int8", rows, bytes,
                             bench_us(tl.err_h, 16, 7, launch_ffn));
             }
         }
 
         // 104-node CUDA graph replay microbench (separate from the per-kernel lines above).
         std::printf("\n=== 104-NODE CUDA GRAPH BENCH (H=%d fused AllReduce+Norm) ===\n", kWidth);
-        for (int shape = 0; shape < 12; ++shape) {
-            constexpr int kShapeRows[] = {1, 8, 16, 64};
-            const int variant = shape / 4, rows = kShapeRows[shape % 4];
+        for (const int rows : {1, 8, 16, 64}) {
             mg::TpLink links[2] = {tl.link[0], tl.link[1]};
-            links[0].wire = links[1].wire = kWires[variant];
             cudaGraph_t gr[2] = {};
             cudaGraphExec_t gx[2] = {};
             for (int r = 0; r < 2; ++r) {
@@ -1056,8 +964,8 @@ int main(int argc, char** argv) {
             std::sort(ms.begin(), ms.end());
             const double med = ms[ms.size() / 2];
             const double p95 = ms[(95 * (ms.size() - 1)) / 100];
-            std::printf("%s rows=%2d (%4.0f KiB/sync): min=%.3f ms  med=%.3f ms (%.2f us/sync)  p95=%.3f ms\n", kWireNames[variant],
-                        rows, rows * kWidth * kWireBytes[variant] / 1024, ms.front(), med, med * 1000.0 / kNodes, p95);
+            std::printf("%s rows=%2d (%4.0f KiB/sync): min=%.3f ms  med=%.3f ms (%.2f us/sync)  p95=%.3f ms\n", "int8",
+                        rows, rows * kWidth * kPackedBytes / 1024, ms.front(), med, med * 1000.0 / kNodes, p95);
             for (int r = 0; r < 2; ++r) {
                 check_cuda(cudaSetDevice(r), "dev");
                 cudaGraphExecDestroy(gx[r]);
