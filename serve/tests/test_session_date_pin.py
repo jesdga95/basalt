@@ -1,0 +1,179 @@
+"""The per-session date pin over HTTP: Muse Glimmer's `Current date:` line stays put across midnight
+when a session is named, an explicit date wins, and previews create no pin."""
+from __future__ import annotations
+
+import http.client
+import json
+import unittest
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from serve.engine.mock import MockEngine
+from serve.handler import serve
+from serve.models.museglimmer import EOT, IMAGE_END, IMAGE_START, OWN_TOKENS, VID_END, VID_SEP, VID_START, MuseGlimmer
+from serve.service import Service
+from serve.util.text import ByteTokenizer
+
+TEMPLATE = (Path(__file__).resolve().parent / "fixtures" / "museglimmer_chat_template.jinja").read_text(encoding="utf-8")
+USER = [{"role": "user", "content": "hi"}]
+DAY_ONE, DAY_TWO = datetime(2026, 1, 2), datetime(2026, 1, 3)
+
+
+class Tok(ByteTokenizer):
+    SPECIALS = list(OWN_TOKENS) + [IMAGE_START, IMAGE_END, VID_START, VID_END, VID_SEP]
+
+
+def glimmer_service():
+    tok = Tok()
+    engine = MockEngine(tok, "x", max_context=4096)
+    engine.scripts = [tok.encode(" to=user<|message|>answer" + EOT, parse_special=True)]
+    engine.script = engine.scripts[0]
+    dialect = MuseGlimmer()
+    return Service(engine, tok, dialect.template(TEMPLATE), model_name="glimmer", dialect=dialect)
+
+
+@contextmanager
+def clock_at(day):
+    """Patch the module `datetime` Muse Glimmer renders with, at `day`."""
+    with patch("serve.models.museglimmer.datetime") as mocked:
+        mocked.now.return_value = day
+        yield
+
+
+class SessionDatePin(unittest.TestCase):
+    def setUp(self):
+        self.svc = glimmer_service()
+        self.httpd = serve(self.svc, port=0)
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        self.addCleanup(self.svc.stop)
+        self.port = self.httpd.server_address[1]
+
+    def post(self, path, body, session=None):
+        headers = {"Content-Type": "application/json"}
+        if session is not None:
+            headers["x-opencode-session-id"] = session
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            c.request("POST", path, json.dumps(body), headers)
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+        finally:
+            c.close()
+
+    def chat(self, session=None, **extra):
+        return self.post("/v1/chat/completions", {"model": "glimmer", "messages": USER, "max_tokens": 20, **extra},
+                         session)
+
+    def preview(self, session=None, **extra):
+        return self.post("/apply-template", {"messages": USER, **extra}, session)
+
+    def pinned(self, session):
+        return self.httpd.router.session_dates.lookup(session)
+
+    def test_first_request_pins_and_midnight_keeps_the_identical_prompt(self):
+        with clock_at(DAY_ONE):
+            self.assertEqual(self.chat(session="s1")[0], 200)
+            first = self.svc.engine.requests[-1][0]
+        with clock_at(DAY_TWO):
+            self.assertEqual(self.chat(session="s1")[0], 200)
+            second = self.svc.engine.requests[-1][0]
+        self.assertEqual(first, second)  # identical ids: the whole prefix, date line included, is reused
+        self.assertEqual(self.pinned("s1"), "2026-01-02")
+
+    def test_no_session_header_uses_todays_date_each_request(self):
+        with clock_at(DAY_ONE):
+            self.chat()
+            first = self.svc.engine.requests[-1][0]
+        with clock_at(DAY_TWO):
+            self.chat()
+            second = self.svc.engine.requests[-1][0]
+        self.assertNotEqual(first, second)  # the date token moves with the clock
+        self.assertEqual(len(self.httpd.router.session_dates), 0)
+
+    def test_explicit_date_overrides_the_pin_and_seeds_it(self):
+        with clock_at(DAY_ONE):
+            self.assertEqual(self.chat(session="s1")[0], 200)
+            self.assertEqual(self.pinned("s1"), "2026-01-02")
+        with clock_at(DAY_TWO):
+            status, out = self.chat(session="s1", chat_template_kwargs={"current_date": "2026-02-02"})
+            self.assertEqual(status, 200)
+            self.assertIn("Current date: 2026-02-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+            self.assertEqual(self.pinned("s1"), "2026-02-02")  # the explicit date is now the pin
+            self.assertEqual(self.chat(session="s1")[0], 200)  # and later requests keep it, not today
+            self.assertIn("Current date: 2026-02-02.", self.svc.tok.decode(self.svc.engine.requests[-1][0]))
+
+    def test_explicit_null_date_is_absent(self):
+        with clock_at(DAY_ONE):
+            self.assertEqual(self.chat(session="s1", chat_template_kwargs={"current_date": None})[0], 200)
+        self.assertEqual(self.pinned("s1"), "2026-01-02")
+
+    def test_invalid_explicit_date_is_a_400(self):
+        self.assertEqual(self.chat(session="s1", chat_template_kwargs={"current_date": "2026-1-2"})[0], 400)
+        self.assertEqual(self.pinned("s1"), None)  # a refused render pins nothing
+
+    def test_apply_template_honors_the_pin_but_creates_none(self):
+        with clock_at(DAY_ONE):
+            self.assertEqual(self.preview(session="s1")[1]["prompt"].count("Current date: 2026-01-02."), 1)
+            self.assertIsNone(self.pinned("s1"))  # a preview is side-effect-free
+        with clock_at(DAY_TWO):
+            self.assertIn("Current date: 2026-01-03.", self.preview(session="s1")[1]["prompt"])
+        with clock_at(DAY_ONE):
+            self.assertEqual(self.chat(session="s1")[0], 200)
+        with clock_at(DAY_TWO):
+            self.assertIn("Current date: 2026-01-02.", self.preview(session="s1")[1]["prompt"])  # the pin shows
+            self.assertIn("Current date: 2026-01-02.",
+                          self.preview(session="s1", chat_template_kwargs={"current_date": "2026-01-02"})[1]["prompt"])
+
+    def test_count_tokens_does_not_create_a_pin(self):
+        with clock_at(DAY_ONE):
+            status, _ = self.post("/v1/messages/count_tokens", {"model": "glimmer", "messages": USER}, "s1")
+            self.assertEqual(status, 200)
+        self.assertIsNone(self.pinned("s1"))
+        with clock_at(DAY_ONE):
+            self.assertEqual(self.post("/v1/messages", {"model": "glimmer", "messages": USER, "max_tokens": 20},
+                                       "s1")[0], 200)
+        self.assertEqual(self.pinned("s1"), "2026-01-02")
+
+    def test_responses_and_messages_pin_the_date(self):
+        with clock_at(DAY_ONE):
+            self.assertEqual(self.post("/v1/responses", {"model": "glimmer", "input": "hi",
+                                                         "max_output_tokens": 20}, "resp")[0], 200)
+            self.assertEqual(self.post("/v1/messages", {"model": "glimmer", "messages": USER, "max_tokens": 20},
+                                       "anth")[0], 200)
+        self.assertEqual(self.pinned("resp"), "2026-01-02")
+        self.assertEqual(self.pinned("anth"), "2026-01-02")
+        with clock_at(DAY_TWO):
+            self.assertIn("Current date: 2026-01-02.", self.preview(session="resp")[1]["prompt"])
+            self.assertIn("Current date: 2026-01-02.", self.preview(session="anth")[1]["prompt"])
+
+    def test_responses_explicit_date_seeds_the_pin(self):
+        with clock_at(DAY_TWO):
+            self.assertEqual(self.post("/v1/responses", {"model": "glimmer", "input": "hi", "max_output_tokens": 20,
+                                                         "chat_template_kwargs": {"current_date": "2026-01-02"}}, "s1")[0], 200)
+        self.assertEqual(self.pinned("s1"), "2026-01-02")
+
+
+class OtherDialectsUnaffected(unittest.TestCase):
+    def test_a_dialect_with_no_session_date_pins_nothing(self):
+        from serve.models.qwen import Qwen
+        from serve.tests.test_reasoning_effort import qwen_service
+
+        svc = qwen_service()
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(svc.stop)
+        c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
+        c.request("POST", "/v1/chat/completions",
+                  json.dumps({"model": "qwen", "messages": USER, "max_tokens": 5}),
+                  {"Content-Type": "application/json", "x-opencode-session-id": "s1"})
+        self.assertEqual(c.getresponse().status, 200)
+        self.assertEqual(len(httpd.router.session_dates), 0)
+        self.assertIsNone(Qwen().session_date())
+
+
+if __name__ == "__main__":
+    unittest.main()
