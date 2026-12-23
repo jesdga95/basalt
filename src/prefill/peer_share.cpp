@@ -271,7 +271,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                     void* main_stream, std::string& err, Reduce* reduce, void* input_ready_event) {
     Impl& m = *m_;
     const Dims& d = m.d;
-    const int prepared = m.prepared;
+    int prepared = m.prepared;
     m.prepared = 0;
     if (reduce) reduce->active = false;
     const size_t act_copy = (size_t) n_tokens * (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd));
@@ -307,9 +307,16 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     const int64_t max_b = max_launches(d) * (d.launch_experts + 1);
     const bool zc = m.use_zero_copy(L, (size_t) d.launch_experts);
     const auto gcuts = cut_groups(experts, d.launch_experts, rpb, zc);
+    const size_t acc_bytes = n_tokens > 0 ? (size_t) n_tokens * (size_t) d.n_embd * 4 : 0;
+    if (d.reduce_primary && m.stage_count > d.stage_bufs && n_tokens > 0 && !gcuts.empty() &&
+        (target_launch_rows(d, n_tokens) > m.active_launch_rows || m.d_act_bytes < act_copy ||
+         (all_pairs && m.d_acc_bytes < acc_bytes))) {
+        m.free_extra_stage();
+        prepared = 0;
+    }
     int64_t launch_cap = d.launch_rows;
     if (d.reduce_primary && n_tokens > 0 && !gcuts.empty()) {
-        if (!m.ensure_launch_bufs(m.fit_launch_rows(n_tokens, all_pairs, prepared), prepared)) {
+        if (!m.ensure_launch_bufs(m.fit_launch_rows(n_tokens, all_pairs))) {
             err = "peer share: out of memory for peer launch buffers";
             return false;
         }
@@ -379,12 +386,11 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         }
         groups.push_back(std::move(g));
     }
-    const size_t acc_bytes = n_tokens > 0 ? (size_t) n_tokens * (size_t) d.n_embd * 4 : 0;
-    if (r > 0 && !m.ensure_act_dev(act_copy, prepared)) {
+    if (r > 0 && !m.ensure_act_dev(act_copy)) {
         err = "peer share: out of memory for peer activations";
         return false;
     }
-    const bool use_reduce = all_pairs && r > n_tokens && n_tokens > 0 && m.ensure_reduce(acc_bytes, prepared);
+    const bool use_reduce = all_pairs && r > n_tokens && n_tokens > 0 && m.ensure_reduce(acc_bytes);
     const int nonreduce_bufs = (!use_reduce && r > 0) ? m.ensure_nonreduce_out() : d.bufs;
     if (use_reduce) {
         reduce->active = true;

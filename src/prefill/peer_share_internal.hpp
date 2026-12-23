@@ -198,10 +198,10 @@ struct PeerShare::Impl {
     int ensure_nonreduce_out();
     void free_lazy_out();
     void free_extra_stage();
-    int64_t fit_launch_rows(int n_tokens, bool want_reduce, int prepared_n) const;
-    bool ensure_launch_bufs(int64_t want_rows, int prepared_n);
-    bool ensure_act_dev(size_t need, int prepared_n);
-    bool ensure_reduce(size_t need, int prepared_n);
+    int64_t fit_launch_rows(int n_tokens, bool want_reduce) const;
+    bool ensure_launch_bufs(int64_t want_rows);
+    bool ensure_act_dev(size_t need);
+    bool ensure_reduce(size_t need);
     void ensure_extra_stage(int prepared_n);
     void free_reduce();
     ~Impl();
