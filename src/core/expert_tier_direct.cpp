@@ -254,6 +254,9 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
              looks_[base + e] < looks_[base + old_e] + s_.admit_margin)) {
             lk.host[i] = stage;
             lk.reading[i] = true;
+            // CPU dispatch waits on this blob, including when a GPU read precedes it.
+            read_index_[i] = (int) blobs_.size() - 1;
+            blobs_.back().state = &read_states_[read_index_[i]];
             continue;
         }
         if (old_e >= 0) res_[base + (size_t) old_e] = -1;

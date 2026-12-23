@@ -169,6 +169,11 @@ add_executable(lead_keep_test tests/core/lead_keep_test.cpp)
 target_include_directories(lead_keep_test PRIVATE include)
 basalt_embed_manifest(lead_keep_test)
 basalt_cpu_test(NAME lead_keep_test COMMAND lead_keep_test)
+add_executable(peer_balance_test tests/core/peer_balance_test.cpp)
+target_include_directories(peer_balance_test PRIVATE include)
+target_link_libraries(peer_balance_test PRIVATE warnings)
+basalt_embed_manifest(peer_balance_test)
+basalt_cpu_test(NAME peer_balance_test COMMAND peer_balance_test)
 add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)
 target_include_directories(file_reads_test PRIVATE include)
 target_compile_definitions(file_reads_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -483,6 +488,7 @@ add_executable(grammar_tests
   tests/program/grammar_guard_drafts_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
+  tests/program/grammar_schema_pattern_test.cpp
   tests/program/grammar_llama_parser_test.cpp
   tests/program/grammar_llama_state_test.cpp
   tests/program/grammar_llama_accept_test.cpp
@@ -588,6 +594,12 @@ target_include_directories(ple_reader_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
 basalt_embed_manifest(ple_reader_test)
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+
+add_executable(kv_arena_cow_test tests/models/qwen4exp/kv_arena_cow_test.cpp src/models/qwen4exp/decode/kv_arena.cpp)
+target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
+set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates

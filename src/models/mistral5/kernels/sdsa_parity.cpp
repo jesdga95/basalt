@@ -389,7 +389,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         int top_k;
         int64_t max_keys;
         int64_t n_keys;
-        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero
+        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero, 10=exactly top_k keys above zeros
         int align_off;
         bool null_scratch;
     };
@@ -423,7 +423,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"chunk_bin_5800_ties_r32", 32, 2048, 150000, 150000, 4, 0, false}, {"chunk_bin_6250_ties_r32", 32, 2048, 150000, 150000, 5, 0, false},
         {"chunk_exponential_partial_r32", 32, 2048, 150000, 90001, 9, 0, false}, {"chunk_exponential_unaligned3", 32, 2048, 150000, 149997, 9, 3, false},
         {"chunk_exponential_topk3000_r32", 32, 3000, 150000, 150000, 9, 0, false}, {"chunk_exponential_r16_400000", 16, 2048, 400000, 400000, 9, 0, false},
-        {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false},
+        {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false}, {"sampled_exactly_topk_r512", 512, 2048, 70000, 70000, 10, 0, false},
     };
     for (const Case& c : cases) {
         const int64_t ld = c.max_keys + 4;
@@ -435,8 +435,9 @@ void test_idx_topk_parity(cudaStream_t st) {
             float* row = h_sc.data() + (size_t) r * ld + c.align_off;
             if (c.mode == 0) {
                 for (int64_t i = 0; i < c.n_keys; ++i) row[i] = dist(rng);
-            } else if (c.mode == 1) {
+            } else if (c.mode == 1 || c.mode == 10) {
                 std::fill(row, row + c.n_keys, 0.f);
+                for (int i = 0; c.mode == 10 && i < c.top_k; ++i) row[(i * 31 + r) % c.n_keys] = 2.f + 1e-3f * (float) i;
             } else if (c.mode == 2 || c.mode == 4 || c.mode == 5) {
                 const int members = c.mode == 2 ? 4000 : (c.mode == 4 ? 5800 : 6300);
                 for (int64_t i = 0; i < c.n_keys; ++i) row[i] = -1.f;
@@ -463,11 +464,14 @@ void test_idx_topk_parity(cudaStream_t st) {
         const size_t scr_b = std::max<size_t>(idx_topk_scratch_bytes(c.rows, c.top_k, c.max_keys), 256);
         void* d_scr = c.null_scratch ? nullptr : zeros<uint8_t>(scr_b);
 
-        idx_topk(d_sc + c.align_off, ld, d_pos, c.rows, c.top_k, c.max_keys, d_sel, d_scr, st);
-        ck(cudaStreamSynchronize(st), "idx_topk");
-        const auto got = host(d_sel, (size_t) c.rows * c.top_k);
-
-        bool ok = true;
+        std::vector<int32_t> got; bool ok = true;
+        for (int rep = c.mode == 10 ? 200 : 1; rep > 0; --rep) {   // a race in the select shows on a few launches in a hundred
+            ck(cudaMemsetAsync(d_sel, 0xff, (size_t) c.rows * c.top_k * sizeof(int32_t), st), "clear");   // a pick left out shows
+            idx_topk(d_sc + c.align_off, ld, d_pos, c.rows, c.top_k, c.max_keys, d_sel, d_scr, st);
+            ck(cudaStreamSynchronize(st), "idx_topk");
+            const auto sel = host(d_sel, (size_t) c.rows * c.top_k);
+            ok = ok && (got.empty() || sel == got); got = sel;
+        }
         for (int r = 0; r < c.rows; ++r) {
             const auto ref = cpu_topk_ref(h_sc.data() + (size_t) r * ld + c.align_off, c.n_keys, c.top_k);
             for (int i = 0; i < c.top_k; ++i) if (got[(size_t) r * c.top_k + i] != ref[(size_t) i]) { ok = false; break; }
@@ -510,18 +514,14 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
     }
 }
 
-// The select over deep score rows (all of its launches together), scores as a score call leaves them.
+// The select over deep score rows (the chunk and merge launches together), scores as a score call leaves them.
 void bench_idx_topk_depth(cudaStream_t st) {
     constexpr int kTop = 2048, kMaxRows = 4; constexpr int64_t kMaxDepth = 500000;
-    std::vector<float> tailed((size_t) kMaxRows * kMaxDepth);
-    std::mt19937 rng(802); std::lognormal_distribution<float> skew(0.0f, 0.7f);
-    for (float& x : tailed) x = skew(rng);
-    float* d_all[2] = {dev(rnd((size_t) kMaxRows * kMaxDepth, -10.f, 10.f, 801)), dev(tailed)};
+    float* d_sc = dev(rnd((size_t) kMaxRows * kMaxDepth, -10.f, 10.f, 801));
     int32_t* d_sel = zeros<int32_t>((size_t) kMaxRows * kTop);
     void* d_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kMaxRows, kTop, kMaxDepth), 256));
     cudaEvent_t ev0 = nullptr, ev1 = nullptr; ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
-    for (int kind : {0, 1}) for (int64_t depth : {40000, 80000, 150000, 240000, 300000, 500000}) for (int rows : {1, 2, 4}) {
-        float* d_sc = d_all[kind];
+    for (int64_t depth : {150000, 300000, 500000}) for (int rows : {1, 4}) {
         int32_t* d_pos = dev(std::vector<int32_t>((size_t) rows, (int32_t) (depth - 1)));
         std::vector<float> t_us;
         for (int i = 0; i < 33; ++i) {
@@ -531,11 +531,11 @@ void bench_idx_topk_depth(cudaStream_t st) {
             if (i >= 3) t_us.push_back(ms * 1000.f);
         }
         std::sort(t_us.begin(), t_us.end());
-        std::printf("BENCH idx_topk %s depth=%-6lld rows=%d  %8.2f us median of 30\n", kind ? "tailed " : "uniform", (long long) depth, rows, t_us[t_us.size() / 2]);
+        std::printf("BENCH idx_topk depth=%-6lld rows=%d  %8.2f us median of 30\n", (long long) depth, rows, t_us[t_us.size() / 2]);
         cudaFree(d_pos);
     }
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    for (void* p : {(void*) d_all[0], (void*) d_all[1], (void*) d_sel, d_scr}) cudaFree(p);
+    for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
 }
 
 void test_attend_and_q8_parity(cudaStream_t st) {
