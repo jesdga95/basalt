@@ -8,6 +8,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -546,6 +547,66 @@ class ServesBasaltOverTls(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
         self.assertFalse(doctor.serves_basalt("127.0.0.1", httpd.server_address[1]))
+
+    def test_https_basalt_ignores_https_proxy(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "Hi."), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        port = self.serve_tls(svc)
+        proxy = "http://127.0.0.1:1"
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": proxy, "https_proxy": proxy,
+                                          "HTTP_PROXY": proxy, "http_proxy": proxy,
+                                          "NO_PROXY": "", "no_proxy": ""}):
+            self.assertTrue(doctor.serves_basalt("127.0.0.1", port))
+
+    def test_tls_alert_or_non_http_banner_does_not_crash(self):
+        for banner in (b"\x15\x03\x03\x00\x02\x02\x0a", b"SSH-2.0-OpenSSH_9.0\r\n"):
+            with self.subTest(banner=banner), socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(4)
+                port = listener.getsockname()[1]
+                stop = threading.Event()
+
+                def reply(b=banner, ls=listener):
+                    ls.settimeout(0.5)
+                    while not stop.is_set():
+                        try:
+                            conn, _ = ls.accept()
+                        except OSError:
+                            continue
+                        with conn:
+                            try:
+                                conn.sendall(b)
+                            except OSError:
+                                pass
+
+                th = threading.Thread(target=reply, daemon=True)
+                th.start()
+                try:
+                    self.assertFalse(doctor.serves_basalt("127.0.0.1", port))
+                finally:
+                    stop.set()
+                    th.join(timeout=2)
+
+    def test_silent_socket_times_out_once(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(2)
+            accepted = []
+
+            def hold():
+                conn, _ = listener.accept()
+                accepted.append(conn)
+
+            th = threading.Thread(target=hold, daemon=True)
+            th.start()
+            t0 = time.monotonic()
+            try:
+                self.assertFalse(doctor.serves_basalt("127.0.0.1", listener.getsockname()[1]))
+                self.assertLess(time.monotonic() - t0, 3.5)
+            finally:
+                th.join(timeout=1)
+                for c in accepted:
+                    c.close()
 
 
 if __name__ == "__main__":

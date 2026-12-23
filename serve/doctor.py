@@ -18,6 +18,7 @@ interpreter is told what to do instead of failing on an import.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
@@ -41,28 +42,35 @@ def serves_basalt(host: str, port: int) -> bool:
     target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bare, bare)
     addr = f"[{target}]" if ":" in target else target
 
-    def ask(scheme: str, opener) -> bool:
+    def ask(scheme: str, opener) -> str:
         try:
             with opener.open(f"{scheme}://{addr}:{port}/health", timeout=2) as r:
                 body = r.read(1 << 16)
         except urllib.error.HTTPError as e:
             body = e.read(1 << 16)
-        except (OSError, ValueError):
-            return False
+        except TimeoutError:
+            return "timeout"
+        except urllib.error.URLError as e:
+            return "timeout" if isinstance(e.reason, TimeoutError) else "retry"
+        except (OSError, ValueError, http.client.HTTPException):
+            return "retry"
         try:
-            return json.loads(body).get("service") == "basalt"
+            return "basalt" if json.loads(body).get("service") == "basalt" else "other"
         except (ValueError, AttributeError):
-            return False
+            return "other"
 
-    if ask("http", urllib.request.build_opener(urllib.request.ProxyHandler({}))):
+    first = ask("http", urllib.request.build_opener(urllib.request.ProxyHandler({})))
+    if first == "basalt":
         return True
+    if first != "retry":
+        return False
     try:
         import ssl
     except ImportError:
         return False
     tls = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
                                       urllib.request.ProxyHandler({}))
-    return ask("https", tls)
+    return ask("https", tls) == "basalt"
 
 
 def sync_fix(root: Path = ROOT) -> str:
@@ -180,14 +188,19 @@ def settings_checks(argv: list[str]) -> list[Check]:
     else:
         if a.web_port is not None:
             checks.append(("web_port", True, f"port {a.web_port} on {web_host} is free"))
-    try:
-        from serve.tls import check_tls_settings
-        tls_check = check_tls_settings(a)
-    except ValueError as e:
-        checks.append(("tls", False, str(e)))
-    else:
-        if tls_check is not None:
-            checks.append((tls_check[0], True, tls_check[1]))
+    if (a.tls or a.tls_cert or a.tls_key) and a.tls != "off":
+        try:
+            from serve.tls import check_tls_settings
+        except ImportError as e:
+            checks.append(("tls", False, f"TLS needs Python's ssl module ({e})"))
+        else:
+            try:
+                tls_check = check_tls_settings(a)
+            except ValueError as e:
+                checks.append(("tls", False, str(e)))
+            else:
+                if tls_check is not None:
+                    checks.append((tls_check[0], True, tls_check[1]))
     return checks
 
 

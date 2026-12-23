@@ -12,6 +12,7 @@ import selectors
 import socket
 import ssl
 import tempfile
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -43,7 +44,7 @@ _OID_SUBJECT_KEY_ID = "2.5.29.14"
 _OID_SUBJECT_ALT_NAME = "2.5.29.17"
 _OID_SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
 
-_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9-]+")
+_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _CERT_PEM_RE = re.compile(r"-----BEGIN (?:TRUSTED )?CERTIFICATE-----.*?-----END (?:TRUSTED )?CERTIFICATE-----",
                           re.DOTALL)
 _CERT_BEGIN_RE = re.compile(r"-----BEGIN (?:TRUSTED )?CERTIFICATE-----")
@@ -225,12 +226,12 @@ def _pem(label: str, der: bytes) -> bytes:
 # -- names and addresses for the SubjectAltName
 
 def _dns_labels(value) -> list[str]:
-    """The labels of a DNS name: trailing dots stripped, each label [A-Za-z0-9-]+, at most one leading '*'."""
+    """The labels of a DNS name: trailing dots stripped, RFC 1035 labels, at most one leading '*' over 2+ labels."""
     name = str(value).strip().rstrip(".")
     labels = name.split(".")
     rest = labels[1:] if labels[:1] == ["*"] else labels
-    if "*" in rest or not all(_DNS_LABEL_RE.fullmatch(label) for label in rest) \
-            or (labels[:1] == ["*"] and len(labels) < 2):
+    if not name or len(name) > 253 or "*" in rest or not all(_DNS_LABEL_RE.fullmatch(label) for label in rest) \
+            or (labels[:1] == ["*"] and len(labels) < 3):
         raise ValueError(f"invalid DNS name: {value!r}")
     return labels
 
@@ -262,6 +263,8 @@ def _der_san(dns_names: Iterable[str], ip_addrs: Iterable[str]) -> bytes:
         if octets not in seen_ips:
             seen_ips.add(octets)
             entries.append(_der(0x87, octets))
+    if not entries:
+        raise ValueError("SubjectAltName needs at least one DNS name or IP address")
     return _der_seq(*entries)
 
 
@@ -375,14 +378,14 @@ def auto_san_targets(host: str = "127.0.0.1", web_host: str | None = None, allow
     return tuple(dns), tuple(ips)
 
 
-def _atomic_write(path: Path, data: bytes, mode: int) -> None:
-    """Write data to path through a temp file in the same directory, then replace."""
+def _stage_temp(path: Path, data: bytes, mode: int) -> str:
+    """Write data to a temp file beside path with mode set, returning its path for os.replace."""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        return tmp
     except BaseException:
         try:
             os.unlink(tmp)
@@ -397,9 +400,9 @@ def _auto_cert_usable(cert_path: Path, key_path: Path, dns_names: Iterable[str],
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path), password=lambda: "")
         info = ssl._ssl._test_decode_cert(str(cert_path))
+        want_dns = {".".join(_dns_labels(name)).lower() for name in dns_names}
     except Exception:
         return False
-    want_dns = {str(name).strip().lower() for name in dns_names}
     want_ips = {clean for clean in (_clean_ip(ip) for ip in ip_addrs) if clean}
     have_dns, have_ips = set(), set()
     for kind, name in info.get("subjectAltName", ()):
@@ -424,21 +427,51 @@ def ensure_auto_cert(cache_dir: Path, dns_names: Iterable[str], ip_addrs: Iterab
     if cert_path.exists() and key_path.exists() and _auto_cert_usable(cert_path, key_path, dns_names, ip_addrs):
         return cert_path, key_path
     cert_pem, key_pem = generate_self_signed_cert(dns_names, ip_addrs)
+    tmp_key = tmp_cert = None
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
+        for path in (cert_path, key_path):
+            if path.is_dir():
+                raise IsADirectoryError(str(path))
         try:
             os.chmod(cache_dir, 0o700)
         except OSError:
             pass                                       # best effort; the key file mode matters more
-        _atomic_write(key_path, key_pem, 0o600)
-        _atomic_write(cert_path, cert_pem, 0o644)
+        tmp_key = _stage_temp(key_path, key_pem, 0o600)
+        tmp_cert = _stage_temp(cert_path, cert_pem, 0o644)
+        os.replace(tmp_key, key_path)
+        tmp_key = None
+        os.replace(tmp_cert, cert_path)
+        tmp_cert = None
     except OSError as e:
         raise ValueError(f"--tls auto: cannot write to {cache_dir}: {e}") from None
+    finally:
+        for tmp in (tmp_key, tmp_cert):
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     return cert_path, key_path
 
 
+def _first_der_element(der: bytes) -> bytes:
+    """The first ASN.1 TLV in der: strips trailing X509_AUX metadata from an OpenSSL TRUSTED CERTIFICATE block."""
+    if len(der) < 2 or der[0] != 0x30:
+        return der
+    first = der[1]
+    if first < 0x80:
+        end = 2 + first
+    else:
+        nbytes = first & 0x7F
+        if nbytes == 0 or 2 + nbytes > len(der):
+            return der
+        end = 2 + nbytes + int.from_bytes(der[2:2 + nbytes], "big")
+    return der[:end] if end <= len(der) else der
+
+
 def _leaf_fingerprint(cert_path: Path) -> str:
-    """Lowercase hex SHA-256 of the first certificate PEM block's DER bytes."""
+    """Lowercase hex SHA-256 of the first certificate PEM block's X.509 DER bytes."""
     try:
         text = cert_path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
@@ -446,8 +479,9 @@ def _leaf_fingerprint(cert_path: Path) -> str:
     match = _CERT_PEM_RE.search(text)
     if match is None:
         raise ValueError(f"--tls-cert: no certificate found in {cert_path}")
-    body = "".join(line for line in match.group(0).splitlines() if line.strip() and not line.startswith("-----"))
-    return hashlib.sha256(base64.b64decode(body)).hexdigest()
+    body = "".join(line.strip() for line in match.group(0).splitlines()
+                   if line.strip() and not line.strip().startswith("-----"))
+    return hashlib.sha256(_first_der_element(base64.b64decode(body))).hexdigest()
 
 
 def _pem_block_count(path: Path) -> int:
@@ -455,6 +489,95 @@ def _pem_block_count(path: Path) -> int:
         return len(_CERT_BEGIN_RE.findall(path.read_text(encoding="utf-8", errors="replace")))
     except OSError:
         return 0
+
+
+class _ServerSSLSocket(ssl.SSLSocket):
+    """Server TLS socket whose post-body writes, close_notify probe and shutdown share a lock around _sslobj."""
+
+    def _lock(self) -> threading.Lock:
+        lock = getattr(self, "_io_lock", None)
+        if lock is None:
+            lock = self._io_lock = threading.Lock()
+        return lock
+
+    def send(self, data, flags: int = 0) -> int:
+        if flags != 0 or self._sslobj is None:
+            return super().send(data, flags)
+        timeout = self.gettimeout()
+        deadline = None if timeout is None or timeout <= 0 else time.monotonic() + timeout
+        while True:
+            with self._lock():
+                if self._sslobj is None:
+                    return 0
+                prev = self.gettimeout()
+                self.setblocking(False)
+                try:
+                    return self._sslobj.write(data)
+                except ssl.SSLWantReadError:
+                    want = selectors.EVENT_READ
+                except ssl.SSLWantWriteError:
+                    want = selectors.EVENT_WRITE
+                finally:
+                    self.settimeout(prev)
+            if timeout == 0.0:
+                raise (ssl.SSLWantReadError if want == selectors.EVENT_READ else ssl.SSLWantWriteError)()
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                raise TimeoutError("timed out")
+            with selectors.DefaultSelector() as sel:
+                sel.register(self, want)
+                if not sel.select(left):
+                    raise TimeoutError("timed out")
+
+    def peer_closed(self) -> bool:
+        """True when unread TLS bytes on an already-read HTTP/1.0 connection decode to close_notify or a TLS error."""
+        with self._lock():
+            if self._sslobj is None:
+                return True
+            prev = self.gettimeout()
+            self.setblocking(False)
+            try:
+                return self._sslobj.read(64) == b""
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                return False
+            except (ssl.SSLError, OSError):
+                return True
+            finally:
+                self.settimeout(prev)
+
+    def close_notify(self, timeout_s: float = 0.05) -> None:
+        """Send the server's TLS close_notify alert without waiting for the peer's reply."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._lock():
+                if self._sslobj is None:
+                    return
+                prev = self.gettimeout()
+                self.setblocking(False)
+                try:
+                    self._sslobj.shutdown()
+                    return
+                except ssl.SSLWantReadError:
+                    return
+                except ssl.SSLWantWriteError:
+                    pass
+                except (ssl.SSLError, OSError):
+                    return
+                finally:
+                    try:
+                        self.settimeout(prev)
+                    except OSError:
+                        pass
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(self, selectors.EVENT_WRITE)
+                    if not sel.select(left):
+                        return
+            except OSError:
+                return
 
 
 def load_tls_context(cert_path: str | Path, key_path: str | Path, *, auto: bool = False) -> TlsConfig:
@@ -468,6 +591,7 @@ def load_tls_context(cert_path: str | Path, key_path: str | Path, *, auto: bool 
         if not os.access(path, os.R_OK):
             raise ValueError(f"{flag}: cannot read: {path}")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.sslsocket_class = _ServerSSLSocket
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     if hasattr(ssl, "OP_NO_RENEGOTIATION"):
         context.options |= ssl.OP_NO_RENEGOTIATION
@@ -519,6 +643,8 @@ def check_tls_settings(a, *, cache_dir: Path | None = None) -> tuple[str, str] |
     cdir = Path(cache_dir) if cache_dir is not None else tls_cache_dir()
     ancestor = cdir
     while not ancestor.exists():
+        if ancestor.is_symlink():
+            raise ValueError(f"--tls auto: cannot write to {cdir}")
         parent = ancestor.parent
         if parent == ancestor:
             break
@@ -547,9 +673,9 @@ def resolve_tls(a, *, web_host: str | None = None, allowed_hosts: Iterable[str] 
 def handshake_server_socket(ctx: ssl.SSLContext, sock: socket.socket, timeout_s: float = TLS_HANDSHAKE_S) -> ssl.SSLSocket:
     """Wrap sock in ctx and run the handshake with a deadline; the socket is closed when any step fails."""
     tls_sock = ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
-    tls_sock.setblocking(False)
     deadline = time.monotonic() + timeout_s
     try:
+        tls_sock.setblocking(False)
         with selectors.DefaultSelector() as sel:
             while True:
                 try:

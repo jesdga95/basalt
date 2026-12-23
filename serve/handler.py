@@ -289,7 +289,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
-            return surface == "api" and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
+            if surface != "api":
+                return False
+            if getattr(self.server, "tls_context", None) is not None \
+                    and not (origin or "").strip().lower().startswith("https://"):
+                return False
+            return page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
 
         def _cors(self):
             """CORS headers, only for /v1/* and a listed origin or, with split ports, the server's own page."""
@@ -927,6 +932,8 @@ class Server(ThreadingHTTPServer):
             super().finish_request(tls_sock, client_address)
         finally:
             self._head_deadlines.pop(id(tls_sock), None)
+            if hasattr(tls_sock, "close_notify"):
+                tls_sock.close_notify()
             super().shutdown_request(tls_sock)     # the plain socket is detached: the TLS socket holds the connection
 
     def shutdown(self):

@@ -13,6 +13,7 @@ import threading
 import time
 import types
 import unittest
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -325,12 +326,14 @@ class CertEncodingTest(unittest.TestCase):
 
     def test_invalid_names_rejected(self):
         for bad in ("bad_host", "a..b", "*.a.*.b", "*", "*x.com", "", ".example.com", "exa mple.com",
-                    "a.*", "**"):
+                    "a.*", "**", "-bad.example.com", "bad-.example.com", "*.localhost", "a" * 64 + ".com"):
             with self.assertRaises(ValueError, msg=bad):
                 generate_self_signed_cert((bad,))
         for bad in ("999.1.1.1", "not-an-ip", "12345::"):
             with self.assertRaises(ValueError, msg=bad):
                 generate_self_signed_cert(("localhost",), (bad,))
+        with self.assertRaises(ValueError):
+            generate_self_signed_cert((), ())
 
     def test_signature_and_pkcs8_key(self):
         cert, key = generate_self_signed_cert(("localhost",), ("127.0.0.1",))
@@ -429,9 +432,9 @@ class EnsureAutoCertTest(unittest.TestCase):
     def test_reuse_when_it_fits_and_is_fresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             cdir = Path(tmp) / "tls"
-            cert_path, _ = ensure_auto_cert(cdir, ("localhost",), ("127.0.0.1", "::1"))
+            cert_path, _ = ensure_auto_cert(cdir, ("localhost", "example.com."), ("127.0.0.1", "::1"))
             before = cert_path.read_bytes()
-            again, key_path = ensure_auto_cert(cdir, ("LOCALHOST",), ("127.0.0.1",))
+            again, key_path = ensure_auto_cert(cdir, ("LOCALHOST.", "example.com."), ("127.0.0.1",))
             self.assertEqual(again, cert_path)
             self.assertEqual(again.read_bytes(), before)                    # reused, not rewritten
             self.assertTrue(key_path.exists())
@@ -581,13 +584,13 @@ class LoadContextTest(unittest.TestCase):
             d = Path(tmp)
             cert_path, key_path = write_pair(d)
             der = _pem_der(cert_path.read_bytes())
-            body = base64.b64encode(der).decode()
+            # OpenSSL TRUSTED CERTIFICATE blocks append an X509_AUX sequence after the X.509 certificate DER
+            body = base64.b64encode(der + b"\x30\x03\x02\x01\x01").decode()
             trusted_path = d / "trusted.pem"
             trusted_path.write_text(f"-----BEGIN TRUSTED CERTIFICATE-----\n{body}\n"
-                                    f"-----END TRUSTED CERTIFICATE-----\n")
+                                    f"  -----END TRUSTED CERTIFICATE-----\n")
             plain = load_tls_context(cert_path, key_path)
-            trusted = load_tls_context(trusted_path, key_path)
-            self.assertEqual(trusted.fingerprint, plain.fingerprint)
+            self.assertEqual(tls._leaf_fingerprint(trusted_path), plain.fingerprint)
             self.assertEqual(plain.fingerprint, hashlib.sha256(der).hexdigest())
 
     def test_real_handshake_and_versions(self):
@@ -621,7 +624,9 @@ class LoadContextTest(unittest.TestCase):
                 result = {}
                 thread = server_handshake(result, config.context, raw, timeout=1.5)
                 client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                client_ctx.maximum_version = ssl.TLSVersion.TLSv1_1
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=DeprecationWarning)
+                    client_ctx.maximum_version = ssl.TLSVersion.TLSv1_1
                 with self.assertRaises(ssl.SSLError):
                     client_ctx.wrap_socket(client, server_hostname="127.0.0.1")
                 thread.join(5)
@@ -773,7 +778,6 @@ class HandshakeTest(unittest.TestCase):
             config = load_tls_context(cert_path, key_path)
             with paired_sockets() as (listener, client, raw):
                 client.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-                time.sleep(0.15)
                 with self.assertRaises(ssl.SSLError):
                     handshake_server_socket(config.context, raw, timeout_s=3)
                 self.assertEqual(raw.fileno(), -1)

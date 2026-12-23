@@ -14,8 +14,8 @@ bin/basalt serve MODEL.basalt --tls-cert fullchain.pem --tls-key privkey.pem
 
 `auto` makes a self-signed certificate and reuses it: an ECDSA P-256 key pair, `cert.pem` and `key.pem`, cached under
 `~/.cache/basalt/tls`. The certificate names `localhost`, `127.0.0.1`, `::1`, the machine's hostname, the addresses of
-`--host`, `--web-host` and `--allowed-host`, and the machine's LAN addresses. It is made again when those names change
-or when it expires within 7 days, so the next start renews an expiring certificate.
+`--host`, `--web-host` and `--allowed-host`, and the machine's LAN addresses. It is made again when a needed name is
+missing or when it expires within 7 days, so the next start renews an expiring certificate.
 
 It is self-signed, so a client that does not trust it names the file itself:
 
@@ -33,8 +33,8 @@ unencrypted. Both go on the command line or under `"server"` in `basalt_config.j
 ```
 
 A relative path resolves against the directory of the command line for a flag given there, and against the directory
-of the config file for one given in it. Giving both turns TLS on without `--tls`; `--tls off` on the command line
-serves plain HTTP whatever the config file says.
+of the config file for one given in it. Giving both turns TLS on without `--tls`; `--tls auto` or `--tls off` on the
+command line overrides whatever the config file says.
 
 `basalt doctor` checks the TLS settings before the server starts: the certificate and key load, or the `auto` cache
 folder is writable. The check is left out when TLS is off.
