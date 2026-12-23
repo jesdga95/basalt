@@ -1,6 +1,7 @@
 // tests/core/expert_tier_test.cpp - the shared expert tier on a synthetic pack: its per-layer LRU slots follow a routing
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
+#include "expert_tier_loan.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -384,11 +385,9 @@ int main() {
                 CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
                 CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2, scratch));
                 CHECK((tier.lent_data() != nullptr) == scratch);
-                tier.lend_all();
-                CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr);
-                CHECK(tier.slots() == 0 && !tier.partial_lend());
-                CHECK(tier.reclaim(err));
-                CHECK(tier.slots() == full && tier.partial_lend());
+                CHECK(check_nested_loan(tier, spec.lend_segment));
+                CHECK(bytes_right());
+                CHECK(check_loan_release(tier, full, err));
                 run(400);
                 CHECK(bytes_right());
             }

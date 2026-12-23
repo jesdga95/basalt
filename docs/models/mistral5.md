@@ -121,6 +121,18 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
 
+### Lending VRAM
+
+With one running slot and a segmented, unfrozen expert cache, the server advertises `vram.elastic` in
+`GET /v1/status`. Send `{"reserve_mib": 5376}` to [`POST /v1/vram`](../running.md#lending-vram-post-v1vram)
+to ask for 5376 MiB of free space on the main card. Wait for the resize to apply before starting the other
+workload. Send `{"reserve_mib": null}` after it finishes to return to the startup reserve.
+
+Raising the reserve above the startup value first backs the slot's full context. A large context leaves fewer
+expert copies to lend and can make the request too large. While the reserve is raised, prompt staging borrows
+from the remaining copies one layer at a time. Long prompts can slow down or fall back to decode windows.
+The reserve is a free-memory target at resize time. Other processes can use that memory.
+
 ## Chat format
 
 The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOLS]` and the reasoning effort in
