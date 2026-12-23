@@ -5,9 +5,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
+from serve.config_edit import Conflict
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
+from serve.security import may_save, own_page
 
 
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
@@ -174,7 +176,45 @@ def page_routes(router, shared):
             view = getattr(shared, "settings_view", None)
             if not view:
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
-            self._json(200, view)
+            editor = getattr(shared, "config_editor", None)
+            self._json(200, editor.view(view) if editor else view)
+
+        def _salty_change(self, path: str, req: dict) -> None:
+            """POST /api/salty/propose {target, changes or remove}: what a change to the config file would do, with nothing written.
+            POST /api/salty/save, the same and `revision`, makes it. 409 when the file is another one by now, with the change proposed again against it."""
+            editor = getattr(shared, "config_editor", None)
+            if editor is None:
+                return self._json(409, {"error": {"message": "this server's settings are not known"}})
+            save = path == "/api/salty/save"
+            if set(req) - {"target", "changes", "remove", *(["revision"] if save else [])}:
+                raise ValueError('send {"target": BLOCK, "changes": {KEY: VALUE}}, or {"target": BLOCK, "remove": true}')
+            target, changes, remove = req.get("target"), req.get("changes"), req.get("remove") or False
+            if not isinstance(remove, bool):
+                raise ValueError("remove: true or false")
+            if not own_page(self.headers):
+                return self._json(403, {"error": {"message": "the config can be changed only from the server's own page"}})
+            local = may_save(self.client_address, self.headers, shared.api_key)
+            if not save:
+                return self._json(200, editor.propose(target, changes, local, remove))
+            if not local:
+                return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
+                                                             "browser on the server's own machine"}})
+            if router.registering:                       # the start still reads the file for its models
+                return self._json(503, {"error": {"message": "the server is still starting: save again in a moment"}})
+            try:
+                done = editor.save(target, changes, req.get("revision"), remove)
+            except Conflict as e:
+                try:
+                    again = {"proposal": editor.propose(target, changes, local, remove)}
+                except ValueError:                       # the change no longer fits the file
+                    again = {}
+                return self._json(409, {"error": {"message": str(e)}, **again})
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"the config file can't be written: {e.strerror or e}"}})
+            keys = ", ".join(c["key"] for c in done["changes"])
+            print(f"[server] {done['file']}: {keys} changed from the console, the file before is {done['backup']} "
+                  "(used at the next start)", flush=True)
+            self._json(200, done)
 
         def _unsupported(self, family: str) -> None:
             """The 501 for an OpenAI family this server does not implement, naming what it does serve."""
