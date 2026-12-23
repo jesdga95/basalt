@@ -160,6 +160,14 @@ void Session::batch_commit(const model::BatchView& v) {
     wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
     DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
+    if (d.pseg) {
+        for (int l = 0; l < dg.layers; ++l) {
+            ops.kv(l, d.dact, d.dk, d.dv, R);
+            kernels::attn_qk_prepare_segs(nullptr, d.dk, d.dv, nullptr, ops.layer(l).k_norm, sh.eps, sh.rope, d.cpos, 0, sh.n_kv, nullptr,
+                                          d.pseg + l, R, s, sh.head_dim, false, ds_->cells);
+        }
+        return;
+    }
     kernels::PrepSegs ps;
     ps.n = v.n;
     for (int i = 0; i < v.n; ++i) {

@@ -105,6 +105,28 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
     check("attn_qk_prepare_segs");
 }
 
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs* segs_dev, int rows, void* stream, int hd, bool gated, int64_t cap) {
+    if (!segs_dev || rows <= 0 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+        basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) rows, (unsigned) (n_head + n_kv));
+    const RopeSpec r = rope_tables(rope);
+    const int qs = gated ? 2 * hd : hd;
+    const PtrPrepSegs segs{segs_dev};
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, float, float, PtrPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, float, float, PtrPrepSegs>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs");
+}
+
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {

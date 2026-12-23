@@ -66,12 +66,12 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     for (int i = 0; i < n; ++i)
         if (ids[i] == d) { pd = prob(i); break; }
     const double qd = q_of(d);
-    const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
+    const float keep = philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxKeep);
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
     double mass = 0.0;
     for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i]), 0.0);
     if (!(mass > 0.0)) return pick;
-    const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * mass;
+    const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * mass;
     double cum = 0.0;
     int last = -1;
     for (int i = 0; i < n; ++i) {
@@ -178,7 +178,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
 __device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const SamplerParams& p, int t, double* scr) {
     const int lane = (int) (threadIdx.x & 31);
     if (p.xtc_prob <= 0.0f || p.xtc_thresh > 0.5f || n_keep < 2) return n_keep;
-    const float u = philox_uniform(p.seed, row_counter(p, t), kPhiloxXtc);
+    const float u = philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxXtc);
     if (u > p.xtc_prob) return n_keep;
     float mx = x[0];
     for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, x[i]);
@@ -309,7 +309,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, row_counter(p, t));
+        const float u = philox_uniform(row_seed(p, t), row_counter(p, t));
         double cum = 0.0;
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         int pick = sel_ids[pi];

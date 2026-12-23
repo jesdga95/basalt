@@ -61,6 +61,7 @@ struct DraftScratch {
     void* dact = nullptr;        ///< bf16 rows [R][E] of a tap, then of the context's normed rows
     float *dk = nullptr, *dv = nullptr;   ///< [R][n_kv hd] the context's keys and values before their prep
     int32_t* cpos = nullptr;     ///< [R][3] the context rows' positions
+    kernels::PrepSegs* pseg = nullptr;   ///< [layers] device-staged PrepSegs for batch_commit (when B > kRows)
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
@@ -224,6 +225,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.dact = a((size_t) R * E * 2);
     s.dk = f(R * kd), s.dv = f(R * kd);
     s.cpos = i(R * 3);
+    if (B > kRows) s.pseg = (kernels::PrepSegs*) a((size_t) d.layers * sizeof(kernels::PrepSegs));
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
     s.att_cells = draft_ring_cells(d);

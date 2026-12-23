@@ -186,12 +186,24 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
             return false;
         }
     }
+    if (view_ && sh_->kv_segs_h) {
+        const int slot = (int) ((sh_->kv_stage_n - 1) % kStage);
+        const KvSegs* h = sh_->kv_segs_h + (size_t) slot * g_.n_layers;
+        for (int c = 1; c < n; ++c) {
+            SplitShared::Card& cd = sp.cards[(size_t) c];
+            const core::OnDevice on(cd.dev);
+            const int b = m_.cut().begin(c), en = m_.cut().end(c);
+            const auto e = cudaMemcpyAsync(cd.sh->kv_segs + b, h + b, (size_t) (en - b) * sizeof(KvSegs), cudaMemcpyHostToDevice, cd.stream);
+            if (e != cudaSuccess) {
+                err = std::string("split kv_segs copy: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+    }
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
     if (view_) {
-        key = {(uint64_t) rows};
-        for (int i = 0; i < view_->n; ++i)
-            key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows, (uint64_t) view_->head[i]});
+        key = {(uint64_t) rows, (uint64_t) head, (uint64_t) !no_context(*view_)};
         gs = sp.batch.find(key);
     } else if (auto it = split_graphs_.find(shape); it != split_graphs_.end()) {
         gs = &it->second;
