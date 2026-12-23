@@ -97,7 +97,7 @@ struct HostMemory {
     int64_t experts = 0;           ///< routed experts the CPU computes (those no card holds)
     uint64_t expert_bytes = 0;     ///< RAM holding experts (a page-locked copy may hold every expert)
     std::string ple_mode;          ///< --ple-io for a model with an n-gram table: "direct" (read from the file per token) or "ram"
-    uint64_t ple = 0;              ///< the table's RAM (ram mode; direct mode reads it from the drive)
+    uint64_t ple = 0;              ///< the table in RAM mode, or direct mode's planned row-cache metadata
     uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
     uint64_t pageable = 0;         ///< ordinary (non page-locked) host RAM the start takes, counted apart from `pinned`
     uint64_t available = 0;        ///< RAM available before the start
@@ -156,6 +156,7 @@ struct TierAsk {
     int peer_slots = 0;             ///< homes per layer on the second cards
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
+    uint64_t host_physical = 0;   ///< the RAM alone where host_available is bounded by the commit charge, else 0
     uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};
 };
 

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -87,7 +88,7 @@ int main() {
 
     // 1. Uniform pack: ext_ seeding, 200 multi-expert ring-wrapping windows, shrink/grow recall, >16 overflow fallback.
     {
-        core::ExpertTier tier(s);
+        auto tier_p = std::make_unique<core::ExpertTier>(s); auto& tier = *tier_p;
         core::LoadPlan plan;
         std::string err;
         core::ExpertTier::Reserve res;
@@ -192,7 +193,7 @@ int main() {
     {
         auto spec = s;
         spec.admit_margin = 2;
-        core::ExpertTier tier(spec);
+        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
         core::LoadPlan plan;
         core::Loader loader;
         std::string err;
@@ -212,7 +213,8 @@ int main() {
             CHECK(tier.lookup(0, ids, n, lk, err));
             CHECK(tier.fetch(0, lk) == n - 1);
             if (n == 2) CHECK(tier.await_fetch(st, err));
-            CHECK(tier.await_reads(err));
+            float input[kDim] = {};
+            CHECK(tier.run_reading_cpu(0, input, lk, nullptr, nullptr, nullptr, h_rows, err));
             CHECK(lk.reading[n - 1] && !lk.dev[n - 1] && !tier.locate(0, ids[n - 1]).dev);
             CHECK(lk.host[n - 1] && !std::memcmp(lk.host[n - 1], data.data() + ids[n - 1] * blob, blob));
         }
@@ -227,7 +229,7 @@ int main() {
     {
         core::ExpertTierSpec sf = s;
         sf.diag_tier_frozen = true;
-        core::ExpertTier tier(sf);
+        auto tier_p = std::make_unique<core::ExpertTier>(sf); auto& tier = *tier_p;
         core::LoadPlan plan;
         std::string err;
         core::ExpertTier::Reserve res;
@@ -266,7 +268,7 @@ int main() {
             spec.path = short_path;
             spec.fd = short_fd;
             spec.range = core::FileRange(short_path, 0, data.size());
-            core::ExpertTier tier(spec);
+            auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
             core::LoadPlan plan;
             core::Loader loader;
             std::string err;
@@ -337,7 +339,7 @@ int main() {
             sv.fd = v8_fd;
             sv.range = core::FileRange(v8_path, 0, v8_data.size());
             sv.diag_tier_vram = 14;   // base and multi-class extension slots
-            core::ExpertTier tier(sv);
+            auto tier_p = std::make_unique<core::ExpertTier>(sv); auto& tier = *tier_p;
             core::LoadPlan plan;
             std::string err;
             core::ExpertTier::Reserve res;
