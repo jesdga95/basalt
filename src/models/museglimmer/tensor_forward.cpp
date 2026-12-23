@@ -51,11 +51,14 @@ TensorShared::~TensorShared() {
         const core::OnDevice on(devs[r]);
         ahead[r].reset();
         for (PromptLane& a : lanes) {
-            for (cudaEvent_t e : {a.packed[r], a.sent[p2p ? r : 1 - r], r == 0 ? a.committed : nullptr})
+            for (cudaEvent_t e : {a.packed[r], r == 0 ? a.committed : nullptr})
                 if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : a.read[r]) cudaEventDestroy(e);
-            for (cudaEvent_t e : a.left[r])
+            for (cudaEvent_t e : a.sent[p2p ? r : 1 - r])
                 if (e) cudaEventDestroy(e);
+            for (auto& part : a.left[r])
+                for (cudaEvent_t e : part)
+                    if (e) cudaEventDestroy(e);
             for (cudaStream_t s : {a.copy[r], a.recv[r]})
                 if (s) cudaStreamDestroy(s);
             if (a.stage[r]) cudaFreeHost(a.stage[r]);
@@ -101,12 +104,14 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
         ok = ok && cudaStreamCreateWithFlags(&ahead_stream[r], cudaStreamNonBlocking) == cudaSuccess;
         for (PromptLane& a : lanes) {
             ok = ok && cudaStreamCreateWithFlags(&a.copy[r], cudaStreamNonBlocking) == cudaSuccess;
-            event(a.packed[r]), event(a.sent[p2p ? r : 1 - r]);   // on the card whose copy brings them in
+            event(a.packed[r]);
+            for (cudaEvent_t& e : a.sent[p2p ? r : 1 - r]) event(e);   // on the card whose copy brings them in
             if (!p2p) {   // the main card also sends the embedded rows
                 const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row_bytes(m.geo().n_embd);
                 ok = ok && cudaStreamCreateWithFlags(&a.recv[r], cudaStreamNonBlocking) == cudaSuccess &&
                      cudaHostAlloc(&a.stage[r], (size_t) kChunk * row, cudaHostAllocPortable) == cudaSuccess;
-                for (cudaEvent_t& e : a.left[r]) event(e);
+                for (auto& part : a.left[r])
+                    for (cudaEvent_t& e : part) event(e);
             }
             a.read[r].assign((size_t) m.geo().n_layers, nullptr);
             for (cudaEvent_t& e : a.read[r]) event(e);
@@ -202,7 +207,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     return init_lanes(m, err);
 }
 
-void TensorShared::send(PromptLane& a, int r, void* dst, const void* src, size_t bytes) const {
+void TensorShared::send(PromptLane& a, int r, int part, void* dst, const void* src, size_t at, size_t bytes) const {
     const auto ck = [](cudaError_t e) {
         if (e != cudaSuccess) throw std::runtime_error(std::string("the cards' exchange: ") + cudaGetErrorString(e));
     };
@@ -210,31 +215,39 @@ void TensorShared::send(PromptLane& a, int r, void* dst, const void* src, size_t
     if (p2p) {
         for (cudaEvent_t e : a.packed) ck(cudaStreamWaitEvent(a.copy[r], e, 0));
         ck(cudaMemcpyPeerAsync(dst, devs[1 - r], src, devs[r], bytes, a.copy[r]));
-        ck(cudaEventRecord(a.sent[r], a.copy[r]));
+        ck(cudaEventRecord(a.sent[r][part], a.copy[r]));
         return;
     }
     const size_t piece = std::max(PromptLane::kPieceBytes, align128((bytes + PromptLane::kPieces - 1) / PromptLane::kPieces));
-    ck(cudaStreamWaitEvent(a.copy[r], a.sent[r], 0));   // the send before has been read out of the page-locked memory
+    ck(cudaStreamWaitEvent(a.copy[r], a.sent[r][part], 0));   // the part before has been read out of the page-locked memory
     ck(cudaStreamWaitEvent(a.copy[r], a.packed[r], 0));
     const core::OnDevice other(devs[1 - r]);
     ck(cudaStreamWaitEvent(a.recv[1 - r], a.packed[1 - r], 0));
-    uint8_t* const host = static_cast<uint8_t*>(a.stage[r]);
-    for (size_t at = 0, i = 0; at < bytes; at += piece, ++i) {
-        const size_t n = std::min(piece, bytes - at);
-        const cudaEvent_t left = a.left[r][at + n < bytes ? i : PromptLane::kPieces - 1];   // the last piece's: wait_left's
+    uint8_t* const host = static_cast<uint8_t*>(a.stage[r]) + at;
+    for (size_t b = 0, i = 0; b < bytes; b += piece, ++i) {
+        const size_t n = std::min(piece, bytes - b);
+        const cudaEvent_t left = a.left[r][part][b + n < bytes ? i : PromptLane::kPieces - 1];   // the last piece's: wait_left's
         {
             const core::OnDevice out(devs[r]);
-            ck(cudaMemcpyAsync(host + at, static_cast<const uint8_t*>(src) + at, n, cudaMemcpyDeviceToHost, a.copy[r]));
+            ck(cudaMemcpyAsync(host + b, static_cast<const uint8_t*>(src) + b, n, cudaMemcpyDeviceToHost, a.copy[r]));
             ck(cudaEventRecord(left, a.copy[r]));
         }
         ck(cudaStreamWaitEvent(a.recv[1 - r], left, 0));
-        ck(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + at, host + at, n, cudaMemcpyHostToDevice, a.recv[1 - r]));
+        ck(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + b, host + b, n, cudaMemcpyHostToDevice, a.recv[1 - r]));
     }
-    ck(cudaEventRecord(a.sent[r], a.recv[1 - r]));
+    ck(cudaEventRecord(a.sent[r][part], a.recv[1 - r]));
 }
 
-void TensorShared::wait_left(PromptLane& a, int r) const {
-    cudaStreamWaitEvent(a.stream[r], p2p ? a.sent[r] : a.left[r][PromptLane::kPieces - 1], 0);
+void TensorShared::wait_left(PromptLane& a, int r, int part) const {
+    cudaStreamWaitEvent(a.stream[r], p2p ? a.sent[r][part] : a.left[r][part][PromptLane::kPieces - 1], 0);
+}
+
+void TensorShared::arrive(PromptLane& a, int part) const {
+    for (int r = 0; r < kTensorCards; ++r) {
+        const core::OnDevice on(devs[r]);
+        wait_left(a, r, part);
+        cudaStreamWaitEvent(a.stream[r], a.sent[1 - r][part], 0);
+    }
 }
 
 bool Session::tensor_init(std::string& err) {
@@ -422,27 +435,28 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
         pos[1] = a.path[1]->positions(n, pos0, a.stream[1]);
         cudaEventRecord(a.packed[1], a.stream[1]);
     }
-    ts.send(a, 0, a.path[1]->x_rows(), a.path[0]->x_rows(), (size_t) n * E * 4);
+    ts.send(a, 0, 0, a.path[1]->x_rows(), a.path[0]->x_rows(), 0, (size_t) n * E * 4);
     {
         const core::OnDevice on(ts.devs[1]);
-        cudaStreamWaitEvent(a.stream[1], a.sent[0], 0);
+        cudaStreamWaitEvent(a.stream[1], a.sent[0][0], 0);
         a.path[1]->tensor_attn_input(0, 1, n, a.stream[1]);
     }
-    ts.wait_left(a, 0);   // the main card's rows change from the first sum on
-    const auto cross = [&](int l, bool attn) {
+    ts.wait_left(a, 0, 0);   // the main card's rows change from the first sum on
+    const auto each = [&](auto&& f) {
         for (int r = 0; r < kTensorCards; ++r) {
             const core::OnDevice on(ts.devs[r]);
-            cudaEventRecord(a.packed[r], a.stream[r]);
-        }
-        for (int r = 0; r < kTensorCards; ++r)
-            ts.send(a, r, a.path[1 - r]->inbox(attn), a.path[r]->outbox(attn), a.path[r]->outbox_bytes(attn, n));
-        for (int r = 0; r < kTensorCards; ++r) {
-            const core::OnDevice on(ts.devs[r]);
-            ts.wait_left(a, r);
-            cudaStreamWaitEvent(a.stream[r], a.sent[1 - r], 0);
-            a.path[r]->tensor_sum(l, r, attn, n, a.stream[r]);
+            f(r, *a.path[r], a.stream[r]);
         }
     };
+    // A part of both cards' rows for each other, `at` bytes into their outboxes, once both have computed it.
+    const auto cross = [&](bool attn, int part, size_t at, size_t bytes) {
+        each([&](int r, PromptPath&, cudaStream_t st) { cudaEventRecord(a.packed[r], st); });
+        for (int r = 0; r < kTensorCards; ++r)
+            ts.send(a, r, part, a.path[1 - r]->inbox(attn) + at, a.path[r]->outbox(attn) + at, at, bytes);
+    };
+    constexpr int kTile = 256;   // tokens of a product's tile
+    const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
+    const size_t row = bk::tp_row_bytes(E);
     const bool drafted = ds_ && tokens;
     for (int l = 0; l < g_.n_layers; ++l) {
         for (int r = 0; r < kTensorCards; ++r) {
@@ -450,12 +464,19 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
             a.path[r]->tensor_attn(l, r, n, pos0, pos[r], (r == 0 ? caches_ : tensor_caches_)[(size_t) l], before.read[r][(size_t) l],
                                    a.read[r][(size_t) l], a.stream[r]);
         }
-        cross(l, true);
-        for (int r = 0; r < kTensorCards; ++r) {
-            const core::OnDevice on(ts.devs[r]);
-            a.path[r]->tensor_mlp(l, r, n, a.stream[r]);
+        cross(true, 0, 0, a.path[0]->outbox_bytes(true, n));
+        ts.arrive(a, 0);
+        each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_sum(l, r, n, st); });
+        for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {   // a part crosses while the next one computes
+            const int m = std::min(part, n - r0);
+            each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp(l, r, r0, m, st); });
+            cross(false, i, (size_t) r0 * row, (size_t) m * row);
         }
-        cross(l, false);
+        for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {
+            ts.arrive(a, i);
+            each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp_sum(l, r, r0, std::min(part, n - r0), st); });
+        }
+        if (l + 1 < g_.n_layers) each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_input(l + 1, r, n, st); });
         const core::OnDevice on(ts.devs[0]);
         for (int j = 0; drafted && j < kTaps; ++j)
             if (kTapLayers[j] == l) a.path[0]->drafter_tap(j, a.path[0]->x_rows(), n, a.stream[0]);

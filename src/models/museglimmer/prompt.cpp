@@ -436,34 +436,39 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
     fp4d::quantize(att_, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
 }
 
-void PromptPath::tensor_mlp(int l, int rank, int rows, cudaStream_t st) {
+void PromptPath::tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l, rank);
     const int E = g.n_embd;
     const int64_t F = w.gate.rows;
-    fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+    float* const y = mlp_ + (size_t) r0 * E;
+    fp4d::rms_norm_quantize_static(x_ + (size_t) r0 * E, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
     fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-    fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
-    bk::tp_pack_rows(mlp_, outbox(false), rows, E, st);
+    fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, y, E, false, st);
+    bk::tp_pack_rows(y, outbox(false) + (size_t) r0 * bk::tp_row_bytes(E), rows, E, st);
 }
 
-void PromptPath::tensor_sum(int l, int rank, bool attn, int rows, cudaStream_t st) {
+void PromptPath::tensor_attn_sum(int l, int rank, int rows, cudaStream_t st) {
     const Geometry& g = m_->geo();
     const LayerWeights& w = m_->layer(l, rank);
     const int E = g.n_embd;
-    const uint8_t* const from[2] = {rank == 0 ? outbox(attn) : inbox(attn), rank == 0 ? inbox(attn) : outbox(attn)};
-    if (attn) {   // card 0's heads first on both cards, so both hold the same rows
-        for (int h = 0; h < 2; ++h) {
-            const Mat& o = w.o_half[h];
-            fp4d::product(o.w, o.scale, E, o.K, from[h], reinterpret_cast<const float*>(from[h] + fp4d::act_bytes(rows, o.K)), rows, tmp_,
-                          E, h == 1, st);
-        }
-        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
-        return;
+    for (int h = 0; h < 2; ++h) {   // card 0's heads first on both cards, so both hold the same rows
+        const Mat& o = w.o_half[h];
+        const uint8_t* const in = h == rank ? outbox(true) : inbox(true);
+        fp4d::product(o.w, o.scale, E, o.K, in, reinterpret_cast<const float*>(in + fp4d::act_bytes(rows, o.K)), rows, tmp_, E, h == 1,
+                      st);
     }
-    tp_sum_add_norm(x_, from[0], from[1], w.post_ffw, g.post_eps, rows, E, st);
-    if (l + 1 < g.n_layers) tensor_attn_input(l + 1, rank, rows, st);
+    add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+}
+
+void PromptPath::tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const int E = g.n_embd;
+    const size_t at = (size_t) r0 * bk::tp_row_bytes(E);
+    const uint8_t *mine = outbox(false) + at, *other = inbox(false) + at;
+    tp_sum_add_norm(x_ + (size_t) r0 * E, rank == 0 ? mine : other, rank == 0 ? other : mine, m_->layer(l, rank).post_ffw, g.post_eps, rows,
+                    E, st);
 }
 
 }  // namespace basalt::models::museglimmer
