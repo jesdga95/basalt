@@ -38,6 +38,12 @@ ImagePlan plan_image(int w, int h, int image_size);
 /// 0-255 values, then (v / 255 - mean) / std with the CLIP statistics.
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
 
+/// A decoded picture and its cells, prepared before the borrow sizes the encoder's device region.
+struct Picture {
+    vision::Image img;
+    ImagePlan plan;
+};
+
 /// --vision: the encoder's BF16 weights staged in page-locked RAM once; an encode streams them through the card a layer at
 /// a time and takes its work buffers for the picture, then gives them back.
 class ImageEncoder {
@@ -87,13 +93,15 @@ public:
     static uint64_t staged_bytes(const Geometry& g, const platform::HostMemory& hm, uint64_t ram_reserve) {
         return can_pin_all(g, hm, ram_reserve) ? staged_bytes_full(g) : staged_bytes_ring(g);
     }
-    /// The device bytes an encode of the largest picture takes.
-    uint64_t region_bytes() const;
+    /// The device bytes an encode of a `cols x rows` cell picture takes (0 x 0: the largest picture of `g`).
+    static uint64_t region_bytes(const Geometry& g, int cols = 0, int rows = 0);
 
-    /// A picture file's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK] and
-    /// [IMG_END] rows `brk` and `end` (those tokens' embeddings).
-    bool encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows, int& n_rows,
-                int& w, int& h, std::string& err);
+    /// Decodes a picture file, lays a transparent one over white and plans its cells.
+    bool prepare(const uint8_t* data, size_t bytes, Picture& pic, std::string& err);
+    /// A prepared picture's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK]
+    /// and [IMG_END] rows `brk` and `end` (those tokens' embeddings).
+    bool encode(const Picture& pic, const float* brk, const float* end, std::vector<float>& rows, int& n_rows, int& w, int& h,
+                std::string& err);
     /// The encoder's rows of a planar picture at a plan's size ([rows * cols][text width], cells in raster order).
     bool run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& rows, std::string& err);
 
