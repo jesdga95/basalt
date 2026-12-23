@@ -386,23 +386,27 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
         }
     }
     auto reserve_lent_pair = [&]() -> bool {
-        const uint64_t b0 = tp_ex_homes::LentStore::evict_bytes(ev[0]);
-        const uint64_t b1 = tp_ex_homes::LentStore::evict_bytes(ev[1]);
-        const bool pin_both = tp_ex_homes::LentStore::can_pin_bytes(b0 + b1);
-        const int ap[2] = {pin_both || (b0 > 0 && tp_ex_homes::LentStore::can_pin_bytes(b0)) ? 1 : 0,
-                           pin_both ? 1 : 0};
+        const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
+        TpLentRankPlan pl[2];
+        p.lent.plan_pair(need, pl);
         worker.run_pair(
             [&] {
                 const core::OnDevice on(p.dev[0]);
-                if (!ev[0].empty()) lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0], ap[0], false);
+                if (!ev[0].empty())
+                    lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0],
+                                                 pl[0].want_pin, pl[0].use_slack, pl[0].allow_alloc, false);
             },
             [&] {
-                if (!ev[1].empty()) lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1], ap[1], false);
+                if (!ev[1].empty())
+                    lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1],
+                                                 pl[1].want_pin, pl[1].use_slack, pl[1].allow_alloc, false);
             });
         for (int r = 0; r < 2; ++r) {
             if (!ev[r].empty() && !lent_buf[r])
-                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r], ap[r], true);
+                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r],
+                                             pl[r].want_pin, pl[r].use_slack, pl[r].allow_alloc, true);
         }
+        p.lent.record_peaks();
         if ((!ev[0].empty() && !lent_buf[0]) || (!ev[1].empty() && !lent_buf[1])) {
             for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
             return false;
@@ -443,25 +447,30 @@ void TpExpertStore::lend_all(TpWorker& worker) {
     bool lent_pinned[2] = {false, false};
     std::vector<uint64_t> lent_offs[2];
     if (p.homes_mode) {
-        const uint64_t b0 = tp_ex_homes::LentStore::evict_bytes(ev[0]);
-        const uint64_t b1 = tp_ex_homes::LentStore::evict_bytes(ev[1]);
-        const bool pin_both = tp_ex_homes::LentStore::can_pin_bytes(b0 + b1);
-        const int ap[2] = {pin_both || (b0 > 0 && tp_ex_homes::LentStore::can_pin_bytes(b0)) ? 1 : 0,
-                           pin_both ? 1 : 0};
+        const uint64_t need[2] = {tp_ex_homes::LentStore::evict_bytes(ev[0]), tp_ex_homes::LentStore::evict_bytes(ev[1])};
+        TpLentRankPlan pl[2];
+        p.lent.plan_pair(need, pl);
         worker.run_pair(
             [&] {
                 const core::OnDevice on(p.dev[0]);
-                if (!ev[0].empty()) lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0], ap[0], false);
+                if (!ev[0].empty())
+                    lent_buf[0] = p.lent.reserve(0, ev[0], p.NE, lent_ci[0], lent_offs[0], lent_pinned[0],
+                                                 pl[0].want_pin, pl[0].use_slack, pl[0].allow_alloc, false);
             },
             [&] {
-                if (!ev[1].empty()) lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1], ap[1], false);
+                if (!ev[1].empty())
+                    lent_buf[1] = p.lent.reserve(1, ev[1], p.NE, lent_ci[1], lent_offs[1], lent_pinned[1],
+                                                 pl[1].want_pin, pl[1].use_slack, pl[1].allow_alloc, false);
             });
         for (int r = 0; r < 2; ++r)
             if (!ev[r].empty() && !lent_buf[r])
-                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r], ap[r], true);
+                lent_buf[r] = p.lent.reserve(r, ev[r], p.NE, lent_ci[r], lent_offs[r], lent_pinned[r],
+                                             pl[r].want_pin, pl[r].use_slack, pl[r].allow_alloc, true);
+        p.lent.record_peaks();
         if ((!ev[0].empty() && !lent_buf[0]) || (!ev[1].empty() && !lent_buf[1])) {
             for (int r = 0; r < 2; ++r) if (lent_buf[r]) p.lent.cancel(r, lent_ci[r]);
-            p.fail("out of host RAM backing experts for lend_all");
+            p.fail("out of host RAM backing experts for lend_all (needs " +
+                   std::to_string((need[0] + need[1]) >> 20) + " MiB above reserve)");
             return;
         }
         bool ok[2] = {true, true};

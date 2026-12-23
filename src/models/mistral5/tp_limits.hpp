@@ -103,4 +103,97 @@ inline uint64_t tp_homes_ram_bytes(const LayerVec& layers, int n_expert, const T
     return total;
 }
 
+// Rounded allocation size for a LentStore chunk matching RamAllocation's 2 MiB padding and (when `slack` is true for
+// multi-segment chunks >= 256 MiB) 128 MiB VMM segment alignment + 1 segment of reuse headroom.
+inline uint64_t tp_lent_alloc_bytes(uint64_t total, bool slack) {
+    if (total == 0) return 0;
+    constexpr uint64_t kSegAlign = 128ull << 20;
+    constexpr uint64_t kRamPad = 2ull << 20;
+    const uint64_t aligned = (slack && total >= (256ull << 20)) ? ((total + kSegAlign + kSegAlign - 1) & ~(kSegAlign - 1)) : total;
+    return (aligned + kRamPad - 1) / kRamPad * kRamPad;
+}
+
+// Overflow-safe check that `bytes` plus driver pin-tracking overhead fits within `usable_pin`.
+inline bool tp_pin_headroom_fits(uint64_t bytes, uint64_t usable_pin) {
+    if (bytes == 0) return true;
+    const uint64_t track = core::pin_tracking_bytes(bytes);
+    return bytes <= usable_pin && track <= usable_pin - bytes;
+}
+
+struct TpLentRankPlan {
+    bool want_pin = false;
+    bool use_slack = false;
+    bool allow_alloc = false;
+    uint64_t need_pin = 0;       // bytes that will be newly pinned (includes capacity() when re-pinning an idle chunk)
+    uint64_t need_pageable = 0;  // bytes of newly allocated unpinned host RAM
+};
+
+// Plans pinning, slack rounding, and pageable headroom across both ranks together before LentStore::reserve() runs.
+// Reused pinned chunks cost 0 new bytes; reused unpinned chunks cost 0 new RAM bytes and `reuse_unpin_cap[r]` if
+// promoted to pinned (since cudaHostRegister pins the full chunk capacity).
+inline void tp_plan_lent_pair(const uint64_t need[2], const uint64_t reuse_pin_cap[2],
+                              const uint64_t reuse_unpin_cap[2], bool guard_ok, uint64_t usable_pin,
+                              uint64_t usable_pageable, TpLentRankPlan out[2]) {
+    auto add_sat = [](uint64_t a, uint64_t b) { return a > ~uint64_t{0} - b ? ~uint64_t{0} : a + b; };
+    auto pin_need = [&](int r, bool slack) -> uint64_t {
+        if (need[r] == 0 || reuse_pin_cap[r] > 0) return 0;
+        if (reuse_unpin_cap[r] > 0) return reuse_unpin_cap[r];
+        return tp_lent_alloc_bytes(need[r], slack);
+    };
+    auto alloc_need = [&](int r, bool slack) -> uint64_t {
+        if (need[r] == 0 || reuse_pin_cap[r] > 0 || reuse_unpin_cap[r] > 0) return 0;
+        return tp_lent_alloc_bytes(need[r], slack);
+    };
+    auto set_rank = [&](int r, bool pin, bool slack, bool allow) {
+        out[r].want_pin = pin;
+        out[r].use_slack = slack;
+        out[r].allow_alloc = allow;
+        out[r].need_pin = pin ? pin_need(r, slack) : 0;
+        out[r].need_pageable = pin ? 0 : alloc_need(r, slack);
+    };
+    auto pg_fits = [&](uint64_t b) { return b <= usable_pageable; };
+
+    out[0] = out[1] = TpLentRankPlan{};
+    // 1. Both ranks pinned (prefer slack rounding, fall back to exact padded bytes before downgrading to pageable).
+    if (guard_ok) {
+        for (bool slack : {true, false}) {
+            if (tp_pin_headroom_fits(add_sat(pin_need(0, slack), pin_need(1, slack)), usable_pin)) {
+                for (int r = 0; r < 2; ++r)
+                    set_rank(r, need[r] > 0 && (reuse_pin_cap[r] > 0 || pin_need(r, slack) > 0), slack, true);
+                return;
+            }
+        }
+        // 2. Pin one rank (prefer rank 0) when combined pinning does not fit, accounting for both ranks' new OS RAM
+        // against usable_pageable so the pinned rank + pageable rank together never exceed pageable headroom.
+        for (int pr = 0; pr < 2; ++pr) {
+            const int orank = 1 - pr;
+            if (need[pr] == 0 || reuse_pin_cap[pr] > 0) continue;
+            for (bool ps : {true, false}) {
+                if (!tp_pin_headroom_fits(pin_need(pr, ps), usable_pin)) continue;
+                const uint64_t pr_new = add_sat(alloc_need(pr, ps), core::pin_tracking_bytes(pin_need(pr, ps)));
+                const uint64_t oa_s = alloc_need(orank, true), oa_e = alloc_need(orank, false);
+                if (pg_fits(add_sat(pr_new, oa_s))) {
+                    set_rank(pr, true, ps, true);
+                    set_rank(orank, reuse_pin_cap[orank] > 0, true, true);
+                    return;
+                }
+                if (pg_fits(add_sat(pr_new, oa_e))) {
+                    set_rank(pr, true, ps, true);
+                    set_rank(orank, reuse_pin_cap[orank] > 0, false, true);
+                    return;
+                }
+            }
+        }
+    }
+    // 3. Pageable for any rank that cannot pin; keep already-pinned reusable chunks pinned.
+    const bool s_fit = pg_fits(add_sat(alloc_need(0, true), alloc_need(1, true)));
+    const bool e_fit = s_fit || pg_fits(add_sat(alloc_need(0, false), alloc_need(1, false)));
+    for (int r = 0; r < 2; ++r) {
+        const bool keep_pin = need[r] > 0 && reuse_pin_cap[r] > 0;
+        const bool is_reuse = reuse_pin_cap[r] > 0 || reuse_unpin_cap[r] > 0;
+        const bool allow = (need[r] == 0) || is_reuse || e_fit;
+        set_rank(r, keep_pin, s_fit, allow);
+    }
+}
+
 }  // namespace basalt::models::mistral5

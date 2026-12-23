@@ -1,6 +1,8 @@
 // src/models/mistral5/tp_experts_homes.hpp - Unbacked VRAM homes helpers: pinned RAM-aware lend backing, double-buffered bounce copies, and startup W_down permute.
 #pragma once
 
+#include "models/mistral5/tp_limits.hpp"
+
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -323,19 +325,74 @@ public:
         return total;
     }
 
+    static uint64_t alloc_bytes(uint64_t total, bool slack) { return tp_lent_alloc_bytes(total, slack); }
+
     static bool can_pin_bytes(uint64_t total) {
         if (platform::ram_guard_level() != platform::RamLevel::Ok) return false;
         platform::HostMemory hm;
         if (!platform::host_available_memory(hm)) return true;
-        return platform::ram_usable(hm, platform::ram_reserve(), /*pinned=*/true) >= total;
+        return tp_pin_headroom_fits(total, platform::ram_usable(hm, platform::ram_reserve(), /*pinned=*/true));
     }
 
-    // Reuses a fitting idle chunk or allocates a new chunk (pinned when `allow_pin` permits) for rank `r`.
+    static bool pageable_fits(uint64_t bytes) {
+        if (bytes == 0) return true;
+        platform::HostMemory hm;
+        if (!platform::host_available_memory(hm)) return true;
+        return bytes <= platform::ram_usable(hm, platform::ram_reserve(), /*pinned=*/false);
+    }
+
+    struct ReuseInfo {
+        uint32_t best_pin = UINT32_MAX;
+        uint64_t pin_cap = 0;
+        uint32_t best_unpin = UINT32_MAX;
+        uint64_t unpin_cap = 0;
+    };
+
+    ReuseInfo find_reuse(int r, uint64_t total) const {
+        ReuseInfo info;
+        if (total == 0) return info;
+        // Reuse the smallest idle chunk on rank `r` that fits `total` without hijacking a much larger slab (e.g. a
+        // small KV-growth lend must not consume an idle multi-GiB prefill slab that prefill will need next).
+        const uint64_t max_reuse = std::max<uint64_t>(total * 2, total + (256ull << 20));
+        for (uint32_t i = 0; i < chunks_[r].size(); ++i) {
+            const Chunk& c = chunks_[r][i];
+            if (!c.data.data() || c.live != 0 || c.reserved || c.data.capacity() < total || c.data.capacity() > max_reuse)
+                continue;
+            if (c.pinned) {
+                if (info.best_pin == UINT32_MAX || c.data.capacity() < info.pin_cap) {
+                    info.best_pin = i;
+                    info.pin_cap = c.data.capacity();
+                }
+            } else {
+                if (info.best_unpin == UINT32_MAX || c.data.capacity() < info.unpin_cap) {
+                    info.best_unpin = i;
+                    info.unpin_cap = c.data.capacity();
+                }
+            }
+        }
+        return info;
+    }
+
+    // Plans rounded allocations and pinning across both ranks before parallel reserve() runs.
+    void plan_pair(const uint64_t need[2], TpLentRankPlan out[2]) const {
+        const ReuseInfo ri[2] = {find_reuse(0, need[0]), find_reuse(1, need[1])};
+        const uint64_t rpin[2] = {ri[0].pin_cap, ri[1].pin_cap};
+        const uint64_t runpin[2] = {ri[0].unpin_cap, ri[1].unpin_cap};
+        const bool guard_ok = platform::ram_guard_level() == platform::RamLevel::Ok;
+        platform::HostMemory hm;
+        const bool has_hm = platform::host_available_memory(hm);
+        const uint64_t res = platform::ram_reserve();
+        const uint64_t u_pin = has_hm ? platform::ram_usable(hm, res, /*pinned=*/true) : ~uint64_t{0};
+        const uint64_t u_pg = has_hm ? platform::ram_usable(hm, res, /*pinned=*/false) : ~uint64_t{0};
+        tp_plan_lent_pair(need, rpin, runpin, guard_ok, u_pin, u_pg, out);
+    }
+
+    // Reuses a fitting idle chunk or allocates a new chunk for rank `r` using the rounded plan from plan_pair().
     // When `allow_cross_rank` is false, mutates only `chunks_[r]` so both ranks can reserve in parallel.
-    // Returns nullptr on allocation failure without mutating `refs_` or any live/reserved chunk.
+    // Returns nullptr on allocation failure or when `!allow_alloc` without mutating `refs_` or any live/reserved chunk.
     uint8_t* reserve(int r, const std::vector<EvictSrc>& ev, int n_expert, uint32_t& chunk_idx_out,
-                     std::vector<uint64_t>& offs_out, bool& chunk_pinned_out, int allow_pin = -1,
-                     bool allow_cross_rank = true) {
+                     std::vector<uint64_t>& offs_out, bool& chunk_pinned_out, bool want_pin, bool use_slack,
+                     bool allow_alloc, bool allow_cross_rank = true) {
         offs_out.clear();
         chunk_pinned_out = false;
         if (ev.empty()) return nullptr;
@@ -346,57 +403,70 @@ public:
             offs_out.push_back(total);
             total += s.bytes;
         }
-        const bool want_pin = allow_pin >= 0 ? (allow_pin != 0) : can_pin_bytes(total);
-
-        // Reuse the smallest idle chunk on rank `r` that fits `total` without hijacking a much larger slab (e.g. a
-        // small KV-growth lend must not consume an idle multi-GiB prefill slab that prefill will need next).
-        const uint64_t max_reuse = std::max<uint64_t>(total * 2, total + (256ull << 20));
-        uint32_t best_pin = UINT32_MAX, best_unpin = UINT32_MAX;
-        for (uint32_t i = 0; i < chunks_[r].size(); ++i) {
-            const Chunk& c = chunks_[r][i];
-            if (!c.data.data() || c.live != 0 || c.reserved || c.data.capacity() < total || c.data.capacity() > max_reuse)
-                continue;
-            if (c.pinned) {
-                if (best_pin == UINT32_MAX || c.data.capacity() < chunks_[r][best_pin].data.capacity()) best_pin = i;
-            } else {
-                if (best_unpin == UINT32_MAX || c.data.capacity() < chunks_[r][best_unpin].data.capacity()) best_unpin = i;
-            }
-        }
-        if (best_pin != UINT32_MAX) {
-            Chunk& c = chunks_[r][best_pin];
+        const ReuseInfo ri = find_reuse(r, total);
+        if (ri.best_pin != UINT32_MAX) {
+            Chunk& c = chunks_[r][ri.best_pin];
             c.reserved = true;
-            chunk_idx_out = best_pin;
+            chunk_idx_out = ri.best_pin;
             chunk_pinned_out = true;
             (void) n_expert;
             return c.data.data();
         }
-        if (best_unpin != UINT32_MAX) {
-            Chunk& c = chunks_[r][best_unpin];
-            if (want_pin) try_register(c, total);
+        if (ri.best_unpin != UINT32_MAX) {
+            Chunk& c = chunks_[r][ri.best_unpin];
+            if (want_pin && can_pin_bytes(c.data.capacity())) try_register(c);
             c.reserved = true;
-            chunk_idx_out = best_unpin;
+            chunk_idx_out = ri.best_unpin;
             chunk_pinned_out = c.pinned;
             (void) n_expert;
             return c.data.data();
         }
+        if (!allow_alloc) return nullptr;
 
         // Drop only smaller idle chunks on rank `r` first so larger idle slabs (e.g. prefill backing) stay warm; fall
         // back to dropping all idle chunks on `r` (and `1 - r` when permitted) only if allocation fails.
-        // Align multi-segment chunks to the 128 MiB VMM segment granularity with 1 segment of slack so a +/-1-segment
-        // shift (e.g. after first-request CUDA graph capture) still reuses the warm pinned chunk.
         drop_idle_smaller(r, total);
-        constexpr uint64_t kChunkAlign = 128ull << 20;
-        const uint64_t alloc_b =
-            total >= (256ull << 20) ? ((total + kChunkAlign + kChunkAlign - 1) & ~(kChunkAlign - 1)) : total;
+        const uint64_t alloc_b = alloc_bytes(total, use_slack);
+        const uint64_t exact_b = alloc_bytes(total, false);
+        auto try_pinned = [&](Chunk& ch) -> bool {
+            if (alloc_b > exact_b && alloc_chunk(ch, alloc_b, /*want_pin=*/true, /*require_pin=*/true)) return true;
+            return alloc_chunk(ch, exact_b, /*want_pin=*/true, /*require_pin=*/true);
+        };
+        auto try_pageable = [&](Chunk& ch) -> bool {
+            if (alloc_b > exact_b && pageable_fits(alloc_b) && alloc_chunk(ch, alloc_b, false, false)) return true;
+            return pageable_fits(exact_b) && alloc_chunk(ch, exact_b, false, false);
+        };
+
         Chunk ch;
-        bool ok = alloc_chunk(ch, alloc_b, want_pin) || (alloc_b > total && alloc_chunk(ch, total, want_pin));
-        if (!ok) {
-            drop_idle_rank(r);
-            ok = alloc_chunk(ch, alloc_b, want_pin) || (alloc_b > total && alloc_chunk(ch, total, want_pin));
-        }
-        if (!ok && allow_cross_rank) {
-            drop_idle_rank(1 - r);
-            ok = alloc_chunk(ch, alloc_b, want_pin) || (alloc_b > total && alloc_chunk(ch, total, want_pin));
+        bool ok = false;
+        if (want_pin) {
+            ok = try_pinned(ch);
+            if (!ok) {
+                drop_idle_rank(r);
+                ok = try_pinned(ch);
+            }
+            if (!ok && allow_cross_rank) {
+                drop_idle_rank(1 - r);
+                ok = try_pinned(ch);
+            }
+            if (!ok && pageable_fits(exact_b)) {
+                ok = alloc_chunk(ch, exact_b, false, false);
+                if (ok) {
+                    basalt::log::warn("basalt mistral5",
+                                      "tensor-mode experts (homes): GPU %d lent slab (%.1f MiB) fell back to pageable RAM",
+                                      r, (double) ch.data.capacity() / 1048576.0);
+                }
+            }
+        } else {
+            ok = try_pageable(ch);
+            if (!ok) {
+                drop_idle_rank(r);
+                ok = try_pageable(ch);
+            }
+            if (!ok && allow_cross_rank) {
+                drop_idle_rank(1 - r);
+                ok = try_pageable(ch);
+            }
         }
         if (!ok) return nullptr;
 
@@ -412,6 +482,37 @@ public:
         chunk_idx_out = ci;
         (void) n_expert;
         return raw;
+    }
+
+    // Call on the main thread after reserve()/run_pair() completes to update combined high-water marks cleanly.
+    void record_peaks() {
+        uint64_t pin_b = 0, pg_b = 0;
+        for (int r = 0; r < 2; ++r) {
+            for (const Chunk& ch : chunks_[r]) {
+                if (!ch.data.data()) continue;
+                if (ch.pinned) pin_b += ch.data.capacity();
+                else pg_b += ch.data.capacity();
+            }
+        }
+        peak_pinned_ = std::max(peak_pinned_, pin_b);
+        peak_pageable_ = std::max(peak_pageable_, pg_b);
+    }
+
+    uint64_t peak_pinned_bytes() const { return peak_pinned_; }
+    uint64_t peak_pageable_bytes() const { return peak_pageable_; }
+    uint64_t pinned_bytes() const {
+        uint64_t b = 0;
+        for (int r = 0; r < 2; ++r)
+            for (const Chunk& ch : chunks_[r])
+                if (ch.data.data() && ch.pinned) b += ch.data.capacity();
+        return b;
+    }
+    uint64_t pageable_bytes() const {
+        uint64_t b = 0;
+        for (int r = 0; r < 2; ++r)
+            for (const Chunk& ch : chunks_[r])
+                if (ch.data.data() && !ch.pinned) b += ch.data.capacity();
+        return b;
     }
 
     void commit(int r, uint32_t chunk_idx, const std::vector<EvictSrc>& ev, const std::vector<uint64_t>& offs,
@@ -475,6 +576,8 @@ public:
     void clear() {
         std::fill(refs_.begin(), refs_.end(), Ref{});
         for (int r = 0; r < 2; ++r) chunks_[r].clear();
+        peak_pinned_ = 0;
+        peak_pageable_ = 0;
     }
 
 private:
@@ -525,22 +628,30 @@ private:
         }
     };
 
-    static void try_register(Chunk& ch, uint64_t total) {
+    static void try_register(Chunk& ch) {
         if (ch.data.allocation_pinned()) {
             ch.pinned = true;
             return;
         }
+        const uint64_t cap = ch.data.capacity();
         ch.pin = core::pin_ram(ch.data, {}, /*mapped=*/false);
-        ch.pinned = ch.pin.registered_bytes >= total && !ch.pin.sliced;
+        ch.pinned = ch.pin.registered_bytes >= cap && !ch.pin.sliced;
         if (!ch.pinned) {
             core::unpin_ram(ch.data.data(), ch.pin);
             ch.pin = {};
         }
     }
 
-    static bool alloc_chunk(Chunk& ch, uint64_t total, bool want_pin) {
+    static bool alloc_chunk(Chunk& ch, uint64_t total, bool want_pin, bool require_pin) {
+        ch.release();
         if (!ch.data.allocate(total, /*pin=*/want_pin, /*huge=*/true, /*all_devices=*/true)) return false;
-        if (want_pin) try_register(ch, total);
+        if (want_pin) {
+            try_register(ch);
+            if (require_pin && !ch.pinned) {
+                ch.release();
+                return false;
+            }
+        }
         return true;
     }
 
@@ -556,6 +667,8 @@ private:
 
     std::vector<Ref> refs_;
     std::vector<Chunk> chunks_[2];
+    uint64_t peak_pinned_ = 0;
+    uint64_t peak_pageable_ = 0;
 };
 
 // Permutes W_down of GPU-resident experts in place using a small per-rank host bounce buffer so direct-to-VRAM startup
