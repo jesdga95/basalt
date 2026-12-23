@@ -57,10 +57,16 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 /// `ExpertTier::load_rank()` and the CPU unit tests call this exact same code.
 inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pairs, int total_layers,
                               int layer_lo, int n_layers, int n_expert, std::vector<int32_t>& rank,
+                              std::string& err);
+
+/// The same for an arbitrary local-layer list: `layer_ids[l]` is local layer `l`'s index in the full profile (for a
+/// split card whose layers include the MTP layer after its block layers). Each named layer must be in range and unique.
+inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pairs, int total_layers,
+                              const std::vector<int>& layer_ids, int n_expert, std::vector<int32_t>& rank,
                               std::string& err) {
-    if (total_layers <= 0 || n_layers <= 0 || n_expert <= 0 || layer_lo < 0 || layer_lo + n_layers > total_layers) {
-        err = "expert profile: layers [" + std::to_string(layer_lo) + ", " + std::to_string(layer_lo + n_layers) +
-              ") are outside the profile's " + std::to_string(total_layers) + " layers";
+    const int n_layers = (int) layer_ids.size();
+    if (total_layers <= 0 || n_layers <= 0 || n_expert <= 0) {
+        err = "expert profile: its layer list is empty or invalid";
         return false;
     }
     if (pairs.size() != (size_t) total_layers * (size_t) n_expert) {
@@ -68,6 +74,22 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
               std::to_string((size_t) total_layers * (size_t) n_expert) + " of a " + std::to_string(total_layers) +
               "x" + std::to_string(n_expert) + " profile";
         return false;
+    }
+    std::vector<int> local_of((size_t) total_layers, -1);
+    for (int l = 0; l < n_layers; ++l) {
+        const int g = layer_ids[(size_t) l];
+        if (g < 0 || g >= total_layers) {
+            err = "expert profile: layer " + std::to_string(g) + " is outside the profile's " + std::to_string(total_layers) +
+                  " layers";
+            rank.clear();
+            return false;
+        }
+        if (local_of[(size_t) g] >= 0) {
+            err = "expert profile: layer " + std::to_string(g) + " is named twice";
+            rank.clear();
+            return false;
+        }
+        local_of[(size_t) g] = l;
     }
     rank.assign((size_t) n_layers * (size_t) n_expert, kNotResident);
     std::vector<int> next((size_t) n_layers, 0);
@@ -78,9 +100,9 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
             rank.clear();
             return false;
         }
-        const int local = layer - layer_lo;
-        if (local < 0 || local >= n_layers) continue;   // a layer of another tier's slice
-        if (next[(size_t) local] >= n_expert) {         // unreachable with the size check; never write past the row
+        const int local = local_of[(size_t) layer];
+        if (local < 0) continue;   // a layer of another tier's slice
+        if (next[(size_t) local] >= n_expert) {
             err = "expert profile: its layer " + std::to_string(layer) + " ranks more than " +
                   std::to_string(n_expert) + " experts";
             rank.clear();
@@ -90,11 +112,24 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
     }
     for (int l = 0; l < n_layers; ++l)
         if (next[(size_t) l] != n_expert) {
-            err = "expert profile: its layer " + std::to_string(layer_lo + l) + " does not rank every expert";
+            err = "expert profile: its layer " + std::to_string(layer_ids[(size_t) l]) + " does not rank every expert";
             rank.clear();
             return false;
         }
     return true;
+}
+
+inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pairs, int total_layers,
+                              int layer_lo, int n_layers, int n_expert, std::vector<int32_t>& rank,
+                              std::string& err) {
+    if (total_layers <= 0 || n_layers <= 0 || n_expert <= 0 || layer_lo < 0 || layer_lo + n_layers > total_layers) {
+        err = "expert profile: layers [" + std::to_string(layer_lo) + ", " + std::to_string(layer_lo + n_layers) +
+              ") are outside the profile's " + std::to_string(total_layers) + " layers";
+        return false;
+    }
+    std::vector<int> layer_ids((size_t) n_layers);
+    for (int l = 0; l < n_layers; ++l) layer_ids[(size_t) l] = layer_lo + l;
+    return build_expert_rank(pairs, total_layers, layer_ids, n_expert, rank, err);
 }
 
 /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16

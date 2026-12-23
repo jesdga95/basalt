@@ -9,6 +9,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <new>
 
 namespace basalt::models::mistral5 {
 
@@ -84,6 +85,48 @@ struct Pack {
         return it == tensors.end() ? nullptr : &it->second;
     }
 };
+
+/// Bytes of host staging for tensors read whole and then split between tensor-parallel cards.
+inline uint64_t ksplit_staging_bytes(const Pack& pack, bool mtp) {
+    uint64_t bytes = 0;
+    const auto add = [&](const std::string& name) {
+        if (const TensorRef* t = pack.find(name)) bytes += t->bytes;
+    };
+    for (const Block& b : pack.geo.blocks) {
+        const std::string p = "blk." + std::to_string(b.layer) + ".";
+        if (b.kind == Kind::Mlp) {
+            add(p + "ffn_down");
+            continue;
+        }
+        add(p + (b.kind == Kind::Gdp ? "gdp_out" : "attn_out"));
+        if (b.moe >= 0) {
+            add(p + "moe_lat_up");
+            add(p + "shexp_down");
+        }
+    }
+    if (mtp) {
+        add("mtp.attn_out");
+        add("mtp.moe_lat_up");
+        add("mtp.shexp_down");
+    }
+    return bytes;
+}
+
+/// Append to a host staging buffer, reporting allocation failure instead of throwing out of model planning.
+inline bool append_kshard_stage(std::vector<uint8_t>& buffer, uint64_t bytes, std::string& err) {
+    if (bytes > buffer.max_size() - buffer.size()) {
+        err = "tensor-mode K-split staging buffer is too large";
+        return false;
+    }
+    try {
+        buffer.resize(buffer.size() + (size_t) bytes);
+    } catch (const std::bad_alloc&) {
+        err = "cannot allocate tensor-mode K-split staging buffer";
+        return false;
+    }
+    return true;
+}
+
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err);

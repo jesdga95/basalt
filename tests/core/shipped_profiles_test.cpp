@@ -94,6 +94,58 @@ void check_split(const std::string& dir, const std::string& file, int total_laye
     check(!build_expert_rank(pairs, total_layers, cut, total_layers, n_expert, bad, berr) && !berr.empty(),
           (file + ": a slice past the profile's last layer is refused").c_str());
 }
+
+/// A non-contiguous slice (a split card whose local layers include the MTP layer last) builds from the same profile:
+/// each selected row matches the full profile's ranking of that global layer, and bad layer lists are refused.
+void check_layer_ids(const std::string& dir, const std::string& file, int total_layers, int n_expert) {
+    const std::string path = dir + "/" + file;
+    std::error_code ec;
+    const uint64_t bytes = std::filesystem::file_size(path, ec);
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    int64_t slots = 0;
+    std::string rerr;
+    if (ec || !basalt::core::read_expert_profile(basalt::core::FileRange{path, 0, bytes}, total_layers, n_expert,
+                                                 pairs, slots, rerr)) {
+        ++fails;
+        std::printf("FAIL %s reads via read_expert_profile: %s\n", file.c_str(), rerr.c_str());
+        return;
+    }
+    using basalt::core::build_expert_rank;
+    std::vector<int32_t> full;
+    std::string err;
+    check(build_expert_rank(pairs, total_layers, 0, total_layers, n_expert, full, err), "the whole profile builds for ids");
+    const std::vector<int> ids = {0, 1, 2, total_layers - 1};
+    std::vector<int32_t> slice;
+    check(build_expert_rank(pairs, total_layers, ids, n_expert, slice, err),
+          (file + ": a non-contiguous layer list builds a rank table").c_str());
+    if ((int) slice.size() == (int) ids.size() * n_expert) {
+        bool same = true;
+        for (size_t l = 0; l < ids.size() && same; ++l)
+            for (int e = 0; e < n_expert; ++e) {
+                if (slice[l * (size_t) n_expert + (size_t) e] != full[(size_t) ids[l] * (size_t) n_expert + (size_t) e]) {
+                    same = false;
+                    break;
+                }
+            }
+        check(same, (file + ": a non-contiguous layer list holds the unsliced rankings of its layers").c_str());
+        for (size_t l = 0; l < ids.size(); ++l)
+            check(is_permutation(slice.data() + l * (size_t) n_expert, n_expert),
+                  (file + ": a non-contiguous slice ranks every expert once per layer").c_str());
+    } else {
+        ++fails;
+        std::printf("FAIL %s: the non-contiguous slice has %zu entries\n", file.c_str(), slice.size());
+    }
+    std::vector<int32_t> bad;
+    std::string berr;
+    check(!build_expert_rank(pairs, total_layers, std::vector<int>{-1, 0}, n_expert, bad, berr) && !berr.empty(),
+          (file + ": a negative layer id is refused").c_str());
+    berr.clear();
+    check(!build_expert_rank(pairs, total_layers, std::vector<int>{0, 0}, n_expert, bad, berr) && !berr.empty(),
+          (file + ": a repeated layer id is refused").c_str());
+    berr.clear();
+    check(!build_expert_rank(pairs, total_layers, std::vector<int>{0, total_layers}, n_expert, bad, berr) && !berr.empty(),
+          (file + ": a layer id past the profile is refused").c_str());
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -126,8 +178,9 @@ int main(int argc, char** argv) {
     } else {
         check_split(argv[1], "hy4flash-42x512.prof", 41, 512, 21);     // 41 MoE layers, no card runs none
         check_split(argv[1], "deepseek41-40x384.prof", 40, 384, 20);
+        check_split(argv[1], "mistral5-72x512.prof", 29, 512, 14);
+        check_layer_ids(argv[1], "mistral5-72x512.prof", 29, 512);   // card 0's block layers then the MTP layer
     }
-
     std::printf(fails == 0 ? "shipped_profiles ok\n" : "shipped_profiles FAILED\n");
     return fails == 0 ? 0 : 1;
 }

@@ -426,7 +426,7 @@ diag-gpu-cut.flag = {value = "N", type = "int", default = 0, by_hand = true}
 diag-gpu-cut.doc = {binary = "CLI, serve", text = "With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model."}
 diag-gpu-ref.flag = {value = "FILE", type = "string", by_hand = true}
 diag-gpu-same.flag = {by_hand = true}
-diag-gpu-same.doc = {binary = "serve", text = "Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference."}
+diag-gpu-same.doc = {binary = "serve", text = "Flash-Next and Mistral 5 Nano with `gpu-mode split` and `--diag-gpu-cut L`: both parts of the split on GPU 0, the split's reference."}
 diag-gpu-trace.flag = {value = "FILE", type = "string", by_hand = true}
 diag-logits.flag = {value = "FILE", type = "string", by_hand = true}
 diag-logits.doc = {binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}

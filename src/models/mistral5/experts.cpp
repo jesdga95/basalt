@@ -2,6 +2,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/experts_learn.hpp"
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -37,6 +38,7 @@ constexpr int kDraftRamMaxSms = 96;
 
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
+    int device = 0;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int sm_count = 0, mtp_on_card = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
@@ -180,12 +182,11 @@ struct TierExperts::Impl {
     }
 
     void serve() {
-        // Stay off the main device: switching away from it can block behind a launch waiting for our merge.
-        if (auto* peer = tier->peer()) {
-            if (const cudaError_t ce = cudaSetDevice(peer->device()); ce != cudaSuccess) {
-                fail(std::string("selecting the peer: ") + cudaGetErrorString(ce));
-                return;
-            }
+        // Stay off the main card when a peer computes here, else select this tier's card.
+        const int target = tier->peer() ? tier->peer()->device() : device;
+        if (const cudaError_t ce = cudaSetDevice(target); ce != cudaSuccess) {
+            fail(std::string(tier->peer() ? "selecting the peer: " : "selecting the card: ") + cudaGetErrorString(ce));
+            return;
         }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done);
         auto busy = std::chrono::steady_clock::now();
@@ -327,7 +328,7 @@ struct TierExperts::Impl {
     // lookup() can overwrite a victim RAM slot in place, and the final async read finishes before returning so
     // promotions never copy from an unfinished or failed read.
     bool learn(std::string& err, bool wait_merge) {
-        if (log_rows <= 0) return true;
+        if (log_rows <= 0 || learn_layers <= 0) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
         if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
             err = std::string("choice log fence: ") + cudaGetErrorString(ce);
@@ -378,24 +379,30 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err) {
+std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, int card, core::ExpertTier& tier, float* rows, std::string& err) {
     const Geometry& g = m.geo();
-    const int n_layers = (int) m.pack().experts.size();
+    const int n_layers = m.tier_layers(card);
     const int rows_cap = m.window_rows();
     if (rows_cap < kRows || rows_cap > kBatchCap || g.n_used > 16 || n_layers > 0xff + 1) {
         err = "mistral5: the experts off the card do not fit this geometry";
         return nullptr;
     }
+    const core::OnDevice on(m.card_device(card));
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    p.device = m.card_device(card);
     p.n_layers = n_layers;
+    if (n_layers == 0) {   // a split card with no MoE layers: no tables, no doorbell
+        p.off = false;
+        return out;
+    }
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     p.width = g.n_latent;
     p.rows_cap = rows_cap;
     p.pairs = rows_cap * g.n_used;
-    p.learn_layers = g.n_moe;
+    p.learn_layers = (card == 0 && m.mtp()) ? m.tier_block_layers(card) : m.tier_layers(card);
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess)
         (void) cudaDeviceGetAttribute(&p.sm_count, cudaDevAttrMultiProcessorCount, dev);
@@ -416,11 +423,16 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
+    bool log_ready = true;
+    if (p.n_layers > 0) {
+        log_ready = cudaEventCreateWithFlags(&p.log_done, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaMalloc(&p.d_log, (size_t) p.n_layers * p.log_stride(rows_cap) * sizeof(int32_t)) == cudaSuccess;
+        if (log_ready && p.learn_layers > 0)
+            log_ready = cudaHostAlloc((void**) &p.h_log, p.log_bytes(rows_cap), cudaHostAllocDefault) == cudaSuccess;
+    }
     if (!p.acts || cudaMalloc(&p.d_tab, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, 2 * tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
-        cudaEventCreateWithFlags(&p.log_done, cudaEventDisableTiming) != cudaSuccess ||
-        cudaMalloc(&p.d_log, p.n_layers * p.log_stride(rows_cap) * sizeof(int32_t)) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.h_log, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
+        !log_ready ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
         cudaHostAlloc((void**) &p.x_m, (size_t) rows_cap * p.width * sizeof(float), mapped) != cudaSuccess ||
@@ -436,7 +448,6 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     // RAM promotions can wait for several merges, saving external event nodes in the graph.
     // Keep peer refills, file-backed refills and doorbell order unchanged, with a release at every layer so
     // disk-backed reads start immediately after layer 0 and overlap all but the final layer.
-    p.learn_layers = g.n_moe;
     p.layers_per_event = tier.peers().empty() && !tier.reads_open() ? 4 : 1;
     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);
     for (cudaEvent_t& e : p.done_ev)
@@ -562,18 +573,30 @@ void TierExperts::issue_copies() {
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
-    p.log_rows = rows;
+    p.log_rows = p.learn_layers > 0 ? rows : 0;
     if (p.direct_on) {
         if (std::string e; !p.pd->settle(e)) p.fail(e);
         p.pd->end(stream);
         p.direct_on = false;
     }
     std::fill(p.row_kept.begin(), p.row_kept.end(), (uint8_t) 0);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
-        ce != cudaSuccess)
-        p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
-    if (const cudaError_t ce = cudaEventRecord(p.log_done, stream); ce != cudaSuccess)
-        p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
+    if (p.learn_layers > 0) {
+        if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
+            ce != cudaSuccess)
+            p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+        if (const cudaError_t ce = cudaEventRecord(p.log_done, stream); ce != cudaSuccess)
+            p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
+    }
+}
+
+void TierExperts::abort_window(cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (!p.off) return;
+    if (p.direct_on) {
+        if (std::string e; !p.pd->settle(e)) p.fail(e);
+        p.pd->end(stream);
+        p.direct_on = false;
+    }
 }
 
 void TierExperts::settle_rows(int row0, int kept) {

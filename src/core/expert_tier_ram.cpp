@@ -508,7 +508,7 @@ int ExpertTier::ranked(int layer, int r) const {
 // its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.
 bool ExpertTier::load_rank(std::string& err) {
     const std::string& path = s_.expert_profile;
-    if (path.empty()) return true;
+    if (path.empty() || n_layers_ <= 0) return true;
     const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
     uint64_t bytes = 0;
     if (!platform::file_size(path, bytes)) {
@@ -518,6 +518,14 @@ bool ExpertTier::load_rank(std::string& err) {
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
     if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
+    if (!s_.profile_layer_ids.empty()) {
+        if ((int) s_.profile_layer_ids.size() != n_layers_) {
+            err = "expert profile: " + std::to_string(s_.profile_layer_ids.size()) + " layer ids for a tier of " +
+                  std::to_string(n_layers_) + " layers";
+            return false;
+        }
+        return core::build_expert_rank(pairs, total_layers, s_.profile_layer_ids, n_expert_, rank_, err);
+    }
     return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
 }
 

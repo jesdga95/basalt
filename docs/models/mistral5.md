@@ -64,14 +64,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
-  (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
-  more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
-  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
-  again at that width.
+  of up to 16,384 rows. On one card or in peer mode, a pass takes the rows of up to three full chunks, in as many chunks as the room
+  beside the buffers (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk
+  cannot fit, more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
+  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit
+  the extra streams again at that width.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
-  A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
-  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+  A last piece above that, of up to 4,096 rows, is not counted among the three chunks: on one card or in peer mode it joins the read's last pass as one more
+  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own. A split prompt pass reads one chunk per pass and drops the 4,096-row rider: a final tail at or below `chunk_from()` rows is peeled to decode windows, while a 321..4,096-row final piece can still read as its own prompt pass/chunk.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -83,7 +83,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
-tier can give some experts a permanent home on the card.
+tier can give some experts a permanent home on the card. With a layer split, each card keeps its own KV pool (the cells
+and slot state of its layers) and its own expert tier.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
@@ -91,7 +92,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
+- **Prompt:** layers copy their off-card experts to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
@@ -172,7 +173,15 @@ rate that falls with the length.
 
 `--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
 one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
-bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
+bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. `--gpu-mode split` divides the blocks
+of layers between two and six cards: card 0 keeps the embedding, head, MTP drafter and vision tower, each card holds its layers'
+weights, KV and DeltaProduct state and its own expert tier, and decode and batch windows cross between cards through mapped
+page-locked memory, while a prompt chunk copies each card's stream rows to the next card at every layer through a verified device
+copy when peer access is available, or through mapped page-locked host memory otherwise, and a split prompt pass reads one
+chunk per pass, with no tail rider. A start that asks for a seventh card is refused. A split's precision is unchanged.
+Split is opt-in and favors short-prompt prefill: on six cards at 176 W a 16K-token prompt read about 24% faster than peer
+while decoding 17-27% slower, and 65K/524K reads were about 15%/9% slower; two-card split read about 17% faster at 16K and
+decoded 3-9% slower. Per-card decode graph capture and long-prompt staging are follow-ups.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.

@@ -3,11 +3,14 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_map.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/tp_experts.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +18,15 @@
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+
+namespace {
+std::vector<core::ExpertTier*> tiers_of(const Mistral5Model& m) {
+    std::vector<core::ExpertTier*> out;
+    out.reserve((size_t) m.cards());
+    for (int c = 0; c < m.cards(); ++c) out.push_back(m.tier(c));
+    return out;
+}
+}  // namespace
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
@@ -212,8 +224,8 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 std::string Session::info_words() const {
     if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
-    core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    return core::tier_info_words(ts, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
 }
 
 Session::ExpertCounts Session::expert_counts() const {
@@ -221,21 +233,54 @@ Session::ExpertCounts Session::expert_counts() const {
         const TpExpertStore* t = m_.tp_experts();
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
-    const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    bool off = false;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (m_.experts(c) && m_.experts(c)->off_card()) off = true;
+    if (off) return core::tier_counts(ts);
     return {lookups_, lookups_, 0, 0};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
-    core::ExpertTier* const t = m_.tier();
-    return core::tier_cards({&t, 1});
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    return core::tier_cards(ts);
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     if (m_.tp2()) return false;   // the tensor pair's store keeps no per-card home map
-    core::ExpertTier* const t = m_.tier();
-    return core::tier_map({&t, 1}, total, homes, routed);
+    const std::vector<core::ExpertTier*> ts = tiers_of(m_);
+    if (!m_.split() || !m_.mtp()) return core::tier_map(ts, total, homes, routed);
+    // Card 0's tier holds its block MoE layers and then the MTP layer, but the map lists every block layer of
+    // every card first and the MTP layer last (core/expert_map.hpp). Move card 0's MTP pairs to the end.
+    std::vector<uint8_t> pair_home, mtp_home;
+    std::vector<uint32_t> lookups, mtp_look;
+    bool any = false;
+    const size_t per = (size_t) std::max(g_.n_expert, 0);
+    for (size_t ci = 0; ci < ts.size(); ++ci) {
+        core::ExpertTier* t = ts[ci];
+        if (!t) continue;
+        std::vector<uint8_t> ch;
+        std::vector<uint32_t> cl;
+        t->expert_pairs(ch, cl);
+        if (ci == 0 && per > 0) {
+            const size_t at = (size_t) std::max(m_.tier_block_layers(0), 0) * per;
+            if (at + per <= ch.size()) {
+                mtp_home.assign(ch.begin() + (ptrdiff_t) at, ch.begin() + (ptrdiff_t) (at + per));
+                if (cl.size() == ch.size()) mtp_look.assign(cl.begin() + (ptrdiff_t) at, cl.begin() + (ptrdiff_t) (at + per));
+                ch.erase(ch.begin() + (ptrdiff_t) at, ch.begin() + (ptrdiff_t) (at + per));
+                if (cl.size() == ch.size() + per) cl.erase(cl.begin() + (ptrdiff_t) at, cl.begin() + (ptrdiff_t) (at + per));
+            }
+        }
+        pair_home.insert(pair_home.end(), ch.begin(), ch.end());
+        lookups.insert(lookups.end(), cl.begin(), cl.end());
+        any = true;
+    }
+    pair_home.insert(pair_home.end(), mtp_home.begin(), mtp_home.end());
+    lookups.insert(lookups.end(), mtp_look.begin(), mtp_look.end());
+    total = (int64_t) pair_home.size();
+    core::expert_map_build(pair_home, lookups, homes, routed);
+    return any;
 }
 
 // The share of the routed experts no card holds (tensor mode; the start's window policy). One card and peer report none.
@@ -251,20 +296,44 @@ double Session::off_card_expert_share() const {
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
     std::string e;
-    core::ExpertTier* t = m_.tier();
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
-    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: " + e};
-    if (low) {
-        t->lend_all();
-    } else {
-        if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
-        t->grow();
+    if (!m_.split()) {
+        core::ExpertTier* t = m_.tier();
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+        if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+        if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        if (low) {
+            t->lend_all();
+        } else {
+            if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
+            t->grow();
+        }
+        if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        expert_slots = t->gpu_slots();
+        return {};
     }
-    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "mistral5: " + e};
-    expert_slots = t->gpu_slots();
+    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    expert_slots = 0;
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        const cudaStream_t st = stream_of(c);
+        core::ExpertTier* t = m_.tier(c);
+        TierExperts* ex = m_.experts(c);
+        if (!t || !ex) continue;
+        if (cudaStreamSynchronize(st) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+        if (!ex->prompt_begin(st, e) || cudaStreamSynchronize(st) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        if (low) {
+            t->lend_all();
+        } else {
+            if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
+            t->grow();
+        }
+        if (!ex->prompt_begin(st, e) || cudaStreamSynchronize(st) != cudaSuccess)
+            return {model::Status::Error, "mistral5: " + e};
+        expert_slots += t->gpu_slots();
+    }
     return {};
 }
 

@@ -1,15 +1,15 @@
 // src/models/mistral5/model.hpp - a loaded Mistral 5 pack: the dense weights on the main card (MXFP8 products as released
-// or rounded once from BF16, the router, the latent projections and the small products BF16), or split between two cards
-// in --gpu-mode tensor, the token embedding in mapped host memory, the routed experts (MXFP4 as released) where
-// core::ExpertTier (one card, peer) or TpExpertStore (tensor) places them.
+// or rounded once from BF16, the router, the latent projections and the small products BF16), the token embedding in
+// mapped host memory, the routed experts (MXFP4 as released) where core::ExpertTier places them.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/model/adapter.hpp"
-#include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/model/split_hooks.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
@@ -38,6 +38,9 @@ constexpr int kMaxDrafts = 3;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
+
+/// The pack's MXFP8 tensor type (GGML_TYPE_MXFP8).
+inline constexpr int kTypeMxfp8 = 46;
 
 /// An MXFP8 matrix (type 46) [rows][K] on the card.
 struct Mx8 {
@@ -95,8 +98,9 @@ class TierExperts;
 class PromptPath;
 class TpPromptPath;
 struct BatchScratch;
+struct SplitShared;
 
-class Mistral5Model final : public model::LoadedModel {
+class Mistral5Model final : public model::LoadedModel, private model::SplitHooks {
 public:
     Mistral5Model();
     ~Mistral5Model() override;
@@ -106,27 +110,35 @@ public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
-
+    std::string gpu_report(int card) const override;
+    /// The dry run of a start (memory_plan.hpp).
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     /// A card's share of the geometry: geo() on one card or peer; in --gpu-mode tensor the DeltaProduct heads, the attention
     /// heads and the MLP width halved.
     const Geometry& local_geo() const { return local_geo_; }
     bool tp2() const { return tp2_; }
-
-    // `rank`: the card of a --gpu-mode tensor pair (0 the main card); one card and peer use rank 0 only.
-    const std::vector<BlockWeights>& blocks(int rank = 0) const { return blocks_[rank]; }
-    const MtpWeights* mtp(int rank = 0) const { return mtp_ ? &mtp_w_[rank] : nullptr; }
+    // `rank`: the card of a --gpu-mode tensor pair (0 the main card); one card, peer and split use rank 0 only.
+    const std::vector<BlockWeights>& blocks(int rank = 0) const { return rank == 0 ? blocks_ : tp_r1_.blocks; }
+    const MtpWeights* mtp(int rank = 0) const {
+        if (!mtp_) return nullptr;
+        return rank == 0 ? &mtp_w_ : &tp_r1_.mtp_w;
+    }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
-    const Mx8& head(int rank = 0) const { return head_[rank]; }
+    const Mx8& head(int rank = 0) const { return rank == 0 ? head_ : tp_r1_.head; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
-    const Mx8& draft_head(int rank = 0) const { return dmap_[rank] ? dhead_[rank] : head_[rank]; }
-    const int32_t* draft_map(int rank = 0) const { return dmap_[rank]; }
-    const uint8_t* head_screen(int rank = 0) const { return head_screen_[rank]; }
+    const Mx8& draft_head(int rank = 0) const {
+        return draft_map(rank) ? (rank == 0 ? dhead_ : tp_r1_.dhead) : head(rank);
+    }
+    const int32_t* draft_map(int rank = 0) const { return rank == 0 ? dmap_ : tp_r1_.dmap; }
+    const uint8_t* head_screen(int rank = 0) const { return rank == 0 ? head_screen_ : tp_r1_.head_screen; }
     /// The main head's 2-bit verify proxy (mx_vhead; null: none).
-    const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
+    const uint8_t* vproxy(int rank = 0) const {
+        return rank >= 0 && (size_t) rank < vproxy_.size() ? vproxy_[(size_t) rank] : nullptr;
+    }
     /// mx_vhead's scratch on one card, which the slots' windows share (the tensor pair's sessions hold their own).
     void* vhead_scratch() const { return vhead_scr_; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
@@ -134,14 +146,58 @@ public:
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
     /// from rows that are some token's.
     void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
-    const float* readout(int rank = 0) const { return readout_[rank]; }
-    const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
+    const float* readout(int rank = 0) const { return rank == 0 ? readout_ : tp_r1_.readout; }
+    const float* output_norm(int rank = 0) const { return rank == 0 ? output_norm_ : tp_r1_.output_norm; }
     KvFmt kv_fmt() const { return kv_; }
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
+    /// The cards the run divides the blocks over: 1, the split's cards with gpu-mode split, or the tensor pair.
+    int cards() const { return tp2_ ? 2 : (split_mode_ ? (int) devices_.size() : 1); }
+    bool split() const { return split_mode_; }
+    bool split_mode() const { return split_mode_; }
+    bool split_same() const { return split_mode_ && split_same_; }
+    /// The card that runs `block` (0 with one card).
+    int card_of_block(size_t block) const;
+    /// Card `card`'s blocks [begin, end).
+    int block_begin(int card) const;
+    int block_end(int card) const;
+    /// Card `card`'s DeltaProduct states and sparse-attention caches: the first global index and the count (the
+    /// whole model on card 0 with one card, 0 for cards without any).
+    int gdp_lo(int card) const { return split_mode_ && card >= 0 && card < (int) gdp_lo_.size() ? gdp_lo_[(size_t) card] : 0; }
+    int gdp_n(int card) const {
+        if (!split_mode_) return card == 0 ? pack_.geo.gdp_layers() : 0;
+        return card >= 0 && card < (int) gdp_n_.size() ? gdp_n_[(size_t) card] : 0;
+    }
+    int sdsa_lo(int card) const { return split_mode_ && card >= 0 && card < (int) sdsa_lo_.size() ? sdsa_lo_[(size_t) card] : 0; }
+    int sdsa_n(int card) const {
+        if (!split_mode_) return card == 0 ? pack_.geo.sdsa_layers() : 0;
+        return card >= 0 && card < (int) sdsa_n_.size() ? sdsa_n_[(size_t) card] : 0;
+    }
+    /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for every card).
+    int card_device(int card) const { return card >= 0 && card < (int) devices_.size() ? devices_[(size_t) card] : device_; }
+    /// The first global MoE layer of card `card`'s tier.
+    int tier_lo(int card) const { return card >= 0 && card < (int) moe_lo_.size() ? moe_lo_[(size_t) card] : 0; }
+    /// The MoE layers of card `card`'s blocks (its tier's MTP layer follows on card 0).
+    int tier_block_layers(int card) const {
+        return card >= 0 && card < (int) tier_n_.size() ? tier_n_[(size_t) card] : pack_.geo.n_moe;
+    }
+    /// The tier layers on card `card`, including the MTP block's on card 0 when it runs.
+    int tier_layers(int card) const { return tier_block_layers(card) + (card == 0 && mtp_ ? 1 : 0); }
+    /// The expert tier descriptor for card `card` (card 0's full model with one card, its layer slice with a split).
+    core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// Global MoE layer `global_moe`'s local tier layer on its card.
+    int moe_local(int global_moe) const;
+    /// The pack expert layer (its Block::moe, or the MTP layer n_moe) of local tier layer `local` on `card`.
+    int tier_expert_layer(int card, int local) const;
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
-    core::ExpertTier* tier() const { return tier_.get(); }
-    TierExperts* experts() const { return experts_.get(); }
+    core::ExpertTier* tier() const { return tier(0); }
+    core::ExpertTier* tier(int card) const {
+        return card >= 0 && card < (int) tiers_.size() ? tiers_[(size_t) card].get() : nullptr;
+    }
+    TierExperts* experts() const { return experts(0); }
+    TierExperts* experts(int card) const {
+        return card >= 0 && card < (int) experts_.size() ? experts_[(size_t) card].get() : nullptr;
+    }
     /// --gpu-mode tensor: the experts split between the pair's cards and RAM (null otherwise).
     TpExpertStore* tp_experts() const { return tp_experts_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
@@ -157,28 +213,37 @@ public:
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
     int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
-    /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
-    int verify_rows() const { return verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
-    cudaStream_t stream(int rank = 0) const { return stream_[rank]; }
+    cudaStream_t stream(int rank = 0) const { return rank == 0 ? stream_ : tp_r1_.stream; }
     /// A window's routed experts run beside its mixer on side() (forked and joined with these events, one window at a time).
-    cudaStream_t side(int rank = 0) const { return side_[rank]; }
-    cudaEvent_t fork_ev(int rank = 0) const { return fork_ev_[rank]; }
-    cudaEvent_t join_ev(int rank = 0) const { return join_ev_[rank]; }
-    PromptPath& prompt() const { return *prompt_; }
+    cudaStream_t side(int rank = 0) const { return rank == 0 ? side_ : tp_r1_.side; }
+    cudaEvent_t fork_ev(int rank = 0) const { return rank == 0 ? fork_ev_ : tp_r1_.fork_ev; }
+    cudaEvent_t join_ev(int rank = 0) const { return rank == 0 ? join_ev_ : tp_r1_.join_ev; }
+    PromptPath& prompt() const { return prompt(0); }
+    PromptPath& prompt(int card) const { return *prompts_[(size_t) card]; }
+    int prompt_count() const { return (int) prompts_.size(); }
+    const std::vector<std::unique_ptr<PromptPath>>& prompts() const { return prompts_; }
     /// --gpu-mode tensor: the pair's prompt path (prompt() is not made).
     TpPromptPath& tp_prompt() const { return *tp_prompt_; }
-    BatchScratch& batch(int rank = 0) const { return *batch_[rank]; }
+    BatchScratch& batch(int rank = 0) const { return rank == 0 ? *batch_ : *tp_r1_.batch; }
+    /// The split's per-card state and hand-off (null with one card or a peer run).
+    SplitShared* split_shared() const { return split_shared_.get(); }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md). In
-    /// --gpu-mode tensor each card of the pair has its own, of the same cells.
-    core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
+    /// Card `card`'s KV pool: one conversation of its cells and every slot's state (continuous.md).
+    core::SharedKvPool& kv_pool() const { return kv_pool(0); }
+    core::SharedKvPool& kv_pool(int card) const { return *kv_pools_[(size_t) card]; }
+    /// The device bytes KV growth leaves free on card `card` for a prompt chunk (card 0's is prompt_room()).
+    uint64_t prompt_reserve_bytes() const { return prompt_reserve_bytes(0); }
+    uint64_t prompt_reserve_bytes(int card) const {
+        return card >= 0 && card < (int) prompt_reserve_card_.size() ? prompt_reserve_card_[(size_t) card] : 0;
+    }
     int reserve_mib() const { return reserve_mib_; }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
     uint64_t prompt_room() const;
+    uint64_t prompt_room(int card) const;
 
     // --gpu-mode tensor: the pair's link, the second card's thread, the launch gate and the exchanges' sync pairs (decode
     // window, the routed latent beside it, the drafter, the prompt).
@@ -196,6 +261,15 @@ public:
     void tp_recover_or_exit(int wait_ms);
 
 private:
+    // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
+    model::SplitSpec split_spec(const model::GpuCards& c) const override;
+    bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
+    std::string split_part(size_t card) const override;
+
+    struct DevBuf {
+        void* ptr = nullptr;
+        int device = 0;
+    };
     struct KSplitJob {
         uint64_t stage_off = 0;
         void* dst0 = nullptr;
@@ -203,7 +277,21 @@ private:
         int64_t rows = 0;
         uint64_t row_bytes = 0;
     };
-
+    /// --gpu-mode tensor rank 1's copy of the model state; rank 0 uses the one-card fields above.
+    struct TpRank1 {
+        std::vector<BlockWeights> blocks;
+        MtpWeights mtp_w;
+        Mx8 head;
+        Mx8 dhead;
+        int32_t* dmap = nullptr;
+        uint8_t* head_screen = nullptr;
+        const float* readout = nullptr;
+        const float* output_norm = nullptr;
+        int32_t* dctx_ids = nullptr;
+        cudaStream_t stream = nullptr, side = nullptr;
+        cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+        std::unique_ptr<BatchScratch> batch;
+    };
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
@@ -211,9 +299,14 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes, int rank = 0);
-    bool pack_paired_downs(int rank, std::string& err);
+    /// Repack `card`'s blocks' down weights (and the MTP block's on card 0) into the paired layout the solo-window
+    /// decode kernels read; nothing for a model with more than one slot per card.
+    bool pack_paired_downs(int card, std::string& err);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
+    bool open_tier(const model::LoadRequest& req, const std::vector<uint64_t>& need, core::LoadPlan& reads, std::string& err);
+    bool open_tier_cards(const model::LoadRequest& req, const Sizing& sizing, const std::vector<uint64_t>& need,
+                         core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor
     model::Result plan_tp2(const model::LoadRequest& req, core::LoadPlan& reads, int file);
@@ -262,48 +355,57 @@ private:
     std::vector<uint8_t> kshard_stage_;   // the K-split products' rows read whole, then split between the cards
     std::vector<KSplitJob> ksplit_jobs_;
     uint64_t head_file_off_ = 0;
-    std::vector<BlockWeights> blocks_[2];
-    MtpWeights mtp_w_[2];
+    std::vector<BlockWeights> blocks_;
+    MtpWeights mtp_w_;
     bool mtp_ = false;
     int drafts_ = 0;
-    std::vector<void*> dev_[2];
+    std::vector<DevBuf> dev_;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
-    Mx8 head_[2];
-    Mx8 dhead_[2];
-    int32_t* dmap_[2] = {};
-    uint8_t* head_screen_[2] = {};       // the draft head's 2-bit copy (mx_screen)
-    uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead)
-    void* vhead_scr_ = nullptr;          // its scratch on one card
-    spec::DraftCtx dctx_;                // the subset head's spare rows: after its dbase_ own
+    Mx8 head_;
+    Mx8 dhead_;
+    int32_t* dmap_ = nullptr;
+    uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
+    std::vector<uint8_t*> vproxy_;      // the main head's 2-bit verify proxy (mx_vhead)
+    void* vhead_scr_ = nullptr;        // its scratch on one card
+    spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
-    int32_t* dctx_ids_[2] = {};          // the spare rows' tokens, staged for their gather
-    int32_t* dctx_host_ = nullptr;       // page-locked: their copy's source
-    uint8_t* dctx_row_host_ = nullptr;   // tensor mode over the host link: the spare rows read from the file
+    int32_t* dctx_ids_ = nullptr;      // the spare rows' tokens, staged for their gather
+    int32_t* dctx_host_ = nullptr;     // page-locked: their copy's source
+    uint8_t* dctx_row_host_ = nullptr; // tensor mode over the host link: the spare rows read from the file
     std::vector<int32_t> dvocab_init_ids_;   // tensor mode over the host link: the draft head's tokens for attach
     std::mutex dctx_mu_;
-    const float* readout_[2] = {};
-    const float* output_norm_[2] = {};
+    const float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
-    uint64_t prompt_reserve_bytes_ = 0;
-    std::unique_ptr<core::ExpertTier> tier_;
-    std::unique_ptr<TierExperts> experts_;
+    std::vector<uint64_t> prompt_reserve_card_;
+    std::vector<std::unique_ptr<core::ExpertTier>> tiers_;
+    std::vector<std::unique_ptr<TierExperts>> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
-    float* tier_rows_ = nullptr;
+    std::vector<float*> tier_rows_;
+    mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool every card's tier joins
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
     int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows;
-    cudaStream_t stream_[2] = {}, side_[2] = {};
-    cudaEvent_t fork_ev_[2] = {}, join_ev_[2] = {};
-    std::unique_ptr<PromptPath> prompt_;
+    cudaStream_t stream_ = nullptr, side_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
+    std::vector<std::unique_ptr<PromptPath>> prompts_;
     std::unique_ptr<TpPromptPath> tp_prompt_;
-    std::unique_ptr<BatchScratch> batch_[2];
-    mutable core::SharedKvPool kv_pool_[2];
+    std::unique_ptr<BatchScratch> batch_;
+    mutable std::vector<std::unique_ptr<core::SharedKvPool>> kv_pools_;
+    std::unique_ptr<SplitShared> split_shared_;
+    TpRank1 tp_r1_;
+    // ---- gpu-mode split: the cut, the cards' devices and the per-card index maps
+    std::vector<int> cut_first_, devices_, moe_lo_, tier_n_, gdp_lo_, gdp_n_, sdsa_lo_, sdsa_n_;
+    std::vector<uint64_t> split_need_;
+    mutable std::vector<uint64_t> split_room_;
+    mutable model::SplitSpec split_spec_;
+    const model::LoadRequest* req_ = nullptr;
+    bool split_same_ = false, split_mode_ = false;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
@@ -353,5 +455,17 @@ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& 
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
 /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+/// The dry run over an already opened pack (no file read): `Mistral5Model::plan_memory` reads the pack and calls this.
+void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack, model::MemoryPlan& p);
+/// The device bytes of one card's window Work for `rows` rows.
+uint64_t card_window_bytes(const Geometry& g, int card, int rows, int64_t context);
+/// The device bytes of one split card's batch scratch for `rows` batch rows and `caches` local cache rows (its sparse
+/// attention caches and, on card 0, the MTP block's slot when the model has MTP).
+uint64_t batch_card_bytes(const Geometry& g, int rows, int64_t context, int caches);
+/// The device bytes of one split card's batch row tables alone (no Work or staging).
+uint64_t batch_card_table_bytes(const Geometry& g, int caches);
+/// Card 0's main-only shared batch scratch: the solo window Work, the MTP chain scratch when `mtp`, the log probabilities'
+/// scratch, and with batch rows the logits, the batched drafter scratch, draws and picks.
+uint64_t batch_main_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
 
 }  // namespace basalt::models::mistral5

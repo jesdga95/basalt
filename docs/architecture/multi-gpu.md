@@ -182,7 +182,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Muse Glimmer 1.5 | refused (dense: no experts to lend) | 8 cards | refused |
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
-| Mistral 5 Nano | 6 cards: experts by layer block | refused | refused |
+| Mistral 5 Nano | 6 cards: experts by layer block | 6 cards | refused |
 
 `peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM, Mistral 5) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
@@ -204,6 +204,11 @@ Model-specific peer behaviour worth knowing when extending:
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
   there after the main card's own taps, in their order, so the drafts are those of one card.
+- **Mistral 5 Nano** split: card 0 keeps the embedding, head, MTP drafter and vision tower; each card holds its layers'
+  weights, KV and DeltaProduct state and its own expert tier. A window launches its blocks directly per card (no graph
+  capture yet), handing the fp32 residual streams across cards through mapped page-locked memory with per-card streams and
+  events; a prompt chunk runs each card's prompt path in turn, the streams crossing card to card through a verified device copy
+  or mapped page-locked host memory, and card 0 finishes the norm and MTP history.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

@@ -72,7 +72,7 @@ bool TpPromptPath::init(std::string& err) {
         return false;
     }
     m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0); }, [&] { warm_rank_pf(m_, tp_->rk[1], 1); });
-    if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * m_.verify_rows()) * 4, cudaHostAllocPortable) !=
+    if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * m_.window_rows()) * 4, cudaHostAllocPortable) !=
         cudaSuccess) {
         tp_->io_h = nullptr;
         err = "cannot pin tensor-mode prompt staging";
@@ -427,7 +427,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         ++S;
     }
     if (S == 0) S = 1;
-    const int vr = m_.verify_rows();   // a window's rows: the MTP bridge rows' stride, and a tail that runs as windows
+    const int vr = m_.window_rows();   // a window's rows: the MTP bridge rows' stride, and a tail that runs as windows
     if (S > 1 && rows - (S - 1) * R <= vr) --S;
     rows = std::min(rows, std::min(cap_rows, S * R));
 
@@ -487,9 +487,10 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         const cudaStream_t st = m_.stream(rank);
         const bk::TpSync& sync = m_.tp_pf(rank);
         const auto& blocks = m_.blocks(rank);
-        const auto& caches = rank == 0 ? sess.caches_ : sess.r1_.caches;
-        float* rgs = rank == 0 ? sess.gs_ : sess.r1_.gs;
-        float* rgconv = rank == 0 ? sess.gconv_ : sess.r1_.gconv;
+        const CardSession& c0 = sess.card_state(0);
+        const auto& caches = rank == 0 ? c0.caches_ : sess.r1_.caches;
+        float* rgs = rank == 0 ? c0.gs_ : sess.r1_.gs;
+        float* rgconv = rank == 0 ? c0.gconv_ : sess.r1_.gconv;
         float* rh_last = rank == 0 ? sess.h_last_ : sess.r1_.h_last;
         const SdsaCache& mc = rank == 0 ? sess.mtp_cache_ : sess.r1_.mtp_cache;
         const bool fp8_ag = tp_->fp8_ag;

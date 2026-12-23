@@ -109,6 +109,10 @@ struct ExpertTierSpec {
     /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
+    /// Optional per-local-layer indices into the full profile, for a slice that is not contiguous (a split card whose
+    /// last layer is the model's MTP layer). When non-empty its size must equal `n_layers` and `load_rank` uses these
+    /// indices in place of `profile_layer_lo`'s contiguous range.
+    std::vector<int> profile_layer_ids;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;

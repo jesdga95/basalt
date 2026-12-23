@@ -1,5 +1,6 @@
 // CPU checks for tensor expert placement and the shared pinned-memory limit.
 #include "models/mistral5/tp_limits.hpp"
+#include "models/mistral5/pack.hpp"
 
 #include <cstdio>
 #include <numeric>
@@ -54,5 +55,25 @@ int main() {
     CHECK(!tp_ram_fits(36 * mib, 0, staging - 1, staging, reserve, err));
     CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
     CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
+    Pack pack;
+    pack.geo.blocks = {{0, Kind::Mlp, -1}, {1, Kind::Gdp, 0}, {2, Kind::Sdsa, 1}};
+    const auto add = [&](const char* name, uint64_t bytes) {
+        TensorRef t;
+        t.bytes = bytes;
+        pack.tensors[name] = t;
+    };
+    add("blk.0.ffn_down", 10);
+    add("blk.1.gdp_out", 20);
+    add("blk.1.moe_lat_up", 30);
+    add("blk.1.shexp_down", 40);
+    add("blk.2.attn_out", 50);
+    add("blk.2.moe_lat_up", 60);
+    add("blk.2.shexp_down", 70);
+    add("mtp.attn_out", 80);
+    add("mtp.moe_lat_up", 90);
+    add("mtp.shexp_down", 100);
+    CHECK(ksplit_staging_bytes(pack, false) == 280);
+    CHECK(ksplit_staging_bytes(pack, true) == 550);
+
     std::puts("tensor expert limits OK");
 }

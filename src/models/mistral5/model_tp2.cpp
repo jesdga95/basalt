@@ -37,7 +37,6 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kModuleRoom = 0;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
-constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
@@ -101,7 +100,6 @@ void Mistral5Model::tp_recover_or_exit(int wait_ms) {
     basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
     basalt::platform::hard_exit(1);
 }
-
 bool Mistral5Model::small_rep_tp2(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file,
                                   const float*& p0, const float*& p1, std::string& err) {
     const TensorRef* t = pack_.find(name);
@@ -121,7 +119,6 @@ bool Mistral5Model::small_rep_tp2(const std::string& name, uint64_t floats, core
     p1 = static_cast<const float*>(d1);
     return true;
 }
-
 bool Mistral5Model::small_split_tp2(const std::string& name, const std::vector<uint64_t>& sec_floats,
                                     core::LoadPlan& reads, int file, const float*& p0, const float*& p1,
                                     std::string& err) {
@@ -157,7 +154,6 @@ bool Mistral5Model::small_split_tp2(const std::string& name, const std::vector<u
     p1 = reinterpret_cast<const float*>(d1);
     return true;
 }
-
 bool Mistral5Model::ports_rep_tp2(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p0,
                                   Ports& p1, std::string& err) {
     const std::string n = b + port;
@@ -165,7 +161,6 @@ bool Mistral5Model::ports_rep_tp2(const std::string& b, const char* port, core::
            small_rep_tp2(n + "_write", kStreams, reads, file, p0.write, p1.write, err) &&
            small_rep_tp2(n + "_retain", kStreams, reads, file, p0.retain, p1.retain, err);
 }
-
 bool Mistral5Model::mx8_rep_tp2(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mx8& m0, Mx8& m1, std::string& err) {
     const TensorRef* t = pack_.find(name);
@@ -186,7 +181,6 @@ bool Mistral5Model::mx8_rep_tp2(const std::string& name, int64_t rows, int64_t K
     weight_bytes_ += t->bytes;   // per-rank dense byte counter
     return true;
 }
-
 bool Mistral5Model::mx8_rows_tp2(const std::string& name, int64_t full_rows, int64_t K,
                                  const std::vector<int64_t>& sec_rows, core::LoadPlan& reads, int file, Mx8& m0,
                                  Mx8& m1, std::string& err) {
@@ -227,7 +221,6 @@ bool Mistral5Model::mx8_rows_tp2(const std::string& name, int64_t full_rows, int
     weight_bytes_ += local_bytes;
     return true;
 }
-
 bool Mistral5Model::mx8_qkv_tp2(const std::string& name, int64_t q_rows, int64_t kv_rows, int64_t K,
                                 core::LoadPlan& reads, int file, Mx8& m0, Mx8& m1, std::string& err) {
     const int64_t full_rows = q_rows + kv_rows;
@@ -253,13 +246,11 @@ bool Mistral5Model::mx8_qkv_tp2(const std::string& name, int64_t q_rows, int64_t
     add_dev_read(reads, file, t->offset + q_half_b, q_half_b, d1, dev1_);
     add_dev_read(reads, file, t->offset + (uint64_t) q_rows * rb, kv_b, d0 + q_half_b, device_);
     add_dev_peer(reads, d0 + q_half_b, device_, kv_b, d1 + q_half_b, dev1_);
-
     m0 = {d0, local_rows, K};
     m1 = {d1, local_rows, K};
     weight_bytes_ += local_bytes;
     return true;
 }
-
 bool Mistral5Model::mx8_ksplit_tp2(const std::string& name, int64_t rows, int64_t full_K, core::LoadPlan& reads,
                                    int file, Mx8& m0, Mx8& m1, std::string& err) {
     const int64_t half_K = full_K / 2;
@@ -278,7 +269,7 @@ bool Mistral5Model::mx8_ksplit_tp2(const std::string& name, int64_t rows, int64_
         return false;
     }
     const uint64_t off = kshard_stage_.size();
-    kshard_stage_.resize(off + t->bytes);
+    if (!append_kshard_stage(kshard_stage_, t->bytes, err)) return false;
     ksplit_jobs_.push_back({off, d0, d1, rows, rb});
     // Host LoadItems are queued in plan_tp2 once kshard_stage_'s final buffer address is fixed.
     (void) reads;
@@ -288,7 +279,6 @@ bool Mistral5Model::mx8_ksplit_tp2(const std::string& name, int64_t rows, int64_
     weight_bytes_ += local_bytes;
     return true;
 }
-
 bool Mistral5Model::bf16_rep_tp2(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                  Bf16& m0, Bf16& m1, std::string& err) {
     const TensorRef* t = pack_.find(name);
@@ -309,7 +299,6 @@ bool Mistral5Model::bf16_rep_tp2(const std::string& name, int64_t rows, int64_t 
     weight_bytes_ += t->bytes;
     return true;
 }
-
 bool Mistral5Model::bf16_rows_tp2(const std::string& name, int64_t full_rows, int64_t K,
                                   const std::vector<int64_t>& sec_rows, core::LoadPlan& reads, int file, Bf16& m0,
                                   Bf16& m1, std::string& err) {
@@ -366,7 +355,7 @@ bool Mistral5Model::bf16_ksplit_tp2(const std::string& name, int64_t rows, int64
         return false;
     }
     const uint64_t off = kshard_stage_.size();
-    kshard_stage_.resize(off + t->bytes);
+    if (!append_kshard_stage(kshard_stage_, t->bytes, err)) return false;
     ksplit_jobs_.push_back({off, d0, d1, rows, rb});
     (void) reads;
     (void) file;
@@ -447,14 +436,14 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
     auto* m0 = static_cast<int32_t*>(device_buf(m0_bytes, 0));
     auto* w1 = static_cast<uint8_t*>(device_buf(w1_bytes, 1));
     auto* m1 = static_cast<int32_t*>(device_buf(m1_bytes, 1));
-    dctx_ids_[1] = static_cast<int32_t*>(device_buf((uint64_t) kDraftCtxRows * 4, 1));
+    tp_r1_.dctx_ids = static_cast<int32_t*>(device_buf((uint64_t) kDraftCtxRows * 4, 1));
     bool cp0 = false, cp1 = false;
-    if (w0 && m0 && w1 && m1 && dctx_ids_[1]) {
+    if (w0 && m0 && w1 && m1 && tp_r1_.dctx_ids) {
         tp_worker_->run_pair(
             [&] { cp0 = cudaMemcpy(m0, ids.data(), (size_t) m0_bytes, cudaMemcpyHostToDevice) == cudaSuccess; },
             [&] { cp1 = cudaMemcpy(m1, ids.data() + n0, (size_t) m1_bytes, cudaMemcpyHostToDevice) == cudaSuccess; });
     }
-    if (!w0 || !m0 || !w1 || !m1 || !dctx_ids_[1] || !cp0 || !cp1 ||
+    if (!w0 || !m0 || !w1 || !m1 || !tp_r1_.dctx_ids || !cp0 || !cp1 ||
         cudaHostAlloc((void**) &dctx_host_, (size_t) kDraftCtxRows * 4, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         err = "out of memory for the tensor-mode sharded draft head";
@@ -469,10 +458,10 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
             return false;
         }
     }
-    dhead_[0] = {w0, n0, K};
-    dhead_[1] = {w1, n1, K};
-    dmap_[0] = m0;
-    dmap_[1] = m1;
+    dhead_ = {w0, n0, K};
+    tp_r1_.dhead = {w1, n1, K};
+    dmap_ = m0;
+    tp_r1_.dmap = m1;
     basalt::log::info("basalt mistral5",
                       "tensor-mode sharded draft head: %lld + %lld of %d tokens across GPU %d/%d (%s, %.0f + %.0f MiB)",
                       (long long) n0, (long long) n1, V, device_, dev1_, path.c_str(),
@@ -554,6 +543,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     dev1_ = req.gpus.cards[1].device;
     if (dev1_ == device_) return fail("--gpu-mode tensor requires two distinct CUDA devices");
     tp2_ = true;
+    devices_ = {device_, dev1_}; vproxy_.assign(2, nullptr);
     local_geo_ = g;
     local_geo_.gdp.heads = g.gdp.heads / 2;
     local_geo_.n_head = g.n_head / 2;
@@ -611,18 +601,18 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
 
     // bk::tp_head_striped(V): 128-row blocks alternate between the cards (sections of 256 rows, 128 to each)
     if (!mx8_rows_tp2("output", V, E, std::vector<int64_t>(V % 256 ? 1 : V / 256, V % 256 ? V : 256), reads, file,
-                      head_[0], head_[1], err) ||
-        !small_rep_tp2("output_norm", (uint64_t) E, reads, file, output_norm_[0], output_norm_[1], err) ||
-        !small_rep_tp2("readout", kStreams, reads, file, readout_[0], readout_[1], err))
+                      head_, tp_r1_.head, err) ||
+        !small_rep_tp2("output_norm", (uint64_t) E, reads, file, output_norm_, tp_r1_.output_norm, err) ||
+        !small_rep_tp2("readout", kStreams, reads, file, readout_, tp_r1_.readout, err))
         return fail(err);
 
     const GdpShape& gs = g.gdp;
     int n_gdp = 0, n_sdsa = 0;
-    blocks_[0].assign(g.blocks.size(), BlockWeights{});
-    blocks_[1].assign(g.blocks.size(), BlockWeights{});
+    blocks_.assign(g.blocks.size(), BlockWeights{});
+    tp_r1_.blocks.assign(g.blocks.size(), BlockWeights{});
     for (size_t i = 0; i < g.blocks.size(); ++i) {
-        BlockWeights& w0 = blocks_[0][i];
-        BlockWeights& w1 = blocks_[1][i];
+        BlockWeights& w0 = blocks_[i];
+        BlockWeights& w1 = tp_r1_.blocks[i];
         w0.b = w1.b = g.blocks[i];
         const std::string b = "blk." + std::to_string(w0.b.layer) + ".";
         if (w0.b.kind == Kind::Mlp) {
@@ -680,7 +670,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     }
 
     if (want_mtp) {
-        MtpWeights &m0 = mtp_w_[0], &m1 = mtp_w_[1];
+        MtpWeights &m0 = mtp_w_, &m1 = tp_r1_.mtp_w;
         const std::string b = "mtp.";
         const size_t jn0 = ksplit_jobs_.size();
         if (!small_rep_tp2(b + "enorm", (uint64_t) E, reads, file, m0.enorm, m1.enorm, err) ||
@@ -703,11 +693,11 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
         if (!draft_vocab_tp2(err)) return fail(err);
-        const size_t sb0 = bk::mx_screen_bytes((int) E, dhead_[0].rows);
-        const size_t sb1 = bk::mx_screen_bytes((int) E, dhead_[1].rows);
+        const size_t sb0 = bk::mx_screen_bytes((int) E, dhead_.rows);
+        const size_t sb1 = bk::mx_screen_bytes((int) E, tp_r1_.dhead.rows);
         if (!bk::mx_screen_supported((int) E) ||
-            !(head_screen_[0] = static_cast<uint8_t*>(device_buf(sb0, 0))) ||
-            !(head_screen_[1] = static_cast<uint8_t*>(device_buf(sb1, 1))))
+            !(head_screen_ = static_cast<uint8_t*>(device_buf(sb0, 0))) ||
+            !(tp_r1_.head_screen = static_cast<uint8_t*>(device_buf(sb1, 1))))
             return fail("tensor-mode sharded draft head 2-bit screen out of VRAM");
     }
 
@@ -717,17 +707,27 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     batch_rows_ = 0;
     verify_rows_ = sz.verify_rows;
     // the main head's 2-bit verify proxy, split as the head is
-    const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
-                            bk::mx_vhead_supported((int) E, (int) head_[1].rows, verify_rows_);
+    const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_.rows, verify_rows_) &&
+                            bk::mx_vhead_supported((int) E, (int) tp_r1_.head.rows, verify_rows_);
     if (want_vhead) {
-        const size_t vb0 = bk::mx_vproxy_bytes((int) E, head_[0].rows);
-        const size_t vb1 = bk::mx_vproxy_bytes((int) E, head_[1].rows);
+        const size_t vb0 = bk::mx_vproxy_bytes((int) E, head_.rows);
+        const size_t vb1 = bk::mx_vproxy_bytes((int) E, tp_r1_.head.rows);
         vproxy_[0] = static_cast<uint8_t*>(device_buf(vb0, 0));
         vproxy_[1] = static_cast<uint8_t*>(device_buf(vb1, 1));
         if (!vproxy_[0] || !vproxy_[1]) {
-            if (vproxy_[0] && !dev_[0].empty() && dev_[0].back() == vproxy_[0]) { cudaFree(vproxy_[0]); dev_[0].pop_back(); }
-            if (vproxy_[1] && !dev_[1].empty() && dev_[1].back() == vproxy_[1]) {
-                tp_worker_->run([p = vproxy_[1]] { cudaFree(p); }); dev_[1].pop_back();
+            for (void* p : {vproxy_[0], vproxy_[1]}) {
+                if (!p) continue;
+                for (auto it = dev_.begin(); it != dev_.end(); ++it)
+                    if (it->ptr == p) {
+                        if (it->device == dev1_ && tp_worker_ && tp_worker_->active())
+                            tp_worker_->run([&] { cudaFree(p); });
+                        else {
+                            const core::OnDevice on(it->device);
+                            cudaFree(p);
+                        }
+                        dev_.erase(it);
+                        break;
+                    }
             }
             vproxy_[0] = vproxy_[1] = nullptr;
             basalt::log::warn("basalt mistral5", "tensor-mode mx_vhead proxy skipped (insufficient VRAM)");
@@ -769,8 +769,10 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
     const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
     const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
-    kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
+    kv_pools_.clear();
+    for (int r = 0; r < 2; ++r) kv_pools_.push_back(std::make_unique<core::SharedKvPool>());
+    kv_pool(0).pool.set_budget(cells + slot_fixed + (4ull << 20));
+    kv_pool(1).pool.set_budget(cells + slot_fixed + (4ull << 20));
     const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
@@ -819,7 +821,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.expert_cache = req.expert_cache;
     ecfg.diag_tier_vram = req.diag_tier_vram;
     ecfg.resident_budget = req.resident_budget;
-    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_);
+    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_) + kshard_stage_.size();
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
@@ -856,16 +858,21 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
     auto init_rank = [&](int r, std::string& er) -> bool {
         int prio_lo = 0, prio_hi = 0;
         cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-        if (cudaStreamCreateWithFlags(&stream_[r], cudaStreamNonBlocking) != cudaSuccess ||
-            cudaStreamCreateWithPriority(&side_[r], cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
-            cudaEventCreateWithFlags(&fork_ev_[r], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&join_ev_[r], cudaEventDisableTiming) != cudaSuccess) {
+        cudaStream_t& st = r == 0 ? stream_ : tp_r1_.stream;
+        cudaStream_t& sd = r == 0 ? side_ : tp_r1_.side;
+        cudaEvent_t& fe = r == 0 ? fork_ev_ : tp_r1_.fork_ev;
+        cudaEvent_t& je = r == 0 ? join_ev_ : tp_r1_.join_ev;
+        std::unique_ptr<BatchScratch>& batch = r == 0 ? batch_ : tp_r1_.batch;
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&sd, cudaStreamNonBlocking, prio_hi) != cudaSuccess ||
+            cudaEventCreateWithFlags(&fe, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&je, cudaEventDisableTiming) != cudaSuccess) {
             er = "cannot create streams/events on GPU " + std::to_string(device(r));
             return false;
         }
-        batch_[r] = std::make_unique<BatchScratch>();
+        batch = std::make_unique<BatchScratch>();
         bk::moe_plan_warm(pack_.geo.n_expert);
-        return batch_init(*batch_[r], local_geo_, 0, verify_rows_, ctx_, 1, mtp_, er, /*need_lp=*/r == 0,
+        return batch_init(*batch, local_geo_, 0, verify_rows_, ctx_, 1, mtp_, er, /*need_lp=*/r == 0,
                           /*need_draft_screen=*/true, /*need_draft_logits=*/false);
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });
@@ -881,20 +888,22 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
     std::string err;
     if (!tp_experts_->attach(*tp_worker_, err)) return {model::Status::Error, "mistral5: " + err};
 
-    // Gather BOTH ranks' sharded draft head rows from vocab-sharded head_[0] & head_[1] in parallel.
-    if (dmap_[0] && dmap_[1]) {
+    // Gather BOTH ranks' sharded draft head rows from the vocab-sharded head copies in parallel.
+    if (dmap_ && tp_r1_.dmap) {
         const int64_t rb = (int64_t) mx8_bytes(1, pack_.geo.n_embd);
         if (tp_link_ == bk::TpLink::P2P) {
             bool g0 = false, g1 = false;
             auto gather = [&](int r, bool& ok) {
-                gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dmap_[r], dhead_[r].rows,
-                                const_cast<uint8_t*>(dhead_[r].w), nullptr, bk::tp_head_striped(pack_.geo.n_vocab));
+                const int32_t* dm = r == 0 ? dmap_ : tp_r1_.dmap;
+                Mx8& dh = r == 0 ? dhead_ : tp_r1_.dhead;
+                gather_rows_tp2(head_.w, tp_r1_.head.w, head_.rows, rb, dm, dh.rows,
+                                const_cast<uint8_t*>(dh.w), nullptr, bk::tp_head_striped(pack_.geo.n_vocab));
                 ok = cudaDeviceSynchronize() == cudaSuccess;
             };
             tp_worker_->run_pair([&] { gather(0, g0); }, [&] { gather(1, g1); });
             if (!g0 || !g1) return {model::Status::Error, "mistral5: tensor-mode sharded draft head gather failed"};
         } else {
-            const int64_t n0 = dhead_[0].rows, n1 = dhead_[1].rows, n = n0 + n1;
+            const int64_t n0 = dhead_.rows, n1 = tp_r1_.dhead.rows, n = n0 + n1;
             std::vector<uint8_t> tmp((size_t) n * (size_t) rb);
             for (int64_t i = 0; i < n; ++i) {
                 const uint64_t id = (uint64_t) dvocab_init_ids_[(size_t) i];
@@ -906,21 +915,21 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
             dvocab_init_ids_.shrink_to_fit();
             bool u0 = false, u1 = false;
             tp_worker_->run_pair(
-                [&] { u0 = cudaMemcpy(const_cast<uint8_t*>(dhead_[0].w), tmp.data(), (size_t) n0 * (size_t) rb, cudaMemcpyHostToDevice) == cudaSuccess; },
-                [&] { u1 = cudaMemcpy(const_cast<uint8_t*>(dhead_[1].w), tmp.data() + (size_t) n0 * (size_t) rb, (size_t) n1 * (size_t) rb, cudaMemcpyHostToDevice) == cudaSuccess; });
+                [&] { u0 = cudaMemcpy(const_cast<uint8_t*>(dhead_.w), tmp.data(), (size_t) n0 * (size_t) rb, cudaMemcpyHostToDevice) == cudaSuccess; },
+                [&] { u1 = cudaMemcpy(const_cast<uint8_t*>(tp_r1_.dhead.w), tmp.data() + (size_t) n0 * (size_t) rb, (size_t) n1 * (size_t) rb, cudaMemcpyHostToDevice) == cudaSuccess; });
             if (!u0 || !u1) return {model::Status::Error, "mistral5: tensor-mode host sharded draft head upload failed"};
         }
     }
 
-    if (head_screen_[0] && head_screen_[1]) {
+    if (head_screen_ && tp_r1_.head_screen) {
         bool p0 = false, p1 = false;
         tp_worker_->run_pair(
             [&] {
-                bk::mx_screen_pack(draft_head(0).w, (int) pack_.geo.n_embd, draft_head(0).rows, head_screen_[0], nullptr);
+                bk::mx_screen_pack(draft_head(0).w, (int) pack_.geo.n_embd, draft_head(0).rows, head_screen_, nullptr);
                 p0 = cudaDeviceSynchronize() == cudaSuccess;
             },
             [&] {
-                bk::mx_screen_pack(draft_head(1).w, (int) pack_.geo.n_embd, draft_head(1).rows, head_screen_[1], nullptr);
+                bk::mx_screen_pack(draft_head(1).w, (int) pack_.geo.n_embd, draft_head(1).rows, tp_r1_.head_screen, nullptr);
                 p1 = cudaDeviceSynchronize() == cudaSuccess;
             });
         if (!p0 || !p1) return {model::Status::Error, "mistral5: tensor-mode sharded draft head 2-bit screen pack failed"};
@@ -928,8 +937,8 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
     if (vproxy_[0] && vproxy_[1]) {
         bool p0 = false, p1 = false;
         tp_worker_->run_pair(
-            [&] { bk::mx_vproxy_pack(head_[0].w, (int) pack_.geo.n_embd, head_[0].rows, vproxy_[0], nullptr); p0 = cudaDeviceSynchronize() == cudaSuccess; },
-            [&] { bk::mx_vproxy_pack(head_[1].w, (int) pack_.geo.n_embd, head_[1].rows, vproxy_[1], nullptr); p1 = cudaDeviceSynchronize() == cudaSuccess; });
+            [&] { bk::mx_vproxy_pack(head_.w, (int) pack_.geo.n_embd, head_.rows, vproxy_[0], nullptr); p0 = cudaDeviceSynchronize() == cudaSuccess; },
+            [&] { bk::mx_vproxy_pack(tp_r1_.head.w, (int) pack_.geo.n_embd, tp_r1_.head.rows, vproxy_[1], nullptr); p1 = cudaDeviceSynchronize() == cudaSuccess; });
         if (!p0 || !p1) return {model::Status::Error, "mistral5: tensor-mode sharded mx_vhead proxy pack failed"};
     }
     bool dp0 = false, dp1 = false; std::string de0, de1;
@@ -944,9 +953,9 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
     return {};
 }
 
-// All dynamic spare rows live on Rank 1 ([n0..n)); updates enqueue on stream_[1] before draft_chain launches.
+// All dynamic spare rows live on Rank 1 ([n0..n)); updates enqueue on tp_r1_.stream before draft_chain launches.
 void Mistral5Model::draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick) {
-    if (!dctx_.on() || !head_screen_[1]) return;
+    if (!dctx_.on() || !tp_r1_.head_screen) return;
     const std::lock_guard<std::mutex> lock(dctx_mu_);
     if (prompt) dctx_.prompt(prompt, n);
     if (pick >= 0) dctx_.note(pick);
@@ -954,18 +963,18 @@ void Mistral5Model::draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick
     const std::vector<int32_t> ids = dctx_.take(prompt ? 1 : kDraftCtxMin, 1);
     if (ids.empty()) return;
     const int64_t k = (int64_t) ids.size(), off = at - dbase_;
-    const int64_t local_at = at - dhead_[0].rows;
+    const int64_t local_at = at - dhead_.rows;
     const int64_t rb = (int64_t) mx8_bytes(1, pack_.geo.n_embd);
     std::copy(ids.begin(), ids.end(), dctx_host_ + off);
 
     if (tp_link_ == bk::TpLink::P2P) {
         tp_worker_->run([&] {
-            const cudaStream_t s = stream_[1];
-            cudaMemcpyAsync(dctx_ids_[1] + off, dctx_host_ + off, (size_t) k * 4, cudaMemcpyHostToDevice, s);
-            gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dctx_ids_[1] + off, k,
-                            const_cast<uint8_t*>(dhead_[1].w) + local_at * rb, s, bk::tp_head_striped(pack_.geo.n_vocab));
-            bk::mx_screen_pack_rows(dhead_[1].w, (int) pack_.geo.n_embd, dhead_[1].rows, local_at, k, head_screen_[1], s);
-            cudaMemcpyAsync(dmap_[1] + local_at, dctx_ids_[1] + off, (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
+            const cudaStream_t s = tp_r1_.stream;
+            cudaMemcpyAsync(tp_r1_.dctx_ids + off, dctx_host_ + off, (size_t) k * 4, cudaMemcpyHostToDevice, s);
+            gather_rows_tp2(head_.w, tp_r1_.head.w, head_.rows, rb, tp_r1_.dctx_ids + off, k,
+                            const_cast<uint8_t*>(tp_r1_.dhead.w) + local_at * rb, s, bk::tp_head_striped(pack_.geo.n_vocab));
+            bk::mx_screen_pack_rows(tp_r1_.dhead.w, (int) pack_.geo.n_embd, tp_r1_.dhead.rows, local_at, k, tp_r1_.head_screen, s);
+            cudaMemcpyAsync(tp_r1_.dmap + local_at, tp_r1_.dctx_ids + off, (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
         });
     } else {
         uint8_t* stage = dctx_row_host_ + off * rb;
@@ -977,12 +986,12 @@ void Mistral5Model::draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick
             }
         }
         tp_worker_->run([&] {
-            const cudaStream_t s = stream_[1];
-            cudaMemcpyAsync(dctx_ids_[1] + off, dctx_host_ + off, (size_t) k * 4, cudaMemcpyHostToDevice, s);
-            cudaMemcpyAsync(const_cast<uint8_t*>(dhead_[1].w) + local_at * rb, stage, (size_t) k * (size_t) rb,
+            const cudaStream_t s = tp_r1_.stream;
+            cudaMemcpyAsync(tp_r1_.dctx_ids + off, dctx_host_ + off, (size_t) k * 4, cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(const_cast<uint8_t*>(tp_r1_.dhead.w) + local_at * rb, stage, (size_t) k * (size_t) rb,
                             cudaMemcpyHostToDevice, s);
-            bk::mx_screen_pack_rows(dhead_[1].w, (int) pack_.geo.n_embd, dhead_[1].rows, local_at, k, head_screen_[1], s);
-            cudaMemcpyAsync(dmap_[1] + local_at, dctx_ids_[1] + off, (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
+            bk::mx_screen_pack_rows(tp_r1_.dhead.w, (int) pack_.geo.n_embd, tp_r1_.dhead.rows, local_at, k, tp_r1_.head_screen, s);
+            cudaMemcpyAsync(tp_r1_.dmap + local_at, tp_r1_.dctx_ids + off, (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
         });
     }
 }

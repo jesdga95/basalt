@@ -3,10 +3,10 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
-// buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// card's from the tier, the others copied from the RAM tier (or a second card's homes, through pinned bounce memory or
+// card to card) into two alternating staging buffers. The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the
+// down product's MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are
+// read (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -26,6 +26,11 @@ struct RouterArgs;
 }
 
 namespace basalt::models::mistral5 {
+
+/// The layer whose staging copy follows layer `l` in the pipeline (`l + 1`), or -1 past the last MoE layer or while a
+/// pass holds the staging. The slot parity follows the layer index, so a skipped advance leaves a staged layer behind it
+/// uncopied.
+inline int staging_next_layer(int l, int n_moe, bool hold) { return !hold && l + 1 < n_moe ? l + 1 : -1; }
 
 class Session;
 struct Work;
@@ -64,7 +69,7 @@ public:
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
 
-    explicit PromptPath(Mistral5Model& m);
+    explicit PromptPath(Mistral5Model& m, int card = 0);
     ~PromptPath();
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
@@ -85,12 +90,13 @@ public:
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
+    /// A gpu-mode split reads one chunk a pass, since its card hand-off carries one chunk's streams.
     int pass_limit() const;
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
     static constexpr int kTailRides = 4096;
-    void ride(int rows) { ride_ = std::min(rows, kTailRides); }
+    void ride(int rows) { ride_ = m_.split() ? 0 : std::min(rows, kTailRides); }
     int tail_ride() const { return ride_; }
     /// The chunks a pass takes: pass_cap() of the full width and, when begin() had room for it, the short one.
     int pass_slots() const { return pass_cap() + (tail_streams_ ? 1 : 0); }
@@ -130,7 +136,7 @@ public:
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
@@ -143,12 +149,16 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
+    void advance_staging(int l, int rows, cudaStream_t st);
     size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    int n_layers() const;
+    int pack_layer(int l) const;
     cudaError_t alloc_all();
     void free_all();
     uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
+    int card_ = 0;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
