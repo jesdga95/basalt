@@ -102,9 +102,13 @@ struct TensorDense {
     }
 };
 
-// The link's inboxes on each card over P2P (the decode pair's 2 MiB and rank 0's head top-k inbox, the latent pair's,
-// the drafter's): host memory over the host link, so this is the larger of the two.
-constexpr uint64_t kTensorLinkBytes = 4ull << 20;
+// The link's inboxes on each card over P2P (the decode pair's, rank 0's head top-k inbox, the latent pair's, the
+// drafter's), at least 4 MiB: host memory over the host link, so this is the larger of the two.
+uint64_t tensor_link_bytes(const Geometry& g) {
+    const TpInboxes b = tp_inboxes(g);
+    const uint64_t sum = (uint64_t) b.dec + b.lat + b.mtp;
+    return std::max<uint64_t>(4ull << 20, (uint64_t) basalt::kernels::TpSync::kSlots * 4 * sum);
+}
 
 void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
@@ -114,6 +118,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const int64_t E = g.n_embd, V = g.n_vocab;
+    const uint64_t link_bytes = tensor_link_bytes(g);
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
@@ -235,12 +240,13 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.kv_full = cells + slot_fixed;
         c.kv_per_token = cell_bytes(lg, kv, mtp);
         c.workspace = logits[r] + scratch[r] + vhead_scr;
-        c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
-        const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
+        c.runtime = kContextBytes + link_bytes + (side - floor);
+        const uint64_t at_open =
+            c.free > c.weights + kContextBytes + link_bytes ? c.free - c.weights - kContextBytes - link_bytes : 0;
         const uint64_t need_full = c.kv_full + c.workspace;
         const uint64_t need_start = c.kv + c.workspace;
         if (!p.why.empty()) {
-        } else if (c.weights + kContextBytes + kTensorLinkBytes > c.free) {
+        } else if (c.weights + kContextBytes + link_bytes > c.free) {
             p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights on GPU " +
                     std::to_string(c.device) + ", " + std::to_string(c.free >> 20) + " MiB are free";
         } else if (need_full + floor > at_open) {

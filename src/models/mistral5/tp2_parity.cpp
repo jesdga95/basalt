@@ -488,19 +488,23 @@ int main(int argc, char** argv) {
         std::printf("mistral5_tp2_parity: SKIP (model not found at %s)\n", model_path.c_str());
         return kSkipCode;
     }
-    if (!tier_vram_given) {
-        // Default Pass 1 and Pass 2 to top_k experts/layer: both 1-GPU ExpertTier (floor == per_layer == top_k) and
-        // TpExpertStore (fixed split across both ranks) then place the exact same top_k ranked experts per layer on
-        // GPU and the rest on CPU, isolating tensor-mode math from tier-size differences across VRAM sizes and CPUs.
-        m5::Pack meta;
-        std::string perr;
-        if (m5::open_pack(model_path, meta, perr) && meta.geo.n_used > 0) tier_vram = meta.geo.n_used;
+    m5::Pack meta;
+    std::string perr;
+    if (!m5::open_pack(model_path, meta, perr)) {
+        std::printf("mistral5_tp2_parity: %s\n", perr.c_str());
+        return 1;
     }
+    // Default Pass 1 and Pass 2 to top_k experts/layer: both 1-GPU ExpertTier (floor == per_layer == top_k) and
+    // TpExpertStore (fixed split across both ranks) then place the exact same top_k ranked experts per layer on
+    // GPU and the rest on CPU, isolating tensor-mode math from tier-size differences across VRAM sizes and CPUs.
+    if (!tier_vram_given && meta.geo.n_used > 0) tier_vram = meta.geo.n_used;
 
     std::string root = basalt::platform::install_root();
     if (root.empty()) root = ".";
     const std::string bench_dir = root + "/data/bench/mistral5";
-    std::string profile_path = root + "/data/profiles/mistral5-72x512.prof";
+    // the release's shipped routing profile (its sublayers by its experts)
+    std::string profile_path = root + "/data/profiles/mistral5-" + std::to_string(meta.geo.blocks.size()) + "x" +
+                               std::to_string(meta.geo.n_expert) + ".prof";
     uint64_t psize = 0;
     if (!basalt::platform::file_size(profile_path, psize)) profile_path.clear();
 
