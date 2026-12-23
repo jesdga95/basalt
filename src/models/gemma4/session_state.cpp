@@ -185,7 +185,7 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
 // the tier's lookups when experts are off the card; else every lookup is a hit
 Session::ExpertCounts Session::expert_counts() const {
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 

@@ -62,7 +62,7 @@ class EndsInAQuote(unittest.TestCase):
         for thinking, text in ((True, 'He said "hi.</think>\n\n"* one\n* two"'),
                                (False, '"* one\n* see the <tool_call> tag"')):
             with self.subTest(text=text[-20:]):
-                p = OutputParser(thinking=thinking)
+                p = OutputParser(thinking=thinking, tools=[{"name": "run"}])
                 p.feed(text)
                 self.assertFalse(ends_in_a_quote(p))
 

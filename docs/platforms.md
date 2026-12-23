@@ -156,7 +156,9 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was
   free; when that is near zero, a larger page file lets it load. RAM and commit are judged apart: what the engine puts in
-  RAM is sized to fit both, but a low commit charge alone stops neither a load nor a request, since the GPU's memory may be
+  RAM is sized to fit both (the experts and the host buffers within the free commit charge; those, the reserve and the
+  OS file cache's share within the free RAM, since the cache takes no commit charge). The start log says `commit charge`
+  when that bounds the plan. A low commit charge alone stops neither a load nor a request, since the GPU's memory may be
   what filled it. Below the RAM reserve the engine parks no conversations in RAM and says `commit charge low`. It stops with
   `commit charge used up` only when under 64 MiB are left and Windows refuses to commit more (a system-managed page file
   grows first).
