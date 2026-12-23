@@ -81,6 +81,16 @@ int run_park_route_test() {
     check(idle_slot_prefers_stream(ParkModeRoute::Stream, true), "stream mode skips RAM first when disk can stream");
     check(!idle_slot_prefers_stream(ParkModeRoute::Stream, false), "stream mode checks RAM when disk cannot stream");
 
+    // spill_to_disk passes (snapshot > disk_queue_cap) as tier_refuses: over-cap images stream in auto even when RAM admits
+    check(park_route(ParkModeRoute::Auto, true, /*queue_refuses=*/true, /*ram_admits=*/true) == ParkRoute::Stream,
+          "auto streams a disk spill larger than disk_queue_cap even when free RAM admits the snapshot");
+    check(park_route(ParkModeRoute::Auto, true, /*queue_refuses=*/false, /*ram_admits=*/true) == ParkRoute::Image,
+          "auto queues a disk spill within disk_queue_cap when free RAM admits the snapshot");
+    check(park_route(ParkModeRoute::Stream, true, /*queue_refuses=*/false, /*ram_admits=*/true) == ParkRoute::Stream,
+          "stream mode writes a disk spill from the session even within disk_queue_cap");
+    check(park_route(ParkModeRoute::Image, true, /*queue_refuses=*/true, /*ram_admits=*/false) == ParkRoute::Image,
+          "image mode never streams a disk spill even over disk_queue_cap or short on RAM");
+
     // RAM fallback after a refused stream runs only when stream went first and was refused before starting
     check(idle_slot_asks_ram_after_stream(true, false, true), "stream-first refused before start asks RAM");
     check(!idle_slot_asks_ram_after_stream(true, false, false), "stream-first failed after start does not ask RAM");

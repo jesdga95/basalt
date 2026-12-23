@@ -275,7 +275,7 @@ Zero disables queueing. A supported session can still write directly under memor
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
-budget could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
+budget (or, when saving straight to disk, `--conversation-cache-disk-queue-mib`) could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
 its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
 running states (a layer split copies whole images as before). `--conversation-cache-park-mode` chooses the route: `auto` (the default)
 is those two cases, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and

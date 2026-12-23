@@ -1,5 +1,6 @@
 // src/program/serve/session_park.cpp - the session server's idle conversations: which leave VRAM, and their way to the
 // disk tier.
+#include "park_checkpoints.hpp"
 #include "park_due.hpp"
 #include "session_runtime.hpp"
 
@@ -20,10 +21,14 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
-        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-        // RAM does not admit the image: written from the session, with no image of it in RAM; the writer's queue
-        // holds none of it, so its cap does not apply (write_streamed asks the disk tier whether it takes it)
-        if (session().streams_cells() && !capture_admit(snapshot, floor)) {
+        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions) +
+                                  ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey) +
+                                  park_checkpoint_bytes(cks, false).image;
+        // Over the writer's queue cap, short on RAM, or --conversation-cache-park-mode stream: written from the
+        // session, with no image of it in RAM; the writer's queue holds none of it, so its cap does not apply
+        // (write_streamed asks the disk tier whether it takes it)
+        if (chosen_park_route(session().streams_cells(), snapshot > disk_queue_cap(), capture_admit(snapshot, floor)) ==
+            basalt::program::serve::ParkRoute::Stream) {
             const auto t0 = Clock::now();
             std::string se;
             bool refused_before = false;
