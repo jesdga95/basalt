@@ -126,13 +126,32 @@ class _Reader:
         if tn in DEQUANT_TYPES:
             a = np.frombuffer(raw, dtype=np.uint8)
             return ggufq.dequantize(a, ggufq.GGMLQuantizationType[tn]).astype(np.float32).reshape(-1)
+        if tn == "NVFP4":
+            # ggml type 40: 64 values in 36 bytes: 4 UE4M3 sub-block scales (16 values each), then 32 code bytes.
+            # Sub-block s reads qs[8s + j]: low nibble value j, high nibble value j + 8 (dequantize_row_nvfp4).
+            from checkpoint_file import E2M1, E4M3
+            blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 36)
+            scale_code = blocks[:, :4] & 0x7F
+            sc = E4M3[scale_code].astype(np.float32)
+            sc[scale_code == 0x7F] = 0.0
+            q = blocks[:, 4:].reshape(-1, 4, 8)
+            codes = np.empty(q.shape[:2] + (16,), dtype=np.uint8)
+            codes[..., :8] = q & 0x0F
+            codes[..., 8:] = q >> 4
+            return (E2M1[codes] * sc[:, :, None]).reshape(-1).astype(np.float32)
         raise S.ConvertError(f"unsupported tensor type {tn} for {name}")
 
     def arr(self, name: str) -> np.ndarray:
         """The tensor's values reshaped to the Plan shape (reversed stripped `ne`)."""
         if name not in self.tmap:
             raise S.ConvertError(f"missing tensor {name}")
-        return self._values(name).reshape(_plan_shape(self.tmap[name]))
+        a = self._values(name).reshape(_plan_shape(self.tmap[name]))
+        sc_name = f"{name}.scale"                   # per-row FP32 scale (e.g. a GGUF NVFP4 tensor)
+        if sc_name in self.tmap:
+            sc = self._values(sc_name).reshape(_plan_shape(self.tmap[sc_name]))
+            if sc.shape == (a.shape[0],):
+                a = a * sc.reshape((-1,) + (1,) * (a.ndim - 1))
+        return a
 
     def vec(self, name: str) -> np.ndarray:
         return self.arr(name).reshape(-1)
@@ -203,11 +222,34 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         die("could not determine expert/dense feed-forward length from the GGUF")
     ff_exp, ff = int(moe_ff), int(dense_ff)
 
+    # ---- MTP (auto-discovered beside the main GGUF, or embedded as the last block) ----
+    mtp_path = None
+    for cand in sorted(main_path.parent.glob("mtp-*.gguf")):
+        mtp_path = cand
+        break
+    main_blocks = block_count
+    if mtp_path is not None:
+        mg = GGUFFile(mtp_path)
+        if mg.metadata.get("general.architecture") != "nemochonk":
+            die(f"{mtp_path.name}: expected architecture nemochonk, got {mg.metadata.get('general.architecture')!r}")
+        M = _Reader(mg)
+        mtp_b = 40                                    # the MTP GGUF's single block is blk.40
+    else:
+        # Embedded MTP: the main GGUF carries the nextn block (e.g. blk.40) after the model layers.
+        mtp_b = next((b for b in range(block_count) if R.has(f"blk.{b}.nextn.enorm.weight")), None)
+        if mtp_b is None:
+            die(f"no mtp-*.gguf found beside {main_path.name} and no embedded nextn block (blk.N.nextn.enorm.weight) in it; "
+                f"the MTP (nextn) GGUF is required")
+        M = R
+        main_blocks = mtp_b                         # blocks before the embedded MTP block are the model layers
+    if not M.has(f"blk.{mtp_b}.ffn_up_exps.weight"):
+        die(f"{mtp_path.name if mtp_path else main_path.name}: missing blk.{mtp_b}.ffn_up_exps.weight")
+
     # ---- block kinds, layer pattern, sublayer mapping --------------------------------
     # gdp blocks carry ssm_a; sdsa blocks carry an indexer and head_count_kv == 1.
     pattern, mixer_sub, dense_sub, moe_blocks = [], {}, {}, []
     s = 0
-    for b in range(block_count):
+    for b in range(main_blocks):
         is_gdp = R.has(f"blk.{b}.ssm_a.weight")
         is_sdsa = any(n.startswith(f"blk.{b}.indexer.") for n in tmap)
         if is_gdp == is_sdsa:
@@ -259,21 +301,6 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     else:
         v_blocks = v_width = v_ff = v_heads = v_patch = v_img = v_merge = 0
         v_rope = 10000.0
-
-    # ---- MTP GGUF (auto-discovered beside the main GGUF) -----------------------------
-    mtp_path = None
-    for cand in sorted(main_path.parent.glob("mtp-*.gguf")):
-        mtp_path = cand
-        break
-    if mtp_path is None:
-        die(f"no mtp-*.gguf found beside {main_path.name}; the MTP (nextn) GGUF is required")
-    mg = GGUFFile(mtp_path)
-    if mg.metadata.get("general.architecture") != "nemochonk":
-        die(f"{mtp_path.name}: expected architecture nemochonk, got {mg.metadata.get('general.architecture')!r}")
-    M = _Reader(mg)
-    mtp_b = 40                                        # the MTP GGUF's single block is blk.40
-    if not M.has(f"blk.{mtp_b}.ffn_up_exps.weight"):
-        die(f"{mtp_path.name}: missing blk.{mtp_b}.ffn_up_exps.weight")
 
     # ---- metadata kv ----------------------------------------------------------------
     import tokenizer as TK
@@ -402,7 +429,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         emit_mx(f"blk.{ms}.shexp_up", R.arr(f"blk.{b}.ffn_up_shexp.weight"))
         emit_mx(f"blk.{ms}.shexp_down", R.arr(f"blk.{b}.ffn_down_shexp.weight"))
 
-    for b in range(block_count):
+    for b in range(main_blocks):
         ms = mixer_sub[b]
         emit_f32(f"blk.{ms}.attn_norm", R.vec(f"blk.{b}.attn_norm.weight"))
         emit_attn_ports(f"blk.{ms}.attn_", b)
