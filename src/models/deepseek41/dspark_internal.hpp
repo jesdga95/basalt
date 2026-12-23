@@ -22,6 +22,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "models/deepseek41/dspark_head_1bit.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -88,8 +89,12 @@ struct DsparkDrafter::Impl {
     W fc, head;
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
+    void* head_1bit = nullptr;     // 1-bit RMS-scaled proxy of BF16 output.weight (in allocs)
+    bool head_1bit_ready = false;
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
-    uint16_t *w1 = nullptr, *w2 = nullptr;
+    uint16_t* h_w1 = nullptr;            // pinned mapped host BF16 markov_w1 (freed in ~Impl)
+    const uint16_t* w1_dev = nullptr;    // device pointer for markov_w1 (mapped host or device fallback)
+    void* w2_q8 = nullptr;               // Q8_0 markov_w2 on device (in allocs)
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;
@@ -103,9 +108,9 @@ struct DsparkDrafter::Impl {
           *rw = nullptr, *kvraw = nullptr, *blockkv = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr,
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *conf_hp = nullptr, *dconf = nullptr, *hcout = nullptr,
-          *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
+          *feat = nullptr, *mainx = nullptr, *mainxn = nullptr, *w1_f32 = nullptr;
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_gws = nullptr,
-         *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
+         *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr, *w1_q8 = nullptr, *screen_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;
