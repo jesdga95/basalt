@@ -106,7 +106,8 @@ add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/g
             src/program/grammar/schema.cpp src/program/grammar/schema_tools.cpp src/program/grammar/schema_tool_params.cpp
             src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
-            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_visit.cpp
+            src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_charset.cpp
+            src/program/grammar/schema_convert_visit.cpp
             src/program/grammar/guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)

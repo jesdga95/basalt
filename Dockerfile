@@ -50,7 +50,9 @@ COPY . /opt/basalt/
 
 # The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
 # same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+# COPY preserves checkout modes. Keep the shipped sources readable by the runtime user even with umask 077.
+RUN chmod -R a+rX,go-w serve tools data pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)"
 
@@ -101,6 +103,9 @@ ENV HOME=/data \
     PATH=/opt/basalt/bin:$PATH
 
 USER 1000:1000
+
+# Check the same import the server needs before it starts.
+RUN .venv/bin/python -c "import serve.doctor"
 
 # Serve the config from the /data mount, bound to 0.0.0.0 so a mapped port
 # reaches the server (loopback is the built-in default). Arguments given after
