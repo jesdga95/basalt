@@ -4,7 +4,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "runtime_figures.hpp"
-#include "basalt/adapter/bank.hpp"
+#include "basalt/adapter/apply.hpp"
 #include "basalt/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"

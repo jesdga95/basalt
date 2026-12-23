@@ -1,7 +1,7 @@
 // src/models/qwen4exp/decode/verify/record_adapter.cpp - an adapted window's low-rank steps beside the projections.
 #include "common.hpp"
 #include "record.hpp"
-#include "basalt/adapter/bank.hpp"
+#include "basalt/adapter/apply.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
@@ -43,18 +43,11 @@ void Verifier::WindowRecorder::adapt_head() {
 void Verifier::WindowRecorder::adapt(int64_t l, std::initializer_list<AdStep> places, const float* x, int64_t in, int region,
                                      cudaStream_t on, int t0, int rows) {
     if (!adapted) return;
-    namespace ka = basalt::kernels::adapter;
-    ka::Dest dests[ka::kMaxDests];
-    int n = 0, rank = 0;
-    for (const AdStep& p : places) {
-        if (!touched(l, p.at)) continue;
-        const int place = adapter_place(l, p.at);
-        dests[n++] = {g.adapters->slots(place, v_.device_), p.y + (size_t) t0 * p.ld, p.ld, g.adapters->places().list[(size_t) place].out};
-        rank = std::max(rank, g.adapters->rank(place));
-    }
-    if (n == 0) return;
-    ka::window(x + (size_t) t0 * in, basalt::adapter::Num::F32, in, (int) in, dests, n, basalt::adapter::Num::F32, rows > 0 ? rows : T,
-               {v_.ad_ + t0, 1, g.adapters->stride()}, {v_.ad_z_[region], rank}, on);
+    using basalt::adapter::Num;
+    std::vector<basalt::adapter::Step> steps;
+    for (const AdStep& p : places) steps.push_back({adapter_place(l, p.at), p.y + (size_t) t0 * p.ld, p.ld});
+    basalt::adapter::window(*g.adapters, v_.device_, steps, x + (size_t) t0 * in, Num::F32, Num::F32, rows > 0 ? rows : T, v_.ad_ + t0,
+                            v_.ad_z_[region], on);
 }
 
 void Verifier::WindowRecorder::adapt_experts(int64_t l, int tile, const kernels::NativeExpertLayout& L, const int32_t* start,

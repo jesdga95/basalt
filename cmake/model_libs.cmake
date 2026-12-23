@@ -13,7 +13,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
 target_link_libraries(adapter_files PUBLIC artifact platform warnings)
 # and held on the cards beside the weights
-add_library(adapter_bank STATIC src/adapter/bank.cpp)
+add_library(adapter_bank STATIC src/adapter/bank.cpp src/adapter/apply.cpp)
 target_include_directories(adapter_bank PRIVATE ${_gpu_include_directories})
 target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runtime_target})
 

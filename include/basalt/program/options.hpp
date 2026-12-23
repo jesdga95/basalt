@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -58,6 +59,7 @@ struct CommonOptions {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name: taken by the models that have places for them
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;

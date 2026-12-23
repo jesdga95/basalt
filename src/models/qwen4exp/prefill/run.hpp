@@ -101,7 +101,7 @@ struct Prefill::Run::Chunk {
     /// The run's adapter at layer l: `x` [T][in] (FP16) through its factors at each place onto the place's rows, BF16 or FP32.
     /// Nothing without an adapter or factors there.
     struct AdStep { basalt::models::qwen4exp::Proj at; void* y; int64_t ld; };
-    void adapt(int64_t l, std::initializer_list<AdStep> places, const uint16_t* x, int64_t in, bool y_f32 = false);
+    void adapt(int64_t l, std::initializer_list<AdStep> places, const uint16_t* x, bool y_f32 = false);
     bool adapted(int64_t l, basalt::models::qwen4exp::Proj at) const;
     void adapt_streams(int64_t l);                   // the residual streams after layer l, in FP32
     void adapt_embedding(int64_t t, int64_t rows);   // the token rows emb [t, t + rows) of tok_dev, before they are broadcast

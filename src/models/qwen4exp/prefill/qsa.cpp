@@ -149,7 +149,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
-        adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h, N);
+        adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -165,7 +165,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
-        adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, N, true);
+        adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -495,7 +495,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
                     err, out_epi()))
         return false;
-    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h, ZV);
+    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     ++qsa_index;
     return true;
 }

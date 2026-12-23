@@ -53,10 +53,7 @@ Session::~Session() {
 }
 
 uint64_t Session::adapter_id(const std::string& name, bool& known) const {
-    if (e_.g.adapters == nullptr) return basalt::model::ModelSession::adapter_id(name, known);
-    const int at = e_.g.adapters->find(name);
-    known = at != basalt::adapter::Bank::kUnknown;
-    return e_.g.adapters->id(at);
+    return basalt::adapter::id_of(e_.g.adapters, name, known);
 }
 
 void Session::set_adapter(uint64_t id) {

@@ -25,14 +25,14 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
                         err, i8::Epilogue::StoreBF16))
             return false;
         using basalt::models::qwen4exp::Proj;
-        adapt(l, {{Proj::Gate, m.sgate, g.n_ff}, {Proj::Up, m.sup, g.n_ff}}, m.mixed_h, N);
+        adapt(l, {{Proj::Gate, m.sgate, g.n_ff}, {Proj::Up, m.sup, g.n_ff}}, m.mixed_h);
         if (!g.native_dense) swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
         if (g.native_dense || adapted(l, Proj::Down))   // the FP16 rows of the product: native GGUF blocks', an adapter's
             swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);
         if (!dense_proj(m.gemm, g.native_dense, v, g.native_dense ? m.sgate : nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err,
                         i8::Epilogue::StoreBF16))
             return false;
-        adapt(l, {{Proj::Down, m.bo, N}}, m.sgate, g.n_ff);
+        adapt(l, {{Proj::Down, m.bo, N}}, m.sgate);
         return true;
     }
     // ======================= MoE =======================
