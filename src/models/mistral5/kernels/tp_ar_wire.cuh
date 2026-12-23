@@ -66,6 +66,12 @@ struct TpStepArgs {
     StreamRead read[2];
 };
 
+// sq4 with its rounding order written out. In a plain sum the compiler picks which square it rounds first, and the pick can
+// change with the code around it, which changes the norm's last bit.
+__device__ __forceinline__ float sq4_in_order(float4 v) {
+    return fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, v.x * v.x)));
+}
+
 // 8 consecutive lanes hold 8 x 4 = 32 consecutive floats = 1 exact Q81 block.
 __device__ __forceinline__ void q8_1_put4(float4 y, Q81* qrow, int tid) {
     float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
@@ -191,7 +197,7 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         }
     }
     if (a.reads > 0) {
-        float ss[2] = {sq4(ov[0]), sq4(ov[1])};
+        float ss[2] = {sq4_in_order(ov[0]), sq4_in_order(ov[1])};
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
             ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
