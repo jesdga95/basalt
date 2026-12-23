@@ -9,6 +9,9 @@ namespace {
 using basalt::models::mistral5::ResidencyState;
 using basalt::models::mistral5::append_batch_graph_key;
 using basalt::models::mistral5::single_window_graph_key;
+using basalt::models::mistral5::single_window_graph_keys;
+using basalt::models::mistral5::draft_graph_key;
+using basalt::models::mistral5::draft_graph_keys;
 
 int g_fail = 0;
 
@@ -48,6 +51,16 @@ void run_incremental(ResidencyState& st, const std::vector<uint8_t>& prev, const
 }  // namespace
 
 int main() {
+    for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
+        for (int steps = 1; steps <= 3; ++steps) {
+            const auto gpu = draft_graph_key(bucket, steps, false);
+            const auto ram = draft_graph_key(bucket, steps, true);
+            check(gpu != ram, "different RAM policies need different graphs");
+            check(draft_graph_keys(gpu) == bucket, "retain current GPU draft bucket");
+            check(draft_graph_keys(ram) == bucket, "retain current RAM draft bucket");
+            check(draft_graph_keys(ram) != 2 * bucket, "evict old bucket when context doubles");
+        }
+    }
     constexpr size_t kTotal = 8;
 
     // Empty table: never reports all_on_card.
@@ -159,6 +172,12 @@ int main() {
                 const uint64_t b = single_window_graph_key(keys, true, head, rows);
                 check(a != b && ((a >> 16) & 1u) == 0 && ((b >> 16) & 1u) == 1,
                       "single-window bit 16 distinguishes residency without collision");
+                const uint64_t v = single_window_graph_key(keys, false, head, rows, 1), d = single_window_graph_key(keys, false, head, rows, 2);
+                check(v != a && v != b && d != a && d != b && d != v && v != single_window_graph_key(keys, true, head, rows, 1),
+                      "single-window bit 15 distinguishes the two-stage head without collision");
+                check(single_window_graph_keys(a) == keys && single_window_graph_keys(b) == keys &&
+                          single_window_graph_keys(v) == keys && single_window_graph_keys(d) == keys,
+                      "single_window_graph_keys extracts exact keys bucket regardless of residency bit");
             }
         }
     }

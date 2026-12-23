@@ -617,7 +617,7 @@ int main(int argc, char** argv) {
     // without router, gate_sh, xq, xq_sh).
     {
         constexpr int WM = 256;
-        const int widths[] = {9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128, 129, 192, 224, 255, 256};
+        const int widths[] = {2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128, 129, 192, 224, 255, 256};
         struct WideShape { int n, lr; bool can_router; const char* tag; };
         const WideShape shapes[] = {{2048, 256, false, "a3b"}, {2560, 320, true, "flash"}};
         int wbad = 0;
@@ -802,7 +802,7 @@ int main(int argc, char** argv) {
                             (void*) glg, (void*) gw, (void*) gids, (void*) ggsh, gxq, gxqs})
                 cudaFree(p);
         }
-        std::printf("hc_fused_parity: wide hc8 (a3b + flash, T=9..256 vs T=1): %d differing cases (must be 0)\n", wbad);
+        std::printf("hc_fused_parity: wide hc8 (a3b + flash, T=2..256 vs T=1): %d differing cases (must be 0)\n", wbad);
         failures += wbad ? 1 : 0;
     }
 
