@@ -115,4 +115,5 @@ inline int scan_text(Guard& g, const std::string& text) {
 
 void guard_forms_cases(const std::string& jo, std::string& err);
 void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string& err);
+void guard_calls_cases();
 }  // namespace grammar_guard_test

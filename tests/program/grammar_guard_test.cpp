@@ -544,6 +544,7 @@ int run_grammar_guard_test() {
     }
     guard_forms_cases(jo, err);
     guard_drafts_cases(pv, jo, err);
+    guard_calls_cases();
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }

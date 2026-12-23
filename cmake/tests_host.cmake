@@ -528,6 +528,7 @@ add_executable(grammar_tests
   tests/program/grammar_guard_test.cpp
   tests/program/grammar_guard_forms_test.cpp
   tests/program/grammar_guard_drafts_test.cpp
+  tests/program/grammar_guard_calls_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
   tests/program/grammar_schema_pattern_test.cpp

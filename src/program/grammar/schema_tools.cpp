@@ -386,13 +386,16 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
     std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
     const bool with_head = opt.include_head && !form.call_head.empty();
+    const bool take_head = opt.take_head && !with_head && !form.call_head.empty();
     const bool multi_msg = opt.multiple_calls && !form.call_join.empty();
-    if (with_head || multi_msg) {
+    if (with_head || take_head || multi_msg) {
         // Each message-per-call tool names its recipient in the header; with_head enforces the first call's header too.
         std::vector<std::string> firsts, laters;
         for (size_t i = 0; i < fns.size(); ++i) {
             const std::string call_i = c.add_rule("call" + std::to_string(i), literal(form.call_open) + " " + fns[i] + " " + literal(form.call_close));
-            firsts.push_back(with_head ? c.add_rule("first" + std::to_string(i), literal(form.call_head + fn_names[i] + form.call_join_end) + " " + call_i) : call_i);
+            if (!with_head) firsts.push_back(call_i);
+            if (with_head || take_head)
+                firsts.push_back(c.add_rule("first" + std::to_string(i), literal(form.call_head + fn_names[i] + form.call_join_end) + " " + call_i));
             if (multi_msg) laters.push_back(c.add_rule("next" + std::to_string(i), literal(form.call_join + fn_names[i] + form.call_join_end) + " " + call_i));
         }
         root = "(" + join(firsts, " | ") + ")" + (multi_msg ? " (" + join(laters, " | ") + ")*" : "");

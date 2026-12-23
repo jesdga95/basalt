@@ -135,6 +135,9 @@ void test_message_per_call_form() {
     head_single.multiple_calls = false;
     head_single.include_head = true;
     auto one_head = Grammar::parse(tool_call_gbnf(tools, head_single, err), err);
+    ToolGrammarOptions take;
+    take.take_head = true;
+    auto g_take = Grammar::parse(tool_call_gbnf(tools, take, err), err);
     set_tool_form(saved);
     CHECK(g && one && g_head && one_head);
     if (!g || !one || !g_head || !one_head) return;
@@ -155,6 +158,8 @@ void test_message_per_call_form() {
     CHECK(!pre(g_head, " to=commentary<msg>wait"));
     CHECK(!pre(g_head, " to=ping<msg>" + fact5));
     CHECK(ok(one_head, " to=fact<msg>" + fact5) && !pre(one_head, " to=fact<msg>" + fact5 + "<eom>"));
+    CHECK(g_take && ok(g_take, fact5) && ok(g_take, " to=fact<msg>" + fact5 + "<eom><start>to=ping<msg>" + ping));   // with its header or without
+    CHECK(g_take && !pre(g_take, " to=ping<msg>" + fact5) && !pre(g_take, " to=user<msg>hi"));
 }
 
 // A reply of messages with their recipients in front: a JSON answer is held from its message's header on, the thinking
