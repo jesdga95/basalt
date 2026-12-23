@@ -118,6 +118,25 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     std::vector<float> out(q.size()), again(q.size());
     attend(rows, out.data());
     attend(rows, again.data());
+    void *sk = nullptr, *sv = nullptr;
+    if (!decode && type == mg::KvType::I8) {
+        const size_t bytes = (size_t)cap * KV * HD * sizeof(__half);
+        ck(cudaMalloc(&sk, bytes));
+        ck(cudaMalloc(&sv, bytes));
+        a.stage_k = sk;
+        a.stage_v = sv;
+        a.stage_bytes = bytes;
+        attend(rows, again.data());
+        check(std::memcmp(out.data(), again.data(), q.size() * sizeof(float)) == 0,
+              "INT8 prompt with expanded planes matches inline bits");
+        a.stage_bytes = (size_t)std::min(cap, keys) * KV * HD * sizeof(__half) - 1;
+        attend(rows, again.data());
+        check(std::memcmp(out.data(), again.data(), q.size() * sizeof(float)) == 0,
+              "undersized planes fall back to inline");
+        a.stage_bytes = bytes;
+        attend(rows, out.data());
+        attend(rows, again.data());
+    }
     // Check every seventh row and the last. The prompt rounds its queries to fp16.
     // Decode keeps the residual as a second term, so compare against the full query.
     double max_err = 0, sum_sq = 0, ref_sq = 0;
@@ -168,6 +187,8 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     a.q = dq + at, a.gate = dg + at, a.pos0 += rows - 1;
     attend(1, again.data());
     check(std::memcmp(again.data(), out.data() + at, H * HD * 4) == 0, "the same bits alone and at the end of a batch");
+    if (sk) ck(cudaFree(sk));
+    if (sv) ck(cudaFree(sv));
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
 
@@ -182,6 +203,7 @@ int main() {
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
+    run("int8, global, expanded planes", 0, 4352, 4096, 160, 0.25, mg::KvType::I8);
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
