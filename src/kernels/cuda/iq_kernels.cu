@@ -197,20 +197,26 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     }
 }
 
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool lead_fm) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    if (lead_fm) quantize_q8_1_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    else quantize_q8_1_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
 }
 
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream) {
+                             int n_words, void* stream, bool lead_fm) {
     const long long n = (long long) n_rows * n_cols;
     const unsigned qblocks = (unsigned) ((n + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
     if (qblocks + cblocks == 0) return;
-    quantize_q8_1_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
-        x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    if (lead_fm)
+        quantize_q8_1_copy_kernel<true><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    else
+        quantize_q8_1_copy_kernel<false><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
     check("quantize_q8_1_rows_copy");
 }
 
@@ -623,7 +629,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
     } else if (sw_v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
-        quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+        quantize_q8_1_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     } else if (chain) {
         launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                          (const float*) up, grp_start, n_groups, (int) L.n_ff, hq);

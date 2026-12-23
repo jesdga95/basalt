@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/split_run.hpp"
 
 #include <cmath>
 
@@ -49,16 +50,16 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     wg::pack(x, E, E, rows, dact_, st);
     if (main_) {
         int dev = 0;
-        cudaGetDevice(&dev);
-        cudaMemcpyPeerAsync(main_->dact_, m_->device(), dact_, dev, (size_t) rows * E * sizeof(uint16_t), st);
-        cudaEventRecord(tap_sent_, st);
+        split_check(cudaGetDevice(&dev), "cudaGetDevice");
+        split_check(cudaMemcpyPeerAsync(main_->dact_, m_->device(), dact_, dev, (size_t) rows * E * sizeof(uint16_t), st), "cudaMemcpyPeerAsync");
+        split_check(cudaEventRecord(tap_sent_, st), "cudaEventRecord");
         {
             const core::OnDevice on(m_->device());
-            cudaStreamWaitEvent(main_st_, tap_sent_, 0);
+            split_check(cudaStreamWaitEvent(main_st_, tap_sent_, 0), "cudaStreamWaitEvent");
             main_->project_tap(j, rows, main_st_);
-            cudaEventRecord(tap_used_, main_st_);
+            split_check(cudaEventRecord(tap_used_, main_st_), "cudaEventRecord");
         }
-        cudaStreamWaitEvent(st, tap_used_, 0);
+        split_check(cudaStreamWaitEvent(st, tap_used_, 0), "cudaStreamWaitEvent");
         return;
     }
     project_tap(j, rows, st);

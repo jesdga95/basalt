@@ -88,6 +88,11 @@ int main() {
     {
         // The last range belongs to another registration. Whole registration must fail without taking ownership of it.
         ck(cudaHostRegister(host + 2 * chunk, chunk, cudaHostRegisterPortable | cudaHostRegisterMapped));
+        device = host;
+        RamPin duplicate = pin_ram(host + 2 * chunk, chunk, 0, {}, true, &device);
+        require(!duplicate.registered_bytes && !device, "failed registration retained a stale alias");
+        require(duplicate.refused.find("cudaHostRegister: ") == 0, "missing registration error");
+        ck(cudaGetLastError());
         RamPin sliced = pin_ram(host, 3 * chunk, 0, {0, chunk, 2 * chunk, 3 * chunk}, true, &device);
         require(sliced.sliced && sliced.slices == 2 && sliced.registered_bytes == 2 * chunk, "partial registration ownership");
         require(sliced.slice_devices.size() == 2, "mapped aliases were lost");
