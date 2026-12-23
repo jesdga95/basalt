@@ -636,7 +636,6 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.name = "mistral5";
     s.lead_quantizer = true;   // the decode experts' activations: bk::native_quantize_q8_1 (session_forward.cpp)
     s.n_layers = layers;
-    if (mtp_ && layers == g.n_moe + 1) s.peer_layers = g.n_moe;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_latent;
@@ -689,8 +688,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.lead_copies = true;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
-    else if (layers == (int) std::size(kLayerSlotWeightsFlash) || layers == (int) std::size(kLayerSlotWeightsFlash) - 1)
+    else if (layers == (int) std::size(kLayerSlotWeightsFlash) || layers == (int) std::size(kLayerSlotWeightsFlash) - 1) {
         s.layer_weights.assign(std::begin(kLayerSlotWeightsFlash), std::begin(kLayerSlotWeightsFlash) + layers);
+        // its drafter's block is weighted to stay whole on the main card: a second card takes none of its homes
+        if (mtp_ && layers == g.n_moe + 1) s.peer_layers = g.n_moe;
+    }
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
