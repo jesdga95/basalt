@@ -97,4 +97,7 @@ inline int64_t cap_kv_pool_positions(int64_t raw_positions, int64_t sessions, in
 /// The dry run of a split start (memory_plan.hpp): the cut over the asked cards and each card's part.
 void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
 
+/// Extra device bytes on card 0 for the double-buffered 2-card split pipeline when running multiple sessions.
+uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx8);
+
 }  // namespace basalt::models::museglimmer

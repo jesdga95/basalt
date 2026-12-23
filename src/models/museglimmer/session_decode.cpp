@@ -139,7 +139,54 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string&) {
+bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
+    const core::OnDevice on0(m_.device_of(0));
+    if (!batch_reserve(r, err)) return false;
+    if (pipe_ev_ && sh_->split && sh_->split->pipe_on) {
+        if (cudaEventRecord(pipe_ev_, stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(sh_->split->stage0_stream, pipe_ev_, 0) != cudaSuccess) {
+            err = "split stage 0 session wait failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) {
+    return true;
+}
+
+bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) {
+    if (sh_->split && sh_->split->pipe_on && v.stream == sh_->split->stage0_stream) {
+        SplitShared& sp = *sh_->split;
+        const core::OnDevice on0(m_.device_of(0));
+        const int ch = sp.chain_cursor;
+        sp.chain_cursor ^= 1;
+        pipe_chain_ = ch;
+        SplitShared::PipeChain& pc = sp.pipe[ch];
+        if (core::window_sync::host_sync(pc.chain_free) != cudaSuccess) {
+            err = "split pipeline chain wait failed";
+            return false;
+        }
+        const int R = x_->R;
+        for (int r = 0; r < v.w.rows; ++r) {
+            pc.io_h[r] = v.w.tokens[(size_t) r];
+            pc.io_h[R + r] = v.w.positions[(size_t) r];
+        }
+        pc.rows = v.w.rows;
+        pc.any_head = std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+        pc.head = pc.any_head ? v.w.rows : 0;
+        pc.commit = ds_ && !no_context(v);
+        if (pc.commit)
+            for (int r = 0; r < v.w.rows; ++r)
+                pc.cpos_h[r * 3] = pc.cpos_h[r * 3 + 1] = pc.cpos_h[r * 3 + 2] = v.w.positions[(size_t) r];
+        if (cudaStreamWaitEvent(sp.stage0_stream, pc.chain_free, 0) != cudaSuccess ||
+            cudaMemcpyAsync(pc.io0, pc.io_h, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, sp.stage0_stream) != cudaSuccess) {
+            err = "split stage 0 input staging failed";
+            return false;
+        }
+        return true;
+    }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data());
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
@@ -147,6 +194,18 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         cudaMemcpyAsync(sh_->draft.cpos, h, (size_t) v.w.rows * 3 * 4, cudaMemcpyHostToDevice, stream_);
     }
     return true;
+}
+
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    if (pipe_active_) {
+        pipe_active_ = false;
+        active_blog_ = nullptr;
+        if (sh_ && sh_->split && sh_->split->pipe_on) {
+            const core::OnDevice on0(m_.device_of(0));
+            cudaEventRecord(sh_->split->pipe[pipe_chain_].chain_free, sh_->split->head_stream);
+        }
+    }
+    return synced == cudaSuccess;
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
@@ -160,8 +219,11 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
+    const core::OnDevice on0(m_.device_of(0));
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+    const Session* lead = static_cast<const Session*>(v.ss[0]);
+    const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -169,7 +231,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     if (ds_ && !no_context(v)) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     head_rows_ = h;
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
@@ -189,10 +251,12 @@ bool Session::batch_draw_together(const model::BatchView& v) {
 }
 
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    const core::OnDevice on0(m_.device_of(0));
+    const float* blog = active_blog_ ? active_blog_ : sh_->blog;
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
-    bk::sample_tokens(sh_->blog, v.w.rows, g_.n_vocab, nullptr, 0, greedy, pick_, v.stream);
+    bk::sample_tokens(blog, v.w.rows, g_.n_vocab, nullptr, 0, greedy, pick_, v.stream);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
         err = "the batch pick failed";
         return false;

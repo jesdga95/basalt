@@ -145,10 +145,11 @@ void Session::body(int rows, int head, float* logits, bool tree) {
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree,
+                     const int32_t* pos_override, float* dacc, float* const* tap_out, bool do_taps) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
-    const int32_t* pos = x.io + x.R;
+    const int32_t* pos = pos_override ? pos_override : (x.io + x.R);
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
@@ -218,9 +219,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         }
         ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
-            if (kTapLayers[j] != l) continue;
-            if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
-            else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+            if (!do_taps || kTapLayers[j] != l) continue;
+            if (m_.card_of(l) == 0) {
+                if (dacc) drafter_tap_into(j, x.x, rows, x.draft.dact, dacc, x.draft.dtmp, x.ws, st);
+                else drafter_tap(j, x.x, rows);
+            } else {
+                float* dst = tap_out ? tap_out[(size_t) j] : sh_->split->tap[(size_t) j];
+                if (dst) bk::copy_from_mapped(dst, x.x, (int64_t) rows * E, st);   // [split]
+            }
         }
     }
 }

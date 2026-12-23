@@ -450,11 +450,14 @@ bool Runtime::batch_round() {
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
-            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
-            const int share = pipeline_share_slots((int) avail.size(), total_act, full);
+            const int round_cap = std::max(cap, slot_session(avail[0]).round_rows(total_act));
+            const int micro_cap = std::min(cap, pipeline_job_cap(round_cap, (int) avail.size(), total_act, full));
+            const int share = round_cap >= 2 * cap ? (int) avail.size() : pipeline_share_slots((int) avail.size(), total_act, full);
             plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
+            int next_rows = 0;
+            for (int r : rows) next_rows += r;
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
-            if (groups.size() == 1) {
+            if (groups.size() == 1 && slot_session(avail[0]).split_pipeline_worthwhile(total_act, next_rows * 2)) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
@@ -594,10 +597,14 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
+    const int plan_share = (pipe_ready && cap >= 2 * batch_cap) ? (n_act + 1) / 2 : n_act;
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, plan_share, dcost_on);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
-    if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
+    int total_rows = 0;
+    for (int r : rows) total_rows += r;
+    if (pipe_ready && slot_session(act[0]).split_pipeline_worthwhile(n_act, total_rows)) {
         const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());

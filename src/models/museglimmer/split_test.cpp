@@ -493,6 +493,58 @@ int main() {
               "stq_decode_scratch_bytes scales with batch window rows");
     }
 
+    // Multi-session 2-card split balances layers and accounts for card-0 pipeline scratch.
+    {
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            Pack pb;
+            pb.geo.n_layers = 52;
+            pb.geo.n_embd = 6656;
+            pb.geo.n_ff = 19968;
+            pb.geo.n_head = 32;
+            pb.geo.n_kv = 2;
+            pb.geo.hd = 128;
+            pb.geo.window = 2048;
+            pb.geo.n_vocab = 202048;
+            pb.geo.context_length = 262144;
+            pb.geo.swa.assign(52, true);
+            for (int l = 3; l < 52; l += 4) pb.geo.swa[(size_t) l] = false;
+            for (int l = 0; l < 52; ++l) {
+                TensorRef t;
+                t.name = "blk." + std::to_string(l) + ".ffn_up";
+                t.bytes = 256ull << 20;
+                pb.tensors[t.name] = t;
+            }
+            TensorRef h;
+            h.name = "output";
+            h.bytes = 1024ull << 20;
+            pb.tensors[h.name] = h;
+            basalt::model::GpuCards gc;
+            gc.mode = basalt::program::GpuMode::Split;
+            gc.main_first = true;
+            gc.cards.resize(2);
+            basalt::model::MemoryAsk ask1;
+            ask1.req.gpus = gc;
+            ask1.req.draft = false;
+            ask1.req.sessions = 1;
+            ask1.cards.resize(2);
+            for (auto& card : ask1.cards) card.free = card.total = 24ull << 30;
+            basalt::model::MemoryPlan p1, p4;
+            plan_split_memory(ask1, pb, 65536, KvType::I8, p1);
+            basalt::model::MemoryAsk ask4 = ask1;
+            ask4.req.sessions = 4;
+            plan_split_memory(ask4, pb, 65536, KvType::I8, p4);
+            const uint64_t pipe4 = split_pipe_bytes(pb.geo, 4, false, false);
+            const uint64_t base_ws4 = shared_bytes(pb.geo, 0, KvType::I8, 4, false, false);
+            check(pipe4 > 0 && p4.cards.size() == 2 && p4.cards[0].workspace == base_ws4 + pipe4,
+                  "2-card multi-session workspace includes split_pipe_bytes");
+            check(p1.cards.size() == 2 && p4.cards.size() == 2 && p4.cards[0].weights < p1.cards[0].weights,
+                  "2-card multi-session balances layers instead of packing card 0 first");
+        } else {
+            cudaGetLastError();
+        }
+    }
+
     // An 8-bit (MXFP8) pack's split sizing (CPU only): a layer's bytes are its four matrices and its cells, and the
     // prompt path counts the 8-bit buffers.
     {

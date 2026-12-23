@@ -142,6 +142,7 @@ Session::~Session() {
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (pipe_ev_) cudaEventDestroy(pipe_ev_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -219,6 +220,9 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && m_.cut().cards() == 2 && m_.sessions() > 1 &&
+        cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
+        ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";

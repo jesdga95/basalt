@@ -2,6 +2,7 @@
 // hand-off, a window's graphs, a prompt chunk's or a picture's rows card by card.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
@@ -10,10 +11,79 @@
 #include <stdexcept>
 
 namespace basalt::models::museglimmer {
+namespace {
+
+template <class A>
+void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter, bool mx8, A&& a) {
+    const int64_t E = g.n_embd;
+    const int64_t qd = (int64_t) g.n_head * g.hd;
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
+    // Chain 0 aliases main_sh.blog and main_sh.draft.dacc; chain 1 owns isolated copies.
+    sp.pipe[1].blog = f(R * g.n_vocab);
+    sp.pipe[0].io0 = i(2 * R);
+    sp.pipe[1].io0 = i(2 * R);
+    sp.head_xn = f(R * E);
+    sp.head_act = a(std::max<size_t>(wg::act_bytes(E), (size_t) R * E * 2));
+    if (mx8) {
+        sp.head_mx_in = f(R * std::max<int64_t>(E, qd));
+        sp.head_mx_q = a(bk::native_q8_1_bytes((int) std::max<int64_t>({E, qd, (int64_t) g.n_ff}), (int) R));
+    }
+    sp.head_hraw = f(R * g.vocab_rows());
+    if (drafter && g.draft.layers > 0) {
+        const int64_t kd = (int64_t) g.draft.n_kv * g.draft.hd;
+        sp.pipe[1].dacc = f(R * E);
+        sp.pipe[0].cpos = i(R * 3);
+        sp.pipe[1].cpos = i(R * 3);
+        sp.head_dk = f(R * kd);
+        sp.head_dv = f(R * kd);
+    }
+    window_workspace(g, sp.head_ws.partial_floats, sp.head_ws.tickets_n, mx8);
+    const int64_t groups = (R + wg::kRows - 1) / wg::kRows;
+    sp.head_ws.partial_floats *= (size_t) groups;
+    sp.head_ws.tickets_n *= (size_t) groups;
+    if (sp.head_ws.tickets_n) {
+        sp.head_ws.partial = f((int64_t) sp.head_ws.partial_floats);
+        sp.head_ws.tickets = i((int64_t) sp.head_ws.tickets_n);
+    }
+}
+
+}  // namespace
+
+uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx8) {
+    if (sessions <= 1) return 0;
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 256));
+        return mark;
+    };
+    SplitShared sp;
+    lay_pipe_card0(sp, g, window_rows(sessions), drafter, mx8, count);
+    return sum;
+}
 
 SplitShared::~SplitShared() {
     sync();
     batch.clear();
+    for (int ch = 0; ch < 2; ++ch) {
+        if (!cards.empty()) {
+            const core::OnDevice on(cards[0].dev);
+            if (pipe[ch].stage0_done) cudaEventDestroy(pipe[ch].stage0_done);
+            if (pipe[ch].chain_free) cudaEventDestroy(pipe[ch].chain_free);
+        }
+        if (cards.size() > 1) {
+            const core::OnDevice on(cards[1].dev);
+            if (pipe[ch].card1_done) cudaEventDestroy(pipe[ch].card1_done);
+        }
+    }
+    if (!cards.empty()) {
+        const core::OnDevice on(cards[0].dev);
+        if (stage0_idle) cudaEventDestroy(stage0_idle);
+        if (stage0_stream) cudaStreamDestroy(stage0_stream);
+        if (head_stream) cudaStreamDestroy(head_stream);
+        for (void* p : pipe_bufs) cudaFree(p);
+    }
     for (Card& c : cards) {
         const core::OnDevice on(c.dev);
         c.sh.reset();
@@ -25,6 +95,11 @@ SplitShared::~SplitShared() {
 
 bool SplitShared::sync() const {
     bool ok = true;
+    if (!cards.empty()) {
+        const core::OnDevice on(cards[0].dev);
+        if (stage0_stream) ok &= cudaStreamSynchronize(stage0_stream) == cudaSuccess;
+        if (head_stream) ok &= cudaStreamSynchronize(head_stream) == cudaSuccess;
+    }
     for (const Card& c : cards)
         if (c.stream) {
             const core::OnDevice on(c.dev);
@@ -33,9 +108,11 @@ bool SplitShared::sync() const {
     return ok;
 }
 
-bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
+bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std::string& err) {
     const int n = m.cut().cards();
     const size_t E = (size_t) m.geo().n_embd;
+    pipe_on = (n == 2 && m.sessions() > 1);
+    const int chains = pipe_on ? 2 : 1;
     cards.resize((size_t) n);
     for (int c = 0; c < n; ++c) {
         Card& cd = cards[(size_t) c];
@@ -58,11 +135,12 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
     }
-    // the hand-off: each later card's input (x fp32, act bf16), then the rows back
+    // the hand-off: each later card's input (x fp32, act bf16), then the rows back, then later-card drafter taps
     const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2;
     int taps = 0;
     for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
-    const size_t bytes = (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
+    const size_t per_chain = (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
+    const size_t bytes = (size_t) chains * per_chain;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -79,27 +157,82 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     }
     uint8_t* at = static_cast<uint8_t*>(d);
     into.assign((size_t) n, Hand{});
-    for (int c = 1; c < n; ++c) {
-        Hand& h = into[(size_t) c];
-        h.x = reinterpret_cast<float*>(at);
-        h.act = reinterpret_cast<float*>(at + x);
-        at += x + act;
-    }
-    ret = reinterpret_cast<float*>(at);
-    at += x;
     tap.assign(kTaps, nullptr);
-    for (int j = 0; j < kTaps; ++j)
-        if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
-            tap[(size_t) j] = reinterpret_cast<float*>(at);
-            at += x;
+    for (int ch = 0; ch < chains; ++ch) {
+        for (int c = 1; c < n; ++c) {
+            Hand h{reinterpret_cast<float*>(at), reinterpret_cast<float*>(at + x)};
+            at += x + act;
+            if (ch == 0) into[(size_t) c] = h;
+            if (c == 1) pipe[ch].into = h;
         }
+        float* r = reinterpret_cast<float*>(at);
+        at += x;
+        if (ch == 0) ret = r;
+        pipe[ch].ret = r;
+        for (int j = 0; j < kTaps; ++j) {
+            if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
+                float* tp = reinterpret_cast<float*>(at);
+                at += x;
+                if (ch == 0) tap[(size_t) j] = tp;
+                pipe[ch].tap[(size_t) j] = tp;
+            }
+        }
+    }
+    if (!pipe_on) return true;
+    const core::OnDevice on0(cards[0].dev);
+    if (cudaStreamCreateWithFlags(&stage0_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&head_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&stage0_idle, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot create split pipeline streams on CUDA" + std::to_string(cards[0].dev);
+        return false;
+    }
+    pipe[0].blog = main_sh.blog;
+    pipe[0].dacc = main_sh.draft.dacc;
+    bool ok = true;
+    auto alloc0 = [&](size_t sz) -> void* {
+        void* q = nullptr;
+        if (!ok || cudaMalloc(&q, std::max<size_t>(sz, 256)) != cudaSuccess) {
+            ok = false;
+            return nullptr;
+        }
+        pipe_bufs.push_back(q);
+        return q;
+    };
+    lay_pipe_card0(*this, m.geo(), rows, m.has_drafter(), m.pack().mx8, alloc0);
+    if (ok && head_ws.tickets_n && cudaMemset(head_ws.tickets, 0, head_ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the split pipeline scratch";
+        return false;
+    }
+    for (int ch = 0; ch < 2; ++ch) {
+        if (cudaMallocHost((void**) &pipe[ch].io_h, (size_t) 2 * rows * 4) != cudaSuccess) ok = false;
+        else host.push_back(pipe[ch].io_h);
+        if (ok && m.has_drafter()) {
+            if (cudaMallocHost((void**) &pipe[ch].cpos_h, (size_t) rows * 3 * 4) != cudaSuccess) ok = false;
+            else host.push_back(pipe[ch].cpos_h);
+        }
+        if (ok && (cudaEventCreateWithFlags(&pipe[ch].stage0_done, cudaEventDisableTiming) != cudaSuccess ||
+                   cudaEventCreateWithFlags(&pipe[ch].chain_free, cudaEventDisableTiming) != cudaSuccess))
+            ok = false;
+        if (ok) {
+            const core::OnDevice on1(cards[1].dev);
+            if (cudaEventCreateWithFlags(&pipe[ch].card1_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        }
+    }
+    if (!ok) {
+        cudaGetLastError();
+        err = "cannot initialize split pipeline staging or events";
+        return false;
+    }
     return true;
 }
 
 bool Session::split_init(std::string& err) {
     if (sh_->split) return true;
     auto sp = std::make_unique<SplitShared>();
-    if (!sp->init(m_, sh_->R, err)) return false;
+    if (!sp->init(m_, *sh_, sh_->R, err)) return false;
     sh_->split = std::move(sp);
     return true;
 }
@@ -231,6 +364,125 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
         return false;
     };
     return launch_split(n, launch, wait);
+}
+
+bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) {
+    SplitShared& sp = *sh_->split;
+    const int ch = pipe_chain_;
+    SplitShared::PipeChain& pc = sp.pipe[ch];
+    const core::OnDevice on0(m_.device_of(0));
+    const cudaStream_t st0 = sp.stage0_stream;
+    if (sh_->draft_done && cudaStreamWaitEvent(st0, sh_->draft_done, 0) != cudaSuccess) {
+        err = "split stage 0 wait on drafter failed";
+        return false;
+    }
+    view_ = &v;
+    const int E = g_.n_embd;
+    const int64_t n = (int64_t) pc.rows * E;
+    Shared& x = *sh_;
+    {
+        bk::PdlScope pdl(true, true);
+        embed_tokens(m_, pc.io0, pc.rows, x.x, st0);
+        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, pc.rows, x.act, nullptr, st0);
+        layers(x, 0, m_.cut().end(0), pc.rows, st0, false, pc.io0 + x.R, pc.dacc, pc.tap.data(), pc.commit);
+    }
+    bk::copy_from_mapped(pc.into.x, x.x, n, st0);
+    bk::copy_from_mapped(pc.into.act, static_cast<const float*>(x.act), n / 2, st0);
+    view_ = nullptr;
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        err = std::string("split stage 0 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    if (cudaEventRecord(pc.stage0_done, st0) != cudaSuccess || cudaEventRecord(sp.stage0_idle, st0) != cudaSuccess) {
+        err = "split stage 0 event record failed";
+        return false;
+    }
+    return true;
+}
+
+bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) {
+    SplitShared& sp = *sh_->split;
+    const int ch = pipe_chain_;
+    SplitShared::PipeChain& pc = sp.pipe[ch];
+    SplitShared::Card& cd1 = sp.cards[1];
+    const int E = g_.n_embd;
+    const int64_t n = (int64_t) pc.rows * E;
+    active_blog_ = pc.blog;
+    pipe_active_ = true;
+
+    // Card 1: copy staged token/position IDs, wait for card 0's hand-off, run layers [cut, n_layers).
+    {
+        const core::OnDevice on1(cd1.dev);
+        const cudaStream_t st1 = cd1.stream;
+        if (cudaMemcpyAsync(cd1.sh->io, pc.io_h, (size_t) 2 * sh_->R * 4, cudaMemcpyHostToDevice, st1) != cudaSuccess ||
+            cudaStreamWaitEvent(st1, pc.stage0_done, 0) != cudaSuccess) {
+            err = "split card 1 staging failed";
+            return false;
+        }
+        view_ = &v;
+        Shared& x = *cd1.sh;
+        bk::copy_from_mapped(x.x, pc.into.x, n, st1);
+        bk::copy_from_mapped(static_cast<float*>(x.act), pc.into.act, n / 2, st1);
+        {
+            bk::PdlScope pdl(true, true);
+            layers(x, m_.cut().begin(1), m_.cut().end(1), pc.rows, st1, false, nullptr, nullptr, pc.tap.data(),
+                   pc.commit);
+        }
+        bk::copy_from_mapped(pc.ret, x.xn, n, st1);
+        view_ = nullptr;
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            err = std::string("split card 1 launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        if (cudaEventRecord(pc.card1_done, st1) != cudaSuccess) {
+            err = "split card 1 event record failed";
+            return false;
+        }
+    }
+
+    // Card 0 stage 1 on dedicated head_stream with isolated scratch so stage 0 of the next microbatch can overlap.
+    {
+        const core::OnDevice on0(m_.device_of(0));
+        const cudaStream_t hst = sp.head_stream;
+        if (pc.commit && cudaMemcpyAsync(pc.cpos, pc.cpos_h, (size_t) pc.rows * 3 * 4, cudaMemcpyHostToDevice, hst) != cudaSuccess) {
+            err = "split stage 1 drafter position copy failed";
+            return false;
+        }
+        if (cudaStreamWaitEvent(hst, pc.card1_done, 0) != cudaSuccess) {
+            err = "split stage 1 wait on card 1 failed";
+            return false;
+        }
+        const bool any_tap = pc.commit && std::any_of(pc.tap.begin(), pc.tap.end(), [](const float* p) { return p != nullptr; });
+        if (!pc.any_head && !pc.commit) return true;
+        view_ = &v;
+        if (any_tap) {
+            for (int j = 0; j < kTaps; ++j)
+                if (pc.tap[(size_t) j]) {
+                    bk::copy_from_mapped(sp.head_xn, pc.tap[(size_t) j], n, hst);
+                    drafter_tap_into(j, sp.head_xn, pc.rows, sp.head_act, pc.dacc, sp.head_hraw, sp.head_ws, hst);
+                }
+        }
+        if (pc.head > 0) {
+            bk::copy_from_mapped(sp.head_xn, pc.ret, (int64_t) pc.head * E, hst);
+            bk::PdlScope pdl(true, true);
+            wg::pack(sp.head_xn, E, E, pc.head, sp.head_act, hst);
+            const Mat& hm = m_.head();
+            Shared proxy;
+            proxy.mx_in = sp.head_mx_in;
+            proxy.mx_q = sp.head_mx_q;
+            proxy.ws = sp.head_ws;
+            product(proxy, hm, sp.head_hraw, hm.rows, pc.head, sp.head_act, hst);
+            softcap_rows(sp.head_hraw, hm.rows, pc.head, g_.n_vocab, g_.out_mult, g_.softcap, pc.blog, hst);
+        }
+        if (pc.commit)
+            batch_commit(v, pc.dacc, sp.head_act, sp.head_dk, sp.head_dv, pc.cpos, pc.io0, &sp.head_ws);
+        view_ = nullptr;
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            err = std::string("split stage 1 launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    }
 }
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input

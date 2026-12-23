@@ -164,7 +164,7 @@ model::Result Session::kv_back(int64_t positions) {
 void Session::kv_trim(int64_t positions) {
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
-        split_sync();
+        if (alone()) split_sync();
         graphs_.clear();
         direct_.clear();
         split_graphs_.clear();
