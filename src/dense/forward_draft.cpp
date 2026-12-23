@@ -25,9 +25,8 @@ void self_body(Model& m, SessionState& st, int T, int64_t pos) {
         }
         win_ffn(m, L, T, s, w.self.coreset_top_p);
     }
-    float* logits = st.logits + (size_t) kernels::kDecMaxT * g.n_vocab;   // past the rows of the last window, which may still be read
-    prod(m, w.head, wnorm(m, b.x, w.out_norm, on_wg(w.head.type) ? nullptr : b.xn, w.head.type, H, T, g.eps, s), logits, T, s);
-    kernels::row_logprobs(logits, T, g.n_vocab, st.self_tok, 1, st.self_lp, b.lp_scratch, s);
+    prod(m, w.head, wnorm(m, b.x, w.out_norm, on_wg(w.head.type) ? nullptr : b.xn, w.head.type, H, T, g.eps, s), b.hl, T, s);
+    kernels::row_logprobs(b.hl, T, g.n_vocab, st.self_tok, 1, st.self_lp, b.lp_scratch, s);
 }
 
 }  // namespace
