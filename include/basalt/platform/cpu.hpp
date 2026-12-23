@@ -69,8 +69,9 @@ struct CpuIdentity {
 std::vector<int> core_owners(const std::vector<CpuIdentity>& cpus);
 
 /// Which processors are performance cores: on a hybrid processor those whose capacity lies above `split`. `listed`: the
-/// capacities stand for the kernel's CPU lists, and 0 is a low-power efficient core.
+/// capacities stand for the kernel's CPU lists, and kLowPower is a low-power efficient core.
 struct CoreClasses {
+    static constexpr long kPerformance = 1024, kEfficient = 512, kLowPower = 256;
     bool hybrid = false;
     bool listed = false;
     long split = 0;
@@ -78,8 +79,9 @@ struct CoreClasses {
 
 /// The core classes of `cpus` by their capacities (cpu_capacity, not positive where the OS gives none). `core` and `atom`
 /// mark the CPU lists an x86 kernel gives for a hybrid processor's performance and efficient cores (empty: none given).
-/// Those replace the capacities, as 1024 and 512, and 0 for a CPU in neither list, a low-power efficient core: by
-/// capacity alone the efficient cores can lie nearer to the performance cores than to the low-power ones.
+/// Those replace the capacities, a CPU in neither list being a low-power efficient core: by capacity alone the efficient
+/// cores can lie nearer to the performance cores than to the low-power ones. Where `cpus` holds two of the three classes,
+/// as under a restricted affinity mask, the slower one is the slow class.
 CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capacity, const std::vector<char>& core,
                          const std::vector<char>& atom);
 
