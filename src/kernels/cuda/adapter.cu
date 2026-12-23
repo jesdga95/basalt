@@ -17,7 +17,8 @@ void launched(const char* what) {
 namespace {
 
 constexpr int kTile = 1024;       // output columns to a block
-constexpr int kBlockRows = 8;     // rows to a block of a prompt chunk, and of a window's wide output, which read the factors once
+constexpr int kBlockRows = 8;     // rows to a block of a window's wide output, which read the factors once
+constexpr int kChunkRows = 16, kChunkTile = 2048;   // a prompt chunk's: the same, and its output columns to a block
 constexpr int kWide = 32768;      // outputs from which a window's rows share blocks
 constexpr int kOneLaunch = 8;     // ranks up to which a window's step is one launch, whose blocks each make the z they need
 constexpr int kSlab = 4096;       // prompt rows whose z the scratch holds
@@ -97,15 +98,15 @@ __global__ void z_kernel(const __grid_constant__ Args p) {
 }
 
 /// The outputs, from z.
-template <int R, class Y>
+template <int R, int Tile, class Y>
 __global__ void y_kernel(const __grid_constant__ Args p) {
     pdl_wait();
     const int row = (int) blockIdx.y * R, n = p.rows - row < R ? p.rows - row : R, m = dest_of(p, (int) blockIdx.x);
     const Dest& d = p.d[m];
-    const int lo = ((int) blockIdx.x - p.first[m]) * kTile, hi = d.out - lo < kTile ? d.out : lo + kTile;
+    const int lo = ((int) blockIdx.x - p.first[m]) * Tile, hi = d.out - lo < Tile ? d.out : lo + Tile;
     const float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
     by_adapter<R>(p, d, row, n, [&](const Factors& f, unsigned mask) {
-        expand<R>((const float*) f.b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+        expand<R, Tile / kThreads>((const float*) f.b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
     });
 }
 
@@ -113,18 +114,20 @@ int padded(int rank) { return (rank + kRanks - 1) / kRanks * kRanks; }
 
 template <class X>
 void z_launch(const Args& p, bool shared, cudaStream_t s) {
-    const int R = shared ? kBlockRows : 1;
+    const int R = p.chunk ? kChunkRows : shared ? kBlockRows : 1;
     const dim3 grid((unsigned) (p.n * (p.z_ld / kRanks)), (unsigned) ((p.rows + R - 1) / R));
-    if (shared) launch_pdl(z_kernel<kBlockRows, X>, grid, kThreads, 0, s, p);
+    if (p.chunk) launch_pdl(z_kernel<kChunkRows, X>, grid, kThreads, 0, s, p);
+    else if (shared) launch_pdl(z_kernel<kBlockRows, X>, grid, kThreads, 0, s, p);
     else launch_pdl(z_kernel<1, X>, grid, kThreads, 0, s, p);
 }
 
 template <class Y>
 void y_launch(const Args& p, bool shared, cudaStream_t s) {
-    const int R = shared ? kBlockRows : 1;
+    const int R = p.chunk ? kChunkRows : shared ? kBlockRows : 1;
     const dim3 grid((unsigned) p.first[p.n], (unsigned) ((p.rows + R - 1) / R));
-    if (shared) launch_pdl(y_kernel<kBlockRows, Y>, grid, kThreads, 0, s, p);
-    else launch_pdl(y_kernel<1, Y>, grid, kThreads, 0, s, p);
+    if (p.chunk) launch_pdl(y_kernel<kChunkRows, kChunkTile, Y>, grid, kThreads, 0, s, p);
+    else if (shared) launch_pdl(y_kernel<kBlockRows, kTile, Y>, grid, kThreads, 0, s, p);
+    else launch_pdl(y_kernel<1, kTile, Y>, grid, kThreads, 0, s, p);
 }
 
 template <class X>
@@ -159,7 +162,7 @@ void step(Args& p, Num x_num, Num y_num, const Scratch& scratch, void* stream) {
         lay(in_place ? p.d[0].out : kTile);
         typed(x_num, [&](auto x) { step_launch<decltype(x)>(p, y_num, s); });
     } else {
-        lay(kTile);
+        lay(p.chunk ? kChunkTile : kTile);
         p.z = scratch.z;
         p.z_ld = padded(scratch.max_rank);
         const bool shared = p.chunk || (wide && p.rows > 1);

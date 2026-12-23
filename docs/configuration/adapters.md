@@ -77,17 +77,17 @@ wrong one.
 
 - **Adapters are chosen at the start.** To add or change one, restart the server.
 - **They take VRAM for as long as the server runs:** from about 1 MB for a small one to several hundred MB for a high rank over every
-  layer. The expert cache gets that much less, and the first requests with an adapter take a little more of it. On a card that does
-  not hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, each card holds a copy, except that the factors for routed
-  experts are only on the card that has their layers.
-- **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher
-  rank. With `gpu-mode` `peer`, a single request with an adapter also does not use the fastest path the plain model has when it
-  runs alone.
+  layer. The expert cache gets that much less, and the first requests with an adapter take a little more of it. On a card that does not
+  hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, each
+  card holds a copy, except that the factors for routed experts are only on the card that has their layers.
+- **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher rank. It
+  shows most in long prompts: rank 64 on every projection can halve the reading speed, a small rank costs about a tenth. With `gpu-mode`
+  `peer`, a single request with an adapter also does not use the fastest path the plain model has when it runs alone.
 - **Plain and adapted requests take turns.** They run at the same time, but not in one batch, so a mix of both is slower than the same
   number of either. Requests with different adapters do share a batch.
 - **With `gpu-mode` `peer`, an adapter that changes routed experts slows down every adapter on that model**, also those that leave the
-  experts alone. Plain requests run as before. If you do not need it, leave that adapter out. It works with one
-  peer card, not with two or more, and not with a peer card of an older GPU generation.
+  experts alone. Plain requests run as before. If you do not need it, leave that adapter out. It works with one peer card, not with two or
+  more, and not with a peer card of an older GPU generation.
 - **Long prompts with such an adapter** are read by one card alone, without the peer's or the CPU's help.
 - **Not with** `gpu-mode` `tensor`, `kv` `k8v4`, `kv` `fp16` together with `kv-resident`, or the `control-vector` flags.
 - **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.

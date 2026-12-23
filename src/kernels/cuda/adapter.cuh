@@ -84,11 +84,12 @@ __device__ __forceinline__ void shrink(const F* a, int rank, int in, const X* x,
     }
 }
 
-/// y[t][j] += scale (z[t] . B[:, j]) + bias[j] for the columns lo .. hi - 1 and the rows of `mask`; Full: all R of them.
-template <int R, bool Full, class F, class Y>
+/// y[t][j] += scale (z[t] . B[:, j]) + bias[j] for the columns lo .. hi - 1 and the rows of `mask`; Full: all R of them. C: a
+/// thread's columns at a time.
+template <int R, bool Full, int C, class F, class Y>
 __device__ __forceinline__ void expand_rows(const F* b, const float* bias, float scale, int rank, int out, int lo, int hi, Y* y,
                                             int64_t ld, unsigned mask, const float* z, int64_t z_ld) {
-    constexpr int C = 4, U = 4;
+    constexpr int U = 4;
     for (int j0 = lo + (int) threadIdx.x; j0 < hi; j0 += C * kThreads) {
         float s[C][R] = {};
         for (int r0 = 0; r0 < rank; r0 += U) {
@@ -129,11 +130,11 @@ __device__ __forceinline__ void expand_rows(const F* b, const float* bias, float
     }
 }
 
-template <int R, class F, class Y>
+template <int R, int C = 4, class F, class Y>
 __device__ __forceinline__ void expand(const F* b, const float* bias, float scale, int rank, int out, int lo, int hi, Y* y,
                                        int64_t ld, unsigned mask, const float* z, int64_t z_ld) {
-    if (R == 1 || mask == (1u << R) - 1u) expand_rows<R, true>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
-    else expand_rows<R, false>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
+    if (R == 1 || mask == (1u << R) - 1u) expand_rows<R, true, C>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
+    else expand_rows<R, false, C>(b, bias, scale, rank, out, lo, hi, y, ld, mask, z, z_ld);
 }
 
 /// `run` with the factor type of `f` (its rows are widened as they are read).
