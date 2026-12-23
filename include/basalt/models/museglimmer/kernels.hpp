@@ -153,6 +153,11 @@ struct Attn {
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
+    const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
+    uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
+    float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
+    int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
+    int stq_T = 0;                       ///< total rows T of the enclosing decode window
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -184,6 +189,9 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
+    void* stage_k = nullptr;
+    void* stage_v = nullptr;
+    size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
@@ -194,6 +202,10 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 /// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm = true);
+/// embed_rows over an MXFP8 table [n_rows][width] (132 bytes per 128 values, width a multiple of 128): the E4M3 code
+/// times the UE8M0 scale of its 32 values.
+void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                    bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed

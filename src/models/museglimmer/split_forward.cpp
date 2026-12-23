@@ -1,11 +1,11 @@
 // src/models/museglimmer/split_forward.cpp - a split's run over the cards (split_run.hpp): the later cards' scratch and the
-// hand-off, a window's graphs (one a card), a prompt chunk's or a picture's rows card by card.
+// hand-off, a window's graphs, a prompt chunk's or a picture's rows card by card.
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
-#include <atomic>
+#include <algorithm>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -57,11 +57,11 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
     }
-    // the hand-off: the flags, then each later card's input (x fp32, act bf16), then the rows back
-    const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2, flags = 256;
+    // the hand-off: each later card's input (x fp32, act bf16), then the rows back
+    const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2;
     int taps = 0;
     for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
-    const size_t bytes = flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
+    const size_t bytes = (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -77,17 +77,13 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         return false;
     }
     uint8_t* at = static_cast<uint8_t*>(d);
-    uint32_t* flag = reinterpret_cast<uint32_t*>(at);
-    at += flags;
     into.assign((size_t) n, Hand{});
     for (int c = 1; c < n; ++c) {
         Hand& h = into[(size_t) c];
-        h.flag = flag + 16 * c;   // each flag on its own 64 bytes
         h.x = reinterpret_cast<float*>(at);
         h.act = reinterpret_cast<float*>(at + x);
         at += x + act;
     }
-    ret_flag = flag;
     ret = reinterpret_cast<float*>(at);
     at += x;
     tap.assign(kTaps, nullptr);
@@ -111,27 +107,28 @@ bool Session::split_sync() const {
     return !sh_ || !sh_->split || sh_->split->sync();
 }
 
-// ---- a window: one graph a card
-
-// The main card: the embedding, its layers, the rows to the next card; then the last card's final-normed rows back and the
-// head over the last `head` rows (as body()).
-void Session::split_main_body(int rows, int head, int64_t full_keys, float* logits) {
+// The main card sends its layers' rows to the next card.
+void Session::split_main_body(int rows, int64_t full_keys) {
     Shared& x = *x_;
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
     const int64_t n = (int64_t) rows * E;
     {
         bk::PdlScope pdl(true, true);
-        const Mat& em = m_.embedding();
-        embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
+        embed_tokens(m_, x.io, rows, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
         layers(x, 0, m_.cut().end(0), rows, full_keys, stream_);
     }
     const SplitShared::Hand& h = sp.into[1];
     bk::copy_from_mapped(h.x, x.x, n, stream_);
     bk::copy_from_mapped(h.act, static_cast<const float*>(x.act), n / 2, stream_);
-    bk::signal_flag(h.flag, 1, stream_);
-    bk::wait_flag_ge(sp.ret_flag, 1, stream_);
+}
+
+void Session::split_head_body(int rows, int head, float* logits) {
+    Shared& x = *x_;
+    SplitShared& sp = *sh_->split;
+    const int E = g_.n_embd;
+    const int64_t n = (int64_t) rows * E;
     for (int j = 0; j < kTaps; ++j)   // the later cards' taps, in j order after the main card's
         if (sp.tap[(size_t) j]) {
             bk::copy_from_mapped(x.mlp, sp.tap[(size_t) j], n, stream_);
@@ -155,7 +152,6 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
     const int E = g_.n_embd;
     const int64_t n = (int64_t) rows * E;
     const SplitShared::Hand& in = sp.into[(size_t) card];
-    bk::wait_flag_ge(in.flag, 1, st);
     bk::copy_from_mapped(x.x, in.x, n, st);
     bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
     {
@@ -166,16 +162,13 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
         const SplitShared::Hand& out = sp.into[(size_t) card + 1];
         bk::copy_from_mapped(out.x, x.x, n, st);
         bk::copy_from_mapped(out.act, static_cast<const float*>(x.act), n / 2, st);
-        bk::signal_flag(out.flag, 1, st);
     } else {
         bk::copy_from_mapped(sp.ret, x.xn, n, st);
-        bk::signal_flag(sp.ret_flag, 1, st);
     }
 }
 
-// A window over the cards: every card's graph for the window's shape (a decode window's `shape`, or a batch's composition
-// from view_), captured before any of them runs (a graph waits on the card before it, so no kernel may load lazily while a
-// wait holds a card), the later cards' launched first. The window before has run on every card when the flags come down.
+// Capture the entire window before submitting its first graph. A failed submission leaves
+// only a finite prefix of the chain in flight, with no waits on unsubmitted work.
 bool Session::split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err) {
     SplitShared& sp = *sh_->split;
     const int n = m_.cut().cards();
@@ -183,13 +176,14 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
         err = "a card's stream failed";
         return false;
     }
-    for (int c = 1; c < n; ++c) *(volatile uint32_t*) sp.into[(size_t) c].flag = 0;
-    *(volatile uint32_t*) sp.ret_flag = 0;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
     for (int c = 1; c < n; ++c) {   // the rows' tokens and positions, as the main card staged them
         SplitShared::Card& cd = sp.cards[(size_t) c];
         const core::OnDevice on(cd.dev);
-        cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
+        const auto e = cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
+        if (e != cudaSuccess) {
+            err = std::string("split input copy: ") + cudaGetErrorString(e);
+            return false;
+        }
     }
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
@@ -202,22 +196,40 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
         gs = &it->second;
     }
     if (!gs) {
-        std::vector<core::CapturedGraph> fresh((size_t) n);
-        for (int c = n - 1; c >= 0; --c) {
+        std::vector<core::CapturedGraph> fresh((size_t) n + 1);
+        for (int c = 0; c < n; ++c) {
             const core::OnDevice on(m_.device_of(c));
             const cudaStream_t st = c > 0 ? sp.cards[(size_t) c].stream : stream_;
             if (!fresh[(size_t) c].begin(st, err)) return false;
             if (c > 0) split_card_body(c, rows, full_keys);
-            else split_main_body(rows, head, full_keys, logits);
+            else split_main_body(rows, full_keys);
             if (!fresh[(size_t) c].end(st, err)) return false;
+        }
+        if (head > 0 || std::any_of(sp.tap.begin(), sp.tap.end(), [](const float* p) { return p != nullptr; })) {
+            if (!fresh.back().begin(stream_, err)) return false;
+            split_head_body(rows, head, logits);
+            if (!fresh.back().end(stream_, err)) return false;
         }
         gs = view_ ? &sp.batch.insert(std::move(key), std::move(fresh)) : &(split_graphs_[shape] = std::move(fresh));
     }
-    for (int c = n - 1; c > 0; --c) {
+    auto stream = [&](int c) { return c == 0 ? stream_ : sp.cards[(size_t) c].stream; };
+    auto launch = [&](int c) {
+        if (c == n) return !gs->back().valid() || gs->back().launch(stream_, err);
         const core::OnDevice on(m_.device_of(c));
-        if (!(*gs)[(size_t) c].launch(sp.cards[(size_t) c].stream, err)) return false;
-    }
-    return (*gs)[0].launch(stream_, err);
+        if (!(*gs)[(size_t) c].launch(stream(c), err)) return false;
+        const auto e = cudaEventRecord(sp.cards[(size_t) c].done, stream(c));
+        if (e == cudaSuccess) return true;
+        err = std::string("split event record: ") + cudaGetErrorString(e);
+        return false;
+    };
+    auto wait = [&](int from, int to) {
+        const core::OnDevice on(m_.device_of(to));
+        const auto e = cudaStreamWaitEvent(stream(to), sp.cards[(size_t) from].done, 0);
+        if (e == cudaSuccess) return true;
+        err = std::string("split stream wait: ") + cudaGetErrorString(e);
+        return false;
+    };
+    return launch_split(n, launch, wait);
 }
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
@@ -234,16 +246,20 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         SplitShared::Card& cd = sp.cards[(size_t) c];
         {
             const core::OnDevice on(before.dev);
-            cudaEventRecord(before.done, prev_st);
+            split_check(cudaEventRecord(before.done, prev_st), "cudaEventRecord");
         }
         const core::OnDevice on(cd.dev);
         PromptPath& p = cd.sh->prompt;
         p.taps_to(&sh_->prompt, stream_);
-        cudaStreamWaitEvent(cd.stream, before.done, 0);
+        split_check(cudaStreamWaitEvent(cd.stream, before.done, 0), "cudaStreamWaitEvent");
         const int32_t* pos = p.positions(n, pos0, cd.stream);
-        cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
-        cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
-        cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
+        split_check(cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
+        if (m_.pack().mx8 || m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {   // the next layer's input as fp32 normed rows
+            split_check(cudaMemcpyPeerAsync(p.xn_rows(), cd.dev, prev->xn_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
+        } else {
+            split_check(cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream), "cudaMemcpyPeerAsync");
+            split_check(cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream), "cudaMemcpyPeerAsync");
+        }
         p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
         prev = &p;
         prev_st = cd.stream;
@@ -251,9 +267,9 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
     const SplitShared::Card& last = sp.cards.back();
     {
         const core::OnDevice on(last.dev);
-        cudaEventRecord(last.done, prev_st);
+        split_check(cudaEventRecord(last.done, prev_st), "cudaEventRecord");
     }
-    cudaStreamWaitEvent(stream_, last.done, 0);
+    split_check(cudaStreamWaitEvent(stream_, last.done, 0), "cudaStreamWaitEvent");
 }
 
 }  // namespace basalt::models::museglimmer

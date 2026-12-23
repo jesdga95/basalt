@@ -41,7 +41,7 @@ struct Geometry {
         s.window = w ? window : 0;
         return s;
     }
-    /// The vocabulary's rows as the NVFP4 embedding and head hold them (whole 128-row tiles).
+    /// The vocabulary's rows as the embedding and head hold them (whole 128-row tiles: an 8-bit pack pads alike).
     int64_t vocab_rows() const { return ((int64_t) n_vocab + 127) / 128 * 128; }
 };
 
@@ -51,18 +51,55 @@ struct TensorRef {
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
     uint64_t offset = 0;             ///< absolute file offset
     uint64_t bytes = 0;
+    std::string section = "gguf";    ///< the pack section holding the tensor
+    int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
+};
+
+/// A dense STQ-Trellis (PAIR1) matrix as the loader sees it: one blob in the `stq` section,
+/// trellis pair-major [rows/32][K/16][2][rate_n] uint16 followed by suh[K] and svh[rows] fp16.
+struct StqMat {
+    const uint8_t* blob = nullptr;
+    int64_t rows = 0, K = 0;
+    int rate_n = 0;
+    uint64_t bytes = 0;
+    const uint8_t* trellis() const { return blob; }
+    const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
+    const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
 };
 
 struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
+    bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
         return it == tensors.end() ? nullptr : &it->second;
     }
 };
+
+/// Whether `type_id` is an STQ-PAIR1 dense type (192..212), and its rate n (0 otherwise).
+inline bool stq_pair_type(int type_id, int& n) {
+    if (type_id < 192 || type_id > 212) return false;
+    n = 24 + 2 * (type_id - 192);
+    return true;
+}
+/// Bytes of an STQ-PAIR1 blob: pair-major trellis plus suh[K] and svh[rows] fp16.
+inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
+    return (uint64_t) rows * (uint64_t) K * (uint64_t) n / 128 + 2 * ((uint64_t) K + (uint64_t) rows);
+}
+
+constexpr int kTypeMxfp8 = 46;
+/// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
+inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+
+/// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.mx8` when the embedding is
+/// MXFP8. An 8-bit pack must then hold every text matrix as MXFP8 of the geometry's shape (the gate and up projections
+/// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
+/// tensors: false with the first offender in `err`. Any other pack is left to the loader.
+bool text_table(Pack& p, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.

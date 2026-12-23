@@ -41,6 +41,9 @@ CASES = [
     ("-", ["--ram-reserve-mib", "9999999999999"], 2, "--ram-reserve-mib needs a nonnegative integer within range"),
     ("-", ["--grammar", "on"], None, "grammar=true"),                                 # one of the flag's words
     ("-", ["--grammar", "maybe"], 2, "--grammar: on or off"),
+    ("-", [], None, "conversation_cache_page_lock=true"),
+    ("-", ["--conversation-cache-page-lock", "off"], None, "conversation_cache_page_lock=false"),
+    ("-", ["--conversation-cache-page-lock", "maybe"], 2, "--conversation-cache-page-lock: on or off"),
     ("-", ["--pool-affinity", "cores"], 2, "basalt generate: error: unknown --pool-affinity value 'cores' (expected auto, p-cores, or all)"),
     ("-", ["--pool-affinity", "pcores"], 2, "unknown --pool-affinity value 'pcores' (expected auto, p-cores, or all)"),
     ("-", ["--pool-affinity", "p-cores"], None, "pool_affinity=1"),
@@ -50,6 +53,9 @@ CASES = [
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
     ("-", ["-h"], 0, "basalt --model FILE.basalt"),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
+    ("qwen4exp", [], None, "ple_io_given=false"),
+    ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
+    ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two

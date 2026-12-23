@@ -11,6 +11,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -221,7 +222,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     core::window_sync::host_sync(b.stage_ev[slot]);
     stage_row_kv(slot, true);
     cudaEventRecord(b.stage_ev[slot], stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return fail(err);
+    if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
         draft_rows(rows, most, most_keys);
@@ -257,10 +258,11 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
         // the shared expert (as a window's blocks)
+        const bool ring = j == 0 && m_.experts()->draft_ram_step0();
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -268,7 +270,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, false, w.routed);
+        moe_finish(w, mt.moe, 1, ring, w.routed);
         bk::add_rms_norm(w.routed, w.upd, ds_.res, mt.norm, 1, E, eps, nullptr, w.hn, stream_);
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
@@ -295,6 +297,7 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
@@ -302,9 +305,9 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
+    const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0());
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
@@ -313,6 +316,10 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         } else if (ds_.direct.insert(key).second) {
             draft_chain(n, keys);
         } else {
+            bool stale_bucket = false;
+            for (const auto& kv : ds_.graphs)
+                if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+            if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             draft_chain(n, keys);
@@ -329,6 +336,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    if (m_.tp2()) return draft_end_tp2(ids, conf, max_n, n);
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};

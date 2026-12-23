@@ -23,13 +23,23 @@ namespace basalt::kernels {
 inline constexpr int64_t kKvDiskPageBytes = 4096;
 /// Default per-layer circular host ring capacity in blocks (512 blocks = 2048 tokens).
 inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
-/// Maximum distinct blocks a single verify window (kVerifySegMaxT = 8 queries x 514 blocks) can select.
+/// Maximum distinct blocks a single 8-row verify window (main's widest: 8 queries x 514 blocks) can select: the
+/// staging floor. Wider windows size their staging with kv_disk_staging_blocks.
 inline constexpr int64_t kKvDiskMaxWindowBlocks = 4112;
 /// Bounded wait timeout (30 s) for host disk read completion before aborting via wait_abort.
 inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
 /// Contiguous aligned DirectFile write batch (1 MiB) and the bounded async read queue depth (kv_disk.cpp).
 inline constexpr int64_t kKvDiskFlushBatchBlocks = 256;
-inline constexpr uint32_t kKvDiskMaxReadInFlight = 64;
+inline constexpr uint32_t kKvDiskMaxReadInFlight = 256;
+/// The longest run of blocks that stage_selected reads although no query selected them, to join two reads.
+inline constexpr int64_t kKvDiskMaxGapBlocks = 2;
+
+/// Staging a window of `rows` queries needs: every distinct block the window can select in one resolve
+/// (kv_stream.hpp's kv_stream_window_blocks), never less than the 8-row figure buffers were sized for.
+inline int64_t kv_disk_staging_blocks(const QsaShapes& s, int64_t rows) {
+    const int64_t need = kv_stream_window_blocks(s, rows);
+    return need > kKvDiskMaxWindowBlocks ? need : kKvDiskMaxWindowBlocks;
+}
 
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
 /// Padded so req_seq and done_seq sit on separate 64-byte cache lines.
@@ -50,11 +60,21 @@ struct KvDiskDoorbell {
 /// What one KvDiskBacking::init takes, in one place so the memory plan and the allocation cannot drift apart.
 /// `pinned` is what cudaHostAlloc maps (doorbell, miss arrays, staging codes/scales, flushed counts); `pageable`
 /// is ordinary RAM (the per-layer scale tables and the aligned I/O and flush buffers); `vram` is the two ring
-/// index buffers.  The per-layer host rings belong to the layer state, not to the backing store.
+/// index buffers plus the device-side control block.  The per-layer host rings belong to the layer state, not to the backing store.
 struct KvDiskBytes {
     uint64_t pinned = 0;
     uint64_t pageable = 0;
     uint64_t vram = 0;
+};
+/// Device-side control state: `resolve_disk_kernel` writes all fields before releasing dependents; those prepare
+/// fields stay immutable throughout `disk_ring_wait_kernel`, which publishes wait failures solely to `wait_failed`
+/// for `disk_copy_staging_kernel` so concurrent CTAs never race on `prep_failed` / `ring_count`.
+struct KvDiskDevCtl {
+    uint64_t active_seq = 0;
+    int32_t ring_count = 0;
+    int32_t miss_count = 0;
+    int32_t prep_failed = 0;
+    int32_t wait_failed = 0;
 };
 inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks) {
     const uint64_t scale_elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP);
@@ -64,15 +84,15 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                (uint64_t) staging_blocks * kKvDiskPageBytes +
                (uint64_t) staging_blocks * 2 * half_scale_bytes + (uint64_t) n_layers * sizeof(int64_t);
     b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables
-                 (uint64_t) staging_blocks * kKvDiskPageBytes +                          // h_io_buf_
                  (uint64_t) kKvDiskFlushBatchBlocks * kKvDiskPageBytes;                  // h_flush_buf_
-    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t);                            // ring index buffers
+    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl);     // ring index buffers + dev ctl
     return b;
 }
 
 /// Plain device-side descriptor passed by value to kv_stream disk kernels.
 struct KvDiskDev {
     KvDiskDoorbell* doorbell = nullptr;
+    KvDiskDevCtl* dev_ctl = nullptr;
     int32_t* miss_blocks = nullptr;    ///< mapped host [staging_blocks]
     int32_t* miss_slots = nullptr;     ///< mapped host [staging_blocks]
     int32_t* ring_blocks = nullptr;    ///< device [staging_blocks]
@@ -127,8 +147,19 @@ public:
     bool flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
                           std::string& err);
 
-    /// Loads committed blocks `[0, n_blocks)` from disk/ring into GPU staging `stage[0..n_blocks)` for prefill.
-    bool stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream, std::string& err);
+    /// Loads committed blocks `[first_block, n_blocks)` from disk/ring into the same blocks of GPU staging `stage` for
+    /// prefill.
+    bool stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream, std::string& err,
+                         int64_t first_block = 0);
+
+    /// Loads the blocks of `[0, n_blocks)` (all flushed) that the selections of `rows` queries name (ids and steps as in
+    /// kv_stage_selected) into the same blocks of `stage`: from `resident` where its page_table has the block, else from
+    /// disk. Of the other blocks, only those in gaps of up to kKvDiskMaxGapBlocks are loaded too. `block_mask` is
+    /// device scratch of `(n_blocks + 31) / 32` words. Runs on the prompt path, where no decode window has a disk
+    /// request in flight; returns with `stream` idle.
+    bool stage_selected(int layer, const QsaAttnPools& stage, const QsaAttnPools& resident, int64_t n_blocks,
+                        int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps, uint32_t* block_mask,
+                        void* stream, std::string& err);
 
     /// Copies one partial tail block `block_id` from GPU staging `stage` into layer's host circular ring.
     bool copy_tail_block_to_ring(int layer, const QsaAttnPools& stage, int64_t block_id, void* stream,
@@ -210,13 +241,15 @@ private:
     int64_t* h_flushed_blocks_ = nullptr;
     int64_t* d_flushed_blocks_ = nullptr;
 
-    // Device-only scratch for in-ring copy indices.
+    // Device-only scratch for in-ring copy indices and per-call control state.
     int32_t* d_ring_blocks_ = nullptr;
     int32_t* d_ring_slots_ = nullptr;
+    KvDiskDevCtl* d_dev_ctl_ = nullptr;
 
-    // 4KB-aligned host buffers for DirectFile I/O (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
-    uint8_t* h_io_buf_ = nullptr;
+    // 4KB-aligned host buffer for DirectFile write batching (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
     uint8_t* h_flush_buf_ = nullptr;
+    std::vector<uint64_t> miss_scratch_;   ///< pre-reserved (blk, slot) pairs for handle_read_batch's sort
+    std::vector<uint64_t> run_scratch_;    ///< pre-reserved (start, n_blocks) runs of handle_read_batch
 
     std::vector<LayerState> layers_;
 
@@ -248,5 +281,14 @@ void kv_disk_pack_from_stage(const QsaAttnPools& stage, int64_t stage_off, int64
 /// Unpacks `count` INT8 KV blocks from `disk.stage_codes` / `disk.stage_scales` into `stage[stage_off..stage_off+count)`.
 void kv_disk_unpack_to_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
                              void* stream);
+
+/// The same for scattered blocks: staged block `i` goes to `stage[disk.miss_slots[i]]`.
+void kv_disk_unpack_selected(const QsaAttnPools& stage, int64_t count, const KvDiskDev& disk, void* stream);
+
+/// Marks in `block_mask` the blocks of `[0, n_blocks)` that the selections name, then copies the marked blocks that
+/// `resident` holds into `stage` and unmarks them: the blocks left are the ones to read. False on a CUDA error.
+bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s,
+                           int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
+                           uint32_t* block_mask, void* stream);
 
 }  // namespace basalt::kernels

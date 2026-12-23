@@ -60,6 +60,9 @@ public:
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
     /// and mapped too. A null `rows`: the card writes into the `out` of each launch, never into an armed share's rows.
     bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
+    /// Whether the activations this card quantizes take the instructions of the main card's quantizer
+    /// (kernels::quantize_q8_1_rows' `lead_fm`), so a pair gives the same rows on either card. Set before the first share.
+    void set_lead_quantizer(bool on) { lead_fm_ = on; }
     /// The device bytes free for expert slots.
     uint64_t room() const;
     /// Slots of the given sizes; `admit` says which expert each holds and the loader writes it at `slot_ptr`.
@@ -273,6 +276,7 @@ private:
     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
+    bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
@@ -289,7 +293,7 @@ private:
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }
     bool ensure_stq_scratch(std::string& err);
-    bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
+    bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
                        float* out_override = nullptr);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes

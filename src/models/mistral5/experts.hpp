@@ -35,15 +35,20 @@ public:
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
+    /// Every expert of every layer in the current tables resides on the main card.
+    bool all_on_card() const;
+    /// Whether step 0 of solo MTP drafting should wait on RAM experts through the doorbell.
+    bool draft_ram_step0() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
-    int32_t* choices(int l) const;
+    int32_t* choices(int l, int rows) const;
 
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
-    /// placement moved. The doorbell's thread spins from here.
-    bool begin_window(cudaStream_t stream, std::string& err);
+    /// placement moved. A draft with its own unchanged layer can run while the copies finish. The doorbell's
+    /// thread spins from here.
+    bool begin_window(cudaStream_t stream, std::string& err, bool draft = false);
     /// After begin_window, when a second card can be reached card to card: has its chain for a window of `rows` rows queued
     /// (by a thread of its own, the launches may wait on the card), so the window's second-card pairs skip the host. Rows
     /// beyond kPeerRows, or no such card, leave the window on the doorbell.

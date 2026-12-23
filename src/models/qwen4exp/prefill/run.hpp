@@ -84,6 +84,13 @@ struct Prefill::Run::Chunk {
     bool start_stream();
     bool publish_route(int64_t layer);
     bool layer(int64_t l);
+    const core::WeightRef* sliced_out = nullptr;
+    bool defer_output(const core::WeightRef* wo);
+    /// where a half's output product writes: under TP this rank's FP32 partial (tp_bo32), else the BF16 rows of bo
+    void* out_rows() const { return m.tp_sync != nullptr ? (void*) m.tp_bo32 : (void*) m.bo; }
+    i8::Epilogue out_epi() const { return m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16; }
+    bool use_sparse_history(const core::QsaState& st, int64_t gdn_ahead, int stage_mode) const;
+    bool stage_history(int64_t l);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
@@ -91,11 +98,13 @@ struct Prefill::Run::Chunk {
                        const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
     int finish();
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
-    void copy_ahead(int64_t L);
+    bool copy_ahead(int64_t L);
+    bool stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error);
+    bool wait_copy(int sl, cudaStream_t stream);
+    bool wait_copy(int sl) { return wait_copy(sl, m.cs); }
+    bool record_used(int sl, cudaStream_t stream);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
-    void wait_issued(size_t k) {
-        while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
-    }
+    bool wait_issued(size_t k) { return copies.wait(k, err); }
     void give_back(size_t upto) {
         // flush the compute stream so release events reach the copy engine before the issuer reuses those slots
         (void) cudaStreamQuery(m.cs);
@@ -132,12 +141,14 @@ struct Prefill::Run::Chunk {
     const int64_t T, p0;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
+    enum class HistoryStage : uint8_t { Undecided, InlineFull, AsyncFull, Sparse };
     int64_t qsa_index = 0, gdn_index = 0;
+    HistoryStage history_stage = HistoryStage::Undecided;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool stream_all = (m.tp_sync != nullptr || m.ring > STAGE) && T >= stream_all_min() && m.src != nullptr;
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
@@ -150,7 +161,8 @@ struct Prefill::Run::Chunk {
     // the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
     // behind a host copy of an unpinned blob (that wait would leave the GPU idle).  The same copies in the same order into the same slots, and a slot is refilled only once
     // the compute stream has recorded that it is done with it: the same results.
-    std::atomic<size_t> a_issued{0}, a_consumed{0};
+    CopyProgress copies;
+    std::atomic<size_t> a_consumed{0};
     std::atomic<bool> a_stop{false};
     double iss_ms = 0;
     int64_t iss_streamed = 0, iss_dma = 0;
@@ -171,13 +183,14 @@ struct Prefill::Run::Chunk {
         std::thread* t;
         ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
     } issuer_join{&a_stop, &issuer};
-    const bool threaded_issue = stream_all;
+    const bool threaded_issue = stream_all && m.tp_sync == nullptr;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+    const int ahead_n = !stream_all && m.tp_sync == nullptr && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
+    bool mixed_ready = false;   // TP=2: the sliced all-reduce also ran this half's hc down product and up-mix
 };
 
 }  // namespace basalt::prefill
