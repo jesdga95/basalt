@@ -11,6 +11,7 @@
 // gather never lands in the plane the current exchange's products read.
 #pragma once
 
+#include "models/mistral5/idx_share.hpp"
 #include "models/mistral5/prompt_tp2_helpers.hpp"
 
 #include <cmath>
@@ -498,14 +499,17 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack,
                               (size_t) w.R * (size_t) sp_idx_pack_bytes(H), k_panels, q_panels, st);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
-        const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
+        // One group plan for both ranks (the smaller of their cards' passes): the indexer split's halves meet.
+        const int attn_pass = nr > w.pass ? idx_share_group_rows(sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true),
+                                                                 sdsa_pass_rows(w.pass, c.peer.moe_st, g.n_head, sc.fmt, true))
+                                          : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
         for (int g0 = 0; g0 < nr; g0 += attn_pass) {
             const int gn = std::min(attn_pass, nr - g0);
             // Eight heads over enough keys: each rank selects half the group's rows and sends them to the other.
             const bool share = H == 8 && gn >= 64 && c.pos_end - nr + g0 + 1 >= kIdxShareMinKeys;
-            const int half = std::min(gn, (gn / 2 + 31) / 32 * 32);
-            const int lo = share && c.rank == 1 ? half : 0, hi = share && c.rank == 0 ? half : gn;
+            const IdxShareRows own = share ? idx_share_rows(gn, c.rank) : IdxShareRows{0, gn};
+            const int lo = own.lo, hi = own.hi;
             for (int o = lo; o < hi; o += pass) {
                 const int nn = std::min(pass, hi - o);
                 select_idx_subrange(g, w, sc, q_panels, k_panels, pos, g0 + o, nn, H, c.pos_end, nr, c.kb,
