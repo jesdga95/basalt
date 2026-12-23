@@ -93,11 +93,18 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         stq_ = StqPromptScratch{};
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
+    d_ws_ = {};
     if (use_draft) {
         wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
         blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
         zero_ = c.take<float>(1);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        size_t partial = 0, tickets = 0;
+        window_workspace(g, partial, tickets, mx8);
+        d_ws_.partial_floats = partial;
+        d_ws_.tickets_n = tickets;
+        d_ws_.partial = c.take<float>(partial);
+        d_ws_.tickets = c.take<int32_t>(tickets);
     }
 }
 
@@ -190,6 +197,7 @@ bool PromptPath::unpark(std::string& err) {
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    if (d_ws_.tickets_n && d_ws_.tickets) cudaMemset(d_ws_.tickets, 0, d_ws_.tickets_n * sizeof(int32_t));
     return true;
 }
 

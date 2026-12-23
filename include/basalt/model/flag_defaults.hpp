@@ -27,6 +27,7 @@ inline constexpr int seed = 0;
 inline constexpr int top_k = 20;
 inline constexpr double top_p = 0.95;
 inline constexpr double temperature = 1.0;
+inline constexpr int drafter_gpu = -1;
 inline constexpr int prompt_cache = 6;
 inline constexpr int64_t checkpoint_pool_mib = 4096;
 inline constexpr int64_t conversation_cache_mib = 0;

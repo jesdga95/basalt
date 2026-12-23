@@ -121,7 +121,9 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // A split submits the per-card graphs and optional head in split_window.
+    bool batch_post_forward(const model::BatchView& v, std::string& err) override;
+    // A split runs its windows' graphs itself, one a card (split_window); the body stays capturable with the drafter
+    // on another card (its cross-device context commit runs in batch_post_forward, outside the graph)
     bool batch_captured() const override { return !m_.cut().split(); }
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
@@ -256,6 +258,7 @@ private:
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    model::Result draft_blocks_offload(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v);
 
@@ -288,6 +291,7 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    std::vector<void*> d_own_;               // with --drafter-gpu: this session's rings on that card
 };
 
 }  // namespace basalt::models::museglimmer

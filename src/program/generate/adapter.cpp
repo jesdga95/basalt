@@ -441,6 +441,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.spec = o.spec;
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
     lreq.drafter_device = o.drafter_device;
+    lreq.drafter_gpu = o.drafter_gpu;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;

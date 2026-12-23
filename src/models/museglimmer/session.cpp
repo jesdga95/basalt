@@ -143,6 +143,15 @@ Session::~Session() {
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
     if (stream_) cudaStreamDestroy(stream_);
+    if (ds_) {
+        const core::OnDevice on(m_.device());
+        for (cudaEvent_t e : ds_->pos_ev)
+            if (e) cudaEventDestroy(e);
+    }
+    if (!d_own_.empty()) {
+        const core::OnDevice on(m_.drafter_device());
+        for (void* p : d_own_) cudaFree(p);
+    }
 }
 
 bool Session::init(std::string& err) {
@@ -157,7 +166,8 @@ bool Session::init(std::string& err) {
     // while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
     pooled_.resize((size_t) m_.cut().cards());
-    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
+    const bool drafter_off = m_.drafter_offloaded();
+    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter() && !drafter_off, m_.verify_rows()), err);
     if (!fixed) return false;
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
@@ -191,18 +201,46 @@ bool Session::init(std::string& err) {
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
+    if (ds_ && ok && drafter_off) {
+        const core::OnDevice on(m_.drafter_device());
+        const uint64_t ring_b = draft_ring_bytes(g_.draft);
+        void* rings = nullptr;
+        if (cudaMalloc(&rings, std::max<uint64_t>(ring_b, 256)) != cudaSuccess) ok = false;
+        else {
+            d_own_.push_back(rings);
+            const uint64_t st = ((uint64_t) draft_ring_cells(g_.draft) * g_.draft.n_kv * g_.draft.hd * 2 + 255) & ~uint64_t{255};
+            uint8_t* base = (uint8_t*) rings;
+            ds_->dk.assign((size_t) g_.draft.layers, nullptr);
+            ds_->dv.assign((size_t) g_.draft.layers, nullptr);
+            for (int l = 0; l < g_.draft.layers; ++l) {
+                ds_->dk[(size_t) l] = (uint16_t*) (base + 2 * (uint64_t) l * st);
+                ds_->dv[(size_t) l] = (uint16_t*) (base + (2 * (uint64_t) l + 1) * st);
+            }
+        }
+        if (!ok) (void) cudaGetLastError();
+    }
     if (ds_ && ok) {
+        const core::OnDevice on(m_.device());
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
-        pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
+        if (!drafter_off) pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
+                            {(void**) &ds_->pos_ring_h, (size_t) DraftState::kPosSlots * kBatchRows * 12},
                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
+        }
+        if (ok) {
+            const core::OnDevice on(m_.device());
+            for (cudaEvent_t& e : ds_->pos_ev)
+                if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                    ok = false;
+                    break;
+                }
         }
     }
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {

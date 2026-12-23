@@ -457,6 +457,32 @@ void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& car
     basalt::platform::set_env("CUDA_VISIBLE_DEVICES", list);
 }
 
+std::string place_offload_cards(const std::vector<GpuCard>& visible, const std::vector<int>& chosen,
+                                const std::vector<std::pair<int, std::string>>& requested,
+                                std::vector<int>& applied, std::vector<int>& ordinals) {
+    applied = chosen;
+    ordinals.assign(requested.size(), -1);
+    for (size_t k = 0; k < requested.size(); ++k) {
+        const int card = requested[k].first;
+        const std::string& flag = requested[k].second;
+        int vis = -1;
+        for (size_t i = 0; i < visible.size(); ++i)
+            if (visible[i].smi == card || visible[i].token == std::to_string(card)) {
+                vis = (int) i;
+                break;
+            }
+        if (vis < 0) return flag + " " + std::to_string(card) + ": GPU " + std::to_string(card) + " not visible in this process";
+        auto it = std::find(applied.begin(), applied.end(), vis);
+        if (it == applied.end()) {
+            applied.push_back(vis);
+            ordinals[k] = (int) applied.size() - 1;
+        } else {
+            ordinals[k] = (int) (it - applied.begin());
+        }
+    }
+    return {};
+}
+
 // a card named only by its index
 GpuCard unknown_card(int i) {
     GpuCard c;

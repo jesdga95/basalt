@@ -205,7 +205,13 @@ Model-specific peer behaviour worth knowing when extending:
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
-  there after the main card's own taps, in their order, so the drafts are those of one card.
+  there after the main card's own taps, in their order, so the drafts are those of one card. With `--drafter-gpu N` (one
+  card, no split) the DFlash 2 drafter instead runs on card N: its weights except the tap projection and selector, its
+  per-session rings, its context commits and block passes live there, while the target card keeps the tap projection, the
+  selector and the head. Cross-card rows, positions and drafts cross in pinned host staging ordered by events, with no
+  peer-access assumption, and the drafts stay bitwise the main-card run's. Batch windows keep their captured graph for the
+  body; the cross-device context commit runs outside the graph after each window. Window products plan by the main card's
+  SM count on both cards.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

@@ -98,7 +98,8 @@ The dry run covers:
   weights and cells.
 - Gemma 4: one card.
 - Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
-  layers, weights and cells.
+  layers, weights and cells. `--drafter-gpu N` moves the DFlash 2 drafter (weights except the tap projection and selector,
+  rings, commits and drafts) to card N while the model stays on its own cards; it is refused with `gpu-mode split`.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);
   split is refused. A decode or batch window's pairs for the second cards go from card to card, with no host step, when there are
   at most two second cards and each can reach the main card in both directions; otherwise they go through the host. Prompt chunks
