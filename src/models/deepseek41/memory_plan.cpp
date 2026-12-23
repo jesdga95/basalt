@@ -4,6 +4,7 @@
 #include "models/deepseek41/model.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/memory.hpp"
@@ -73,7 +74,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
         if (ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
-    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, ratios, fmt);
+    const uint64_t host_gran = core::ElasticArray::host_granule();
+    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, ratios, fmt, req.kv_resident, host_gran);
     if (c.weights > c.free) {
         p.why = "deepseek41: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
@@ -82,8 +84,9 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     m.ctx_ = want;
     c.kv = ctxp::context_bytes(0, ratios, fmt);
-    c.kv_full = ctxp::context_bytes(want, ratios, fmt);
-    c.kv_per_token = (ctxp::context_bytes(want + 1024, ratios, fmt) - c.kv_full) / 1024;
+    c.kv_full = ctxp::context_bytes(want, ratios, fmt, req.kv_resident, host_gran);
+    c.kv_per_token = (ctxp::context_bytes(want + 1024, ratios, fmt, req.kv_resident, host_gran) - c.kv_full) / 1024;
+    p.host.pinned += (uint64_t) std::max(req.sessions, 1) * ctxp::host_cache_bytes(want, ratios, fmt, req.kv_resident, host_gran);
     // the session's own buffers before the tier opens: its expert staging and the drafter's weights beside it (its
     // scratch comes later, within the tier's reserve)
     c.workspace = m.session_bytes();

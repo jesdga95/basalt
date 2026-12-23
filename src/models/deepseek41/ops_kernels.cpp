@@ -367,6 +367,14 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             if (pk_[(size_t) il].empty()) continue;
             bool refused = false;
             ok = pk_[(size_t) il].back(rows_of(il, positions), pool, nullptr, refused, e, keep);
+            if (!ok && pk_[(size_t) il].out_of_host_memory()) {   // the expert tier's slots are no help
+                err = "deepseek41: not enough RAM to pin the latents past --kv-resident at " + std::to_string(positions) +
+                      " tokens (" + e + "); raise --kv-resident or lower --max-context";
+                const int64_t had = backed_positions_;
+                backed_positions_ = positions;   // the layers grown before it give their new pages back
+                trim_to(had);
+                return false;
+            }
         }
         if (ok) {
             backed_positions_ = positions;
@@ -429,7 +437,9 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
     for (int il = 0; il < g.n_layers; ++il)
         if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
-    const int64_t ctx = context();
+    const int64_t ctx = context(), resident = tiers_.kv_resident;
+    const CacheFormat fmt = cache_format();
+    const uint64_t host_gran = core::ElasticArray::host_granule();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
     s.plan.slots = sessions();
@@ -438,7 +448,9 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
         uint64_t n = core::kv_pages(fixed, gran);
         for (const int r : ratios) {
             const uint64_t rows = std::min<uint64_t>(ctxp::cache_rows(p, r), (uint64_t) (ctx / r + 1));
-            n += core::kv_pages(rows * lat_b, gran) + core::kv_pages(rows * idx_b, gran);
+            // the latents past --kv-resident are in RAM, not in the floor
+            const uint64_t lat = std::min(rows * lat_b, ctxp::device_latent_bytes(ctx, r, fmt, resident, host_gran));
+            n += core::kv_pages(lat, gran) + core::kv_pages(rows * idx_b, gran);
         }
         return n;
     };

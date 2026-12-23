@@ -123,8 +123,9 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   the VRAM reserve and is skipped (the rows are read in place) when the card has no room. Output is unchanged, and the expert
   tier is sized as without the flag. After a 61,728-token prompt with `--kv-resident 1024`, a decode window takes 154.6 against
   140.5 ms (6.47 against 7.12 passes/s, 38.9 against 42.7 tok/s; 16 GB card at 300 W, 12 copies per layer) and the prompt reads
-  at the same speed (1,472 against 1,482 tok/s). N is rounded up to 2 MiB of rows per cache. Needs host virtual memory
-  management; a session is refused without it.
+  at the same speed (1,472 against 1,482 tok/s). N is rounded up to 2 MiB of rows per cache. The RAM is pinned as conversations
+  reach it, after the experts' RAM is sized, so it comes out of `--ram-reserve-mib`: leave room for every slot's part (the start
+  line gives its size). Needs host virtual memory management; a session is refused without it.
 - **Refused flags:** `--rope-*`, `--yarn-*` (YaRN is part of the model).
 
 ## Cards
