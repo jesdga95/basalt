@@ -214,7 +214,7 @@ int main() {
 
     // 2. Single-card homes + ext (> 128 ext slots): shrink -> grow_start -> grow_finish restores exact bytes.
     {
-        core::ExpertTier tier(make_spec(0, /*keep_homes=*/true, "grow-homes"));
+        auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/true, "grow-homes")); auto& tier = *tier_p;
         CHECK(open_with_ext(tier, 0, /*keep_homes=*/true));
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
@@ -268,7 +268,7 @@ int main() {
 
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {
-        core::ExpertTier tier(make_spec(0, /*keep_homes=*/false, "grow-copies"));
+        auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/false, "grow-copies")); auto& tier = *tier_p;
         CHECK(open_with_ext(tier, 0, /*keep_homes=*/false));
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
@@ -361,7 +361,7 @@ int main() {
             sp.gpus.cards.resize(2);
             sp.gpus.cards[0].device = 0;
             sp.gpus.cards[1].device = 1;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             core::ExpertTier::Reserve res;
             bool ok = tier.open(res, h_rows, plan, err);
@@ -502,7 +502,7 @@ int main() {
             sp.diag_tier_vram = kExperts;
             sp.keep_homes = false;
             sp.lend_segment = core::vmm::granularity();
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             std::string err;
             core::ExpertTier::Reserve res;
@@ -553,7 +553,7 @@ int main() {
             if (first_empty > 0 && first_empty < 32) {
                 sp.n_layers = first_empty + 1;
                 sp.layers.assign((size_t) sp.n_layers, mlayers.front());
-                core::ExpertTier loan(sp);
+                auto loan_p = std::make_unique<core::ExpertTier>(sp); auto& loan = *loan_p;
                 core::LoadPlan load;
                 core::Loader loader;
                 if (loan.open(res, h_rows, load, err) && loader.run(load, err) && loan.attach(err)) {
@@ -609,7 +609,7 @@ int main() {
             res.homes = free_b - (12 * sm_layer + sm_layer / 2);
             res.beside_homes = 0;
             res.modules = 0;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             std::string err;
             bool ok = tier.open(res, h_rows, plan, err);
@@ -674,7 +674,7 @@ int main() {
             res.copies = free_b - (24 * sm_layer + sm_layer / 2);
             res.beside_homes = 0;
             res.modules = 0;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             std::string err;
             bool ok = tier.open(res, h_rows, plan, err);
@@ -726,7 +726,7 @@ int main() {
             res.copies = free_b - (19ull << 20);
             res.beside_homes = free_b - (28ull << 20);
             res.modules = 0;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             bool ok = tier.open(res, h_rows, plan, err);
             if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
