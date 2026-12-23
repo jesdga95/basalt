@@ -839,20 +839,23 @@ void test_pf_turbo_and_moe_sort() {
             hs16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(rng.uni(0.002f, 0.02f)));
         }
     };
-    constexpr int W = 3072;
+    constexpr int W = 3072, kWide = 5632;   // kWide: the 5632-wide release's rows (the rows kernels' 6 values a thread)
     constexpr float kEps = 1e-5f, kMaxForget = 0.25f;
-    std::vector<float> h_w(m5::kStreams), h_ret(m5::kStreams), h_log(m5::kStreams), h_norm(W);
+    std::vector<float> h_w(m5::kStreams), h_ret(m5::kStreams), h_log(m5::kStreams), h_norm(kWide);
     for (int s = 0; s < m5::kStreams; ++s) {
         h_w[s] = rng.uni(-0.5f, 0.5f);
         h_ret[s] = rng.uni(-1.0f, 1.0f);
         h_log[s] = rng.uni(-0.5f, 0.5f);
     }
     for (float& v : h_norm) v = rng.uni(0.5f, 1.5f);
-    DBuf<float> d_w(0, m5::kStreams), d_ret(0, m5::kStreams), d_log(0, m5::kStreams), d_norm(0, W);
+    DBuf<float> d_w(0, m5::kStreams), d_ret(0, m5::kStreams), d_log(0, m5::kStreams), d_norm(0, kWide);
     d_w.up(h_w); d_ret.up(h_ret); d_log.up(h_log); d_norm.up(h_norm);
 
-    // 6A: FP32 step_fp8_rows_v4 with out_mxfp8 vs stream_step_fp8_halves + quantize_tokens (0 byte diffs)
+    // 6A: FP32 step_fp8_rows_v4 (rows kernel when wide) with out_mxfp8 vs stream_step_fp8_halves + quantize_tokens (0
+    // byte diffs, the streams the same bits)
+    for (const int Wr : {W, kWide})
     for (int rows : {1, 17, 2048, 4096}) {
+        const int W = Wr;
         const size_t st_n = (size_t) rows * m5::kStreams * W;
         const size_t act_b = basalt::prefill::mxfp8::act_bytes(rows, W);
         const size_t sc_off = mxfp8_scale_off(rows, W);
@@ -873,6 +876,7 @@ void test_pf_turbo_and_moe_sort() {
         m5::stream_step_fp8_halves_pf(ds_fus.p, dlc.p, dls.p, dhc.p, dhs.p, d_w.p, d_ret.p, kMaxForget, &prd, 1, kEps,
                                       rows, W, st);
         CK(cudaStreamSynchronize(st));
+        const bool same_streams = ds_ref.down() == ds_fus.down();
         const auto ar = d_ar.down(), af = d_af.down();
         const size_t cd = byte_diffs(ar.data(), af.data(), (size_t) rows * W);
         const size_t sd = byte_diffs(ar.data() + sc_off, af.data() + sc_off, (size_t) rows * (W / 32));
@@ -893,8 +897,8 @@ void test_pf_turbo_and_moe_sort() {
                 }
             }
         }
-        expect(cd == 0 && sd == 0, "step_fp8_rows_v4 out_mxfp8 R=%d W=%d (code_diff=%zu scale_diff=%zu)", rows, W, cd,
-               sd);
+        expect(cd == 0 && sd == 0 && same_streams, "step_fp8_rows_v4 out_mxfp8 R=%d W=%d (code_diff=%zu scale_diff=%zu, "
+               "streams the same %d)", rows, W, cd, sd, (int) same_streams);
     }
 
     // 6B: Microbench FP32 step + quantize_tokens vs fused out_mxfp8

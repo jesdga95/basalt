@@ -389,10 +389,10 @@ bool check_lat(const char* what, const LatCase& c, LatDev* d[2]) {
     return ok;
 }
 
-void test_latent_ar(Ranks& rk) {
+void test_latent_ar(Ranks& rk, int width = 768) {
     for (const int rows : {1, 4, 8, 16, 32}) {
         Rng g{(uint64_t) (100 + rows)};
-        LatCase c(g, rows, 10, 768);
+        LatCase c(g, rows, 10, width);
         LatDev d0(rk.dev[0], c), d1(rk.dev[1], c);
         LatDev* d[2] = {&d0, &d1};
         auto op = [&](int r, cudaStream_t s) {
@@ -403,20 +403,22 @@ void test_latent_ar(Ranks& rk) {
         for (int r = 0; r < 2; ++r) d[r]->up(c, r);
         rk.run(op);
         char what[160];
-        std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s rows %d direct", rk.name(), rows);
+        std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s width %d rows %d direct", rk.name(), width,
+                      rows);
         check_lat(what, c, d);
         // captured once, replayed with fresh inputs: 6 replays carry the epochs around the 4-slot ring
         Graphs gr(rk, op);
         bool all = true;
         for (int it = 0; it < 6; ++it) {
-            LatCase ci(g, rows, 10, 768);
+            LatCase ci(g, rows, 10, width);
             for (int r = 0; r < 2; ++r) d[r]->up(ci, r);
             gr.replay();
-            std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s rows %d graph replay %d", rk.name(), rows, it);
+            std::snprintf(what, sizeof what, "tp_latent_combine_allreduce_norm %s width %d rows %d graph replay %d",
+                          rk.name(), width, rows, it);
             all = check_lat(what, ci, d) && all;
         }
-        expect(all && rk.healthy(), "tp_latent_combine_allreduce_norm %s rows %d: 6 graph replays, link healthy %d",
-               rk.name(), rows, (int) rk.healthy());
+        expect(all && rk.healthy(), "tp_latent_combine_allreduce_norm %s width %d rows %d: 6 graph replays, link "
+               "healthy %d", rk.name(), width, rows, (int) rk.healthy());
     }
 }
 
@@ -944,6 +946,16 @@ int main(int argc, char** argv) {
             test_head(dec, true);
             test_mtp_rows(dec);
             test_div_misc(dec, p2p, link == links.front());
+        }
+        {
+            // the 5632-wide release's pairs (model_tp2.cpp): decode [32][5632 + 1536], its drafter's one row of both
+            constexpr int kFe = 5632, kFl = 1536;
+            Ranks fdec(link, 32 * (kFe + kFl)), fmtp(link, kFe + kFl);
+            test_latent_ar(fdec, kFl);
+            test_ar_stream_step(fdec, kFe);
+            test_mtp_ffn_ar_norm(fdec, kFe);
+            test_mtp_ffn_ar_norm(fmtp, kFe);
+            if (bench_ar) bench_ar_wire(fdec, kFe, true);
         }
         {
             Ranks small(link, 2048);     // an inbox smaller than the payloads: chunked and fallback paths

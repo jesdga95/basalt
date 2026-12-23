@@ -426,7 +426,8 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
 
 /// Fused MTP FFN all-reduce + residual add + RMSNorm + optional Q8_1 quantization:
 /// `sum = res + ((a_r0 + b_r0) + (a_r1 + b_r1))`, `out = rms_norm(sum, norm, eps)`, and when `out_q != nullptr`,
-/// `out_q = native_quantize_q8_1(out)`. Graph-capture & PDL safe. `width % 128 == 0`, `width <= 4096`.
+/// `out_q = native_quantize_q8_1(out)`. Graph-capture & PDL safe. `width % 4 == 0`: one launch for rows a multiple of
+/// 128 up to 4,096 or of 256 up to 8,192 wide (within the inbox), else the all-reduce, add and norm apart.
 void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const float* norm, float eps, int rows,
                         int width, float* out, void* out_q, const basalt::kernels::TpSync& sync, void* stream);
 
