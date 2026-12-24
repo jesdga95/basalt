@@ -393,6 +393,7 @@ void exl3_peer_checks(bool bench) {
     std::mt19937 rng(0xE713);
     const auto exl3_type = [](int k2) { return cpu::kExl3TypeBase + k2; };
     const auto pair_type = [](int n) { return cpu::stq_pair_type_from_n(n); };
+    const auto pair_w18_type = [](int n) { return cpu::kStqPairW18TypeBase + (n - cpu::kStqPairW18MinN) / 2; };
 
     const int dev = 0;   // the peer kernel runs on the card it is given; device 0 is always present
     // A3B geometry (2048 x 512): the packed EXL3 6-bit rate, a narrow and a wide pair rate, and the other mul1 rates
@@ -409,11 +410,18 @@ void exl3_peer_checks(bool bench) {
             std::snprintf(lab, sizeof lab, "EXL3 k2=%d 2048x512", k2);
             one_case(dev, lab, H, FF, exl3_type(k2), exl3_type(k2), 3, 8, spec3(), 4, rng);
         }
-        for (int n : {16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64}) {
+        for (int n : {16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64}) {
             char lab[64];
-            std::snprintf(lab, sizeof lab, "PAIR1 n=%d 2048x512", n);
+            std::snprintf(lab, sizeof lab, "PAIR1 W16 n=%d 2048x512", n);
             one_case(dev, lab, H, FF, pair_type(n), pair_type(n), 3, 8, spec3(), 4, rng);
         }
+        for (int n : {44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64}) {
+            char lab[64];
+            std::snprintf(lab, sizeof lab, "PAIR1 W18 n=%d 2048x512", n);
+            one_case(dev, lab, H, FF, pair_w18_type(n), pair_w18_type(n), 3, 8, spec3(), 4, rng);
+        }
+        one_case(dev, "PAIR1 W16 n=40 / W18 n=48 2048x512", H, FF, pair_type(40), pair_w18_type(48), 3, 8,
+                 spec3(), 4, rng);
         // a wide group: one expert with 32 entries (four chunks of 8), T = 32
         {
             Spec s;
@@ -440,7 +448,8 @@ void exl3_peer_checks(bool bench) {
         s.T = 3; s.K = 8;
         s.groups = {{0, {0, 1, 2}}, {1, {0, 1}}, {2, {0}}};
         one_case(dev, "EXL3 k2=12 2560x640", H, FF, exl3_type(12), exl3_type(12), 3, 8, s, 4, rng);
-        one_case(dev, "PAIR1 n=40 2560x640", H, FF, pair_type(40), pair_type(40), 3, 8, s, 4, rng);
+        one_case(dev, "PAIR1 W16 n=40 2560x640", H, FF, pair_type(40), pair_type(40), 3, 8, s, 4, rng);
+        one_case(dev, "PAIR1 W18 n=64 2560x640", H, FF, pair_w18_type(64), pair_w18_type(64), 3, 8, s, 4, rng);
     }
     // a wide group at 2560 x 640 as well (the NWARP=5 wide path)
     {

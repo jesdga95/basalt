@@ -19,11 +19,17 @@ namespace {
 // The EXL3 and STQ-PAIR1 types a layer's experts can have (one codebook per layer, uniform rates).
 __device__ __forceinline__ bool dm_exl3_pair_type(int t) {
     return (t >= cpu::kStqPairTypeBase && t <= cpu::kStqPairTypeBase + (cpu::kStqPairMaxN - 24) / 2) ||
-           (t >= cpu::kStqPairExtTypeBase && t < cpu::kStqPairExtTypeBase + cpu::kStqPairExtCount);
+           (t >= cpu::kStqPairExtTypeBase && t < cpu::kStqPairExtTypeBase + cpu::kStqPairExtCount) ||
+           (t >= cpu::kStqPairW18TypeBase &&
+            t <= cpu::kStqPairW18TypeBase + (cpu::kStqPairW18MaxN - cpu::kStqPairW18MinN) / 2);
 }
 __device__ __forceinline__ int dm_exl3_pair_n(int t) {
+    if (t >= cpu::kStqPairW18TypeBase) return cpu::kStqPairW18MinN + 2 * (t - cpu::kStqPairW18TypeBase);
     if (t >= cpu::kStqPairExtTypeBase) return cpu::kStqPairMinN + 2 * (t - cpu::kStqPairExtTypeBase);
     return 24 + 2 * (t - cpu::kStqPairTypeBase);
+}
+__device__ __forceinline__ int dm_exl3_pair_window(int t) {
+    return t >= cpu::kStqPairW18TypeBase ? cpu::kStqPairW18Window : cpu::kStqPairWindow;
 }
 __device__ __forceinline__ int dm_exl3_k2(int t) {
     if (t < cpu::kExl3TypeBase + 2 || t > cpu::kExl3TypeBase + 16) return 0;
@@ -53,8 +59,8 @@ __device__ __forceinline__ void dm_exl3_band_mul1(const uint32_t* __restrict__ t
 }
 
 __device__ __forceinline__ void dm_peer_band_entries(const uint32_t* __restrict__ tiles, bool pair, int rate,
-                                                     const ActRef& x, size_t row0, int nc, int n_in, float* __restrict__ out,
-                                                     int n_out, int band, float (*part)[8][16],
+                                                     int window, const ActRef& x, size_t row0, int nc, int n_in,
+                                                     float* __restrict__ out, int n_out, int band, float (*part)[8][16],
                                                      uint32_t (*wsmem)[2][4][32], int warp, int lane, int nwarp) {
     const int nb = n_in / kHad;
     if (warp < nwarp) {
@@ -97,18 +103,25 @@ __device__ __forceinline__ void dm_peer_band_entries(const uint32_t* __restrict_
             const uint32_t m1 = pair_mask1_rot3(p);
             if (rate <= 42) {
                 if (narrow)
-                    band_rows_pair_dyn<1, true>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part[warp],
-                                                wsmem[warp], lane, false);
+                    band_rows_pair_dyn<1, true, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                    part[warp], wsmem[warp], lane, false);
                 else
-                    band_rows_pair_dyn<1, false>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part[warp],
-                                                 wsmem[warp], lane, false);
+                    band_rows_pair_dyn<1, false, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                     part[warp], wsmem[warp], lane, false);
+            } else if (window == cpu::kStqPairW18Window) {
+                if (narrow)
+                    band_rows_pair_dyn<2, true, 18>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                    part[warp], wsmem[warp], lane, false);
+                else
+                    band_rows_pair_dyn<2, false, 18>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                     part[warp], wsmem[warp], lane, false);
             } else {
                 if (narrow)
-                    band_rows_pair_dyn<2, true>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part[warp],
-                                                wsmem[warp], lane, false);
+                    band_rows_pair_dyn<2, true, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                    part[warp], wsmem[warp], lane, false);
                 else
-                    band_rows_pair_dyn<2, false>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in, part[warp],
-                                                 wsmem[warp], lane, false);
+                    band_rows_pair_dyn<2, false, 16>(tiles, rate, p.mult, p.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                     part[warp], wsmem[warp], lane, false);
             }
         }
     }
@@ -127,9 +140,9 @@ __device__ __forceinline__ void dm_peer_band_entries(const uint32_t* __restrict_
 // warps stay busy.
 __device__ __forceinline__ void dm_peer_band_entries_x2(const uint32_t* __restrict__ tiles0,
                                                         const uint32_t* __restrict__ tiles1, bool pair, int rate,
-                                                        const ActRef& x, size_t row0, int nc, int n_in, float* __restrict__ out,
-                                                        int n_out, int band0, int band1, float (*part)[8][16],
-                                                        uint32_t (*wsmem)[2][4][32], int nwarp) {
+                                                        int window, const ActRef& x, size_t row0, int nc, int n_in,
+                                                        float* __restrict__ out, int n_out, int band0, int band1,
+                                                        float (*part)[8][16], uint32_t (*wsmem)[2][4][32], int nwarp) {
     const int tid = (int) threadIdx.x, half = tid >> 7, wn = (tid >> 5) & 3, lane = tid & 31;
     const int nb = n_in / kHad;
     if (wn < nwarp) {
@@ -175,14 +188,25 @@ __device__ __forceinline__ void dm_peer_band_entries_x2(const uint32_t* __restri
             uint32_t (*const ws)[4][32] = wsmem[half * 4 + wn];
             if (rate <= 42) {
                 if (narrow)
-                    band_rows_pair_dyn<1, true>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in, pp, ws, lane, false);
+                    band_rows_pair_dyn<1, true, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                    pp, ws, lane, false);
                 else
-                    band_rows_pair_dyn<1, false>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in, pp, ws, lane, false);
+                    band_rows_pair_dyn<1, false, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                     pp, ws, lane, false);
+            } else if (window == cpu::kStqPairW18Window) {
+                if (narrow)
+                    band_rows_pair_dyn<2, true, 18>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                    pp, ws, lane, false);
+                else
+                    band_rows_pair_dyn<2, false, 18>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                     pp, ws, lane, false);
             } else {
                 if (narrow)
-                    band_rows_pair_dyn<2, true>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in, pp, ws, lane, false);
+                    band_rows_pair_dyn<2, true, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                    pp, ws, lane, false);
                 else
-                    band_rows_pair_dyn<2, false>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in, pp, ws, lane, false);
+                    band_rows_pair_dyn<2, false, 16>(tiles, rate, pr.mult, pr.mask0, m1, b0, b1, x, row0, nc, n_in,
+                                                     pp, ws, lane, false);
             }
         }
     }
@@ -252,6 +276,8 @@ __device__ __forceinline__ bool dm_peer_exl3_ring(DmShared& sm, const NativeExpe
     const bool pair = dm_exl3_pair_type(L.gu_type);
     const int gu_rate = pair ? dm_exl3_pair_n(L.gu_type) : dm_exl3_k2(L.gu_type);
     const int d_rate = pair ? dm_exl3_pair_n(L.d_type) : dm_exl3_k2(L.d_type);
+    const int gu_window = pair ? dm_exl3_pair_window(L.gu_type) : 0;
+    const int d_window = pair ? dm_exl3_pair_window(L.d_type) : 0;
     // the caller's row copies are complete before the first stage reads them, and every block has grouped
     if (!dm_peer_exl3_sync(w, bar, bars, nb, s_ok)) return false;
     st(1);
@@ -302,12 +328,12 @@ __device__ __forceinline__ bool dm_peer_exl3_ring(DmShared& sm, const NativeExpe
                 const uint32_t* t0 = (const uint32_t*) mat + dm_exl3_band_words(pair, gu_rate, band0, kt);
                 const uint32_t* t1 = (const uint32_t*) mat + dm_exl3_band_words(pair, gu_rate, band1, kt);
                 for (int e = e0; e < e1; e += 8)
-                    dm_peer_band_entries_x2(t0, t1, pair, gu_rate, xm, (size_t) e, min(8, e1 - e), nE,
+                    dm_peer_band_entries_x2(t0, t1, pair, gu_rate, gu_window, xm, (size_t) e, min(8, e1 - e), nE,
                                             om + (size_t) e * nF, nF, band0, band1, part, wsmem, nwarp);
             } else {
                 const uint32_t* tiles = (const uint32_t*) mat + dm_exl3_band_words(pair, gu_rate, bi, kt);
                 for (int e = e0; e < e1; e += 8)
-                    dm_peer_band_entries(tiles, pair, gu_rate, xm, (size_t) e, min(8, e1 - e), nE,
+                    dm_peer_band_entries(tiles, pair, gu_rate, gu_window, xm, (size_t) e, min(8, e1 - e), nE,
                                          om + (size_t) e * nF, nF, bi, part, wsmem, warp, lane, nwarp);
             }
         }
@@ -353,12 +379,12 @@ __device__ __forceinline__ bool dm_peer_exl3_ring(DmShared& sm, const NativeExpe
                 const uint32_t* t0 = (const uint32_t*) mat + dm_exl3_band_words(pair, d_rate, band0, kt);
                 const uint32_t* t1 = (const uint32_t*) mat + dm_exl3_band_words(pair, d_rate, band1, kt);
                 for (int e = e0; e < e1; e += 8)
-                    dm_peer_band_entries_x2(t0, t1, pair, d_rate, ha, (size_t) e, min(8, e1 - e), nF,
+                    dm_peer_band_entries_x2(t0, t1, pair, d_rate, d_window, ha, (size_t) e, min(8, e1 - e), nF,
                                             dn + (size_t) e * nE, nE, band0, band1, part, wsmem, nwarp);
             } else {
                 const uint32_t* tiles = (const uint32_t*) mat + dm_exl3_band_words(pair, d_rate, bi, kt);
                 for (int e = e0; e < e1; e += 8)
-                    dm_peer_band_entries(tiles, pair, d_rate, ha, (size_t) e, min(8, e1 - e), nF,
+                    dm_peer_band_entries(tiles, pair, d_rate, d_window, ha, (size_t) e, min(8, e1 - e), nF,
                                          dn + (size_t) e * nE, nE, bi, part, wsmem, warp, lane, nwarp);
             }
         }
