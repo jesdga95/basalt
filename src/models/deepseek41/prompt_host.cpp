@@ -36,7 +36,8 @@ uint64_t staged_stride(const ExpertLayer& e) {
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
-bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const {
+bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream, float* to) const {
+    if (!to) to = hrows;
     const size_t count = tokens.size();
     if (count == 0) return true;
     if (count > (size_t) share_rows) return false;
@@ -44,7 +45,7 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
     std::vector<const void*> src(count);
     std::vector<size_t> bytes(count, n * sizeof(float));
     for (size_t i = 0; i < count; ++i) {
-        dst[i] = hrows + i * n;
+        dst[i] = to + i * n;
         src[i] = x + (size_t) tokens[i] * n;
     }
     cudaMemcpyAttributes attr{};
@@ -62,7 +63,8 @@ PromptHost::~PromptHost() {
         if (p) cudaFreeHost(p);
     for (uint8_t* p : stage)
         if (p) cudaFreeHost(p);
-    platform::free_aligned(act);
+    if (act_pinned) cudaFreeHost(act);
+    else platform::free_aligned(act);
 }
 
 bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
@@ -93,11 +95,16 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool ok = pin(ring, (size_t) pieces * slot, kPortable);
     for (int i = 0; ok && i < (all_stq ? prefillp::kStqStages : 2); ++i) ok = pin(stage[i], stage_cap * slot, kPortable);
     // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
-    auto cpu_buffers = [&](int rows) {
+    // The CPU of an STQ pack takes the FP32 rows as they are: `fp32` page-locks act, for copies straight into it.
+    auto cpu_buffers = [&](int rows, bool fp32 = false) {
         if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
-            act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) rows, 64);
+            const size_t stride = fp32 ? n * sizeof(float) : (size_t) kernels::cpu::kNativeActBytes;
+            if (fp32) (void) pin(act, stride * (size_t) rows, kPortable);
+            else act = (uint8_t*) platform::alloc_aligned(stride * (size_t) rows, 64);
             if (act) {
                 share_rows = rows;
+                act_stride = stride;
+                act_pinned = fp32;
                 return true;
             }
             cudaFreeHost(hrows);
@@ -107,14 +114,15 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         cudaGetLastError();
         return false;
     };
-    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) ||
+    const bool stq_cpu = all_stq && m.cards() == 1 && m.tiers().gpus.cards.size() <= 1 && !core::any_integrated_device();
+    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) || (stq_cpu && cpu_buffers(prefillp::kShareRows, true)) ||
                  cpu_buffers(std::min(g.n_expert, prefillp::kShareRows));
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    bytes_ = pinned_ + (act_pinned ? 0 : act_stride * (size_t) share_rows);
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);

@@ -45,6 +45,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
+  An all-STQ pack's short prompt chunks compute experts with few rows on the CPU, so there the worker count can change a token too.
   On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission.
   With automatic placement on Flash 1017 UD-IQ1_M, this changed mean KLD against BF16 from 0.279737 to 0.280268
   (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.

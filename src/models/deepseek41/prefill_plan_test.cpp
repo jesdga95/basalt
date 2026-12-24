@@ -14,6 +14,19 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+static void stq_cpu_share() {
+    const std::vector<int> ones(100, 1);
+    CHECK(stq_cpu_take({}, 0, 16, 8, 2048) == 0);
+    CHECK(stq_cpu_take({1}, 1, 32, 8, 2048) == 0);   // nothing left on the bus to hide the work behind
+    CHECK(stq_cpu_take(ones, 100, 0, 8, 2048) == 0);
+    CHECK(stq_cpu_take(std::vector<int>(100, 16), 100, 16, 8, 2048) < stq_cpu_take(std::vector<int>(100, 16), 100, 16, 16, 2048));
+    CHECK(stq_cpu_take({1}, 8, 16, 8, 2048) == 1);
+    const size_t few = stq_cpu_take(ones, 100, 4, 8, 2048), many = stq_cpu_take(ones, 100, 16, 8, 2048);
+    CHECK(few > 0 && few < many && many < 100);      // more workers take more, the card keeps some
+    CHECK(stq_cpu_take(std::vector<int>(100, 24), 100, 16, 8, 2048) < many);
+    CHECK(stq_cpu_take(ones, 100, 16, 8, 10) == 10);
+}
+
 static void early_experts() {
     using Plan = EarlyExperts;
     constexpr int n = Plan::kSlots;
@@ -95,6 +108,7 @@ static void early_experts() {
 
 int main() {
     early_experts();
+    stq_cpu_share();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.

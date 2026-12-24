@@ -196,7 +196,7 @@ void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host,
             row = (int32_t) act_tokens.size();
             act_tokens.push_back(token);
         }
-        j.nact[j.nt] = host.act + (size_t) row * kernels::cpu::kNativeActBytes;
+        j.nact[j.nt] = host.act + (size_t) row * host.act_stride;
         j.out[j.nt] = host.hrows + pair.size() * (size_t) g.n_embd;
         ++j.nt;
         pair.push_back(p);

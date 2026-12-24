@@ -173,6 +173,10 @@ modes it runs.
   with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
   small-row rule. Read-ahead and decode use their own schedules.
+- On one card with a pack whose experts are all STQ, a prompt chunk below the prefetch size keeps experts with up to 24 rows
+  on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
+  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
+  a PCIe 4 x16 card.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache: a prompt goes

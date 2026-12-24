@@ -290,6 +290,24 @@ struct StqPeerItem {
     bool from_ram = true;  ///< false when offloading a main-VRAM expert to an idle split partner
 };
 
+/// How many of a short STQ read's experts the CPU takes, fewest rows first (`rows`: their row counts, ascending), out of
+/// `off_card` that are not on the card. It stops where the pool's work would outlast the copies of those left. A job of up
+/// to `job_rows` rows costs one decode of the weights plus a little a row; kStqStagedWork is what one worker does of that
+/// while one expert is staged and computed on the card.
+constexpr double kStqRowWork = 0.15, kStqStagedWork = 0.06;
+inline size_t stq_cpu_take(const std::vector<int>& rows, int off_card, int workers, int job_rows, int max_rows) {
+    double work = 0;
+    int total = 0;
+    size_t n = 0;
+    for (; n < rows.size(); ++n) {
+        const int r = rows[n];
+        work += (r + job_rows - 1) / job_rows + kStqRowWork * r;
+        total += r;
+        if (total > max_rows || work > kStqStagedWork * workers * (off_card - (int) n - 1)) break;
+    }
+    return n;
+}
+
 struct StqPeerSplit {
     bool peer_f16_ok = false;      ///< true when peer receives zero fused (<= fused_rows) experts and can copy FP16 x
     size_t pull_from_peer = 0;     ///< largest-row peer experts pulled to main (after descending-row sort)
