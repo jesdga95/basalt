@@ -7,7 +7,7 @@
 // system that refuses unbuffered reads is read through the file cache instead.
 #pragma once
 
-#include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/multi_direct_file.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -41,10 +41,17 @@ public:
     /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
     /// tier whose RAM is sized to what the machine has left.
     bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true);
+    /// Opens `path` together with validated secondary expert-spill sidecars (`spill_paths`), dispatching unbuffered reads
+    /// across all covering drives via JSWQ. Fails fast when any configured sidecar is invalid or unreadable.
+    bool open(const std::string& path, int fd, const std::vector<std::string>& spill_paths, uint64_t section_offset,
+              uint64_t section_bytes, const uint8_t* section_sha256, std::string& err, bool mapped_elsewhere = true);
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
+    size_t drive_count() const { return direct_.drive_count(); }
+    double effective_bw_bps() const { return direct_.effective_bw_bps(); }
+    std::vector<platform::DriveStats> drive_stats() const { return direct_.drive_stats(); }
 
     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
     /// A caller may consume a destination earlier once its state is Ready (acquire).
@@ -70,7 +77,7 @@ private:
     bool read_buffered(const std::vector<Blob>& blobs);
     void complete(const Blob& blob, bool ok);
 
-    platform::DirectFile direct_;
+    platform::MultiDirectFile direct_;
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
     std::vector<Piece> pieces_;

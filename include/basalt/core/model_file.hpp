@@ -91,6 +91,7 @@ public:
         uint64_t offset = 0;
         uint64_t bytes = 0;
         std::string path;   ///< the part file that holds it; `offset` is inside that file
+        uint8_t sha256[32] = {};
     };
 
     /// Opens `path`, part 1 of the pack (the only part `--model` takes): checks the magic, the version, the size and
