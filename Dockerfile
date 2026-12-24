@@ -36,7 +36,7 @@ ARG CUDA_TAG=13.4.3
 # ------------------------------------------------------------------ build stage
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
-# Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
+# Models built into the image (cmake -DBASALT_MODELS): "all" skips deprecated models; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=all
 

@@ -6,23 +6,11 @@
 #include "basalt_version.h"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
 namespace basalt::program::serve {
 
 // ---- what the watchdog prints before it stops a stalled engine
-struct MemSample {
-    unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;   // faults: hard
-};
-MemSample mem_sample() {
-    const basalt::platform::ProcessMemory p = basalt::platform::process_memory();
-    MemSample m;
-    m.faults = p.faults;
-    m.rss_mib = p.rss_mib;
-    m.avail_mib = p.avail_mib;
-    m.commit_mib = p.commit_mib;
-    return m;
-}
-
 // the stage the watchdog names: "<where> <detail>", and the prompt chunk a batched read is in
 std::string stage_text() {
     const basalt::core::Progress& p = basalt::core::progress();
@@ -58,11 +46,8 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         if (auto fn = basalt::core::diag_pool_fn().load()) fn(f);
         if (auto fn = basalt::core::diag_verify_fn().load()) fn(f);
         disk_wait_threads(f);
-        const MemSample m = mem_sample();
-        std::fprintf(f, "  memory: %llu MiB resident, %llu MiB %s, %llu MiB RAM available; %llu %s\n", m.rss_mib,
-                     m.commit_mib,
-                     "in swap", m.avail_mib, m.faults, "major page faults so far"
-        );
+        const auto m = basalt::platform::process_memory();
+        std::fputs(m.stall_line().c_str(), f);
         std::fflush(f);
     }
 }
@@ -181,7 +166,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
             // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
-                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
                     disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });

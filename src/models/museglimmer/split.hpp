@@ -51,7 +51,7 @@ inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvTy
 /// room), every card `card_fixed` (its scratch, prompt buffers and VMM granule slack); per card its free bytes past
 /// `reserve` on the main card and `kSplitMargin` on each later card.
 model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, const model::GpuCards& cards, uint64_t main_fixed,
-                               uint64_t card_fixed, uint64_t reserve);
+                               uint64_t card_fixed, uint64_t reserve, bool kv_host_vmm = false);
 
 /// What every later card keeps free past its part.
 constexpr uint64_t kSplitMargin = 512ull << 20;
