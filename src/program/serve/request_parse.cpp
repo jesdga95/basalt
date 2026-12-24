@@ -277,7 +277,7 @@ Flow Request::parse() {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
     size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
-    uint16_t sys_scripts = 0;
+    uint16_t extra_scripts = 0;
     if (runtime_.o.turn_token >= 0) {
         for (size_t i = ids.size(); i-- > 0;) {
             if (ids[i] != runtime_.o.turn_token) continue;
@@ -286,6 +286,10 @@ Flow Request::parse() {
                 (runtime_.o.system_role_token >= 0 && next == runtime_.o.system_role_token))
                 continue;
             sg_start = i;
+            if (req_script_filter == CommonOptions::ScriptFilter::auto_mode && runtime_.script_vocab) {
+                extra_scripts = translation_script(ids.data() + i + 1, ids.size() - i - 1, runtime_.o.reply_role_token >= 0,
+                                                   [&](int32_t id) { return runtime_.token_bytes(id); });
+            }
             break;
         }
         if (runtime_.o.system_role_token >= 0 && runtime_.script_vocab) {
@@ -295,12 +299,12 @@ Flow Request::parse() {
                 for (size_t j = i + 2; j < ids.size(); ++j) {
                     if (ids[j] == runtime_.o.turn_token) { sys_end = j; break; }
                 }
-                sys_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
+                extra_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
             }
         }
     }
     script_guard.begin(req_script_filter, runtime_.script_vocab.get(), ids.data() + sg_start, ids.size() - sg_start,
-                       sys_scripts);
+                       extra_scripts);
 
     grammar_resamples = 0;
     grammar_dead = false;

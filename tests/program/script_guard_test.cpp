@@ -220,6 +220,71 @@ void test_vocab_and_guard() {
           "extra_allowed allows system-turn script and Greek is excluded from default auto-ban");
 }
 
+void test_translation_script() {
+    auto target = [](const std::vector<std::string_view>& parts, bool has_role = false) {
+        std::vector<int64_t> ids;
+        for (size_t i = 0; i < parts.size(); ++i) ids.push_back((int64_t) i);
+        return translation_script(ids.data(), ids.size(), has_role, [&](int32_t id) { return parts[(size_t) id]; });
+    };
+    const std::string_view prompt = "Translate the following English sentence into natural Japanese. This is my book.";
+    for (size_t cut = 1; cut < prompt.size(); ++cut) {
+        check(target({"user", "\n", prompt.substr(0, cut), prompt.substr(cut)}, true) == kScriptKana,
+              "translation target is independent of token boundaries");
+    }
+    check(target({"user", "\n", "Translate", " this", " sentence", " into", " Japanese", ".", "", "assistant"}, true) ==
+              kScriptKana, "a turn-ending control token closes a complete directive");
+    check(target({"assistant", "\n", "Translate", " into", " Japanese", "."}, true) == 0 &&
+          target({"system", "\n", "Translate into Japanese."}, true) == 0 &&
+          target({"user", "", "Translate into Japanese."}, true) == 0,
+          "do not skip past another role or an intervening control token");
+    check(target({" Please\tTRANSLATE this sentence to  JaPaneSe:"}) == kScriptKana &&
+          target({"Translate into Japanese (日本語)."}) == kScriptKana &&
+          target({"Translate into polite Japanese", ""}) == kScriptKana, "explicit Japanese target");
+    check(target({"Translate into Chinese. "}) == kScriptCJK && target({"Translate to Korean"}) == kScriptHangul &&
+          target({"Translate into Russian:\nHello"}) == kScriptCyrillic && target({"Translate into Thai!"}) == kScriptThai &&
+          target({"Translate into Arabic."}) == kScriptArabic && target({"Translate to Hebrew\nHi"}) == kScriptHebrew &&
+          target({"Translate this word to Hindi."}) == kScriptDevanagari, "only the named target script");
+    for (auto text : {"Do not translate into Japanese.", "Translate this sentence, not into Japanese.",
+                      "Translate from Japanese to English.", "Translate Japanese into English.",
+                      "Translate into German: Translate into Japanese.", "Explain 'Translate into Japanese.'",
+                      "\"Translate into Japanese.\"", "Translate 'into Japanese' into French.",
+                      "Translate into Japanese-style English.", "Translate to Japanesely.", "Translate into Japanese.exe",
+                      "Translate into Japanese or Korean.", "Translate into Japanese (actually, don't).",
+                      "Translate into Japanese and answer in English.", "Tell me about Japanese."}) {
+        check(target({text}) == 0, "negation, source, discussion or ambiguous target leaves the guard alone");
+    }
+    check(target({"tool", "\nTranslate into Japanese."}, true) == 0 && target({}, true) == 0 &&
+          target({"Translate into Japa", "", "nese."}) == 0 && target({std::string(128, ' '), prompt}) == 0,
+          "no inference across roles, control tokens or a truncated prefix");
+
+    using Mode = CommonOptions::ScriptFilter;
+    ScriptVocab sv;
+    sv.build({"Translate into Japanese.", "明日", "です", "한", "Привет"}, {});
+    const int64_t src[] = {0};
+    const auto extra = target({"Translate into Japanese."});
+    ScriptGuard g;
+    g.begin(Mode::auto_mode, &sv, src, 1, extra);
+    int32_t out[] = {1, 2, 3};
+    int emit = 2, a = 2, calls = 0;
+    g.check_window(&sv, out, 0, emit, a, 3, {}, {},
+                   [&](int row, const std::vector<float>& bias, int32_t& tok) {
+                       ++calls;
+                       check(row == 2 && bias[1] == 0 && bias[2] == 0 && bias[3] < 0 && bias[4] < 0,
+                             "first Kanji and Kana kept, unrelated scripts still penalised");
+                       tok = 0;
+                       return true;
+                   });
+    check(calls == 1 && out[0] == 1 && out[1] == 2 && out[2] == 0, "only the stray Hangul was redrawn");
+    g.begin(Mode::auto_mode, &sv, src, 1, target({"Translate into Chinese."}));
+    check(g.banned_mask == (kAllGuardedScripts & ~kScriptCJK), "Chinese does not enable Kana");
+    g.begin(Mode::ban_cjk, &sv, src, 1, extra);
+    check(g.hard_ban && (g.banned_mask & kScriptCJK), "a translation request cannot override ban-cjk");
+    g.begin(Mode::off, &sv, src, 1, extra);
+    check(!g.on, "off stays off");
+    g.begin(Mode::ban_latin, &sv, src, 1, extra);
+    check(!g.on, "ban-latin uses the actual turn");
+}
+
 void test_ban_latin() {
     // 0: "hello" (Latin), 1: "Привет" (Cyrillic), 2: "`", 3: "```", 4: "```json", 5: "мир" (EOS)
     std::vector<std::string> bytes = {"hello", "Привет", "`", "```", "```json", "мир"};
@@ -284,6 +349,7 @@ int main() {
     test_classify();
     test_decode_pack_bytes();
     test_vocab_and_guard();
+    test_translation_script();
     test_ban_latin();
     if (g_fail == 0) std::printf("script_guard_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
