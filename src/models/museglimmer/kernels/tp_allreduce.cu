@@ -325,7 +325,8 @@ constexpr int kSumRegs = 64;   // a thread's registers: a block leaves half an S
 
 // One block a row slot. The flag's store waits until the row has landed, so a warp of its own makes it, and another waits for the
 // other card's flag; the rest read as soon as that one is up. Over PCIe an access costs a packet however small it is, so a thread
-// moves 16 codes at once and one warp a row's scales. A card sums its own partial as the other card reads it, so both hold the
+// moves the high bits of 16 codes at once, one of four the low bits of 64, and one warp a row's scales (tp_rows.hpp: 10-bit codes,
+// whose rounding does not show in the model's logits; int8 ones' did). A card sums its own partial as the other card reads it, so both hold the
 // same rows. Beside a running product (TpEarly) the row crosses in two parts, each as its values come: the kernel is then up before
 // the product ends, takes y by the product's marks, and waits for the kernels before it only ahead of what they do not mark.
 template <bool kNext>
@@ -342,7 +343,8 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
     const int cut = beside ? f.early.values / 16 : 0;   // the threads of the early values
     for (int r = slot; r < rows; r += tile) {
         ++gen;
-        const size_t off = ((size_t) (gen & 1) * tile + slot) * bk::tp_row_bytes(width);
+        const size_t off = ((size_t) (gen & 1) * tile + slot) * bk::tp_fine_row_bytes(width);
+        const int lows = width / 16, scales_at = lows + width / 64;   // where a row's low bits and its scales begin, in 16 bytes
         uint4* tx = reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(link.tx) + off);
         const uint4* rx = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(link.rx) + off);
         const float4* y4 = reinterpret_cast<const float4*>(f.y + (size_t) r * width) + 4 * tid;
@@ -375,15 +377,18 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
             if (in) {
                 const float4 v[4] = {y4[0], y4[1], y4[2], y4[3]};
                 float s = 0.f;
-                const uint4 c = bk::tp_row_codes16(v, s);
+                uint32_t low = 0;
+                const uint4 c = bk::tp_fine_codes16(v, low, s);
                 st_cs_v4(tx + tid, c);
+                const uint4 low4 = bk::tp_gather4(low);
+                if ((tid & 3) == 0) st_cs_v4(tx + lows + (tid >> 2), low4);
                 if ((tid & 1) == 0) reinterpret_cast<uint16_t*>(s_mine)[tid >> 1] = bk::bf16_from_f32(s);
                 const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
-                for (int j = 0; j < 4; ++j) yv[j] = bk::tp_row_values(cw[j], s);
+                for (int j = 0; j < 4; ++j) yv[j] = bk::tp_fine_values(cw[j], low >> 8 * j, s);
             }
             __syncthreads();
-            if (warp == kSendWarp && scales) st_cs_v4(tx + width / 16 + q, s_mine[q]);
+            if (warp == kSendWarp && scales) st_cs_v4(tx + scales_at + q, s_mine[q]);
             __syncthreads();
             if (tid == kSendWarp * 32) st_release_sys_u64(&link.my_flags[part ? slot : tile + slot].val, gen);
             if (part) {
@@ -398,16 +403,20 @@ __global__ void __maxnreg__(kSumRegs) tp_sum_rows_kernel(RowSum f, int rows, int
             }
             if (warp != kSendWarp) sync_but_sender();   // parked, not spinning: the product may still run beside them
             if (part && r + tile >= rows) bk::pdl_launch_dependents();
-            uint4 pc{0, 0, 0, 0};
-            if (in) pc = ld_cv_v4(rx + tid);
-            else if (warp == kRecvWarp && scales) s_peer[q] = ld_cv_v4(rx + width / 16 + q);
+            uint4 pc{0, 0, 0, 0}, pl{0, 0, 0, 0};
+            if (in) {
+                pc = ld_cv_v4(rx + tid);
+                if ((tid & 3) == 0) pl = ld_cv_v4(rx + lows + (tid >> 2));
+            } else if (warp == kRecvWarp && scales) {
+                s_peer[q] = ld_cv_v4(rx + scales_at + q);
+            }
             __syncthreads();
             if (in) {
                 const float s = bk::f32_from_bf16(reinterpret_cast<const uint16_t*>(s_peer)[tid >> 1]);
-                const uint32_t cw[4] = {pc.x, pc.y, pc.z, pc.w};
+                const uint32_t cw[4] = {pc.x, pc.y, pc.z, pc.w}, low = bk::tp_spread4(pl);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float4 p = bk::tp_row_values(cw[j], s);
+                    const float4 p = bk::tp_fine_values(cw[j], low >> 8 * j, s);
                     float4& v = yv[j];
                     v = make_float4(v.x + p.x, v.y + p.y, v.z + p.z, v.w + p.w);
                     ss = __fmaf_rn(v.x, v.x, ss);
