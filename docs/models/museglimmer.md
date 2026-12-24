@@ -111,11 +111,6 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
-With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
-can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
-positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
-fit, the server can drop them and save the full conversation as usual.
-
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
@@ -123,6 +118,11 @@ slot's caches, its logits and the drafter's rings come from the KV pool ([contin
 while it holds a conversation, beside one conversation of the whole `--max-context`, so an idle slot costs only a few
 small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
+
+With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
+can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
+positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
+fit, the server can drop them and save the full conversation as usual.
 
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
