@@ -216,7 +216,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
             if (read_q8) h.xq = v_.xq_;
-            if (comb_def) {   // the previous layer's combine, formed where its write is read
+            if (comb_def && h.apply && h.T == 1) {   // the guard contract (hc_fused.cu:152-156); else stay deferred
                 h.c_parts = v_.parts_; h.c_w = v_.w_; h.c_shared = v_.shared_; h.c_k = (int) K;
                 comb_def = false;
             }
