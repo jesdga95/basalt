@@ -62,6 +62,7 @@ void PeerExperts::close() {
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
+        if (h_ad_) cudaFreeHost(h_ad_);
         if (go_) cudaFreeHost(go_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
@@ -89,6 +90,8 @@ void PeerExperts::close() {
     marks_made_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
+    h_ad_ = m_ad_ = nullptr;
+    adapters_ = {};
     d_scratch_bytes_ = 0;
     d_q8_ = nullptr;
     stream_ = refill_ = nullptr;

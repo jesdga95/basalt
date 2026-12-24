@@ -4,6 +4,7 @@
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
@@ -85,6 +86,13 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 }
 
 namespace {
+// Why this pack or this start takes no adapter; null: it does.
+const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
+    return pack.mx8 || pack.has_stq ? "--adapter: this pack's 8-bit or STQ projections take no adapter, the NVFP4 pack does"
+           : req.gpus.mode == program::GpuMode::Tensor ? "--adapter: this model's tensor mode takes no adapter"
+           : req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1 ? "--adapter: this model's layer split takes no adapter"
+                                                                                   : nullptr;
+}
 uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
@@ -131,16 +139,18 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     namespace wg = basalt::kernels::wgemm;
     partial = tickets = 0;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
-    wg::Call c[5];
+    wg::Call c[6];
     for (wg::Call& x : c) x.fmt = wg::Format::Nvfp4;
     c[0].K = E, c[0].m[0].rows = 2 * qd + 2 * kd;                               // the stacked attention projections
     c[1].K = qd, c[1].m[0].rows = E;                                            // the output projection
     c[2].K = E, c[2].m[0].rows = c[2].m[1].rows = g.n_ff, c[2].n = 2, c[2].epi = wg::Epilogue::SwiGLU;   // gate and up
     c[3].K = g.n_ff, c[3].m[0].rows = E;                                        // down
     c[4].K = E, c[4].m[0].rows = g.vocab_rows();                                // the head
+    if (g.adapter_rank > 0) c[5].K = E, c[5].m[0].rows = g.n_ff;                // gate or up alone, before an adapter's step
     size_t p = 0, t = 0;
     if (!mx8) {   // an 8-bit pack's text products are not window_gemm's
         for (const wg::Call& x : c) {
+            if (x.K == 0) continue;
             wg::workspace_need(x, p, t);
             partial = std::max(partial, p);
             tickets = std::max(tickets, t);
@@ -372,6 +382,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
+    if (!req.adapters.empty()) {   // read before any weight moves
+        if (const char* off = no_adapters(pack_, req); off != nullptr) return {model::Status::Error, core::refuse_settings(off)};
+        if (!bank_.read(adapter_places(pack_.geo), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+        pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
+    }
     flags_ = req;
     cudaGetDevice(&device_);
     load_dev_ = device_;
@@ -440,6 +455,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     load_dev_ = device_;
+    if (adapters() != nullptr) {
+        if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return fail(err);
+        if (bank_.touches(embed_place(g))) {
+            const std::vector<float> one((size_t) E, 1.0f);
+            ones_ = (float*) device_buf((uint64_t) E * 4);
+            if (!ones_ || core::device_copy(ones_, one.data(), one.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("out of device memory for the adapters");
+        }
+    }
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
@@ -756,7 +780,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "museglimmer: " + read.err;
         return;
     }
-    const Pack& pack = read.pack;
+    Pack pack = read.pack;
+    adapter::Cost adapters;
+    if (!req.adapters.empty()) {
+        std::string why = no_adapters(pack, req) != nullptr ? no_adapters(pack, req) : "";
+        if (why.empty() && !adapter::cost(adapter_places(pack.geo), req.adapters, adapters, why)) why = "--adapter: " + why;
+        if (!why.empty()) {
+            p.why = why;
+            return;
+        }
+        pack.geo.adapter_rank = std::max(1, adapters.rank);
+    }
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = kv_type_of(ask.kv);
@@ -786,6 +820,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
     if (req.draft) c.weights += drafter_card_bytes(pack);
+    c.weights += adapters.dense;
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);

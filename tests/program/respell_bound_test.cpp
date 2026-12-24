@@ -144,7 +144,7 @@ int main() {
         SavedConversation s;
         s.live.ids = {10, 1, 2, 3};     // one split, the rest exact: grows to 5
         s.live.state_a.resize(64, 7);
-        s.cvec = false;
+        s.adapter = 0;
         ConversationCheckpoint root;
         root.source = ConversationCheckpoint::kRoot;
         root.ids = {10};
@@ -311,7 +311,7 @@ int main() {
         h.rt.solo0 = true;
         h.rt.bs.resize(1);
         h.rt.bs[0].cached = true;
-        h.rt.bs[0].cvec = false;
+        h.rt.bs[0].adapter = 0;
         h.rt.bs[0].ids = {10, 11, 1, 2};
         h.rt.bs[0].partial = true;
         h.rt.bs[0].partial_from0 = true;
@@ -332,7 +332,7 @@ int main() {
         basalt::core::SavedConversation s;
         s.live.ids = std::move(toks);
         s.live.state_a.resize(64, 7);
-        s.cvec = false;
+        s.adapter = 0;
         basalt::core::ConversationCheckpoint root;
         root.source = basalt::core::ConversationCheckpoint::kRoot;
         root.ids = {s.live.ids.front()};

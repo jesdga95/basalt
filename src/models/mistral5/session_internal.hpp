@@ -17,7 +17,9 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/adapter/apply.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/places.hpp"
 
 #include <cuda_runtime.h>
 
@@ -37,6 +39,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
+constexpr int kAdaptedRows = 1024;   // the rows of a prompt chunk whose MLP goes at a time when an adapter changes it
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -67,7 +70,8 @@ struct Work {
     int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
     void* top_scr = nullptr;
-    int32_t* io = nullptr;                                      // tokens [R], positions [R]
+    int32_t* io = nullptr;                                      // tokens [R], positions [R]; with adapters each row's [R]
+    float *ad_z = nullptr, *ad_zr = nullptr;                    // with adapters: their steps' scratch, the routed branch's apart
 };
 
 struct PromptBuffers;
@@ -102,7 +106,7 @@ struct BatchScratch {
     float* lp = nullptr;          // row_logprobs' scratch for a session window
     Work w;
     float* logits = nullptr;      // [rows][V]
-    int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
+    int32_t* io_h = nullptr;      // pinned [kStage][3][rows]
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
     /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
     /// probabilities [kMaxDrafts][slots][kLogprobStride].
@@ -209,6 +213,8 @@ public:
     // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
     // graph's capture and instantiation cost more than the launches it saves
     bool batch_captured() const override { return false; }
+    uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;
@@ -296,6 +302,13 @@ private:
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
     bool check(std::string& err);
+    /// An adapter of these rows changes `at` in the layer the body is in.
+    bool touched(const Work& w, At at) const;
+    /// The steps of the rows' adapters at the layer the body is in, behind what read `x`. `z`: w.ad_z, or w.ad_zr on the routed branch.
+    void adapt(const Work& w, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const float* x, int rows, float* z,
+               adapter::Num x_num = adapter::Num::F32);
+    /// A prompt chunk's MLP from w.xf with the steps on it, kAdaptedRows rows at a time.
+    void adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
@@ -392,6 +405,9 @@ private:
     float* r1_logits_dev1_ = nullptr;
     float* r0_logits_ = nullptr;             // striped head: the first card's [w_.R][its head rows]
     bool head_full_ = true;                  // false after a greedy head kept the second card's half: gathered when read
+    int adapter_ = adapter::Bank::kBase;     // the conversation's (set_adapter)
+    bool adapted_ = false;                   // the rows staged last have adapters
+    int layer_ = -1;                         // with adapters: the layer the body is in, by its mixer
     bool head_exact_ = true;                 // false when mx_vhead ran: the exact head runs when the logits are read
     bool last_tp_greedy_ = false;            // the head's finish wrote the greedy picks into pick_
     void* vhead_scr_[2] = {};                // mx_vhead's scratch per card (zeroed once)
