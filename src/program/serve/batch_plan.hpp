@@ -358,7 +358,25 @@ public:
             run_ = 0;
             ++runs_[key];
             arm_ = pick(key);
+            if (last_arm_[key] < 0) {
+                last_arm_[key] = arm_;
+                since_switch_[key] = 0;
+            } else if (last_arm_[key] != arm_) {
+                const int old_arm = last_arm_[key];
+                last_arm_[key] = arm_;
+                ++arm_changes_[key];
+                since_switch_[key] = 0;
+                if (old_arm == 1 && arm_ == 0) {
+                    diag_recovery_[key] = true;
+                    recovery_rounds_now_[key] = recovery_tokens_now_[key] = recovery_offered_now_[key] = 0;
+                    recovery_accepted_now_[key] = recovery_lines_now_[key] = recovery_draft_windows_now_[key] = 0;
+                    recovery_ms_now_[key] = 0.0;
+                } else if (arm_ == 1) {
+                    diag_recovery_[key] = false;
+                }
+            }
         }
+        ++since_switch_[key_];
         ++rounds_all_[key_][arm_];
         windows_all_[key_][arm_] += slots;
         if (retry_) {
@@ -368,13 +386,55 @@ public:
         return arm_ == 0;
     }
     /// The round gave `tokens` tokens in `ms` of round time, with `offered` draft tokens verified and `accepted` kept.
-    void observe(int tokens, double ms) { observe(tokens, ms, 0.0, 0, 0); }
-    void observe(int tokens, double ms, int offered, int accepted) { observe(tokens, ms, 0.0, offered, accepted); }
-    /// The round also paid `overhead_ms` outside its own time (the command-thread gap before it): its measured rate is
-    /// tokens a ms of the round plus that overhead, since the extra rounds plain needs pay it once each.
+    void observe(int tokens, double ms) { observe(tokens, ms, 0.0, 0, 0, 0, 0, 0); }
+    void observe(int tokens, double ms, int offered, int accepted) { observe(tokens, ms, 0.0, offered, accepted, 0, 0, 0); }
     void observe(int tokens, double ms, double overhead_ms, int offered, int accepted) {
+        observe(tokens, ms, overhead_ms, offered, accepted, 0, 0, 0);
+    }
+    /// The round also paid `overhead_ms` outside its own time (the command-thread gap before it): its measured rate is
+    /// tokens a ms of the round plus that overhead, since the extra rounds plain needs pay it once each.  `slots`,
+    /// `draft_lines` (drafts left for the next round's chain) and `draft_windows` (slot windows that launched the drafter)
+    /// feed the per-round diagnostics only; decisions read the same rate as before.
+    void observe(int tokens, double ms, double overhead_ms, int offered, int accepted, int slots, int draft_lines,
+                 int draft_windows) {
         if (key_ < 0 || tokens < 1 || ms <= 0.0) return;
-        const double total_ms = ms + std::max(0.0, overhead_ms);
+        const double gap_ms = std::max(0.0, overhead_ms);
+        const double total_ms = ms + gap_ms;
+        const int dkey = key_, darm = arm_;
+        ++diag_rounds_[dkey][darm];
+        slots_all_[dkey][darm] += std::max(0, slots);
+        lines_all_[dkey][darm] += std::max(0, draft_lines);
+        draft_windows_all_[dkey][darm] += std::max(0, draft_windows);
+        round_ms_all_[dkey][darm] += ms;
+        overhead_ms_all_[dkey][darm] += gap_ms;
+        total_ms_all_[dkey][darm] += total_ms;
+        tokens_all_[dkey][darm] += tokens;
+        since_switch_all_[dkey][darm] += since_switch_[dkey];
+        since_switch_max_[dkey][darm] = std::max(since_switch_max_[dkey][darm], since_switch_[dkey]);
+        if (diag_recovery_[dkey] && darm == 0) {
+            const int k = dkey;
+            ++recovery_rounds_now_[k];
+            recovery_tokens_now_[k] += tokens;
+            recovery_ms_now_[k] += total_ms;
+            recovery_offered_now_[k] += offered;
+            recovery_accepted_now_[k] += accepted;
+            recovery_lines_now_[k] += std::max(0, draft_lines);
+            recovery_draft_windows_now_[k] += std::max(0, draft_windows);
+            if (n_[dkey][0] > 0 && value_[dkey][0] > 0.0 &&
+                (double) tokens / total_ms >= value_[dkey][0] * kRecoveryNear) {
+                diag_recovery_[k] = false;
+                ++recoveries_[k];
+                recovery_rounds_last_[k] = recovery_rounds_now_[k];
+                recovery_ms_last_[k] = recovery_ms_now_[k];
+                recovery_tokens_total_[k] += recovery_tokens_now_[k];
+                recovery_ms_total_[k] += recovery_ms_now_[k];
+                recovery_rounds_total_[k] += recovery_rounds_now_[k];
+                recovery_offered_total_[k] += recovery_offered_now_[k];
+                recovery_accepted_total_[k] += recovery_accepted_now_[k];
+                recovery_lines_total_[k] += recovery_lines_now_[k];
+                recovery_draft_windows_total_[k] += recovery_draft_windows_now_[k];
+            }
+        }
         acc_all_[key_][arm_] += accepted;
         off_all_[key_][arm_] += offered;
         if (retry_) {
@@ -413,7 +473,7 @@ public:
     /// accepted/offered drafts/fresh ms; empty before any round.
     std::string describe() const {
         std::string out;
-        char b[320];
+        char b[512];
         for (int k = 0; k < GroupPolicy::kClasses; ++k) {
             if (n_[k][0] + n_[k][1] == 0 && rounds_all_[k][0] + rounds_all_[k][1] == 0 && retries_[k] == 0) continue;
             std::snprintf(b, sizeof b,
@@ -428,10 +488,52 @@ public:
                           (long long) retry_acc_all_[k], (long long) retry_off_all_[k], retry_ms_total_[k]);
             out += b;
         }
+        out += "; round diagnostics (drafted/plain: slots, draft lines/windows, offered/slot, accepted/offered, "
+               "total ms, rounds since switch max, recoveries/rounds/last ms):";
+        for (int k = 0; k < GroupPolicy::kClasses; ++k) {
+            if (diag_rounds_[k][0] + diag_rounds_[k][1] == 0 && arm_changes_[k] == 0 &&
+                recovery_rounds_total_[k] == 0 && recoveries_[k] == 0) continue;
+            const double os0 = slots_all_[k][0] > 0 ? (double) off_all_[k][0] / (double) slots_all_[k][0] : 0.0;
+            const double os1 = slots_all_[k][1] > 0 ? (double) off_all_[k][1] / (double) slots_all_[k][1] : 0.0;
+            const double ar0 = off_all_[k][0] > 0 ? (double) acc_all_[k][0] / (double) off_all_[k][0] : 0.0;
+            const double ar1 = off_all_[k][1] > 0 ? (double) acc_all_[k][1] / (double) off_all_[k][1] : 0.0;
+            const double ms0 = diag_rounds_[k][0] > 0 ? total_ms_all_[k][0] / (double) diag_rounds_[k][0] : 0.0;
+            const double ms1 = diag_rounds_[k][1] > 0 ? total_ms_all_[k][1] / (double) diag_rounds_[k][1] : 0.0;
+            std::snprintf(b, sizeof b,
+                          " [%d: slots=%lld/%lld dlines=%lld/%lld dwin=%lld/%lld oslot=%.2f/%.2f arate=%.3f/%.3f "
+                          "ms=%.1f/%.1f sw=%lld/%lld rec=%lld/%lld/%.1fms]",
+                          k, (long long) slots_all_[k][0], (long long) slots_all_[k][1],
+                          (long long) lines_all_[k][0], (long long) lines_all_[k][1],
+                          (long long) draft_windows_all_[k][0], (long long) draft_windows_all_[k][1], os0, os1, ar0, ar1,
+                          ms0, ms1, (long long) since_switch_max_[k][0], (long long) since_switch_max_[k][1],
+                          (long long) recoveries_[k], (long long) recovery_rounds_total_[k], recovery_ms_last_[k]);
+            out += b;
+        }
+        return out;
+    }
+    /// Per-round raw-time diagnostics kept apart from describe() so calls that fold the gap into the round time and
+    /// calls that pass it separately keep identical policy diagnostics.
+    std::string describe_rounds() const {
+        std::string out;
+        char b[256];
+        for (int k = 0; k < GroupPolicy::kClasses; ++k) {
+            if (diag_rounds_[k][0] + diag_rounds_[k][1] == 0) continue;
+            const double r0 = diag_rounds_[k][0] > 0 ? round_ms_all_[k][0] / (double) diag_rounds_[k][0] : 0.0;
+            const double r1 = diag_rounds_[k][1] > 0 ? round_ms_all_[k][1] / (double) diag_rounds_[k][1] : 0.0;
+            const double g0 = diag_rounds_[k][0] > 0 ? overhead_ms_all_[k][0] / (double) diag_rounds_[k][0] : 0.0;
+            const double g1 = diag_rounds_[k][1] > 0 ? overhead_ms_all_[k][1] / (double) diag_rounds_[k][1] : 0.0;
+            const double s0 = slots_all_[k][0] > 0 ? (double) lines_all_[k][0] / (double) slots_all_[k][0] : 0.0;
+            const double s1 = slots_all_[k][1] > 0 ? (double) lines_all_[k][1] / (double) slots_all_[k][1] : 0.0;
+            if (!out.empty()) out += "; ";
+            std::snprintf(b, sizeof b, "[%d: work_ms=%.2f/%.2f gap_ms=%.2f/%.2f dlines/slot=%.2f/%.2f]", k, r0, r1, g0, g1,
+                          s0, s1);
+            out += b;
+        }
         return out;
     }
 private:
     static constexpr double kRate = 0.10, kPlainMargin = 0.04, kRetryMargin = 0.08;
+    static constexpr double kRecoveryNear = 0.90;
     /// Which arm is preferred for `drafted` (arm 0) and `plain` (arm 1) at `margin`: plain only when it clearly beats
     /// drafting, a near tie keeps drafting.
     static int preferred(double drafted, double plain, double margin) { return plain > drafted * (1.0 + margin) ? 1 : 0; }
@@ -491,6 +593,27 @@ private:
     int64_t retry_dropped_[GroupPolicy::kClasses] = {}, retry_acc_all_[GroupPolicy::kClasses] = {};
     int64_t retry_off_all_[GroupPolicy::kClasses] = {};
     double retry_ms_total_[GroupPolicy::kClasses] = {};
+    // per-round diagnostics: every observed round (warm, recovery and retry included) by class and arm
+    int64_t diag_rounds_[GroupPolicy::kClasses][2] = {}, slots_all_[GroupPolicy::kClasses][2] = {};
+    int64_t lines_all_[GroupPolicy::kClasses][2] = {}, draft_windows_all_[GroupPolicy::kClasses][2] = {};
+    int64_t tokens_all_[GroupPolicy::kClasses][2] = {};
+    double round_ms_all_[GroupPolicy::kClasses][2] = {}, overhead_ms_all_[GroupPolicy::kClasses][2] = {};
+    double total_ms_all_[GroupPolicy::kClasses][2] = {};
+    int64_t since_switch_all_[GroupPolicy::kClasses][2] = {}, since_switch_max_[GroupPolicy::kClasses][2] = {};
+    int64_t since_switch_[GroupPolicy::kClasses] = {}, arm_changes_[GroupPolicy::kClasses] = {};
+    int last_arm_[GroupPolicy::kClasses] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    bool diag_recovery_[GroupPolicy::kClasses] = {};
+    int64_t recovery_rounds_now_[GroupPolicy::kClasses] = {}, recovery_tokens_now_[GroupPolicy::kClasses] = {};
+    int64_t recovery_offered_now_[GroupPolicy::kClasses] = {}, recovery_accepted_now_[GroupPolicy::kClasses] = {};
+    int64_t recovery_lines_now_[GroupPolicy::kClasses] = {}, recovery_draft_windows_now_[GroupPolicy::kClasses] = {};
+    double recovery_ms_now_[GroupPolicy::kClasses] = {};
+    int64_t recoveries_[GroupPolicy::kClasses] = {};
+    int64_t recovery_rounds_last_[GroupPolicy::kClasses] = {};
+    double recovery_ms_last_[GroupPolicy::kClasses] = {};
+    int64_t recovery_rounds_total_[GroupPolicy::kClasses] = {}, recovery_tokens_total_[GroupPolicy::kClasses] = {};
+    double recovery_ms_total_[GroupPolicy::kClasses] = {};
+    int64_t recovery_offered_total_[GroupPolicy::kClasses] = {}, recovery_accepted_total_[GroupPolicy::kClasses] = {};
+    int64_t recovery_lines_total_[GroupPolicy::kClasses] = {}, recovery_draft_windows_total_[GroupPolicy::kClasses] = {};
 };
 
 /// Whether a round's slots draft (arm 0) or run one row a slot (arm 1): a draft row's cost against what it returns depends on

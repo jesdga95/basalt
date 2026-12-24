@@ -659,8 +659,9 @@ bool Runtime::batch_round() {
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (n_act > 1 && (bandits || adaptive_spec) && ++gp_rounds_ % 256 == 0)
-        basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
-                          gpolicy.describe().c_str(), spolicy.describe().c_str());
+        basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s; "
+                          "round diagnostics:%s", gpolicy.describe().c_str(), spolicy.describe().c_str(),
+                          spolicy.describe_rounds().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0, round_offered = 0, round_accepted = 0;
@@ -798,15 +799,22 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+    int round_draft_lines = 0, round_draft_windows = 0;
+    for (size_t i = 0; i < wins.size() && i < (size_t) n_act; ++i) {
+        round_draft_lines += bs[(size_t) act[i]].n_dr;
+        if (wins[i].drafting) ++round_draft_windows;
+    }
     // the policy's rate includes the gap before this round: plain rounds need more of them for the same tokens
     if (adaptive_spec && !round_cold && round_capture_ms <= 0.0)
-        spolicy.observe(round_tokens, round_ms, round_gap_ms, round_offered, round_accepted);
+        spolicy.observe(round_tokens, round_ms, round_gap_ms, round_offered, round_accepted, n_act, round_draft_lines,
+                        round_draft_windows);
     if (adaptive_spec && n_act > 1 && spolicy.used()) {
         bool any_active = false;
         for (const BSlot& sl : bs) any_active = any_active || sl.active;
         if (!any_active)
             basalt::log::info("basalt batch", "draft policy (requests done): tokens a ms by slot class with drafts and "
-                              "without, round/window/draft counts and retry costs:%s", spolicy.describe().c_str());
+                              "without, round/window/draft counts and retry costs:%s; round diagnostics:%s",
+                              spolicy.describe().c_str(), spolicy.describe_rounds().c_str());
     }
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;

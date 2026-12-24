@@ -744,7 +744,8 @@ int Runtime::shutdown() {
     }
     if (spolicy.used())
         basalt::log::info("basalt batch", "draft policy (shutdown): tokens a ms by slot class with drafts and without, "
-                          "round/window/draft counts and retry costs:%s", spolicy.describe().c_str());
+                          "round/window/draft counts and retry costs:%s; round diagnostics:%s", spolicy.describe().c_str(),
+                          spolicy.describe_rounds().c_str());
     at_exit();
     return 0;
 }
