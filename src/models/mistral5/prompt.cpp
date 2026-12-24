@@ -2,7 +2,6 @@
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
 
-#include "basalt/core/card_link.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -62,6 +61,10 @@ PromptPath::~PromptPath() {
         cudaSetDevice(peers[c]->device());
         if (bounce_.st[c]) {
             cudaStreamSynchronize(bounce_.st[c]);
+            if (c < peer_ping_.size() && peer_ping_[c]) {
+                cudaFree(peer_ping_[c]);
+                peer_ping_[c] = nullptr;
+            }
             cudaStreamDestroy(bounce_.st[c]);
         }
         for (int b = 0; b < 2; ++b)
@@ -69,42 +72,6 @@ PromptPath::~PromptPath() {
         cudaSetDevice(prev);
     }
     if (bounce_.host) cudaFreeHost(bounce_.host);
-}
-
-bool PromptPath::open_bounce(std::string& err) {
-    core::ExpertTier* tier = m_.tier();
-    if (!tier || tier->peers().empty() || tier->peer_homes() <= 0) return true;
-    const auto& peers = tier->peers();
-    bounce_.st.assign(peers.size(), nullptr);
-    bounce_.out.assign(peers.size() * 2, nullptr);
-    int prev = 0;
-    cudaGetDevice(&prev);
-    bool ok = true;
-    for (size_t c = 0; c < peers.size() && ok; ++c) {
-        cudaSetDevice(peers[c]->device());
-        ok = cudaStreamCreateWithFlags(&bounce_.st[c], cudaStreamNonBlocking) == cudaSuccess &&
-             cudaEventCreateWithFlags(&bounce_.out[c * 2], cudaEventDisableTiming) == cudaSuccess &&
-             cudaEventCreateWithFlags(&bounce_.out[c * 2 + 1], cudaEventDisableTiming) == cudaSuccess;
-    }
-    cudaSetDevice(prev);
-    // a second card whose memory the main card reaches with verified peer access, and the other way: its experts are
-    // copied card to card in one hop in place of two through the bounce.
-    direct_.assign(peers.size(), 0);
-    for (size_t c = 0; c < peers.size(); ++c)
-        direct_[c] = core::enable_peer_access_pair(m_.device(), peers[c]->device()) &&
-                     core::enable_peer_access_pair(peers[c]->device(), m_.device()) &&
-                     core::peer_copy_verified(peers[c]->device(), copy_);
-    basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
-                      (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
-    const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
-    if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
-        bounce_.host = nullptr;
-        err = "cannot pin the prompt's bounce of the second card's experts (" + std::to_string(bytes >> 20) + " MiB)";
-        return false;
-    }
-    bounce_.n = tier->peer_homes();
-    return true;
 }
 
 bool PromptPath::init(std::string& err) {
@@ -222,6 +189,8 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool text) {
+    if (!ping_direct_peers(err)) return false;
+    last_peer_ping_ = std::chrono::steady_clock::now();
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int piece = std::clamp(rows, 1, kMaxChunk);
@@ -559,6 +528,14 @@ void PromptPath::issue_initial() {
 }
 
 void PromptPath::issue(int l) {
+    if (l == 0 && !peer_ping_.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_peer_ping_ >= std::chrono::milliseconds(1500)) {
+            std::string err;
+            if (!ping_direct_peers(err)) throw std::runtime_error(err);
+            last_peer_ping_ = now;
+        }
+    }
     const int b = l % banks_;
     require_stage(cudaStreamWaitEvent(copy_, done_[b], 0));
     const auto& peers = m_.tier()->peers();

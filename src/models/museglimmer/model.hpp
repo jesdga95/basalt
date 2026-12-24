@@ -129,6 +129,14 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
+/// Selects how many global layers stay in VRAM under `--kv-resident auto` using the exact `kv_floor_shape` helper,
+/// then recomputes `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout.
+int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
+                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
+                           bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
+                           core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
+                           uint64_t& floor_extra, std::string& err);
+
 class PromptPath;
 struct DraftWeights;
 
@@ -154,6 +162,10 @@ public:
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
+    bool layer_host_vmm(int l) const {
+        return kv_host_vmm_ && l >= 0 && (size_t) l < host_vmm_layer_.size() && host_vmm_layer_[(size_t) l];
+    }
+    int host_vmm_layers() const;
     int kv_stage_slots() const { return kv_stage_slots_; }
     bool kv_alias_prompt() const { return kv_alias_prompt_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
@@ -240,6 +252,7 @@ private:
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     bool kv_host_vmm_ = false;
+    std::vector<uint8_t> host_vmm_layer_;                      // per layer: 1 if global layer is backed in host NUMA VMM
     int kv_stage_slots_ = 0;                 ///< dedicated Shared kv_k/v staging slots (0 when aliased to PromptPath)
     bool kv_alias_prompt_ = false;           ///< alone(): decode staging reuses PromptPath::tmp_/mlp_ (0 extra VRAM)
     int device_ = 0, fd_ = -1;
@@ -311,7 +324,8 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true, bool kv_host_vmm = false);
+                                  int l0 = 0, int l1 = -1, bool main = true, bool kv_host_vmm = false,
+                                  int resident_globals = -1);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false,
