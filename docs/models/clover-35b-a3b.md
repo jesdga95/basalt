@@ -31,21 +31,21 @@ On by default (`--spec` default 8, the most it takes; `--spec 0` turns it off).
 
 | Test | `--spec 0`, tok/s | Drafting, tok/s | Draft acceptance | Tokens per draft |
 | --- | ---: | ---: | ---: | ---: |
-| Prompt read, 16K tokens | 5,913 | 5,987 | | |
-| Decode, conversation | 63.7 | 72.4 | 64.0% | 3.18 |
-| Decode, structured output | 62.5 | 150.4 | 99.9% | 6.98 |
-| Decode, prose | 63.4 | 73.3 | 57.7% | 3.48 |
+| Prompt read, 16K tokens | 5,949 | 5,981 | | |
+| Decode, conversation | 64.0 | 76.1 | 57.0% | 3.07 |
+| Decode, structured output | 62.7 | 175.3 | 99.7% | 6.98 |
+| Decode, prose | 63.8 | 75.2 | 53.8% | 3.05 |
 
 The `--spec 0` column is one run.
 
-The gain depends on how the request samples. 14 mixed prompts through `--serve`, `--kv int8`, one run each:
+The gain depends on how the request samples. 28 mixed prompts through `--serve`, `--kv int8` (drafting greedy and with the penalties: the mean of two runs):
 
 | Request | `--spec 0`, tok/s | Drafting, tok/s |
 | --- | ---: | ---: |
 | greedy | 64 | 111 |
-| presence penalty 0.9, repetition penalty 1.05 | 61 | 90 |
-| temperature 1, top-k 20 | 64 | 88 |
-| both | 62 | 69 |
+| presence penalty 0.9, repetition penalty 1.05 | 62 | 93 |
+| temperature 1, top-k 20 | 64 | 96 |
+| both | 62 | 77 |
 
 The checkpoint's `generation_config.json` asks for greedy decoding with those two penalties. Its own code counts them over
 the reply alone; Basalt's window also holds the prompt's last tokens, so its replies under the penalties differ from the
