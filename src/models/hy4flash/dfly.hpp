@@ -45,6 +45,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -70,6 +71,11 @@ struct DflyDims {
     int vocab = 0, mask_id = 0;
     int lc_rank = 0;   ///< zero for DFly2 hidden correction
     int max_drafts() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
+    int draft_count(int requested, int64_t pos, int64_t ctx) const {
+        // Verification needs one row for the anchor, even when DFly2.1 predicts from that row.
+        if (requested <= 0 || pos < 0 || pos >= ctx) return 0;
+        return (int) std::min<int64_t>(std::min(requested, max_drafts()), ctx - pos - 1);
+    }
     bool q4_projections() const { return lc_rank == 0; }
     int query_rows(int n) const { return lc_rank ? n : n + 1; }
     std::string correction_prefix() const { return lc_rank ? "logit_correction." : "hidden_correction."; }

@@ -185,6 +185,22 @@ void test_pack_record() {
     CHECK(!parse(s, p, err));
 }
 
+void test_draft_count() {
+    DflyDims d;
+    for (int rank : {0, 128}) {
+        d.lc_rank = rank;
+        const int limit = rank ? 7 : 5;
+        CHECK(d.draft_count(8, 0, 64) == limit);
+        CHECK(d.draft_count(0, 0, 64) == 0);
+        CHECK(d.draft_count(8, 64, 64) == 0);
+        CHECK(d.draft_count(8, 63, 64) == 0);
+        CHECK(d.draft_count(1, 62, 64) == 1);
+        CHECK(d.draft_count(2, 60, 64) == 2);
+        CHECK(d.draft_count(8, 60, 64) == 3);
+        CHECK(d.draft_count(8, 63 - limit, 64) == limit);
+    }
+}
+
 void test_source_row() {
     unsigned sel[kDflyTapRows] = {};
     const unsigned all = (1u << 5) - 1;
@@ -451,6 +467,7 @@ int main() {
     test_pack_record();
     test_logit_correction_record();
     test_engram_bounds();
+    test_draft_count();
     test_source_row();
     test_draft_loop();
     test_flags();

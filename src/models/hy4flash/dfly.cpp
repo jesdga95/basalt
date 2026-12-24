@@ -671,11 +671,12 @@ model::Result DflyHook::draft_begin(int32_t anchor, int64_t pos, int n, const st
                                     int64_t rope_pos) {
     if (!runner_) return {model::Status::NotImplemented, "hy4flash: the pack has no drafter, or --spec is 0"};
     pending_ = 0;
+    n = w_->dims.draft_count(n, pos, ctx_);
+    if (!n) return {};
     const int row = tap_->source_row(pos);
-    if (row < 0 || pos + w_->dims.max_drafts() + 1 > ctx_) return {};   // no hidden state to draft from (a prompt's end): the window goes plain
+    if (row < 0) return {};   // no hidden state to draft from (a prompt's end): the window goes plain
     const void* caches[kDflyMaxLayers];
     for (int i = 0; i < w_->dims.layers; ++i) caches[i] = cache[(size_t) w_->dims.kv_layers[(size_t) i]];
-    n = std::clamp(n, 1, w_->dims.max_drafts());
     std::string err;
     if (!runner_->begin(anchor, pos, n, *tap_, row, caches, stream, err, rope_pos)) return {model::Status::Error, "hy4flash: " + err};
     pending_ = n;
