@@ -761,6 +761,8 @@ class DSparkValidationTest(unittest.TestCase):
             ("dflash.expert_used_count", (3.0, "f32")),
             ("dflash.block_size", (4, "u32")),
             ("dflash.hyper_connection.single_pass", (False, "bool")),
+            ("general.alignment", (0, "i32")),
+            ("general.alignment", (-32, "i32")),
             ("dflash.target_layers", ([0.0, 3.0], "array:f32")),
             ("dflash.target_layers", ([False, True], "array:bool")),
             ("dflash.target_layers", ([], "array:i32")),
@@ -790,6 +792,44 @@ class DSparkValidationTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(SystemExit, diagnostic):
                 check_dspark_tensors(g, self.draft, {field: value})
 
+    def test_alignment_controls(self):
+        for value in ((0, "u32"), (32, "i32")):
+            with self.subTest(value=value):
+                g = self.write_header(metadata={"general.alignment": value})
+                self.assertEqual(g.alignment, 32)
+                check_dspark_tensors(g, self.draft)
+
+    def test_matches_ordered_string_vocabularies(self):
+        key = "tokenizer.ggml.tokens"
+        pad = [*TOKENS[:2], "[PAD2]", "[PAD3]"]
+        reserved = [*TOKENS[:2], "<|reserved_token_2|>", "<|reserved_token_3|>"]
+        for draft, target in ((TOKENS, TOKENS), (pad, reserved), (reserved, pad)):
+            with self.subTest(draft=draft, target=target):
+                g = self.write_header(metadata={key: (draft, "array:string")})
+                check_dspark_tensors(g, self.draft, {key: target})
+
+        for draft, target in (
+            ([TOKENS[1], TOKENS[0], *TOKENS[2:]], TOKENS),
+            ([*pad[:2], pad[3], pad[2]], reserved),
+        ):
+            with self.subTest(draft=draft, target=target):
+                g = self.write_header(metadata={key: (draft, "array:string")})
+                with self.assertRaisesRegex(SystemExit, "drafter vocabulary.*target vocabulary"):
+                    check_dspark_tensors(g, self.draft, {key: target})
+
+        g = self.write_header(metadata={key: ([0, 1, 2, 3], "array:u32")})
+        with self.assertRaisesRegex(SystemExit, "drafter vocabulary.*string"):
+            check_dspark_tensors(g, self.draft, {key: TOKENS})
+
+    def test_pack_preflight_requires_a_target_vocabulary(self):
+        key = "tokenizer.ggml.tokens"
+        self.write_header()
+        for kv in ({}, {key: []}, {key: [0, "b", "c", "d"]}, {key: "abcd"}):
+            with self.subTest(kv=kv), self.assertRaisesRegex(SystemExit, "target vocabulary"):
+                convert_splice._check_pack_drafter(self.draft, {"gguf_kv": kv})
+        with self.assertRaisesRegex(SystemExit, "truncated payload"):
+            convert_splice._check_pack_drafter(self.draft, {"gguf_kv": {key: TOKENS}})
+
     def test_rejects_missing_or_malformed_runtime_tensors(self):
         gate, up, down = (f"blk.1.ffn_{role}_exps.weight" for role in ("gate", "up", "down"))
         cases = (
@@ -803,6 +843,9 @@ class DSparkValidationTest(unittest.TestCase):
             ("blk.0.attn_q_a.weight", ([32, 2], "Q8_0"), "projection .* shape"),
             ("blk.0.ffn_norm.weight", ([5120], "BF16"), "must be F32"),
             ("blk.0.ffn_gate_inp.weight", ([5120, 127], "F32"), "must be F32"),
+            ("blk.0.ffn_gate_inp.weight", ([128, 5120], "F32"), "ffn_gate_inp.weight must be F32.*shape"),
+            ("blk.0.hc_attn_fn.weight", ([24, 20480], "F32"), "hc_attn_fn.weight must be F32.*shape"),
+            ("blk.0.hc_ffn_fn.weight", ([20480, 12, 2], "F32"), "hc_ffn_fn.weight must be F32.*shape"),
             ("blk.0.exp_probs_b.bias", ([128], "BF16"), "must be F32"),
             ("fc.weight", ([10240, 5120], "BF16"), "fc.weight has unsupported type BF16"),
             ("fc.weight", ([5120, 5120], "Q6_K"), "fc.weight has shape"),
@@ -824,6 +867,14 @@ class DSparkValidationTest(unittest.TestCase):
             check_dspark_tensors(g, self.draft)
         self.write_header()
         with self.assertRaisesRegex(SystemExit, "truncated payload"):
+            check_dspark(self.draft)
+
+    def test_rejects_duplicate_gguf_metadata_keys(self):
+        duplicate = "dflash.block_extra"
+        self.write_header(metadata={duplicate: (4, "u32")})
+        head = self.draft.read_bytes().replace(duplicate.encode(), b"dflash.block_count", 1)
+        self.draft.write_bytes(head)
+        with self.assertRaisesRegex(SystemExit, "duplicate GGUF metadata key dflash.block_count"):
             check_dspark(self.draft)
 
 

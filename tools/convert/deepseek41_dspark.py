@@ -7,6 +7,7 @@ from pathlib import Path
 
 from convert_job import die
 from gguf_reader import BLOCK_GEOMETRY, GGUFFile, TensorInfo
+from tiktoken_tokenizer import same_tokens
 
 # The layout read by src/models/deepseek41/dspark_load.cpp.
 N, FF, STAGES, EXPERTS, USED, BLOCK, MARKOV_RANK = 5120, 2304, 3, 128, 3, 5, 256
@@ -27,9 +28,13 @@ PROJECTIONS = {
 FP32 = {
     "attn_q_a_norm.weight": 1280, "attn_kv_a_norm.weight": 512, "attn_sinks.weight": 64,
     "attn_norm.weight": N, "ffn_norm.weight": N,
-    "hc_attn_fn.weight": 4 * N * 24, "hc_attn_scale.weight": 3, "hc_attn_base.weight": 24,
-    "hc_ffn_fn.weight": 4 * N * 24, "hc_ffn_scale.weight": 3, "hc_ffn_base.weight": 24,
-    "ffn_gate_inp.weight": N * EXPERTS, "exp_probs_b.bias": EXPERTS,
+    "hc_attn_scale.weight": 3, "hc_attn_base.weight": 24,
+    "hc_ffn_scale.weight": 3, "hc_ffn_base.weight": 24, "exp_probs_b.bias": EXPERTS,
+}
+FP32_MATRICES = {
+    "hc_attn_fn.weight": [4 * N, 24],
+    "hc_ffn_fn.weight": [4 * N, 24],
+    "ffn_gate_inp.weight": [N, EXPERTS],
 }
 UINT64_MAX = (1 << 64) - 1
 INT32_MAX = (1 << 31) - 1
@@ -101,8 +106,9 @@ def check_dspark_tensors(g: GGUFFile, path: Path, target_kv: dict | None = None)
     single = "dflash.hyper_connection.single_pass"
     if g.meta_types.get(single) not in INT_TYPES | {"bool"} or g.metadata[single] != 1:
         fail(f"{single} must be true")
-    if "general.alignment" in g.metadata and integer("general.alignment") < 0:
-        fail("general.alignment must be nonnegative")
+    alignment = "general.alignment"
+    if alignment in g.metadata and integer(alignment) <= 0 and g.meta_types[alignment].startswith("i"):
+        fail("general.alignment must be positive for a signed integer")
     if g.meta_types.get(LAYERS) not in {f"array:{kind}" for kind in INT_TYPES}:
         fail(f"{LAYERS} must be an integer array")
     layers = g.metadata[LAYERS]
@@ -176,6 +182,10 @@ def check_dspark_tensors(g: GGUFFile, path: Path, target_kv: dict | None = None)
             projection(blk + name, width, rows)
         for name, elements in FP32.items():
             fp32(blk + name, elements)
+        for name, shape in FP32_MATRICES.items():
+            t = get(blk + name)
+            if t.type_name != "F32" or t.shape != shape:
+                fail(f"tensor {t.name} must be F32 with shape {shape}, found {t.type_name} {t.shape}")
         types = set()
         for role, shape in (("gate", [N, FF, EXPERTS]), ("up", [N, FF, EXPERTS]), ("down", [FF, N, EXPERTS])):
             name = blk + f"ffn_{role}_exps.weight"
@@ -200,8 +210,17 @@ def check_dspark_tensors(g: GGUFFile, path: Path, target_kv: dict | None = None)
             m1.shape[0] != MARKOV_RANK or m1.shape != m2.shape or m1.shape[1] > INT32_MAX):
         fail(f"Markov tables must be matching BF16 tensors of rank {MARKOV_RANK} by vocabulary size")
     vocab = m1.shape[1]
+    if TOKENS in g.metadata and g.meta_types.get(TOKENS) != "array:string":
+        fail("drafter vocabulary must be a string array")
     for label, kv in (("drafter", g.metadata), ("target", target)):
-        if TOKENS in kv and (not isinstance(kv[TOKENS], list) or len(kv[TOKENS]) != vocab):
+        if TOKENS not in kv:
+            continue
+        tokens = kv[TOKENS]
+        if not isinstance(tokens, list) or not all(isinstance(token, str) for token in tokens):
+            fail(f"{label} vocabulary must be a string array")
+        if len(tokens) != vocab:
             fail(f"Markov vocabulary size {vocab} does not match the {label} vocabulary")
+    if TOKENS in g.metadata and TOKENS in target and not same_tokens(g.metadata[TOKENS], target[TOKENS]):
+        fail("drafter vocabulary order does not match the target vocabulary")
     if mask >= vocab:
         fail(f"{MASK} is outside the vocabulary of {vocab} tokens")
