@@ -20,6 +20,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "fp4_mma_compat.cuh"
 
 #include <atomic>
 #include <cmath>
@@ -120,7 +121,8 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
 #else
     // sub-sm_120: bit-exact four-sub-block f16 mma emulation (validated on sm_110a by the
     // loop-adapter evidence bundle).
-
+    basalt::prefill::detail::mma_fp4_emulated(c, a, b0, b1, sfa, sfb);
+#endif
 }
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer

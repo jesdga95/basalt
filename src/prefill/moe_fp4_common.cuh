@@ -7,6 +7,7 @@
 #include "basalt/prefill/moe_fp4.hpp"
 
 #include <cuda_runtime.h>
+#include "fp4_mma_compat.cuh"
 
 #include <cstdint>
 
@@ -51,6 +52,11 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#else
+    // sub-sm_120: bit-exact four-sub-block f16 mma emulation (validated on sm_110a by the
+    // loop-adapter evidence bundle).
+    basalt::prefill::detail::mma_fp4_emulated(c, a, b0, b1, sfa, sfb);
+#endif
 }
 
 __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
