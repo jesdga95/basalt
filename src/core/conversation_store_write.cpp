@@ -519,14 +519,19 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     // (re-checking the job is still wanted) instead of abandoning it at the bound; a request thread keeps it.
     basalt::platform::FileLock taken;
     if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress)) {
-        while (background) {
+        // Only real contention is worth waiting out again: a permanent error (the lock path is a directory, say)
+        // fails identically on every retry, so the writer fails the job at once and keeps the stored snapshot
+        // instead of spinning a core or parking behind it.
+        while (background && basalt::platform::lock_failed_on_contention()) {
             std::unique_lock<std::mutex> lk(mu_);
             const bool wanted = !stop_ && std::any_of(entries_.begin(), entries_.end(),
                                                       [&](const auto& e) { return e->job.get() == &job; });
             if (!wanted) break;
             lk.unlock();
-            if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress))
-                continue;
+            if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress)) {
+                if (basalt::platform::lock_failed_on_contention()) continue;
+                break;   // turned permanent while waiting: stop, the error below says why
+            }
             break;
         }
         if (taken.handle == -1) {
@@ -547,13 +552,17 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
                                                       [&](const auto& e) { return e->job.get() == &job; });
             if (!wanted) break;
             lk.unlock();
+            // read the failure's kind before the failed lock goes away; a permanent one ends the wait
+            if (!basalt::platform::lock_failed_on_contention()) break;
             dl.reset();
             std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
             backoff_ms = std::min<int64_t>(backoff_ms * 2, 1000);
         }
         if (!dl->held()) {
             basalt::platform::unlock_file(taken);
-            error = "conversation store: cannot lock the directory";
+            error = "conversation store: cannot lock the directory: " +
+                    basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()) + " (" +
+                    std::to_string(basalt::platform::lock_waited_ms()) + " ms waited)";
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);

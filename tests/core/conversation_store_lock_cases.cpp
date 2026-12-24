@@ -145,4 +145,64 @@ void dir_lock_fail_closed(const std::string& dir, uint64_t id) {
     }
     remove_dir(dir);
 }
+// A lock file turned permanently un-lockable after the store opened: the background writer must fail the job
+// promptly rather than spin a core (writer lock) or park forever (directory lock), and the stored conversation
+// must survive the failed write. Removing the blocker lets the next write land. (giveen's second report.)
+void permanent_blockers_after_open(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids(8192);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    const SavedConversation img = image(ids, {});
+    const auto stored = [&](Store& st) {
+        CHECK(st.stats().files == 1 && st.holds(ids, {}, 0));
+        SavedConversation got;
+        const std::vector<int32_t> p = prompt_at(ids, ids.size());
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, img.kv));
+    };
+    // the writer lock: .shared/writer replaced by a directory once a job is queued
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(st.put(SavedConversation(img), 1ull << 30));
+        st.flush();
+        stored(st);
+        CHECK(basalt::platform::remove_file(dir + "/.shared/writer"));
+        CHECK(basalt::platform::make_dirs(dir + "/.shared/writer"));
+        CHECK(st.put(SavedConversation(img), 1ull << 30));
+        const auto t0 = std::chrono::steady_clock::now();
+        st.flush();   // the job fails at once; a busy-wait or park would hold flush far past the bound below
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 2000);
+        stored(st);
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(std::u8string((dir + "/.shared/writer").begin(),
+                                                                     (dir + "/.shared/writer").end())), ec);
+        CHECK(!ec);
+        CHECK(st.enabled());   // the store stays usable: only the job failed
+        CHECK(st.put(SavedConversation(img), 1ull << 30));
+        st.flush();
+        stored(st);   // and the next write lands again
+    }
+    remove_dir(dir);
+    // the directory lock: .shared/lock unlinked and replaced by a directory after the store opened
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(st.put(SavedConversation(img), 1ull << 30));
+        st.flush();
+        stored(st);
+        CHECK(basalt::platform::remove_file(dir + "/.shared/lock"));
+        CHECK(basalt::platform::make_dirs(dir + "/.shared/lock"));
+        CHECK(st.put(SavedConversation(img), 1ull << 30));
+        const auto t0 = std::chrono::steady_clock::now();
+        st.flush();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 2000);
+        stored(st);   // the old snapshot is still there, readable
+    }
+    remove_dir(dir);
+}
 }  // namespace conversation_store_test

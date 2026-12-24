@@ -536,6 +536,7 @@ int main() {
     failed_write_keeps_stored(dir + "-failed", id);
     put_failure_keeps_stored(dir + "-put-failure", id);
     dir_lock_fail_closed(dir + "-dirlock", id);
+    permanent_blockers_after_open(dir + "-blockers", id);
     index_before_name(dir + "-index", id);
     failed_allocation_in_load(dir + "-allocload", id);
     failed_allocation_in_writer(dir + "-allocwrite", id);
