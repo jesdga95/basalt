@@ -369,10 +369,10 @@ int main() {
     // Offload flags name an nvidia-smi card; each extra card is appended after the model's cards and its flag becomes
     // its CUDA ordinal. Cards of different capacities are just numbers here.
     {
-        const std::vector<GpuCard> v = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32),
-                                        card(1, "RTX 5080", 12, kOursMinor, 960, 16),
-                                        card(2, "RTX 4070", 12, kOursMinor, 504, 12),
-                                        card(3, "RTX 4060", 12, kOursMinor, 272, 8)};
+        const std::vector<GpuCard> v = {card(0, "Card 0", 12, kOursMinor, 1792, 32),
+                                        card(1, "Card 1", 12, kOursMinor, 960, 16),
+                                        card(2, "Card 2", 12, kOursMinor, 504, 12),
+                                        card(3, "Card 3", 12, kOursMinor, 272, 8)};
         std::vector<int> applied, ord;
         CHECK_STR(place_offload_cards(v, {0}, {{1, "--vision-gpu"}}, applied, ord), "");
         CHECK(applied == std::vector<int>({0, 1}) && ord == std::vector<int>({1}));
