@@ -807,6 +807,9 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
                     gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) slice_T, NT, 0, s>>>(
                         z + tok_off, gamma, eps, y_slice, nullptr, nullptr, nullptr, nullptr,
                         y16 ? y16 + tok_off : nullptr, yn ? yn + tok_off : nullptr, act);
+                if (yq && y16)   // the plane's rows in FP16 too, before the next slice reuses y
+                    gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) slice_T, NT, 0, s>>>(
+                        z + tok_off, gamma, eps, y_slice, nullptr, nullptr, nullptr, nullptr, y16 + tok_off, nullptr, act);
             }
             t0 += slice_T;
         }

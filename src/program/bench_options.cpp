@@ -244,9 +244,10 @@ bool config_defaults(const Options& o, const std::string& engine, std::vector<st
         return false;
     }
     bool keep = false;
+    const std::vector<std::string> given = args;   // (the config may have a flag several times: --adapter)
     for (const auto& word : split(*reply, '\0')) {
         if (word.starts_with("--"))
-            keep = !has_arg(args, word) && !(word == "--gpu" && !o.gpu.empty()) &&
+            keep = !has_arg(given, word) && !(word == "--gpu" && !o.gpu.empty()) &&
                    !(word == "--gpu-mode" && !o.gpu_mode.empty()) && !(word == "--gpu-share" && !o.gpu_share.empty());
         if (keep) args.push_back(word);
     }

@@ -436,6 +436,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.peer_reserve_given = o.peer_reserve_given;
     lreq.peer_reserves_mib = o.peer_reserves_mib;
     lreq.prompt_skip = !o.no_prompt_skip;
+    lreq.prompt_cache_every = o.prompt_cache_every;
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
@@ -446,6 +447,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv_host_vmm = o.kv_host_vmm;
     lreq.kv = o.kv;
+    lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;
     lreq.ple_row_cache = o.engram_cache_rows;
     lreq.rope = o.rope;
@@ -468,6 +470,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
     ask.context = o.max_context;
     ask.host_available = basalt::platform::available_memory();
+    ask.host_pinnable = basalt::platform::known_pinnable_memory();
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
         r.device = c.device;

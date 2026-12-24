@@ -5,8 +5,8 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
-- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [frozen tier and reproducible mode](placement.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
+- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Adapters and control vectors](#adapters-and-control-vectors)
+- Pages: [models and the router](models.md), [adapters](adapters.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [frozen tier and reproducible mode](placement.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
 
 ## How settings are given
 
@@ -265,7 +265,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | entry or engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
 | `checkpoint-pool-mib` | entry or engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
-| `prompt-cache-every` | entry or engine | tokens | `0` (off) | Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B). Also checkpoint a long message every N tokens, its deepest four (RAM only), so the same message with another ending is read from the checkpoint before the change. Needs the checkpoint pool (`--prompt-cache`) and an expert cache that holds every expert; a read across cards takes none. Off by default: a message read in parts cut at these checkpoints rounds differently from one read whole. |
+| `prompt-cache-every` | entry or engine | tokens | `0` (off) | On one card, keep up to four checkpoints in RAM at multiples of N tokens so a changed message can resume before the edit. Requires `--prompt-cache`. Muse Glimmer needs a multiple of 2048 to align with its prompt chunks. Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B) need every expert in the expert cache and can round differently when a read is cut at a checkpoint. |
 | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | entry or engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
@@ -303,20 +303,14 @@ In `/metrics`, `conversation.bytes` also includes the retained pageable reuse bu
 
 Diagnostic flags: [diagnostics](diagnostics.md).
 
-## Control vectors
+## Adapters and control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+[Adapters](adapters.md) beside a model, each a model name of its own: LoRA adapters, and control vectors on the residual stream.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add", "decode-only": true}` or a list | off | Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
 
 ## Thinking in Responses output
 

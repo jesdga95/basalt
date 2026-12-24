@@ -84,27 +84,14 @@ int token_path(Context& context) {
         drive.d.h_dst.resize((size_t) K);
         basalt::log::info("basalt generate", "R4 hit path ON - resident experts are computed on the GPU");
     }
-    // ---- the routing trace.  Only meaningful with the pool running, because the ids arrive through the doorbell that
-    // the pool consumes - so `--no-pool` is refused rather than silently producing an empty file that would read as
-    // "the router selected nothing".
+    if (!o.dump_routing.empty() && (o.no_pool || g.dense())) {
+        basalt::log::error("basalt generate", "--dump-routing needs routed experts and the expert pool");
+        return 2;
+    }
     // ---- PER-STAGE TIMING.  `--no-capture` only: an event recorded inside a stream capture is silently dropped, so a
     // captured graph cannot carry these events and the numbers would be zeros that read as "every stage is free".
     // Refusing is the fix.
     if (const int rc = basalt::models::qwen4exp::measure::arm_stage_timing(o); rc != 0) return rc;
-    std::FILE* routing = nullptr;
-    if (!o.dump_routing.empty()) {
-        if (o.no_pool) {
-            basalt::log::error("basalt generate", "--dump-routing needs the expert pool; the routed ids reach "
-                                 "the host through the doorbell the pool reads. Drop --no-pool.");
-            return 2;
-        }
-        routing = std::fopen(o.dump_routing.c_str(), "wb");
-        if (routing == nullptr) {
-            basalt::log::error("basalt generate", "cannot write %s", o.dump_routing.c_str());
-            return 1;
-        }
-        drive.routing = routing;
-    }
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
     // write into, and a hit path with nowhere to write is a wrong token rather than an error.
     basalt::core::HitFn hit_fn =
@@ -332,7 +319,6 @@ int token_path(Context& context) {
     context.xpeers = &xpeers;
     context.peers = &peers;
     context.drive = &drive;
-    context.routing = &routing;
     context.gr = &gr;
     context.d_emb = &d_emb;
     context.d_next = &d_next;

@@ -42,35 +42,49 @@ struct OddChunk {
 struct OddTables {
     OddChunk c[16];
     int share;   // 2: one 16-byte load serves both chunks of a group (n <= 40); 1: one load per chunk
+    uint32_t mask;   // codeword mask: 0xffff (W16) or 0x3ffff (W18)
 };
 
 // Reorder each chunk's 8 pairs so low 128-bit lane holds output g (inputs {0,1,2,3,8,9,10,11} for ch0,
 // {4,5,6,7,12,13,14,15} for ch1) and high 128-bit lane holds output g + 8 with the identical input order.
 constexpr int kLanePair[8] = {0, 4, 1, 5, 2, 6, 3, 7};
 
-inline OddTables make_odd_tables(int n) {
+// window 16: a codeword is the last 16 stream bits ending at step s's end, read from a 16-byte tile load with a
+// 3-source-byte shuffle and shift 8 - off (mask 0xffff).  window 18 (W18): the last 18 bits, read from the same
+// 16-byte load with a 4-source-byte shuffle and shift 14 - off (mask 0x3ffff).  The byte permutation is the same
+// little-endian uint32-word reversal in both cases; only the byte count, omitted low byte when unused, and shift
+// differ.
+inline OddTables make_odd_tables(int n, int window) {
     OddTables t{};
+    t.mask = window == kStqPairW18Window ? 0x3ffffu : 0xffffu;
     const int bytes = 2 * n;
+    const int nbytes = window == kStqPairW18Window ? 4 : 3;
+    const int shift_base = window == kStqPairW18Window ? 14 : 8;
     const auto step_end = [&](int s) { return ((s + 1) * n) >> 4; };
-    int pos[16][8][3], lo[16], hi[16];
+    int pos[16][8][4], lo[16], hi[16];
     for (int u = 0; u < 16; ++u) {
         lo[u] = 1 << 30;
         hi[u] = -1;
         for (int m = 0; m < 8; ++m) {
             const int r = kLanePair[m];
             const int s = 16 * u + 2 * r + 1;   // odd step 2*(8*u + r) + 1
-            const int e = step_end(s), s0 = e - 16;
+            const int e = step_end(s), s0 = e - window;
             const int sb = s0 >= 0 ? s0 / 8 : -((-s0 + 7) / 8), off = s0 - 8 * sb;
-            for (int j = 0; j < 3; ++j) {
-                const int sj = sb + 2 - j, fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
-                const int p = (j == 0 && off == 0) ? -1 : 4 * (fl + 1) + 3 - (sj - 4 * fl);
+            for (int j = 0; j < 4; ++j) pos[u][m][j] = -1;
+            for (int j = 0; j < nbytes; ++j) {
+                const int sj = sb + (nbytes - 1) - j;
+                // The highest stream byte is omitted when the window ends before it: off == 0 for W16, off != 7
+                // for W18 (an 18-bit window at off 7 needs one bit of the fourth byte).
+                const bool need = j > 0 || (window == kStqPairW18Window ? off == 7 : off != 0);
+                const int fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
+                const int p = need ? 4 * (fl + 1) + 3 - (sj - 4 * fl) : -1;
                 pos[u][m][j] = p;
                 if (p >= 0) {
                     lo[u] = p < lo[u] ? p : lo[u];
                     hi[u] = p > hi[u] ? p : hi[u];
                 }
             }
-            t.c[u].bshr[m] = (uint32_t) (8 - off);
+            t.c[u].bshr[m] = (uint32_t) (shift_base - off);
         }
     }
     const auto place = [&](int u0, int cnt, bool set) {
@@ -86,7 +100,8 @@ inline OddTables make_odd_tables(int n) {
             ch.boff = boff;
             for (int m = 0; m < 8; ++m)
                 for (int j = 0; j < 4; ++j)
-                    ch.bctl[4 * m + j] = (uint8_t) (j < 3 && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
+                    ch.bctl[4 * m + j] =
+                        (uint8_t) (j < nbytes && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
         }
         return true;
     };
@@ -96,7 +111,7 @@ inline OddTables make_odd_tables(int n) {
         for (int u = 0; u < 16; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {
-            basalt::log::error("basalt", "stq pair avx2 tables: no window fits rate n=%d", n);
+            basalt::log::error("basalt", "stq pair avx2 tables: no window fits rate n=%d window=%d", n, window);
             std::abort();
         }
     }
@@ -104,21 +119,23 @@ inline OddTables make_odd_tables(int n) {
     return t;
 }
 
-inline const OddTables& odd_tables(int n) {
+inline const OddTables& odd_tables(int n, int window = kStqPairWindow) {
     struct All {
-        OddTables t[65];
+        OddTables t16[65];
+        OddTables t18[65];
         All() {
-            for (int r = kStqPairMinN; r <= kStqPairMaxN; r += 2) t[r] = make_odd_tables(r);
+            for (int r = kStqPairMinN; r <= kStqPairMaxN; r += 2) t16[r] = make_odd_tables(r, kStqPairWindow);
+            for (int r = kStqPairW18MinN; r <= kStqPairW18MaxN; r += 2) t18[r] = make_odd_tables(r, kStqPairW18Window);
         }
     };
     static const All all;
-    return all.t[n];
+    return window == kStqPairW18Window ? all.t18[n] : all.t16[n];
 }
 
 STQ_FORCEINLINE __m256i bcast16(const uint8_t* p) { return _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) p)); }
 
-STQ_FORCEINLINE __m256i extract8(__m256i v, __m256i bctl, __m256i bshr) {
-    return _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(v, bctl), bshr), _mm256_set1_epi32(0xffff));
+STQ_FORCEINLINE __m256i extract8(__m256i v, __m256i bctl, __m256i bshr, __m256i mask) {
+    return _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(v, bctl), bshr), mask);
 }
 
 constexpr float kInvBlockScale = 1.0f / 4096.0f;   // 1 / 4096 (q15 pre-quantized in stq_prep)
@@ -220,6 +237,7 @@ STQ_FORCEINLINE void accum_quarter(const __m256i (&w_pair)[2][2], const __m256i 
 struct GroupTables {
     __m256i bctl0, bshr0, bctl1, bshr1;
     int off0, off1;
+    uint32_t mask;
 };
 
 template<int SH, bool WRAP>
@@ -239,9 +257,10 @@ STQ_FORCEINLINE void quarter_products(const GroupTables& gt, const uint8_t* tp0,
             v[2 * dk + 1] = (SH == 2) ? v[2 * dk] : bcast16(tp + gt.off1);
         }
     }
+    const __m256i v_mask = _mm256_set1_epi32((int) gt.mask);
     for (int dk = 0; dk < 2; ++dk) {
-        p[2 * dk] = _mm256_mullo_epi32(extract8(v[2 * dk], gt.bctl0, gt.bshr0), v_mult);
-        p[2 * dk + 1] = _mm256_mullo_epi32(extract8(v[2 * dk + 1], gt.bctl1, gt.bshr1), v_mult);
+        p[2 * dk] = _mm256_mullo_epi32(extract8(v[2 * dk], gt.bctl0, gt.bshr0, v_mask), v_mult);
+        p[2 * dk + 1] = _mm256_mullo_epi32(extract8(v[2 * dk + 1], gt.bctl1, gt.bshr1, v_mask), v_mult);
     }
 }
 
@@ -249,7 +268,8 @@ STQ_FORCEINLINE GroupTables group_tables(const OddTables& tb, int g) {
     const OddChunk& ch0 = tb.c[2 * g];
     const OddChunk& ch1 = tb.c[2 * g + 1];
     return {_mm256_load_si256((const __m256i*) ch0.bctl), _mm256_load_si256((const __m256i*) ch0.bshr),
-            _mm256_load_si256((const __m256i*) ch1.bctl), _mm256_load_si256((const __m256i*) ch1.bshr), ch0.boff, ch1.boff};
+            _mm256_load_si256((const __m256i*) ch1.bctl), _mm256_load_si256((const __m256i*) ch1.bshr), ch0.boff, ch1.boff,
+            tb.mask};
 }
 
 // NT == 1: one group's 8 tiles, `s0` and `s1` fed directly to `vpdpwssd` against duplicated even/odd activations
@@ -472,8 +492,8 @@ STQ_FORCEINLINE void prep_block_q_split(const Exl3Act* const* a, int b, __m256i 
 }
 
 template<int NT, int SH, bool WRAP0>
-void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
-    const OddTables& tb = odd_tables(n);
+void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
+                      const OddTables& tb) {
     const StqPair& p = stq_pair_row(n);
     const int it = n_in / 16;
     const size_t tile = (size_t) 2 * n;
@@ -516,24 +536,26 @@ void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a
 }
 
 template<int NT, int SH>
-void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
-    const OddTables& tb = odd_tables(n);
+void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
+                 int window) {
+    const OddTables& tb = odd_tables(n, window);
     const bool wrap0 = (tb.c[0].boff < 0 || (SH == 1 && tb.c[1].boff < 0));
-    if (wrap0) stq_rows_nt_wrap<NT, SH, true>(n, w, n_in, a, out, r0, r1);
-    else stq_rows_nt_wrap<NT, SH, false>(n, w, n_in, a, out, r0, r1);
+    if (wrap0) stq_rows_nt_wrap<NT, SH, true>(n, w, n_in, a, out, r0, r1, tb);
+    else stq_rows_nt_wrap<NT, SH, false>(n, w, n_in, a, out, r0, r1, tb);
 }
 
 template<int SH>
-void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
+void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1,
+                 int window) {
     switch (nt) {
-        case 1: stq_rows_nt<1, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 2: stq_rows_nt<2, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 3: stq_rows_nt<3, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 4: stq_rows_nt<4, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 5: stq_rows_nt<5, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 6: stq_rows_nt<6, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 7: stq_rows_nt<7, SH>(n, w, n_in, a, out, r0, r1); break;
-        default: stq_rows_nt<8, SH>(n, w, n_in, a, out, r0, r1); break;
+        case 1: stq_rows_nt<1, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 2: stq_rows_nt<2, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 3: stq_rows_nt<3, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 4: stq_rows_nt<4, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 5: stq_rows_nt<5, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 6: stq_rows_nt<6, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 7: stq_rows_nt<7, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        default: stq_rows_nt<8, SH>(n, w, n_in, a, out, r0, r1, window); break;
     }
 }
 
@@ -541,14 +563,14 @@ void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int
 
 #if defined(BASALT_STQ_VNNI) && BASALT_STQ_VNNI
 void stq_rows_avx2_vnni(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
-                        int r1) {
+                        int r1, int window) {
 #else
 void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
-                   int r1) {
+                   int r1, int window) {
 #endif
-    const int sh = odd_tables(n).share;
-    if (sh == 2) stq_rows_sh<2>(n, w, n_in, a, nt, out, r0, r1);
-    else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1);
+    const int sh = odd_tables(n, window).share;
+    if (sh == 2) stq_rows_sh<2>(n, w, n_in, a, nt, out, r0, r1, window);
+    else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1, window);
 }
 
 }  // namespace basalt::kernels::cpu::exl3_detail
