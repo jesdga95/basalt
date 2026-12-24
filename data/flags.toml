@@ -165,6 +165,9 @@ no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Ne
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+media-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 256}
+media-cache-mib.help = "--serve --vision: RAM budget for the image embeddings the engine keeps by handle for\nmedia-cache requests (default {default} MiB; 0 keeps none)"
+media-cache-mib.doc = {binary = "serve", type = "MiB", default = "256", text = "RAM budget for image embeddings the engine retains by handle, so a later request can name one instead of re-encoding it. The server sizes it from `vision-cache-mib` when `media-cache` is on."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
@@ -493,10 +496,10 @@ vision-exe.help = "custom path to the basalt-vision executable for a sidecar --v
 vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
 vision-cache-mib.flag = {value = "MIB", type = "int", default = 1024, scope = "entry"}
 vision-cache-mib.help = "server cache for encoded images and videos in MiB per vision encoder (default 1024, 0 disables retention)"
-vision-cache-mib.doc = {type = "MiB", default = "1024", text = "Server cache for encoded images and videos per encoder. Raise it above the combined embedding size to reuse long videos. Active requests can exceed this budget. Zero drops entries after use. With `media-cache` on, verified bytes also occupy RAM. The engine handle cache has its own limit."}
+vision-cache-mib.doc = {type = "MiB", default = "1024", text = "Server cache for encoded images and videos per encoder. Raise it above the combined embedding size to reuse long videos. Active requests can exceed this budget. Zero drops entries after use. With `media-cache` on, verified bytes also occupy RAM, and the engine's handle cache is sized to this too (with `--vision dynamic`)."}
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
-media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
+media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it. The engine's handle cache is sized from `vision-cache-mib`."}
 image-url-host.flag = {value = "HOST[:PORT]", type = "image-url-host", action = "append", by_hand = true}
 image-url-host.help = "let requests from other machines name http(s) image URLs on exactly this host (repeatable; without a port, 80 and 443). A name must resolve to public addresses; an IP address is taken as written. Requests from this machine need no flag"
 image-url-host.doc = {type = "`HOST` or `HOST:PORT`, repeatable", default = "none", text = "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"}

@@ -366,6 +366,13 @@ def debug_gap_words(debug: bool, known, margs: list[str]) -> list[str]:
     return [] if any(w == "--gap-warnings" or w.startswith("--gap-warnings=") for w in margs) else ["--gap-warnings"]
 
 
+def media_cache_words(mode, media_cache: bool, cache_mib: int, known, margs: list[str]) -> list[str]:
+    """--media-cache-mib sized from the server's vision cache, for a dynamic engine with media-cache on."""
+    if mode != "dynamic" or not media_cache or known is None or "--media-cache-mib" not in known:
+        return []
+    return [] if flag_value(margs, "--media-cache-mib") is not None else ["--media-cache-mib", str(cache_mib)]
+
+
 def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     """The engine words --debug adds to turn the engine's flight recorder on: none when the engine does not know
     the flag or the model's own args already carry one."""
@@ -419,6 +426,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             if mode == "dynamic":
                 vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
             else:
+                if a.media_cache:
+                    print(tagged("warning", f"media-cache needs --vision dynamic (vision is {mode}); it is ignored"), flush=True)
                 vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
             vision.cache_limit = a.vision_cache_mib << 20
         if a.lazy and not multi:
@@ -446,8 +455,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
+        mc_words = media_cache_words(cfg.get("vision", {}).get("mode"), a.media_cache, a.vision_cache_mib, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + mc_words + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)

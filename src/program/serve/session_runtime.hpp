@@ -62,8 +62,9 @@ struct Block {
 class SessionRuntime final : public Runtime {
 public:
     SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error, basalt::model::Started& started)
-        : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
-          sessions_(std::move(started.sessions)) {}
+        : Runtime(options, file, error, started.model->desc().n_vocab, vocab_),
+          media_cache(options.media_cache_mib > 0 ? (size_t) options.media_cache_mib << 20 : 0),
+          model_(*started.model), sessions_(std::move(started.sessions)) {}
 
     /// Joins the split-pipeline worker before any member is destroyed. Its stage 1 runs against the raw
     /// ModelSession* of sessions_ (make_job captures slot_session's pointers at launch), and every exit

@@ -214,6 +214,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
+    case Flag::media_cache_mib: o.media_cache_mib = v.number; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
     case Flag::prompt_cache_every: o.prompt_cache_every = v.number; break;
     case Flag::late_edit_checkpoint: o.late_edit_checkpoint = true; break;
