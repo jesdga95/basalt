@@ -496,6 +496,8 @@ class ServicePrompt:
                 slot = self._slot_of(cur)
                 prompt_tokens, started = cur.get("prompt_tokens", 0), cur.get("started", now)
             pr = getattr(self.engine, "progress", None)   # (position, prompt tokens); a reused prefix counts as read
+            if pr and not getattr(self.engine, "owns_progress", True):
+                pr = None   # a waiting slot also sends heartbeats while another slot reads
             done = f"{pr[0]}/{pr[1]}" if pr and pr[1] else f"{prompt_tokens}"   # as read
             # the engine's average over the tokens it read for this request (a reused prefix is not in it)
             pp = getattr(self.engine, "prefill_tok_s_mean", None) if pr and pr[1] else None
