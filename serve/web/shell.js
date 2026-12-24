@@ -12,10 +12,13 @@ const BTShell = (function () {
 
   // the view a URL path names: "/api-monitor" with or without a trailing slash, anything else is the Console
   function viewOf(pathname) { return /(^|\/)api-monitor\/?$/.test(pathname) ? "requests" : "console"; }
+  // the Console's URL for a Requests URL: the api-monitor segment, with or without its trailing slash, comes off and the
+  // deployment prefix stays; any other path is its own Console URL
+  function consolePath(pathname) { return String(pathname ?? "").replace(/(^|\/)api-monitor\/?$/, "$1") || "./"; }
 
   function show(name, focus) {
     // a hidden Requests page has no view to show: the URL goes back to the Console, the way the bar's menu sends it
-    if (name === "requests" && BTBar.requestsHidden()) { history.replaceState(null, "", "./"); name = "console"; }
+    if (name === "requests" && BTBar.requestsHidden()) { history.replaceState(null, "", consolePath(location.pathname)); name = "console"; }
     if (name === current) return;
     const was = current && BTViews[current];
     if (was) was.stop();
@@ -56,6 +59,6 @@ const BTShell = (function () {
     window.addEventListener("popstate", () => show(viewOf(location.pathname), true));
     show(viewOf(location.pathname), false);
   }
-  return { init, viewOf, show, go, current: () => current };
+  return { init, viewOf, consolePath, show, go, current: () => current };
 })();
 BTShell.init();
