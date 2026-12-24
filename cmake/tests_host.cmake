@@ -480,6 +480,7 @@ add_executable(grammar_tests
   tests/program/grammar_guard_forms_test.cpp
   tests/program/grammar_guard_drafts_test.cpp
   tests/program/grammar_guard_calls_test.cpp
+  tests/program/grammar_guard_replies_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
   tests/program/grammar_llama_parser_test.cpp
@@ -491,6 +492,7 @@ add_executable(grammar_tests
   tests/program/grammar_llama_schema_cases_b.cpp
   tests/program/grammar_llama_schema_cases_c.cpp)
 target_include_directories(grammar_tests PRIVATE src/program/grammar)
+target_compile_definitions(grammar_tests PRIVATE BASALT_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)

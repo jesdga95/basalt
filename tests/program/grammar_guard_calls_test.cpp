@@ -42,27 +42,6 @@ bool load_pieces(PackVocab& pv, std::string& err) {
     return vocab_from_pack(vocab + "}", types + "]", kPieces.size(), {8}, pv, err);
 }
 
-ToolForm atem_form() {
-    ToolForm f;
-    f.call_open = "<atem:function_calls>\n";
-    f.call_close = "</atem:function_calls>";
-    f.fn_open = "<atem:invoke name=\"";
-    f.fn_mid = "\">\n";
-    f.fn_close = "</atem:invoke>\n";
-    f.param_open = "<atem:parameter name=\"";
-    f.param_mid_text = f.param_mid_value = "\">";
-    f.param_close = "</atem:parameter>\n";
-    f.text_end = "</atem:parameter>";
-    f.text_never = {"</atemp", "</atemi", "</atemf"};
-    f.trigger = "<atem:function_calls>";
-    f.call_head = " to=";
-    f.call_join = "<|eom|><|start|>assistant to=";
-    f.call_join_end = "<|message|>";
-    f.call_start = "<atem";
-    f.call_note = " constrain=";
-    return f;
-}
-
 const Text kOpen = {"<", "atem", ":", "function", "_calls", ">", "\n"}, kName = {"<", "atem", ":", "invoke", " name", "=\""},
            kParam = {"\">", "\n", "<", "atem", ":", "parameter", " name", "=\"", "text", "\">"},
            kDone = {"</", "atem", ":", "parameter", ">", "\n", "</", "atem", ":", "invoke", ">", "\n", "</", "atem", ":", "function", "_calls", ">"},
