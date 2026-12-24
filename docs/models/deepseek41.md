@@ -220,7 +220,7 @@ in the [1214 MRE drafter](https://huggingface.co/MicaQuant/DeepSeek-V4.1-Flash-1
 target release. Where the target specifies a mask token or ordered target layers, the drafter must match them. A drafter
 that includes a token table must use the same token IDs as the target.
 The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
-all use IQ2_XXS within that stage. [Replace the drafter](../model-file/deepseek.md#deepseek-pack) to change formats.
+all use IQ2_XXS within that stage. The [pack guide](../model-file/deepseek.md#deepseek-pack) explains how to attach a drafter.
 
 ### What it costs
 
