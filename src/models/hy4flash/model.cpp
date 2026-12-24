@@ -194,7 +194,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
-    s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
+    if (card == 0) s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
     return s;
 }
 

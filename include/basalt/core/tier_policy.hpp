@@ -98,6 +98,98 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     return (whole_room / t) * n + (whole_room % t) * n / t;
 }
 
+/// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
+/// needs for its off-GPU experts (0 when all experts fit on its GPU), and `one_each_ram` is one RAM place per layer.
+struct SplitRamStage {
+    uint64_t demand_bytes = 0;
+    uint64_t one_each_ram = 0;
+};
+
+/// Overflow-safe pure integer floor(total * part / whole), always <= total.
+inline uint64_t scale_share(uint64_t total, uint64_t part, uint64_t whole) {
+    if (total == 0 || part == 0 || whole == 0) return 0;
+    if (part >= whole) return total;
+    if (part <= UINT64_MAX / total) return (total * part) / whole;
+    const uint64_t a0 = total & 0xffffffffull, a1 = total >> 32;
+    const uint64_t b0 = part & 0xffffffffull, b1 = part >> 32;
+    const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffull) + (p10 & 0xffffffffull);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    uint64_t lo = (p00 & 0xffffffffull) | (mid << 32);
+    uint64_t q = 0;
+    for (int i = 0; i < 64; ++i) {
+        const bool carry = (hi >> 63) != 0;
+        hi = (hi << 1) | (lo >> 63);
+        lo <<= 1;
+        q <<= 1;
+        if (carry || hi >= whole) {
+            hi -= whole;
+            q |= 1;
+        }
+    }
+    return q < total ? q : total;
+}
+
+/// Splits `total_ram_bytes` across split stages in proportion to each stage's `demand_bytes`, preserving a 1-slot LRU
+/// floor (`2 * one_each_ram`: 1 resident slot plus 1 swap spare) for every active stage whenever the floors fit.
+/// Guarantees `0 <= out[i] <= stages[i].demand_bytes`, exact `demand_bytes` when their sum fits, and
+/// `sum(out) == min(total_ram_bytes, sum(demand_bytes))`.
+inline std::vector<uint64_t> split_ram_budgets(const std::vector<SplitRamStage>& stages, uint64_t total_ram_bytes) {
+    const size_t n = stages.size();
+    std::vector<uint64_t> out(n, 0);
+    if (n == 0 || total_ram_bytes == 0) return out;
+    uint64_t total_demand = 0;
+    for (const SplitRamStage& st : stages)
+        total_demand = st.demand_bytes > UINT64_MAX - total_demand ? UINT64_MAX : total_demand + st.demand_bytes;
+    if (total_demand == 0) return out;
+    if (total_demand <= total_ram_bytes) {
+        for (size_t i = 0; i < n; ++i) out[i] = stages[i].demand_bytes;
+        return out;
+    }
+    std::vector<uint64_t> floor_b(n, 0);
+    uint64_t floor_sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (stages[i].demand_bytes == 0 || stages[i].one_each_ram == 0) continue;
+        const uint64_t two = stages[i].one_each_ram <= UINT64_MAX / 2 ? 2 * stages[i].one_each_ram : UINT64_MAX;
+        floor_b[i] = std::min(stages[i].demand_bytes, two);
+        floor_sum = floor_b[i] > UINT64_MAX - floor_sum ? UINT64_MAX : floor_sum + floor_b[i];
+    }
+    if (floor_sum > total_ram_bytes) {
+        std::fill(floor_b.begin(), floor_b.end(), 0);
+        floor_sum = 0;
+    }
+    const uint64_t rem_budget = total_ram_bytes - floor_sum;
+    std::vector<uint64_t> rem_need(n, 0);
+    uint64_t total_rem_need = 0;
+    size_t last_active = n;
+    for (size_t i = 0; i < n; ++i) {
+        rem_need[i] = stages[i].demand_bytes - floor_b[i];
+        if (rem_need[i] > 0) {
+            last_active = i;
+            total_rem_need = rem_need[i] > UINT64_MAX - total_rem_need ? UINT64_MAX : total_rem_need + rem_need[i];
+        }
+    }
+    uint64_t left = rem_budget;
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = floor_b[i];
+        if (rem_need[i] == 0) continue;
+        const uint64_t add = i == last_active
+                                 ? std::min(left, rem_need[i])
+                                 : std::min(scale_share(rem_budget, rem_need[i], total_rem_need),
+                                            std::min(left, rem_need[i]));
+        out[i] += add;
+        left -= add;
+    }
+    for (size_t i = 0; i < n && left > 0; ++i) {
+        const uint64_t room = stages[i].demand_bytes - out[i];
+        if (room == 0) continue;
+        const uint64_t extra = std::min(left, room);
+        out[i] += extra;
+        left -= extra;
+    }
+    return out;
+}
+
 /// `cap_places` for a v8 per-expert tier whose whole RAM footprint is `compact_ram_total` and whose `main_homes`
 /// tiered main-card homes occupy `main_homes_bytes` of VRAM (for `min(main_homes, n_expert - min(peer_slots, n_expert))`
 /// homes). Comparing excess RAM (`slice_room - compact_ram_total`) against `main_homes_bytes` rather than
