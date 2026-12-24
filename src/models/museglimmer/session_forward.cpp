@@ -32,7 +32,7 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
-                      bool tree) {
+                      bool tree, int64_t remaining) {
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
@@ -46,8 +46,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         // A rejection can rewind the next window. Only trust the prefix before its first write.
         mirrored_ = std::min(mirrored_, min_pos);
         try {
-            const bool share = !tree && !positions && !view_ && head > 0 && rows >= 2 && rows <= kRows &&
-                               pos0 >= (rows <= 4 ? 262144 : 65536) && prepare_heads(pos0);
+            const bool share = !tree && !positions && !view_ && head > 0 &&
+                               share_head_window(rows, pos0, mirrored_, remaining) && prepare_heads(pos0);
             if (!split_window(rows, head, logits_, key, err, dma_prefix, share) || !check(err)) return false;
             if (share) mirrored_ = pos0 + rows;
             return true;

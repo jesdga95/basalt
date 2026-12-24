@@ -127,6 +127,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.tokens = window.data();
     d.n_tokens = T;
     d.pos = p;
+    d.output_remaining = max_new - produced_n;
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;

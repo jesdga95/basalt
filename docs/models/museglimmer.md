@@ -186,6 +186,9 @@ and return the attention output. A rewind invalidates the affected part of the c
 The split keeps its layer placement and the full KV reservation. A second copy of one group costs 288 bytes
 per position per shared layer. Only layers whose copies fit in spare memory use both cards. The rest run on the
 card that owns the layer. This applies from position 65,536 for 5–16 rows and 262,144 for 2–4 rows.
+Copying a full prefix needs at least 512 reply tokens left in the request budget. With half the prefix
+already present, 256 suffice. A current copy or one behind by at most 16 positions stays usable even
+at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
 
 ## Chat
 
