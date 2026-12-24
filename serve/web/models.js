@@ -43,7 +43,7 @@ function serveCell(pack) {
     return `<span class="mserve"><button type="button" class="btn q sm" disabled>${esc(BTI18N.t('ui.loading'))}</button></span>`;
   }
   const act = s.loaded ? "unload" : "load";
-  return `<span class="mserve"><button type="button" class="btn q sm" data-act="${act}" data-serve="${esc(alias)}">${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</button></span>`;
+  return `<span class="mserve"><button type="button" class="btn sm" data-act="${act}" data-serve="${esc(alias)}">${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</button></span>`;
 }
 
 function downloadBlock(model) {
