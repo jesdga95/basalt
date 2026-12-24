@@ -114,7 +114,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     image.kv.push_back(draft.image(g, false));
     check(conversation_snapshot_validate(image, ss, g, draft.st, error), "complete image validates without CUDA");
     size_t estimate = 0;
-    check(conversation_snapshot_bytes({image.live.ids,image.live.imgs,image.checkpoints,true},ss,g,draft.st,estimate,error),
+    check(conversation_snapshot_bytes({image.live.ids,image.live.imgs,image.checkpoints,0},ss,g,draft.st,estimate,error),
           "capture estimate works without CUDA");
     check(estimate == image.bytes(), "estimate covers checkpoint/indexer/spare payloads");
     auto unchanged = [&] {

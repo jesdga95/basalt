@@ -26,7 +26,6 @@ int dispatch(Context& context) {
     auto& wt = *context.wt;
     auto& d_mrope = *context.d_mrope;
     auto& mrope_host = *context.mrope_host;
-    auto& cvec_summary = *context.cvec_summary;
     auto& ss = *context.ss;
     auto& main_stream = *context.main_stream;
     auto& main_cs = *context.main_cs;
@@ -59,6 +58,10 @@ int dispatch(Context& context) {
     auto& xcache = *context.xcache;
     auto& peer = *context.peer;
     auto& xpeers = *context.xpeers;
+    if (!adapters_placed(context, err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
     auto& drive = *context.drive;
     auto& host_res = *context.host_res;
     auto& res_put = context.res_put;
@@ -178,7 +181,6 @@ int dispatch(Context& context) {
             .wt = wt,
             .d_mrope = d_mrope,
             .mrope_host = mrope_host,
-            .cvec_summary = cvec_summary,
             .ss = ss,
             .main_stream = main_stream,
             .main_cs = main_cs,

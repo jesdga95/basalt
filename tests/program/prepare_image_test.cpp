@@ -408,7 +408,6 @@ int main() {
         write_manifest(man, {h1});
         h.rt->bs[0].ids = {12, 13, 1, 2};
         h.rt->bs[0].cached = true;
-        h.rt->bs[0].cvec = true;
         const std::vector<int64_t> ids = {12, 13, 3, kImagePad, kImagePad, 5, 6};
         CHECK(h.run_geni(man, ids) == Flow::next);
         CHECK(h.sess->decode_calls == 1);
@@ -435,7 +434,6 @@ int main() {
         write_manifest(man, {h1});
         h.rt->live = {12, 13, 3};
         h.rt->live_ok = true;
-        h.rt->cvec_cached = true;
         const std::vector<int64_t> ids = {12, 13, 1, 2, kImagePad, kImagePad, 5, 6};
         CHECK(h.run_geni(man, ids) == Flow::next);
         CHECK(h.sess->decode_calls == 1);

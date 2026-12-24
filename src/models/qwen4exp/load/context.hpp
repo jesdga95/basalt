@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/stage_tuner.hpp"
@@ -10,6 +11,9 @@
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+
+int read_adapters(const Options& o, bool split_same, bool tensor, bool multi_gpu, basalt::core::ModelGeometry& g,
+                  basalt::adapter::Bank& bank);
 
 // Startup phases keep their resources on the stack until the following phases return.
 // This view borrows those resources without changing their construction or destruction order.
@@ -41,6 +45,7 @@ struct Context {
     std::string* err = nullptr;
     double* main_link_gbps = nullptr;
     basalt::core::ModelGeometry* g = nullptr;
+    basalt::adapter::Bank* adapters = nullptr;   ///< null: none
     int64_t* K = nullptr;
     std::set<std::string>* skip = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* profile = nullptr;
@@ -60,7 +65,6 @@ struct Context {
     basalt::core::WeightTable* wt = nullptr;
     int32_t ** d_mrope = nullptr;
     std::vector<int32_t>* mrope_host = nullptr;
-    std::string* cvec_summary = nullptr;
     basalt::core::SessionState* ss = nullptr;
     void ** sbuf = nullptr;
     cudaStream_t* main_stream = nullptr;
@@ -181,5 +185,8 @@ int prompt_split(Context& context);
 int dispatch(Context& context);
 int prefill(Context& context);
 int decode(Context& context);
+
+/// Every card that runs adapted layers holds their factors; false with a line naming the card. Once every card has its layers.
+bool adapters_placed(const Context& context, std::string& err);
 
 }
