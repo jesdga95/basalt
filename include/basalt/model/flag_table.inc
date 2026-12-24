@@ -1,6 +1,6 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 a77367b7f76a10235e0f5d1da9e80109dc57f9df09d4af966db3a46a97f609a7
-// models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
+// table sha256 7dc3fdde33764664003317377c5f4856043bb8ccbda6219d3de1a2f386a41cd9
+// models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
 //   models      a bit per model, in the order of BASALT_BUILTIN_MODELS (cmake/models.cmake)

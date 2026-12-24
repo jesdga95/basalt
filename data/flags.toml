@@ -295,7 +295,7 @@ cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Nex
 cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"], by_hand = false}
 cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
 cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
-loop-adapter.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+loop-adapter.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_hand = true}
 loop-adapter.help = "a recurrent-depth loop adapter (ckpt_final.safetensors and its .json): the core layers run --loop-passes times. One card holding every layer; prompts go through the verify windows; not with a control vector"
 loop-adapter.doc = {type = "path", default = "off", text = "Flash-Next only. A recurrent-depth loop adapter: the core layers run --loop-passes times."}
 loop-passes.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"]}
