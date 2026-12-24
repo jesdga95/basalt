@@ -175,6 +175,8 @@ bool Mistral5Model::experts_off() const {
     return tp2_ ? (tp_experts_ && tp_experts_->off_card()) : (experts_ && experts_->off_card());
 }
 
+bool Mistral5Model::peer_experts() const { return !tp2_ && tier_ && !tier_->peers().empty(); }
+
 std::string& draft_vocab_file() {
     static std::string path;
     return path;

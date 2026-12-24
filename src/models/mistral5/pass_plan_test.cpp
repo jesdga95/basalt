@@ -7,6 +7,7 @@
 
 namespace {
 using basalt::models::mistral5::kPromptChunkFromOffCard;
+using basalt::models::mistral5::kPromptChunkFromPeer;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::prompt_chunk_from;
 using basalt::models::mistral5::room_chunks;
@@ -16,6 +17,13 @@ int failures = 0;
 void expect(int got, int want, const char* what) {
     if (got != want) {
         std::printf("FAIL: %s: %d chunks, expected %d\n", what, got, want);
+        ++failures;
+    }
+}
+
+void expect_true(bool got, const char* what) {
+    if (!got) {
+        std::printf("FAIL: %s\n", what);
         ++failures;
     }
 }
@@ -38,12 +46,42 @@ int main_chunks(int rows, int chunk, int cap, int window_rows) {
 }  // namespace
 
 int main() {
-    // a read runs in chunks above 1,024 rows with experts off the card, else above two decode windows
-    expect(kPromptChunkFromOffCard, 1024, "off-card chunk threshold");
-    expect(prompt_chunk_from(true, W), 1024, "off-card: short reads stay on decode windows");
-    expect(prompt_chunk_from(true, 31), 1024, "off-card: threshold does not follow the window size");
-    expect(prompt_chunk_from(false, W), 2 * W, "on-card: threshold is two windows");
-    expect(prompt_chunk_from(false, 31), 62, "on-card: threshold follows the window size");
+    // a read runs in chunks above 1,024 rows with experts off the card on a peer placement, above 320 rows with experts off
+    // the card on one card or in tensor mode, else above two decode windows (all experts on the card)
+    expect(kPromptChunkFromPeer, 1024, "peer off-card chunk threshold");
+    expect(kPromptChunkFromOffCard, 320, "single-card off-card chunk threshold");
+    expect(prompt_chunk_from(true, true, W), 1024, "peer off-card: short reads stay on decode windows");
+    expect(prompt_chunk_from(true, true, 31), 1024, "peer off-card: threshold does not follow the window size");
+    expect(prompt_chunk_from(true, false, W), 320, "single-card off-card: keeps the 320-row cutoff");
+    expect(prompt_chunk_from(true, false, 31), 320, "single-card off-card: threshold does not follow the window size");
+    expect(prompt_chunk_from(false, false, W), 2 * W, "on-card: threshold is two windows");
+    expect(prompt_chunk_from(false, false, 31), 62, "on-card: threshold follows the window size");
+    expect(prompt_chunk_from(false, true, W), 2 * W, "on-card with a peer tier: threshold is still two windows");
+    // dispatch boundary: rows <= cutoff stay on decode windows, rows > cutoff run as chunks
+    for (int window : {W, 31}) {
+        const int peer = prompt_chunk_from(true, true, window);
+        expect_true(1024 <= peer, "peer off-card: 1,024 rows stay on decode windows");
+        expect_true(1025 > peer, "peer off-card: 1,025 rows run as a chunk");
+        expect_true(1026 > peer, "peer off-card: 1,026 rows run as a chunk");
+        const int single = prompt_chunk_from(true, false, window);
+        expect_true(320 <= single, "single-card off-card: 320 rows stay on decode windows");
+        expect_true(321 > single, "single-card off-card: 321 rows run as a chunk");
+        expect_true(1024 > single, "single-card off-card: 1,024 rows run as a chunk");
+        expect_true(1025 > single, "single-card off-card: 1,025 rows run as a chunk");
+        expect_true(1026 > single, "single-card off-card: 1,026 rows run as a chunk");
+        const int on = prompt_chunk_from(false, false, window);
+        expect(on, 2 * window, "on-card: cutoff is two windows");
+        expect_true(2 * window <= on, "on-card: a two-window read stays on decode windows");
+        expect_true(2 * window + 1 > on, "on-card: one row over two windows runs as a chunk");
+        expect_true(1024 > on, "on-card: 1,024 rows run as a chunk");
+        expect_true(1025 > on, "on-card: 1,025 rows run as a chunk");
+        expect_true(1026 > on, "on-card: 1,026 rows run as a chunk");
+    }
+    expect_true(32 <= prompt_chunk_from(false, false, W), "on-card W=16: 32 rows stay on decode windows");
+    expect_true(33 > prompt_chunk_from(false, false, W), "on-card W=16: 33 rows run as a chunk");
+    expect_true(32 <= prompt_chunk_from(false, false, 31), "on-card W=31: 32 rows stay on decode windows");
+    expect_true(62 <= prompt_chunk_from(false, false, 31), "on-card W=31: 62 rows stay on decode windows");
+    expect_true(63 > prompt_chunk_from(false, false, 31), "on-card W=31: 63 rows run as a chunk");
     // no stream for a short chunk
     expect(pass_chunks(R, R, 1, 0, W), 1, "one chunk");
     expect(pass_chunks(2 * R + 3000, R, 1, 0, W), 1, "one slot, more rows: the next pass takes the rest");

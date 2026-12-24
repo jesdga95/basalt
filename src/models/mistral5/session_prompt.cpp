@@ -142,7 +142,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
 // The rows from which a read runs as a chunk rather than windows.
-int Session::chunk_from() const { return prompt_chunk_from(m_.experts_off(), kRows); }
+int Session::chunk_from() const { return prompt_chunk_from(m_.experts_off(), m_.peer_experts(), kRows); }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
