@@ -620,6 +620,14 @@ basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 add_executable(kv_arena_cow_test tests/models/qwen4exp/kv_arena_cow_test.cpp src/models/qwen4exp/decode/kv_arena.cpp)
 target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+   (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+    target_compile_definitions(kv_arena_cow_test PRIVATE BASALT_TEST_VMM_FAULTS=1)
+    target_link_options(kv_arena_cow_test PRIVATE
+        "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmy"
+        "-Wl,--wrap=_ZN6basalt4core3vmm10set_accessEPhmb"
+        "-Wl,--wrap=_ZN6basalt4core3vmm8map_hostEPhmPb")
+endif()
 basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
 set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
