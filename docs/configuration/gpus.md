@@ -97,6 +97,8 @@ The dry run covers:
   sizes the main card's expert cache in profile order, using each expert's padded size from `experts.layout`.
   With `--expert-cache N`, the plan stops at N or the end of the ranking, whichever comes first. If those
   experts exceed the estimated room, the verdict is `no`. The peers can still use the full ranking.
+  The full-context check counts the packed experts that fit beside the KV cache, even when fewer
+  slots of the largest size would fit.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.

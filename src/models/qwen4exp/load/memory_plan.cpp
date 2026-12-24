@@ -721,11 +721,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             for (const model::CardMemory& q : peers) dealt += q.experts;
             on_gpus_full = std::min(ranked, c.experts_full + dealt);
         }
-        // a token reads K experts in every layer: a cache that the full context's KV leaves fewer slots than that cannot run
-        // (a KV floor's refusal stands)
-        if (p.why.empty() && left < least) {
+        // A token reads K experts per layer. A packed profile can leave more slots than the largest stride
+        // predicts. A short profile or an explicit cap does not reduce the room available for a token.
+        const int64_t working = std::max(left, c.experts_full);
+        if (p.why.empty() && working < least) {
             p.why = "--max-context " + std::to_string(want) + ": its KV leaves the main card's expert cache " +
-                    std::to_string(std::max<int64_t>(left, 0)) + " slots, a token needs " + std::to_string(least);
+                    std::to_string(working) + " slots, a token needs " + std::to_string(least);
         } else if (p.why.empty() && room < (int64_t) slot) {
             p.why = "the main card has " + std::to_string(c.free >> 20) + " MiB free; the dense weights, the session and the reserve take " +
                     std::to_string((c.weights + c.workspace + c.kv + c.reserve + c.runtime) >> 20) + " MiB, which leaves no expert cache";
