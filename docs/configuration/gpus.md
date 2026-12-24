@@ -319,7 +319,7 @@ expert's rows on each, summed across the cards after each half layer. Every expe
   within 5 s of the failure or reports a CUDA error.
 - **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
   BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
-  product's sum in a different order ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
+  product's sum in a different order ([precision](../precision/qwen4-35b-a3b-tensor.md)).
 
 Mistral 5 Nano with `--gpu 0,1 --gpu-mode tensor` splits every layer the same way (half the heads and rows on each card,
 the head in 128-row stripes), but each routed expert lives whole on one card or the other, with every expert in pinned RAM
