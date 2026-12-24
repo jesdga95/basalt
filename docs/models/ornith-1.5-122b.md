@@ -3,6 +3,7 @@
 A mixture-of-experts model by Ornith on the Qwen3.5/3.6 hybrid stack (`qwen35moe`), at wider widths than Qwen3.6-35B-A3B.
 Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`; the routed experts the card cannot hold
 stay in RAM. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen35moe.md).
+Default builds leave `qwen35moe` out: [build from source](../building.md#building-only-some-models) with `-DBASALT_MODELS=qwen35moe`.
 
 ## Pack
 
