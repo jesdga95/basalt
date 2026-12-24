@@ -11,8 +11,8 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -92,7 +92,27 @@ struct LayerWeights {
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
 
-inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+// The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
+// call sites unqualified.
+using basalt::kernels::StqDenseMat;
+using basalt::kernels::StqDecodeScratch;
+using basalt::kernels::StqPromptScratch;
+using basalt::kernels::stq_decode_scratch_bytes;
+using basalt::kernels::stq_decode_scratch_init;
+using basalt::kernels::stq_dense_gemm;
+using basalt::kernels::stq_dense_gemm_prepped;
+using basalt::kernels::stq_dense_mlp;
+using basalt::kernels::stq_dense_prepare_device;
+using basalt::kernels::stq_dense_swiglu;
+using basalt::kernels::stq_prompt_gemm;
+using basalt::kernels::stq_prompt_norm_mlp;
+using basalt::kernels::stq_prompt_scratch_bytes;
+using basalt::kernels::stq_prompt_scratch_init;
+using basalt::kernels::stq_rms_norm_f32;
+
+inline StqDenseMat dense_of(const StqMat& m) {
+    return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
+}
 
 /// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
 struct LayerSlab {

@@ -204,9 +204,16 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             const Json* j = sm->get(k);
             return j && j->is_string() && j->s == want;
         };
-        if (!eq("format", "stq dense pair1 v1") || !eq("codebook", "pair1-w16-v1") ||
-            !eq("codebook_digest", "c089b4eb") || !eq("tile_order", "pair_major")) {
-            err = path + ": meta.stq does not name dense pair1-w16-v1 / pair_major / c089b4eb";
+        if (!eq("format", "stq dense pair1 v1") || !eq("codebook_digest", "c089b4eb") ||
+            !eq("tile_order", "pair_major")) {
+            err = path + ": meta.stq does not name dense pair1 / pair_major / c089b4eb";
+            return false;
+        }
+        // The codebook name stamps the pack's window mix: W16, W18, or both (a W18 tensor's type id says which).
+        const Json* cb = sm->get("codebook");
+        if (!cb || !cb->is_string() || (cb->s != "pair1-w16-v1" && cb->s != "pair1-w18-v1" &&
+                                        cb->s != "pair1-w16+w18-v1")) {
+            err = path + ": meta.stq codebook is not pair1-w16-v1 / pair1-w18-v1 / pair1-w16+w18-v1";
             return false;
         }
         if (const Json* h = sm->get("hadamard"); !h || !h->is_number() || (int) h->num() != 128) {
@@ -220,9 +227,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::vector<uint8_t> layout;
         if (!p.file.read("stq.layout", layout, err)) return false;
         const std::string text((const char*) layout.data(), layout.size());
-        if (text.rfind("# stq dense pair1 v1", 0) != 0 || text.find("codebook=pair1-w16-v1") == std::string::npos ||
+        const auto cb_in = [&](const char* s) { return text.find(s) != std::string::npos; };
+        if (text.rfind("# stq dense pair1 v1", 0) != 0 ||
+            !(cb_in("codebook=pair1-w16-v1") || cb_in("codebook=pair1-w18-v1") || cb_in("codebook=pair1-w16+w18-v1")) ||
             text.find("tile_order=pair_major") == std::string::npos || text.find("digest=c089b4eb") == std::string::npos) {
-            err = path + ": stq.layout does not carry the dense pair1-w16-v1 header";
+            err = path + ": stq.layout does not carry the dense pair1 codebook header";
             return false;
         }
     }
