@@ -628,7 +628,7 @@ bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
 // window bitwise equal to the same column computed alone.
 bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
     constexpr int TM = 256;
-    const int widths[] = {41, 48, 63, 64, 65, 96, 128, 129, 192, 255, 256};
+    const int widths[] = {41, 48, 63, 64, 65, 96, 128, 129, 192, 223, 224, 225, 255, 256};
     std::mt19937 rng(4242u + (unsigned) a.n_out + (b ? (unsigned) b->n_out * 7u : 0u));
     const std::vector<uint8_t> wa = make_weights(a, rng), wb = b ? make_weights(*b, rng) : std::vector<uint8_t>();
     std::vector<float> x((std::size_t) TM * a.n_in);
@@ -717,15 +717,18 @@ bool i8_dispatch_check(int active_sms) {
         const int out32_st = sms <= 64 ? 4 : 0;
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 32, 2048, 0, x16, sms), out32_bm, out32_bm, out32_st);
         for (bool discrete : {false, true}) {
-            for (int t : {63, 64, 65, 128, 224}) {
+            for (int t : {63, 64, 65, 128, 192, 223, 224, 225, 256}) {
                 const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms, discrete);
-                ok = ok && p.rows_on_x == (discrete && t == 64);
+                ok = ok && p.rows_on_x == (discrete && (t == 64 || (t == 224 && sms > 128)));
+                if (t >= 223) ok = ok && (sms > 128 ? eq(p, 128, 32, 4) : eq(p, 64, 64, 2));
                 if (t <= 64) ok = ok && eq(p, 32, 32, 4);
             }
         }
         ok = ok && !basalt::kernels::dense_sk_mma_plan(4096, 64, 1024, 1024, x16, sms, true).rows_on_x;
         ok = ok && !basalt::kernels::dense_sk_mma_plan(2048, 64, 2048, 0, x16, sms, true).rows_on_x;
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 64, 2048, 0, x4, sms, true), 0, 0, 0);
+        ok = ok && !basalt::kernels::dense_sk_mma_plan(4096, 224, 1024, 1024, x16, sms, true).rows_on_x;
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 224, 2048, 0, x4, sms, true), 0, 0, 0);
         // A 64x64 grid covers 64, 96 or 128 SMs at these widths. Check both sides of each transition.
         for (int t : {65, 128}) {
             const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms);

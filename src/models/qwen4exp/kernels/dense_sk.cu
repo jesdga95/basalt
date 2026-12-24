@@ -390,7 +390,11 @@ DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, cons
     // more CTAs, or use deeper staging and fewer activation reloads for longer windows.
     if (out) {
         const auto ctas = (rows / 64) * ((ncols + 63LL) / 64);
-        if (ctas < sm) return ncols <= 128 ? DenseSkMmaPlan{32, 32, 4} : DenseSkMmaPlan{128, 32, 4};
+        if (ctas < sm) {
+            if (ncols <= 128) return DenseSkMmaPlan{32, 32, 4};
+            // Keep row-first traversal for the seven full token tiles on discrete devices.
+            return DenseSkMmaPlan{128, 32, 4, discrete && ncols == 224};
+        }
     }
     return DenseSkMmaPlan{64, 64, 2};
 }
@@ -425,8 +429,15 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     constexpr int NB = Chain<CH>::NB;
     int dev = -1;
     const int sms = dense_sk_sm_count(dev);
-    const bool discrete = Chain<CH>::K == 4096 && ncols == 64 && discrete_device(dev);
+    const bool discrete = Chain<CH>::K == 4096 && (ncols == 64 || ncols == 224) && discrete_device(dev);
     const DenseSkMmaPlan plan = select_mma_plan(Chain<CH>::K, ncols, n0, n1, x, sms, discrete);
+    if constexpr (Chain<CH>::K == 4096) {
+        if (plan.rows_on_x) {
+            if (plan.bm == 128) launch_mma<CH, 128, 32, 4, 1, 4, true>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            else launch_mma<CH, 32, 32, 2, 2, 4, true>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            return;
+        }
+    }
     if (plan.bm == 128 && plan.bn == 32) {
         launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         return;
@@ -436,12 +447,6 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
         return;
     }
     if (plan.bm == 32 && plan.bn == 32) {
-        if constexpr (Chain<CH>::K == 4096) {
-            if (plan.rows_on_x) {
-                launch_mma<CH, 32, 32, 2, 2, 4, true>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-                return;
-            }
-        }
         launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         return;
     }
