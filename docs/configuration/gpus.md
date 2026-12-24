@@ -94,7 +94,8 @@ The dry run covers:
 
 - Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
   of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
-  start picks, each card's layers, weights, KV and expert cache of its own layers.
+  start picks, each card's layers, weights, KV and expert cache of its own layers. On one card or in peer mode, the plan
+  sizes the main card's automatic expert cache in profile order, using each expert's padded size from `experts.layout`.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
