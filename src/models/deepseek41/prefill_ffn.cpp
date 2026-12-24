@@ -256,7 +256,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
             ahead_ = start_ahead();
             if (ahead_) {
                 const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
+                const int64_t target = std::min<int64_t>(prefillp::ahead_slots(), (int64_t) run_layers_ * G);
                 while (issued_ < target)
                     if (!issue_next(err)) return false;
             }

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,20 @@ constexpr size_t kFileBanks = 4;                   // two for read-ahead, two fo
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
+// lab: smaller reserves for a start (LAB_AHEAD 1..6 groups a card, LAB_RING 64..240 experts in RAM)
+inline int lab_int(const char* name, int least, int most) {
+    const char* v = std::getenv(name);
+    const int n = v != nullptr ? std::atoi(v) : most;
+    return n < least ? least : n > most ? most : n;
+}
+inline int ahead_slots() {
+    static const int n = lab_int("LAB_AHEAD", 1, kAheadSlots);
+    return n;
+}
+inline int ring_most() {
+    static const int n = lab_int("LAB_RING", 2 * kStageExperts, kRingPieces);
+    return n;
+}
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
@@ -154,7 +169,7 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
 
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
-inline uint64_t ahead_bytes(const Dims& d) { return kAheadSlots * d.expert_blob_bytes * kStageExperts; }
+inline uint64_t ahead_bytes(const Dims& d) { return (uint64_t) ahead_slots() * d.expert_blob_bytes * kStageExperts; }
 
 struct Fit {
     int chunk = 0;       ///< tokens per chunk; 0 when even the least does not fit

@@ -411,7 +411,8 @@ bool PrefillFfnImpl::ahead_buffers() {
     if (ahead_ready_) return true;
     const size_t E = (size_t) cap_ * g_.n_used;
     if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
-    for (Stage& b : dstage_) {
+    for (int i = 0; i < prefillp::ahead_slots(); ++i) {
+        Stage& b = dstage_[i];
         if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts)) ||
             (!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
             (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
@@ -430,7 +431,7 @@ bool PrefillFfnImpl::ahead_buffers() {
 bool PrefillFfnImpl::issue_next(std::string& err) {
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
     const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
-    Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
+    Stage& D = dstage_[issued_ % prefillp::ahead_slots()];
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
     const bool zero_copy = direct_weights(el, g_);
@@ -583,7 +584,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
             if (!issue_next(err)) return false;
-        Stage& D = dstage_[consumed_ % prefillp::kAheadSlots];
+        Stage& D = dstage_[consumed_ % prefillp::ahead_slots()];
         const int e0 = g * kStageExperts;
         cudaStreamWaitEvent(st, D.copied, 0);
         for (const Range& rg : granges[(size_t) g]) {
@@ -633,7 +634,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         }
         cudaEventRecord(D.done, st);
         ++consumed_;
-        while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
+        while (issued_ < std::min<int64_t>(consumed_ + prefillp::ahead_slots(), (int64_t) run_layers_ * G))
             if (!issue_next(err)) return false;
     }
     if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
