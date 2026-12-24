@@ -19,10 +19,12 @@ parts at section boundaries (tools/resplit.py is their command).
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import struct
+from contextlib import contextmanager
 
 MAGIC = b"BASALTMF"
 VERSION = 3                                    # what a writer writes for a pack in parts
@@ -209,35 +211,75 @@ def _write_zeros(f, n: int) -> None:
         n -= k
 
 
+@contextmanager
+def _pack_writer(path: str):
+    """Hold exclusive access to this file among pack writers until the operation finishes."""
+    with open(path, "r+b") as f:
+        fd = f.fileno()
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                # Windows locks are mandatory. Keep the lock beyond the data readers access.
+                lock_offset = 1 << 62
+                f.seek(lock_offset)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise BlockingIOError(errno.EAGAIN, "pack is being modified by another writer", path) from error
+
+        try:
+            f.seek(0)
+            yield f
+        finally:
+            if os.name == "nt":
+                f.seek(lock_offset)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def _pack_stat(path: str, f) -> os.stat_result:
+    info = os.fstat(f.fileno())
+    if not os.path.samestat(info, os.stat(path)):
+        raise ValueError(f"{path}: pack file changed during update")
+    return info
+
+
 def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str, *,
                    expected_source: tuple[int, bytes] | None = None, expected_meta: bytes | None = None) -> None:
     """Adds a section to a file without moving or changing any other: the section and `new_meta` go past the file's end,
     then one write replaces the header and table, then the old meta's bytes, now a gap, are zeroed. Until that one write the
     file reads as it did. `undo_dir` (new) keeps what undo_append restores. A caller deriving metadata from the
     inputs can bind the append to the source (size, SHA-256) and the old metadata SHA-256."""
-    m = ModelFile(path)
-    if len(m.parts) > 1:
-        raise ValueError(f"{path}: a pack of several parts takes no new section; join it first (tools/resplit.py)")
-    if name in m.sections or len(name.encode()) >= 64:
-        raise ValueError(f"{path}: cannot add a section named {name}")
-    if not os.path.isfile(src):
-        raise FileNotFoundError(src)
-    if os.path.samefile(src, path):
-        raise ValueError(f"{path}: cannot append a file to itself")
-    with open(path, "r+b") as f:
+    with _pack_writer(path) as f:
+        info = _pack_stat(path, f)
         head = f.read(HEADER_BYTES)
-        magic, version, n, file_bytes, _part, _extra, _, _pid = HEADER.unpack_from(head, 0)
+        m = ModelFile(path, _snapshot=(head, info.st_size))
+        if len(m.parts) > 1:
+            raise ValueError(f"{path}: a pack of several parts takes no new section; join it first (tools/resplit.py)")
+        if name in m.sections or len(name.encode()) >= 64:
+            raise ValueError(f"{path}: cannot add a section named {name}")
+        if not os.path.isfile(src):
+            raise FileNotFoundError(src)
+        if os.path.samestat(info, os.stat(src)):
+            raise ValueError(f"{path}: cannot append a file to itself")
+        _, version, n, file_bytes, *_ = HEADER.unpack_from(head, 0)
         if n + 1 > MAX_SECTIONS:
             raise ValueError(f"{path}: the section table is full")
-        if os.path.getsize(path) != file_bytes:
-            raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
-        old_meta = m.read("meta")
+        if info.st_size != file_bytes:
+            raise ValueError(f"{path}: {info.st_size} bytes, its table says {file_bytes}")
+        old_off, old_size = m.section("meta")
+        f.seek(old_off)
+        old_meta = f.read(old_size)
         digest = hashlib.sha256(old_meta).digest()
         if digest != m.sections["meta"][2]:
             raise ValueError(f"{path}: its meta section does not match its hash")
         if expected_meta is not None and digest != expected_meta:
             raise ValueError(f"{path}: pack metadata changed before append")
-        old_off, old_size = m.section("meta")
         os.makedirs(undo_dir)
         with open(os.path.join(undo_dir, "header.bin"), "wb") as u:
             u.write(head)
@@ -246,6 +288,7 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             u.write(old_meta)
             _sync(u)
 
+        _pack_stat(path, f)
         header_touched = False
         clearing_meta = False
         try:
@@ -273,8 +316,9 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             table += [(name, 0, off, size, h.digest()),
                       ("meta", 0, meta_off, len(new_meta), hashlib.sha256(new_meta).digest())]
             new_head = build_header(0, 0, b"\0" * 32, end, table, version=version)
-            if expected_meta is not None and (not os.path.samestat(os.fstat(f.fileno()), os.stat(path))
-                                              or _read_head(path) != head):
+            _pack_stat(path, f)
+            f.seek(0)
+            if f.read(HEADER_BYTES) != head:
                 raise ValueError(f"{path}: pack changed during append")
             header_touched = True
             f.seek(0)
@@ -302,34 +346,36 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
 
 def undo_append(path: str, undo_dir: str) -> None:
     """Restores the file append_section changed, bit for bit."""
-    with open(os.path.join(undo_dir, "header.bin"), "rb") as u:
-        head = u.read()
-    with open(os.path.join(undo_dir, "meta.bin"), "rb") as u:
-        old_meta = u.read()
-    if len(head) != HEADER_BYTES:
-        raise ValueError(f"{undo_dir}: not what append_section kept")
-    magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
-        raise ValueError(f"{undo_dir}: not what append_section kept")
-    old_sections: dict[str, tuple[int, int, bytes]] = {}
-    for i in range(n):
-        raw_name, off, size, digest, *_rest = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
-        old_sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
-    if "meta" not in old_sections:
-        raise ValueError(f"{undo_dir}: not what append_section kept")
-    old_off, old_size, old_digest = old_sections["meta"]
-    if old_off + old_size > file_bytes or len(old_meta) != old_size or hashlib.sha256(old_meta).digest() != old_digest:
-        raise ValueError(f"{undo_dir}: meta.bin does not match header.bin")
-    cur = ModelFile(path)
-    for k, v in old_sections.items():
-        if k != "meta" and cur.sections.get(k) != v:
-            raise ValueError(f"{path}: does not match {undo_dir} (section {k})")
-    if cur.sections != old_sections:
-        if len(cur.sections) != len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes:
+    with _pack_writer(path) as f:
+        info = _pack_stat(path, f)
+        with open(os.path.join(undo_dir, "header.bin"), "rb") as u:
+            head = u.read()
+        with open(os.path.join(undo_dir, "meta.bin"), "rb") as u:
+            old_meta = u.read()
+        if len(head) != HEADER_BYTES:
+            raise ValueError(f"{undo_dir}: not what append_section kept")
+        magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
+        if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
+            raise ValueError(f"{undo_dir}: not what append_section kept")
+        old_sections: dict[str, tuple[int, int, bytes]] = {}
+        for i in range(n):
+            raw_name, off, size, digest, *_rest = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+            old_sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
+        if "meta" not in old_sections:
+            raise ValueError(f"{undo_dir}: not what append_section kept")
+        old_off, old_size, old_digest = old_sections["meta"]
+        if old_off + old_size > file_bytes or len(old_meta) != old_size or hashlib.sha256(old_meta).digest() != old_digest:
+            raise ValueError(f"{undo_dir}: meta.bin does not match header.bin")
+        cur = ModelFile(path, one_file=True, _snapshot=(f.read(HEADER_BYTES), info.st_size))
+        for k, v in old_sections.items():
+            if k != "meta" and cur.sections.get(k) != v:
+                raise ValueError(f"{path}: does not match {undo_dir} (section {k})")
+        if cur.sections != old_sections and (
+            len(cur.sections) != len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes
+        ):
             raise ValueError(f"{path}: does not match {undo_dir}")
-    if os.path.getsize(path) < file_bytes:
-        raise ValueError(f"{path}: shorter than {undo_dir}'s recorded size ({file_bytes})")
-    with open(path, "r+b") as f:
+        if _pack_stat(path, f).st_size < file_bytes:
+            raise ValueError(f"{path}: shorter than {undo_dir}'s recorded size ({file_bytes})")
         f.seek(old_off)
         f.write(old_meta)
         _sync(f)
@@ -349,11 +395,12 @@ class ModelFile:
     """A pack: `path` is its file, or its part 1 (NAME-01.basalt) when it comes in parts. `sections` maps each name to
     (offset inside its part's file, bytes, sha256); `parts` lists the files, `part_of` the index of each section's."""
 
-    def __init__(self, path: str, versions: tuple[int, ...] = (LEGACY_VERSION, VERSION), one_file: bool = False):
-        """`one_file`: for a caller that reads `section()` offsets of `path` itself; a pack of parts is refused."""
+    def __init__(self, path: str, versions: tuple[int, ...] = (LEGACY_VERSION, VERSION), one_file: bool = False, *,
+                 _snapshot: tuple[bytes, int] | None = None):
+        """`one_file` refuses packs of parts. Writers pass `_snapshot` from the locked file handle."""
         self.path = path
         label = os.path.basename(path)
-        head = _read_head(path)
+        head = _read_head(path) if _snapshot is None else _snapshot[0]
         magic, version, n, file_bytes, part, extra, _, pack_id = HEADER.unpack_from(head, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
@@ -367,8 +414,9 @@ class ModelFile:
         self.version = version
         if one_file and extra:
             raise ValueError(f"{label}: this tool reads one file, not parts; join it first (tools/resplit.py)")
-        if os.path.getsize(path) < file_bytes:
-            raise ValueError(f"{path}: truncated ({os.path.getsize(path)} of {file_bytes} bytes)")
+        size_on_disk = os.path.getsize(path) if _snapshot is None else _snapshot[1]
+        if size_on_disk < file_bytes:
+            raise ValueError(f"{path}: truncated ({size_on_disk} of {file_bytes} bytes)")
         self.parts = [path]
         self.part_bytes = [file_bytes]
         for i in range(1, extra + 1):
