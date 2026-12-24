@@ -419,7 +419,8 @@ Flow SessionRequest::read_to(int64_t to) {
             // No extra stop or KV copy. Hold the running state locally until the read succeeds.
             ConvCheckpoint pass;
             if (at == 0 && end == document_at && root_at < 0 && stride_at.empty() && !gridded && !beside &&
-                !pr.yield && !pr.others && runtime_.check_pool > (size_t) runtime_.o.prompt_cache) {
+                !pr.yield && !pr.others && document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                                                              runtime_.conversations->enabled(), runtime_.disk.enabled())) {
                 pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
                     if (!pass.ids.empty() || !document_pass(pos, end)) return true;
                     const size_t bytes = st.bytes();

@@ -104,6 +104,12 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// A parked pass would count against the next conversation's space even if it fits now.
+/// Keep it only in the single-session cache with room beyond the regular checkpoints.
+inline bool document_pass_room(size_t pool, int64_t regular, bool ram_tier, bool disk_tier) {
+    return !ram_tier && !disk_tier && pool > (size_t) regular;
+}
+
 /// Keep one completed pass near the end of a long document. Leave a substantial suffix for a late edit,
 /// and skip early boundaries where most of the document would still need reading.
 inline bool document_pass(int64_t pos, int64_t end) {

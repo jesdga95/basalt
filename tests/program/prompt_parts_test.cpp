@@ -126,6 +126,11 @@ int run_prompt_parts_test() {
     {
         using basalt::program::serve::document_question;
         using basalt::program::serve::document_pass;
+        using basalt::program::serve::document_pass_room;
+        check(document_pass_room(7, 6, false, false) && !document_pass_room(6, 6, false, false) &&
+              !document_pass_room(5, 6, false, false), "a spare checkpoint beyond the regular slots is required");
+        check(!document_pass_room(9, 6, true, false) && !document_pass_room(9, 6, false, true) &&
+              !document_pass_room(9, 6, true, true), "a parked pass must not compete with other conversations");
         check(document_pass(98304, 131072) && document_pass(32768, 81920) && document_pass(32768, 40960),
               "an interior pass can cover a late edit");
         check(!document_pass(32767, 65536) && !document_pass(32768, 81921) && !document_pass(32768, 40959) &&

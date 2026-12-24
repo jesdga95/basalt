@@ -120,7 +120,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   server can also keep one completed pass as a periodic checkpoint. The saved prefix must cover at least 32,768 tokens
   and leave 8,192 to 49,152 tokens before the question. This does not split a pass. An edit after that point
   can reuse the unchanged prefix. The revised document can then serve another question. Periodic checkpoints
-  are evicted before regular ones.
+  are evicted before regular ones in the active pool. When a RAM or disk conversation tier is enabled,
+  the server skips the optional pass so it cannot displace another conversation. The checkpoint before
+  the question stays available.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
