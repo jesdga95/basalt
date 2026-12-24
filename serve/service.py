@@ -529,7 +529,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         # Prose can precede a fresh call. A client may already be acting on a tool event.
                         buffered = (retry_call and not hold.calls and not thinking_closed and parser.state == "call"
                                     and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
-                        if ((buffered or (hold.armed and parser.state == "content")) and not cancel.is_set()
+                        unclosed = (hold.armed and not hold.calls and parser.state == "call"
+                                    and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
+                        if ((buffered or unclosed or (hold.armed and parser.state == "content")) and not cancel.is_set()
                                 and not (wrap or opens or ended_thinking or resumed or quoted)
                                 and (stops is None or stops.hit is None)):
                             deferred_evs = cut(parser.finish())
