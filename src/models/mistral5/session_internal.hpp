@@ -204,6 +204,7 @@ public:
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
+    void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
@@ -214,6 +215,7 @@ public:
     // graph's capture and instantiation cost more than the launches it saves
     bool batch_captured() const override { return false; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps

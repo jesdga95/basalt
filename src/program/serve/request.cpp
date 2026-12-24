@@ -10,6 +10,15 @@ Flow Request::execute() {
         ~Scope() { r.solo_out = nullptr; r.solo_busy = false; r.park_keep = -1; }
     } scope{runtime_};
     auto finish_request = [&](Flow flow) -> Flow {
+        if (decode_adapter_on) {
+            set_adapter(0);
+            decode_adapter_on = false;
+            neutral_snap.reset();
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.live_ok = false;
+            runtime_.adapter_cached = 0;
+        }
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {

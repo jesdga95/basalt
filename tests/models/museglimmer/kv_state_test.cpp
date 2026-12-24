@@ -4,13 +4,15 @@
 // within 12 positions of the context end, fewer than a drafter block, the drafter offers nothing and the last positions
 // still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either;
 // pass --split after the pack for the two-card hand-off, stop/resume and fp8 checks. The drafter checks need a pack
-// that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
+// that carries it. --split-lookup additionally requires a two-card NVFP4 start with room for wide lookup.
+// The cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -76,6 +78,51 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
 
 int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 
+// After the rings have wrapped, compare the same prefix in blocks of 16 and as one split lookup, including replay.
+void split_lookup(model::ModelSession& s, int64_t at, const std::vector<uint8_t>& state, int vocab) {
+    constexpr int stride = kernels::kLogprobStride;
+    int32_t tokens[64], picks[64], ref[64];
+    for (int i = 0; i < 64; ++i) tokens[i] = token_at(at + i);
+    std::vector<float> logits((size_t) vocab * 64), row(vocab), lp(64 * stride), probs(64 * stride);
+    const auto read = [&](int start, int n, int32_t* out, float* scores) {
+        model::DecodeRequest r;
+        r.tokens = tokens + start, r.n_tokens = n, r.pos = at + start, r.row_tokens = out;
+        need(s.decode_window(r), "verify split rows");
+        need(s.row_logprobs(0, n, out, 1, scores), "read split logprobs");
+    };
+    const auto draft = [&](int32_t anchor) {
+        int32_t ids[16];
+        float conf[16];
+        int n = 0;
+        need(s.draft_begin(anchor, at + 64, 15), "draft after verification");
+        need(s.draft_end(ids, conf, 15, n, {}), "read draft after verification");
+        check(n == 15, "a full block after verification");
+        return std::vector<int32_t>(ids, ids + n);
+    };
+    check(restore(s, state, at), "restore before reference blocks");
+    for (int i = 0; i < 64; i += 16) {
+        read(i, 16, ref + i, lp.data() + i * stride);
+        for (int j = 0; j < 16; ++j) need(s.copy_logits(j, logits.data() + (size_t) (i + j) * vocab), "copy block logits");
+    }
+    const auto drafts = draft(ref[63]);
+    const auto next = greedy(s, ref[63], at + 64, 2);
+    for (int n : {17, 31, 32, 33, 48, 63, 64, 64}) {
+        check(restore(s, state, at), "restore before split lookup");
+        read(0, n, picks, probs.data());
+        int32_t last = -1;
+        need(s.resample_row(n - 1, nullptr, nullptr, last), "redraw last lookup row");
+        bool exact = last == ref[n - 1] && std::equal(picks, picks + n, ref);
+        for (int i = 0; i < n; ++i) {
+            need(s.copy_logits(i, row.data()), "copy split logits");
+            exact &= std::memcmp(row.data(), logits.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+            exact &= std::memcmp(probs.data() + i * stride, lp.data() + i * stride, 4 * sizeof(float)) == 0;
+        }
+        if (n == 64) exact &= draft(picks[63]) == drafts && greedy(s, picks[63], at + n, 2) == next;
+        check(exact, "split lookup matches the regular blocks at width " + std::to_string(n));
+    }
+    check(restore(s, state, at), "restore after split lookup");
+}
+
 // Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the hand-off.
 void split_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
     using models::museglimmer::kChunk;
@@ -130,7 +177,7 @@ void split_read(model::ModelSession& s, const model::PrefillRequest& p, const mo
     compare();
 }
 
-void run(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false) {
+void run(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false, bool wide = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -160,6 +207,15 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     need(a->start(req, started), "start");
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
+    if (wide) {
+        check(s.max_lookup_window() == 64 && s.max_window() == 16 && s.full_series_only(),
+              "the split widens lookup alone and needs a full series to bypass the policy");
+        for (int pos = 0; pos < 1024; pos += 16) {
+            const int limit = s.window_limit(pos);
+            need(s.kv_back(pos + 16), "back one block on both cards");
+            check(s.window_limit(pos) == limit, "backing the neural block preserves the lookup limit");
+        }
+    }
     need(s.kv_back(kContext), "kv_back");
     const std::string at_kv = std::string(" (--kv ") + kv + (kv_host_vmm ? " --kv-resident host)" : ")");
     check(s.prompt_checkpoint_rows() == (split ? 0 : req.prompt_cache_every),
@@ -188,6 +244,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     std::string layout;
     check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == "rings cut") == !split,
           "the disk tier's words name how the cards hold the rings: \"" + layout + "\"" + at_kv);
+    if (wide && s.max_lookup_window() == 64) split_lookup(s, at, state, started.model->desc().n_vocab);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
@@ -253,11 +310,13 @@ int main(int argc, char** argv) {
     o.model = pack;
     const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
-    const bool split = argc > 2 && std::string(argv[2]) == "--split";
+    const bool wide = argc > 2 && std::string(argv[2]) == "--split-lookup";
+    const bool split = wide || (argc > 2 && std::string(argv[2]) == "--split");
     if (split && devices < 2) return 77;
-    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, split);
-    if (split) run(pack, "fp8", drafter, true);
+    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, split, false, wide);
+    if (split) run(pack, "fp8", drafter, true, false, wide);
     if (split && drafter) run(pack, "int8", false, true);
+    if (wide && core::vmm::host_granularity() > 0) run(pack, "int8", drafter, true, true, true);
     if (!split && core::vmm::host_granularity() > 0)
         for (const char* kv : {"fp16", "nvfp4"}) run(pack, kv, drafter, false, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

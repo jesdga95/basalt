@@ -445,7 +445,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
+    lreq.reproducible = o.reproducible;
     lreq.kv_host_vmm = o.kv_host_vmm;
+    lreq.mmap_experts = o.mmap_experts;
     lreq.kv = o.kv;
     lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;

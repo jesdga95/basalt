@@ -81,7 +81,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true, -1, vhead);
                     using Priority = core::CapturedGraph::Priority;
-                    ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
+                    ok = gr.end(stream_, err, Priority::Captured) && gr.launch(stream_, err);
                 }
                 if (ok) {
                     graphs_.emplace(key, std::move(gr));
@@ -533,7 +533,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // After sparse attention the card's experts can finish before the shared MLP. Collect
         // and project the routed rows on their own stream while the mixer writes its update.
-        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !m_.experts()->peer();
+        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
         const auto finish = [&] {
             Mx8 warm;
             if (bi + 1 < blocks.size()) {

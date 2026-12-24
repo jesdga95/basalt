@@ -71,6 +71,7 @@ public:
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     uint64_t adapter_id(const std::string& name, bool& known) const override;
+    bool adapter_decode_only(uint64_t id) const override;
     void set_adapter(uint64_t id) override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
