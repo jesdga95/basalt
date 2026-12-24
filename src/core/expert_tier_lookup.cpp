@@ -186,12 +186,18 @@ void ExpertTier::begin_token(int n_tokens) {
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
     if (evict_auto_) {
         const bool was_prompt = evict_windows_.prompt_phase;
-        evict_windows_.begin((uint64_t) std::max(n_tokens, 1));
         core::policy::EvictWindow done;
+        if (evict_windows_.begin((uint64_t) std::max(n_tokens, 1), done))
+            close_evict_window(done);   // a prompt ended the decode sample: scored unless it was too thin
         if (evict_windows_.take_full(done))
             close_evict_window(done);   // a full window is always scored
-        else if (!was_prompt && evict_windows_.prompt_phase)
-            evict_windows_.drop_partial();   // a decode window does not span a prompt
+        if (evict_windows_.prompt_phase != was_prompt) {
+            // A phase change ends the price window too: a prompt's bulk reads and staged copies must not price
+            // decode. The pending file measurement of the old phase is discarded with the averaged costs.
+            uint64_t bytes = 0, ns = 0;
+            if (reads_.is_open()) (void) reads_.take_measured(bytes, ns);
+            evict_costs_.reset();
+        }
     }
 }
 
@@ -217,15 +223,19 @@ void ExpertTier::close_evict_window(const core::policy::EvictWindow& w) {
 std::string ExpertTier::evict_report() const {
     if (!evict_auto_) return {};
     const core::policy::EvictCosts& c = evict_costs_;
-    char buf[256];
+    char buf[512];
     std::snprintf(buf, sizeof buf,
-                  ", eviction %s after %llu windows; ns/byte peer %.2f (%llu), RAM %.2f (%llu), file %.2f (%llu), "
-                  "peer link %s, prompt lookups apart %llu",
+                  ", eviction %s after %llu windows; lookups: %llu decode (%llu dropped), %llu prompt apart "
+                  "(phase = rows > %llu, unproven); ns/byte peer %.2f (%llu), RAM %.2f (%llu), file %.2f (%llu), "
+                  "peer link %s",
                   core::policy::evict_policy_name(evict_choice_.current()),
-                  (unsigned long long) evict_choice_.windows(), c.peer.ns_per_byte,
+                  (unsigned long long) evict_choice_.windows(),
+                  (unsigned long long) evict_windows_.decode_seen(),
+                  (unsigned long long) evict_windows_.dropped,
+                  (unsigned long long) evict_windows_.prompt_seen(),
+                  (unsigned long long) core::policy::kEvictPhaseRows, c.peer.ns_per_byte,
                   (unsigned long long) c.peer.samples, c.ram.ns_per_byte, (unsigned long long) c.ram.samples,
-                  c.file.ns_per_byte, (unsigned long long) c.file.samples, c.peer_p2p ? "P2P" : "host memory",
-                  (unsigned long long) evict_windows_.prompt_seen());
+                  c.file.ns_per_byte, (unsigned long long) c.file.samples, c.peer_p2p ? "P2P" : "host memory");
     return buf;
 }
 

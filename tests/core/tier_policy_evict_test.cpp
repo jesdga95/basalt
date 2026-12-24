@@ -150,6 +150,38 @@ int main() {
         c.add(100, 0);      // no time: not a sample
         CHECK(c.samples == 2);
 
+        // the outlier cap: from kMinSamples on, a burst is winsorized at the ring's Tukey fence (a data quantile,
+        // not a fixed percentage), and the ring keeps raw samples so the fence follows a lasting rate
+        TransferCost w;
+        for (uint64_t i = 1; i <= 8; ++i) w.add(1000, 1000 * i);   // 1..8 ns/byte
+        const double q1 = 2.75, q3 = 6.25, fence = q3 + TransferCost::kFence * (q3 - q1);
+        CHECK(std::abs(w.fence() - fence) < 1e-12);
+        const double before = w.ns_per_byte;
+        w.add(1000, 20000);   // 20 ns/byte: capped at the fence
+        CHECK(std::abs(w.ns_per_byte - (before + TransferCost::kAlpha * (fence - before))) < 1e-12);
+        CHECK(w.ns_per_byte < 12.0);   // uncapped it would sit near before + 1.5
+        CHECK(w.bytes == 9000 && w.ns == 36000 + 20000);   // the totals stay raw
+        TransferCost fresh;
+        for (int i = 0; i < TransferCost::kMinSamples - 1; ++i) fresh.add(1000, 1000);
+        CHECK(fresh.fence() == HUGE_VAL);   // too few samples: no cap
+        fresh.add(1000, 100000);
+        CHECK(fresh.ns_per_byte > 1.0);     // the burst moved the average
+        fresh.reset();
+        CHECK(!fresh.measured() && fresh.samples == 0 && fresh.ns_per_byte == 0.0);
+
+        // a topology change resets the peer price: the other link is a different cost
+        EvictCosts topo;
+        topo.peer.add(1u << 20, 5u << 20);
+        CHECK(topo.peer.measured());
+        topo.set_peer_p2p(false);
+        CHECK(!topo.peer.measured() && topo.peer.samples == 0 && !topo.peer_p2p);
+        topo.set_peer_p2p(false);   // unchanged: no further reset
+        CHECK(!topo.peer.measured());
+        // a phase change resets every source but keeps the link's topology
+        topo.ram.add(1000, 2000);
+        topo.reset();
+        CHECK(!topo.peer.measured() && !topo.ram.measured() && !topo.peer_p2p);
+
         // cold start: nothing measured, the old weights alone in the named placeholder unit
         const EvictCosts cold;
         CHECK(cold.peer_p2p);   // the header's default matches the old weights; the tier sets it from CUDA
@@ -186,36 +218,58 @@ int main() {
         CHECK(std::abs(np.window_cost(pw) - (double) (1u << 20)) < 1e-6);  // P2P: its own measurement
     }
 
-    // phase separation and the fixed window cap: prompt lookups are counted apart, the decode window closes at
-    // exactly kEvictWindowLookups
+    // phase separation and the fixed window cap: only decode-counted lookups enter the scored window, it closes at
+    // exactly kEvictWindowLookups of them, and a prompt-heavy phase closes no window from thin decode data
     {
         EvictPhaseWindows w;
-        w.begin(1);   // a decode step
+        EvictWindow out;
+        CHECK(!w.begin(1, out));   // a decode step
         CHECK(!w.prompt_phase);
         w.active().ram += 5;
         CHECK(w.decode.ram == 5 && w.prompt.lookups() == 0);
-        w.begin(512);   // a prompt chunk: counted apart, never in the scored window
+        // a prompt chunk: counted apart, never in the scored window; the thin decode sample is dropped, not scored
+        CHECK(!w.begin(512, out));
         CHECK(w.prompt_phase);
-        CHECK(w.decode.ram == 5);   // kept until it closes or is dropped
+        CHECK(w.decode.lookups() == 0 && w.dropped == 5 && w.decode_seen() == 5);
         w.active().file += 7;
         CHECK(w.prompt.file == 7 && w.decode.file == 0);
         CHECK(w.prompt_seen() == 7);   // the open prompt window counts in the report too
-        w.begin(1);   // decode resumes; the prompt's lookups stay for the report
-        CHECK(!w.prompt_phase && w.prompt_lookups == 7 && w.prompt_seen() == 7);
-        w.drop_partial();
-        CHECK(w.decode.lookups() == 0);
+        // a prompt-heavy phase closes no window: the prompt may fill the cap, the decode window stays empty
+        w.active().file += kEvictWindowLookups;
+        CHECK(!w.take_full(out));
+        // decode resumes; the prompt's lookups stay in the report
+        CHECK(!w.begin(1, out));
+        CHECK(!w.prompt_phase && w.prompt_lookups == 7 + kEvictWindowLookups);
 
-        w.begin(1);
-        EvictWindow out;
+        // a substantial decode sample a prompt interrupts is scored whole; a thin one is dropped
+        EvictWindow got;
+        for (uint64_t i = 0; i < kEvictMinWindowLookups; ++i) w.active().main += 1;
+        CHECK(w.begin(512, got) && got.lookups() == kEvictMinWindowLookups);
+        CHECK(w.decode.lookups() == 0 && w.prompt_phase);
+        w.active().file += 3;
+        CHECK(!w.begin(1, out));   // the prompt window is never scored
+        CHECK(!w.prompt_phase);
+
+        // the cap: exactly kEvictWindowLookups scored lookups close the window, a prompt never does
         CHECK(!w.take_full(out));
-        w.active().main = kEvictWindowLookups - 1;
+        w.active().main += kEvictWindowLookups - 1;
         CHECK(!w.take_full(out));
-        w.active().main = kEvictWindowLookups;
+        w.active().main += 1;
         CHECK(w.take_full(out) && out.lookups() == kEvictWindowLookups);
         CHECK(w.decode.lookups() == 0);
-        w.begin(1000);   // a prompt window never closes the decode one
-        w.active().file = kEvictWindowLookups;
+        w.begin(1000, out);
+        w.active().file += kEvictWindowLookups;
         CHECK(!w.take_full(out));
+
+        // the split is the documented row heuristic: a chunk of at most kEvictPhaseRows rows counts as decode (a
+        // chunked prompt that narrow is not detected), one row more as prompt. The counters expose what it did.
+        EvictPhaseWindows h;
+        CHECK(!h.begin(kEvictPhaseRows, out) && !h.prompt_phase);
+        h.active().main += 2;
+        CHECK(h.decode.lookups() == 2);
+        CHECK(!h.begin(kEvictPhaseRows + 1, out) && h.prompt_phase);
+        CHECK(h.decode.lookups() == 0 && h.dropped == 2 && h.decode_seen() == 2);
+        CHECK(h.prompt_seen() == 0);
     }
 
     // freq vs lru on synthetic streams, with the engine's decay: every half_life tokens the counts halve

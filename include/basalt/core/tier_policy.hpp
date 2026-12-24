@@ -141,20 +141,55 @@ inline constexpr double kFallbackNsPerWeight = 1000.0;
 /// One source's measured transfer cost: moving averages of nanoseconds per byte and per transfer over the samples a
 /// tier feeds where a transfer's duration already occurs (a file read batch, a peer refill wait, a CPU batch join).
 /// Unmeasured until the first sample with bytes and time.
+///
+/// The newest sample weighs kAlpha; the ring of the last kWindow raw per-byte samples is the window the outlier
+/// treatment works on: once kMinSamples are in, a sample's time is winsorized at the upper Tukey fence
+/// (q3 + kFence * (q3 - q1)) of that window, so one burst does not drag the average. The fence comes from the
+/// measured quantiles, not from a fixed percentage; the ring keeps the samples as measured, so the fence follows
+/// the data (a lasting higher rate is accepted after kWindow samples). bytes and ns stay raw.
 struct TransferCost {
     static constexpr double kAlpha = 0.125;   ///< weight of the newest sample
+    static constexpr int kWindow = 16;         ///< raw samples the outlier fence is computed over
+    static constexpr int kMinSamples = 8;      ///< samples before the fence applies (the average alone before)
+    static constexpr double kFence = 1.5;      ///< Tukey's fence: cap at q3 + kFence * (q3 - q1)
     uint64_t samples = 0, bytes = 0, ns = 0;
     double ns_per_byte = 0.0, ns_per_transfer = 0.0;
+    double ring[kWindow] = {};   ///< the last per-byte samples as measured, the fence's data
+    int ring_n = 0, ring_next = 0;
+
+    /// The upper Tukey fence of the ring's per-byte samples; HUGE_VAL until kMinSamples are in.
+    double fence() const {
+        if (ring_n < kMinSamples) return HUGE_VAL;
+        double v[kWindow];
+        std::copy(ring, ring + ring_n, v);
+        std::sort(v, v + ring_n);
+        const auto q = [&](double p) {
+            const double x = p * (double) (ring_n - 1);
+            const int i = (int) x, j = i + 1 < ring_n ? i + 1 : i;
+            return v[i] + (x - (double) i) * (v[j] - v[i]);
+        };
+        const double q1 = q(0.25), q3 = q(0.75);
+        return q3 + kFence * (q3 - q1);
+    }
     void add(uint64_t b, uint64_t t) {
         if (b == 0 || t == 0) return;
         ++samples;
         bytes += b;
         ns += t;
-        const double pb = (double) t / (double) b, pt = (double) t;
+        double pb = (double) t / (double) b, pt = (double) t;
+        if (const double cap = fence(); pb > cap) {
+            pb = cap;
+            pt = cap * (double) b;   // the same sample, its time capped with it
+        }
+        ring[ring_next] = (double) t / (double) b;
+        ring_next = (ring_next + 1) % kWindow;
+        if (ring_n < kWindow) ++ring_n;
         ns_per_byte = samples == 1 ? pb : ns_per_byte + kAlpha * (pb - ns_per_byte);
         ns_per_transfer = samples == 1 ? pt : ns_per_transfer + kAlpha * (pt - ns_per_transfer);
     }
     bool measured() const { return samples > 0; }
+    /// Starts over: a changed topology or phase makes the old average a different cost.
+    void reset() { *this = TransferCost{}; }
 };
 
 /// The CBO's cost model: what each source's transfers measured, and whether the cards reach each other.
@@ -165,6 +200,22 @@ struct EvictCosts {
     /// H2D/D2H between pinned host memory and the slot), so a peer fetch never costs less than
     /// the RAM path for the same bytes.
     bool peer_p2p = true;
+
+    /// Sets the peer link's topology. A change resets the peer measurements: a copy over the other
+    /// path is a different cost. (The tier sets it once at open, from CUDA, before any sample.)
+    void set_peer_p2p(bool p2p) {
+        if (p2p == peer_p2p) return;
+        peer_p2p = p2p;
+        peer.reset();
+    }
+
+    /// Starts every source's average over: a phase or topology change makes the old samples a
+    /// different cost. The peer link's topology stays as it is.
+    void reset() {
+        peer.reset();
+        ram.reset();
+        file.reset();
+    }
 
     /// The fallback price of one hit from a source (nanoseconds).
     static double fallback_per_hit(double weight) { return weight * kFallbackNsPerWeight; }
@@ -252,39 +303,75 @@ inline constexpr double kEvictLead = 0.15;
 inline constexpr int kEvictWarmup = 1;
 /// Routed expert lookups in one scored window (the tier closes a window when it served this many).
 inline constexpr uint64_t kEvictWindowLookups = 32768;
+/// The fewest lookups a decode window ended by a phase change may hold to be scored: a thinner sample says nothing
+/// stable and is dropped. A placeholder magnitude (a quarter of the cap) until load tests justify another.
+inline constexpr uint64_t kEvictMinWindowLookups = kEvictWindowLookups / 4;
 
-/// The rows a window counts as decode: a decode step's rows (one token, a verify window, a batch of requests) stay
-/// at or below this, a prompt chunk goes above it. The tier's CPU share takes at most kMaxRows (64) rows of one
-/// window, so 64 is also the widest row set it books in one go. Placeholder until a model names its phase: the
-/// row count is the only signal the tier gets, so a prompt chunk no wider than this is counted as decode.
-inline constexpr uint64_t kEvictDecodeRows = 64;
+/// Rows a begin_token window counts as decode at most. This is an UNPROVEN row heuristic, not a phase signal: the
+/// tier gets no phase argument from the model, and the row count is all it knows. It is wrong in both directions - a
+/// chunked prompt whose chunk is this narrow counts as decode, and a batched decode of more rows (or a caller that
+/// clips the count it passes) as prompt. Both streams are kept apart and reported (decode_seen, prompt_seen);
+/// neither misclassification is detected. Placeholder until a model names its phase.
+inline constexpr uint64_t kEvictPhaseRows = 64;
 
 /// The two phases' windows: the decode window the policy is scored on, and the prompt window counted apart (a
 /// prompt streams every expert and says nothing about which victim policy fits decode).
+///
+/// Only lookups counted as decode enter the scored window, it closes only on kEvictWindowLookups of them, and a
+/// prompt never closes it: the cap is the scored sample, not a counter prompts feed. A decode window a prompt
+/// interrupts is ended: scored when it holds kEvictMinWindowLookups, dropped otherwise. The phase split is the
+/// unproven kEvictPhaseRows heuristic, so both streams' totals are kept for the report and a wrong split stays
+/// visible instead of silently filling the sample.
 struct EvictPhaseWindows {
     EvictWindow decode, prompt;
     bool prompt_phase = false;
-    uint64_t prompt_lookups = 0;   ///< prompt lookups seen so far, for the report (never scored)
+    uint64_t prompt_lookups = 0;   ///< prompt lookups of closed prompt windows (the open one is added)
+    uint64_t decode_lookups = 0;   ///< decode lookups of scored windows (the open one is added)
+    uint64_t dropped = 0;          ///< decode lookups of windows dropped at a phase change
 
-    /// Starts a window of `n_tokens` rows; the previous prompt window's lookups add to the report's count.
-    void begin(uint64_t n_tokens) {
+    /// Starts a window of `n_tokens` rows. A prompt beginning ends the open decode window: `ended` gets it and true
+    /// is returned when it holds kEvictMinWindowLookups, else it is dropped. The previous prompt window's lookups
+    /// add to the report.
+    bool begin(uint64_t n_tokens, EvictWindow& ended) {
         prompt_lookups += prompt.lookups();
         prompt = {};
-        prompt_phase = n_tokens > kEvictDecodeRows;
+        const bool next = n_tokens > kEvictPhaseRows;
+        bool took = false;
+        if (!prompt_phase && next) took = take_partial(ended);   // a decode window does not span a prompt
+        prompt_phase = next;
+        return took;
     }
     /// The window the current phase counts into.
     EvictWindow& active() { return prompt_phase ? prompt : decode; }
     /// Every prompt lookup so far, the open window's included.
     uint64_t prompt_seen() const { return prompt_lookups + prompt.lookups(); }
+    /// Every lookup counted as decode so far, scored or dropped.
+    uint64_t decode_seen() const { return decode_lookups + dropped + decode.lookups(); }
     /// Takes the decode window when it reached kEvictWindowLookups: true and `out` filled then.
     bool take_full(EvictWindow& out) {
         if (decode.lookups() < kEvictWindowLookups) return false;
         out = decode;
         decode = {};
+        decode_lookups += out.lookups();
         return true;
     }
-    /// Discards a partial decode window (a phase change: too small and too mixed to compare).
-    void drop_partial() { decode = {}; }
+    /// Ends the open decode window early (a phase change): returns it when it holds kEvictMinWindowLookups, else
+    /// drops it as too thin to compare.
+    bool take_partial(EvictWindow& out) {
+        if (decode.lookups() < kEvictMinWindowLookups) {
+            drop_partial();
+            return false;
+        }
+        out = decode;
+        decode = {};
+        decode_lookups += out.lookups();
+        return true;
+    }
+    /// Discards a partial decode window, counting its lookups as dropped.
+    void drop_partial() {
+        dropped += decode.lookups();
+        decode = {};
+    }
 };
 
 /// Whether `challenger` clearly beats `incumbent` at `window`: both have kEvictMinSamples fresh samples and the
