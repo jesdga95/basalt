@@ -5,6 +5,11 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 
 ## Pack
 
+**Hy4.1-flash** uses the same `hy_v4_flash` architecture identifier. For experimental target-only conversion
+use its own BF16 GGUF and matching `--hf-dir`, and omit `--dfly`. Its DFly2.1 drafter combines three slots and
+applies logit correction. The Hy4-flash drafter path expects slot 0 and hidden correction. Hy4.1 inference
+and image processing have yet to be validated.
+
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
 projector and the DFly2 drafter:
 

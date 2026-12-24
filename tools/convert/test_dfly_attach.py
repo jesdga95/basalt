@@ -76,6 +76,11 @@ class DflyAttachTest(unittest.TestCase):
         rec = dfly_attach.dfly_record(self.st, {"text_config": {}, **CONFIG["text_config"]})
         self.assertEqual((rec["layers"], rec["mask_token_id"], rec["target_index_layers"]), (2, 7, [3, 5]))
 
+    def test_dfly21_is_refused_before_reading_the_shard(self):
+        for fields in ({"dfly_mtp_fusion": "fuse012"}, {"dfly_enable_logit_correction": True}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(SystemExit, "DFly2.1.*without --dfly"):
+                dfly_attach.dfly_record(self.st, {**CONFIG["text_config"], **fields})
+
     def test_a_missing_tensor_a_wrong_dtype_and_a_second_drafter_are_refused(self):
         write_safetensors(self.st, self.names[:-1])
         with self.assertRaises(SystemExit):

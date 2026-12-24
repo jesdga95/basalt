@@ -74,8 +74,10 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
         if text.get(k) is None:
             die(f"the pack's meta.hf_config has no {k}: the pack was made without --hf-dir, or not from Hy4-flash")
     layers = int(text["dfly_num_hidden_layers"])
+    if text.get("dfly_enable_logit_correction") or text.get("dfly_mtp_fusion") == "fuse012":
+        die("Hy4.1-flash DFly2.1 fusion and logit correction are unsupported; convert the target without --dfly")
     if text.get("dfly_mtp_fusion", "slot0") != "slot0" or text.get("dfly_enable_hidden_correction", True) is not True:
-        die("the engine runs slot0 fusion with hidden correction, the only drafter configuration there is")
+        die("the engine requires DFly2 slot0 fusion with hidden correction")
     head, base = read_header(path)
     tensors = {}
     for name, t in head.items():
