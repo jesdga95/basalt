@@ -182,7 +182,7 @@ exam-style run). More thorough testing only if looping + adapter training works 
       7+1 LoRA targets, gate/mixer, LoopCD, prefill-once with per-visit KV (rejects shared KV), 5090 budget
       (T=2 ~28.8 GiB used / 3.4 GiB free), implementation checklist §8, test plan §9. Plus 'Design inputs — pending PRs'
       section in this file (#1219/#2497/#1161/#1427 review).
-- [ ] Implement `src/models/museglimmer/loop/` hooks + layout staging; `--loop-adapter` / `--loop-passes`
+- [x] Implement `src/models/museglimmer/loop/` hooks + layout staging; `--loop-adapter` / `--loop-passes`
       accepted (1 pass bit-identical; models without hooks still refuse).
       - [x] 1/4 `loop_model_spec` (52 layers, n_embd 6656, hc 1, bounds 4..48, 7+1 targets, `target_at`) and the
             per-visit KV slot hooks (`loop_slot`, `loop_extra_global`/`loop_extra_window`, `loop_extra_cells`,
@@ -203,7 +203,14 @@ exam-style run). More thorough testing only if looping + adapter training works 
             q/k/v/o/gate/up/down deltas, each visit its own KV slot; prefill-once, coda once on the final pass);
             `PromptPath::bytes`/layout, plan and vision room count the loop buffers; the decode graph captures the
             whole visit list and a shape whose capture fails falls back to eager (task-2b3f548f, PR #7).
-- [ ] Parity + unit tests for the new hooks; `ctest -R loop` still green.
+      - [x] 5/5 flags + save/restore (design §8 steps 8-9): `loop-adapter`/`loop-passes` declared on museglimmer and
+            qwen4exp only (other models refuse them as no loop hooks; `--loop-passes` without `--loop-adapter`
+            refused; one pass returns the base path; above the checkpoint's trained passes refused); the conversation
+            store carries the adapter's extra global slots (`loop_store_slots` in `save_cells`/`restore_cells`/
+            `cells_bytes`; extra window slots travel in the ring checkpoint); save/restore round-trip test in
+            `loop_prompt_test` (restore == uninterrupted run, dropping extra slots diverges) plus new
+            `museglimmer_loop_flags_test` (task-e8c91473, PR #9).
+- [x] Parity + unit tests for the new hooks; `ctest -R loop` still green.
       - [x] `museglimmer_loop_spec_test`, `museglimmer_loop_slots_test` (CPU; §7 numbers: 288 MiB global +
             48.375 MiB window per lane at T=2) pass — `ctest -R museglimmer_loop` 2/2 (task-b914b3c3, PR #3).
       - [x] `museglimmer_loop_ckpt_test` (CPU, 57 checks): reader vs the museglimmer spec, folded entry/mixer/LoRA-B
@@ -216,7 +223,7 @@ exam-style run). More thorough testing only if looping + adapter training works 
             miniature prompt-vs-decode agreement (prefill-once == decode within rounding), chunked prompt == one
             chunk, looped != unlooped — `ctest -R museglimmer_loop` 5/5, `ctest -R loop` 10/10
             (task-2b3f548f, PR #7).
-      - [ ] save/restore round-trip.
+      - [x] save/restore round-trip (task-e8c91473, PR #9) — `ctest -R museglimmer_loop` 6/6, `ctest -R loop` 11/11.
 
 ### Phase 3 — Evaluate training-free loop (Light, no adapter)
 - [ ] Run 2-pass / 3-pass on the frozen base with a zero-init adapter; measure benchmark deltas, token counts,

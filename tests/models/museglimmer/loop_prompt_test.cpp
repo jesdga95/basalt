@@ -12,6 +12,7 @@
 #include "basalt/model/loop/schedule.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -281,6 +282,46 @@ struct Caches {
           v((size_t) slots, std::vector<float>((size_t) n * (size_t) kv_dim)) {}
 };
 
+// The slots a conversation store carries as cells (global) and in the ring checkpoint (window): the base layers, then
+// the adapter's extra slots in the layout's order (pass, then core layer).
+void store_slot_lists(const basalt::models::museglimmer::Geometry& g, const basalt::models::museglimmer::LoopAdapter* a,
+                      std::vector<int>& globals, std::vector<int>& rings) {
+    globals.clear();
+    rings.clear();
+    for (int l = 0; l < g.n_layers; ++l) (g.swa[(size_t) l] ? rings : globals).push_back(l);
+    for (const int64_t s : basalt::models::museglimmer::loop_store_slots(g, a)) globals.push_back((int) s);
+    if (a == nullptr) return;
+    const basalt::model::loop::Config& c = a->config();
+    for (int p = 1; p < c.passes; ++p)
+        for (int64_t l = c.core_lb; l < c.core_le; ++l)
+            if (g.swa[(size_t) l]) rings.push_back((int) basalt::models::museglimmer::loop_slot(g, c, l, p));
+}
+
+struct KvSnapshot {
+    int pos = 0;
+    std::vector<int> slots;
+    std::vector<std::vector<float>> k, v;
+};
+
+void save_slots(const Caches& c, const std::vector<int>& slots, int pos, KvSnapshot& s) {
+    s.pos = pos;
+    s.slots = slots;
+    s.k.resize(slots.size());
+    s.v.resize(slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const size_t n = (size_t) pos * (size_t) c.kd;
+        s.k[i].assign(c.k[(size_t) slots[i]].begin(), c.k[(size_t) slots[i]].begin() + (std::ptrdiff_t) n);
+        s.v[i].assign(c.v[(size_t) slots[i]].begin(), c.v[(size_t) slots[i]].begin() + (std::ptrdiff_t) n);
+    }
+}
+
+void restore_slots(Caches& c, const KvSnapshot& s) {
+    for (size_t i = 0; i < s.slots.size(); ++i) {
+        std::copy(s.k[i].begin(), s.k[i].end(), c.k[(size_t) s.slots[i]].begin());
+        std::copy(s.v[i].begin(), s.v[i].end(), c.v[(size_t) s.slots[i]].begin());
+    }
+}
+
 struct QKV {
     std::vector<float> q, gate, k, v;
 };
@@ -413,14 +454,14 @@ std::vector<std::vector<float>> prompt_run(const MiniModel& m, const std::vector
     return res;
 }
 
-// the decode path: every token through the whole visit list, each visit its own KV slot
-std::vector<std::vector<float>> decode_run(const MiniModel& m, const std::vector<LoopStep>& steps, const Checkpoint* ck,
-                                           const std::vector<HostLora>& loras, const std::vector<std::vector<float>>& emb) {
-    const int N = (int) emb.size(), E = (int) m.g.n_embd;
-    Caches caches(slots_of(steps), N, E);
-    std::vector<std::vector<float>> out((size_t) N);
+// the decode path: every token of [from, to) through the whole visit list, each visit its own KV slot, into `caches`
+std::vector<std::vector<float>> decode_into(const MiniModel& m, const std::vector<LoopStep>& steps, const Checkpoint* ck,
+                                            const std::vector<HostLora>& loras, Caches& caches,
+                                            const std::vector<std::vector<float>>& emb, int from, int to) {
+    const int E = (int) m.g.n_embd;
+    std::vector<std::vector<float>> out(emb.size());
     std::vector<float> anchor((size_t) E), mprev((size_t) E);
-    for (int pos = 0; pos < N; ++pos) {
+    for (int pos = from; pos < to; ++pos) {
         std::vector<float> R = emb[(size_t) pos];
         for (const LoopStep& v : steps) {
             const int l = (int) v.layer;
@@ -436,6 +477,14 @@ std::vector<std::vector<float>> decode_run(const MiniModel& m, const std::vector
         out[(size_t) pos] = R;
     }
     return out;
+}
+
+// the decode path: every token through the whole visit list, each visit its own KV slot
+std::vector<std::vector<float>> decode_run(const MiniModel& m, const std::vector<LoopStep>& steps, const Checkpoint* ck,
+                                           const std::vector<HostLora>& loras, const std::vector<std::vector<float>>& emb) {
+    const int N = (int) emb.size(), E = (int) m.g.n_embd;
+    Caches caches(slots_of(steps), N, E);
+    return decode_into(m, steps, ck, loras, caches, emb, 0, N);
 }
 
 double max_diff(const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b) {
@@ -535,6 +584,65 @@ int main() {
             const double dc = max_diff(prompt, chunked);
             check(dc <= 1e-6, "chunked prompt == one-chunk prompt within rounding" + at + " (" + std::to_string(dc) + ")");
         }
+    }
+
+    // ---- save/restore round-trip with loop state: a conversation's global cells and window rings saved at the cut K
+    // and restored into a fresh session, then continued == the uninterrupted run.  Dropping the adapter's extra slots
+    // changes the continuation, so the round-trip sees the loop state.
+    {
+        const Geometry mg = mini();
+        const MiniModel m(mg);
+        const int N = 6, K = 4;
+        std::vector<std::vector<float>> emb((size_t) N, std::vector<float>((size_t) mg.n_embd));
+        for (int r = 0; r < N; ++r)
+            for (int i = 0; i < mg.n_embd; ++i) emb[(size_t) r][(size_t) i] = (float) ((r * 7 + i * 5) % 17 - 8) / 8.0f;
+        const Checkpoint ck = host_checkpoint(mg, 2, 4, 6);
+        LoopAdapter a;
+        std::string err;
+        check(config_only(2, 4, 6, 8, 4, a, err), "the miniature adapter (restore): " + err);
+        const std::vector<LoopStep> steps = loop_steps(mg, &a, 0, 8);
+        const int n_slots = slots_of(steps);
+        std::vector<int> globals, rings;
+        store_slot_lists(mg, &a, globals, rings);
+        std::vector<int> seen((size_t) n_slots, 0);
+        bool covers = (int) (globals.size() + rings.size()) == n_slots;
+        for (const int s : globals) covers = covers && s >= 0 && s < n_slots && seen[(size_t) s]++ == 0;
+        for (const int s : rings) covers = covers && s >= 0 && s < n_slots && seen[(size_t) s]++ == 0;
+        check(covers, "the store and ring slot lists cover every slot once (base + loop extra)");
+        bool has_extra = false;
+        for (const int s : rings) has_extra = has_extra || s >= 8;
+        check(globals.size() == 2 && rings.size() == 8 && has_extra,
+              "the store is the base's 2 globals; the ring carries the base 6 + the adapter's 2 extra window slots");
+
+        Caches full_caches(n_slots, N, (int) mg.n_embd);
+        const std::vector<std::vector<float>> full = decode_into(m, steps, &ck, ck.loras, full_caches, emb, 0, N);
+
+        Caches c1(n_slots, N, (int) mg.n_embd);
+        decode_into(m, steps, &ck, ck.loras, c1, emb, 0, K);
+        KvSnapshot cells, ring_snap;
+        save_slots(c1, globals, K, cells);
+        save_slots(c1, rings, K, ring_snap);
+        Caches c2(n_slots, N, (int) mg.n_embd);
+        restore_slots(c2, cells);
+        restore_slots(c2, ring_snap);
+        const std::vector<std::vector<float>> rest = decode_into(m, steps, &ck, ck.loras, c2, emb, K, N);
+        double d = 0;
+        for (int pos = K; pos < N; ++pos) d = std::max(d, max_diff({full[(size_t) pos]}, {rest[(size_t) pos]}));
+        check(d == 0.0, "restored continuation == the uninterrupted run, bit for bit (" + std::to_string(d) + ")");
+
+        // only the base slots restored: the extra pass reads zeroed slots and the continuation diverges
+        std::vector<int> base_globals, base_rings;
+        store_slot_lists(mg, nullptr, base_globals, base_rings);
+        Caches c3(n_slots, N, (int) mg.n_embd);
+        KvSnapshot cb, rb;
+        save_slots(c1, base_globals, K, cb);
+        save_slots(c1, base_rings, K, rb);
+        restore_slots(c3, cb);
+        restore_slots(c3, rb);
+        const std::vector<std::vector<float>> partial = decode_into(m, steps, &ck, ck.loras, c3, emb, K, N);
+        double dp = 0;
+        for (int pos = K; pos < N; ++pos) dp = std::max(dp, max_diff({full[(size_t) pos]}, {partial[(size_t) pos]}));
+        check(dp > 1e-4, "dropping the loop's extra slots changes the continuation (" + std::to_string(dp) + ")");
     }
 
     std::printf("%s (%d checks)\n", failures == 0 ? "ok" : "FAILED", checks);

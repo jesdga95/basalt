@@ -118,6 +118,17 @@ std::vector<LoopStep> loop_steps(const Geometry& g, const LoopAdapter* a, int64_
     return steps;
 }
 
+std::vector<int64_t> loop_store_slots(const Geometry& g, const LoopAdapter* a) {
+    std::vector<int64_t> slots;
+    if (a == nullptr) return slots;
+    const model::loop::Config& c = a->config();
+    if (!model::loop::runs(c, 0, g.n_layers)) return slots;
+    for (int p = 1; p < c.passes; ++p)
+        for (int64_t l = c.core_lb; l < c.core_le; ++l)
+            if (!g.swa[(size_t) l]) slots.push_back(loop_slot(g, c, l, p));
+    return slots;
+}
+
 bool loop_decode_slice(const Geometry& g, int target, LoopSlice& out) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, F = g.n_ff;
     switch (target) {

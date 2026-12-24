@@ -78,6 +78,12 @@ uint64_t loop_extra_bytes(const Geometry& g, KvType kv, const LoopAdapter* a, in
 /// The stage's visits in order, with their KV slots.
 std::vector<LoopStep> loop_steps(const Geometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
 
+/// The extra slots a conversation store carries as cells (Session::save_cells / restore_cells / cells_bytes): the
+/// adapter's extra global slots of the whole model, in save order (pass 1..T-1, then core layer: loop_slot).  The
+/// extra window slots travel in the ring checkpoint (Session::running_state); the base slots are the layers' own.
+/// Empty without an adapter, at one pass, or when the loop does not run over the whole model.
+std::vector<int64_t> loop_store_slots(const Geometry& g, const LoopAdapter* a);
+
 /// The decode forward's FP32 product rows a LoRA target's delta adds to (design §3): the stacked qgkv rows, the o rows,
 /// the MLP's gate rows, its up rows, or the down rows.
 enum class LoopProduct : int { qgkv, o, gate, up, down };

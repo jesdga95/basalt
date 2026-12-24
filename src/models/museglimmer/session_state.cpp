@@ -5,6 +5,20 @@
 #include "basalt/models/museglimmer/loop_hooks.hpp"
 
 namespace basalt::models::museglimmer {
+namespace {
+
+// The slots a conversation store carries as cells, in save order: the base global layers, then the loop adapter's
+// extra global slots (loop_store_slots).  The extra window slots travel in the ring checkpoint (running_state).
+std::vector<int64_t> store_slots(const Geometry& g, const LoopAdapter* a) {
+    std::vector<int64_t> slots;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l]) slots.push_back(l);
+    const std::vector<int64_t> extra = loop_store_slots(g, a);
+    slots.insert(slots.end(), extra.begin(), extra.end());
+    return slots;
+}
+
+}  // namespace
 
 size_t Session::running_bytes() const {
     size_t n = 0;
@@ -85,10 +99,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
-    size_t n = 0;
-    for (int l = 0; l < g_.n_layers; ++l)
-        if (!g_.swa[(size_t) l]) n += 2 * (size_t) positions * cell_bytes();
-    return n;
+    return 2 * (size_t) positions * cell_bytes() * store_slots(g_, m_.loop()).size();
 }
 
 // A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
@@ -98,9 +109,9 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     cudaStreamSynchronize(stream_);
     if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     kv.clear();
-    for (int l = 0; l < g_.n_layers; ++l) {
-        if (g_.swa[(size_t) l]) continue;
-        const LayerShape s = g_.shape(l);
+    for (const int64_t slot : store_slots(g_, m_.loop())) {
+        // a layer's attention shape (n_kv, hd) is the model's on every layer: an extra slot reads layer 0's
+        const LayerShape s = g_.shape((int) (slot < g_.n_layers ? slot : 0));
         const size_t run = (size_t) positions * cell_bytes();
         core::ConversationKv k;
         k.format = cell_format();
@@ -108,7 +119,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.cells = positions;
         k.heads = s.n_kv;
         k.head_dim = s.hd;
-        const int64_t cs = caches_[(size_t) l].cs;
+        const int64_t cs = caches_[(size_t) slot].cs;
         const size_t row = cell_bytes();
         const auto down = [&](const void* dev, core::ConversationBuffer& to) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
@@ -117,8 +128,9 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         };
         k.k.resize_for_overwrite(run);
         k.v.resize_for_overwrite(run);
-        const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
-        if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
+        // [split] the cells' card: its pool maps them for it alone (a loop adapter runs on one card)
+        const core::OnDevice on(m_.device_of(m_.card_of((int) (slot < g_.n_layers ? slot : 0))));
+        if (!down(caches_[(size_t) slot].k, k.k) || !down(caches_[(size_t) slot].v, k.v))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
         kv.push_back(std::move(k));
     }
@@ -132,22 +144,23 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     draft_reset(positions);
     if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     size_t i = 0;
-    for (int l = 0; l < g_.n_layers; ++l) {
-        if (g_.swa[(size_t) l]) continue;
-        const LayerShape s = g_.shape(l);
+    for (const int64_t slot : store_slots(g_, m_.loop())) {
+        // a layer's attention shape (n_kv, hd) is the model's on every layer: an extra slot reads layer 0's
+        const int64_t layer = slot < g_.n_layers ? slot : 0;
+        const LayerShape s = g_.shape((int) layer);
         const size_t run = (size_t) positions * cell_bytes();
         if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
             kv[i].head_dim != s.hd || kv[i].k.size() < run || kv[i].v.size() < run)
             return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
-        const int64_t cs = caches_[(size_t) l].cs;
+        const int64_t cs = caches_[(size_t) slot].cs;
         const size_t row = cell_bytes();
         const auto up = [&](void* dev, const core::ConversationBuffer& from) {
             return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
                 return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
             });
         };
-        const core::OnDevice on(m_.device_of(m_.card_of(l)));
-        if (!up(caches_[(size_t) l].k, kv[i].k) || !up(caches_[(size_t) l].v, kv[i].v))
+        const core::OnDevice on(m_.device_of(m_.card_of((int) layer)));
+        if (!up(caches_[(size_t) slot].k, kv[i].k) || !up(caches_[(size_t) slot].v, kv[i].v))
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
