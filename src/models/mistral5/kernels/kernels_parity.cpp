@@ -825,6 +825,7 @@ int main(int argc, char** argv) {
         test_residual(expect);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
+        expect(test_moe_ring_split(), "moe_ring split: the card's part, the window's table and the host's rest");
         test_gdp();
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();

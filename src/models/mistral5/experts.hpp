@@ -22,6 +22,10 @@ class Mistral5Model;
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
 /// card (off_card() false) the windows hold no hand-off at all.
 ///
+/// Where a layer of a window misses several experts and one card runs the model, that card reads part of them from the RAM
+/// tier over PCIe and computes them with its own while the pool computes the rest (RamSplit). The part follows which side
+/// came to the merge last (core::policy::update_bus_share), so a slow bus leaves more to the pool and a slow pool less.
+///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
 /// the last merge in each group of layers and land before the one after it, so no copy
@@ -31,7 +35,9 @@ class TierExperts {
 public:
     ~TierExperts();
     /// `rows`: mapped host rows [m.window_rows() * n_used][n_latent] the host's pairs land in.
-    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic, std::string& err);
+    /// `reproducible`: the card's part of the experts in RAM stays at its start value.
+    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic,
+                                             bool reproducible, std::string& err);
 
     /// Decode-only copies. Their source tier still accounts for the permanent homes.
     uint64_t copy_bytes() const;
@@ -50,6 +56,8 @@ public:
     bool draft_ram_step0() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// That table behind the layer's ring: with the RAM copies of the experts the card took in the window.
+    const unsigned long long* window_tab(int l) const;
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;

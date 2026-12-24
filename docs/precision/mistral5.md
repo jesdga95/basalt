@@ -26,7 +26,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
-  This also applies when automatic placement moves work to temporary GPU copies during a reply.
+  This also applies when automatic placement moves work to temporary GPU copies during a reply. On one card a reply can
+  also depend on the windows, because the card computes part of the experts in RAM that a window needs
+  ([memory](../models/mistral5.md#memory)); `--diag-tier-frozen` leaves all of them to the CPU.
   Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
   Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
@@ -54,7 +56,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   the whole window with the original logits and draw counters.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
-  and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
+  and at any window width when each expert is computed in the same place. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with

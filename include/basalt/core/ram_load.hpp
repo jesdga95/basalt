@@ -39,6 +39,8 @@ struct RamPin {
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device = nullptr);
 void unpin_ram(void* base, const RamPin& pin);
+/// Where the current card's kernels read a span that was pinned `mapped`, `base` its start, or null when they cannot.
+const uint8_t* pinned_ram_device(const RamPin& pin, const uint8_t* base);
 
 /// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.
 /// Ordinary registrations must be removed before reset; allocation-backed pins live until reset.

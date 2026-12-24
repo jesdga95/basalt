@@ -1,6 +1,7 @@
 // src/models/mistral5/kernels/moe_ring_parity.hpp - observe the hand-off as the pool thread does, before any CUDA sync.
 #pragma once
 
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
@@ -9,6 +10,104 @@
 #include <atomic>
 
 namespace basalt::models::mistral5::kernel_test {
+
+// A split layer: the card's part, the table the plan and the merge read, and what is left for the host, against the
+// same choice made here. The host answers once it has seen the card arrive at the merge.
+inline bool test_moe_ring_split() {
+    constexpr int W = 768, K = 10, NE = kSplitExperts;
+    struct Payload {
+        MoeBell bell;
+        float x[kBatchCap * W];
+        int32_t ids[kBatchCap * K];
+        float rows[kBatchCap * K * W];
+    };
+    Payload *h = nullptr, *d = nullptr;
+    if (cudaHostAlloc((void**) &h, sizeof(Payload), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess)
+        throw std::runtime_error("moe_ring split buffer");
+    h->bell = {};
+    std::atomic_ref<uint32_t> ring(h->bell.ring), ticket(h->bell.ticket), taken(h->bell.taken), reached(h->bell.reached),
+        done(h->bell.done);
+    const auto x = rnd(kBatchCap * W, -1, 1, 7), rows = rnd(kBatchCap * K * W, -1, 1, 8);
+    std::copy(rows.begin(), rows.end(), h->rows);
+    std::vector<unsigned long long> tab(NE), ram(NE);
+    for (int e = 0; e < NE; ++e) {
+        tab[e] = e % 4 == 0 ? 0x1000u + e : 0;   // a quarter on the card
+        ram[e] = e % 7 == 0 ? 0 : 0x9000u + e;   // some RAM copies the card cannot read
+    }
+    std::vector<uint16_t> take(NE + 1);
+    for (int m = 0; m <= NE; ++m) take[m] = (uint16_t) core::policy::card_read_count(m, core::policy::kBusShareInit);
+    auto* dx = dev(x);
+    auto *dtab = dev(tab), *dram = dev(ram);
+    auto* dtake = dev(take);
+    auto* mix = zeros<unsigned long long>(NE);
+    auto* seq = zeros<uint32_t>(1);
+    auto* out = zeros<float>(kBatchCap * K * W);
+    ck("moe_ring split buffers");
+    const RamSplit split{dram, dtake, mix, NE};
+    const auto until = [](auto&& ready) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!ready())
+            if (std::chrono::steady_clock::now() > end) throw std::runtime_error("moe_ring split timed out");
+    };
+    bool ok = true;
+    uint32_t visits = 0;
+    // `spread` 1: every pair of the window is one expert, which stays with the host
+    for (int r : {1, 2, 4, 16, kBatchCap})
+        for (int spread : {1, 40, NE}) {
+            const int n = r * K;
+            std::vector<int32_t> ids(n);
+            for (int i = 0; i < n; ++i) ids[i] = (i * 37 + r) % spread + (spread == 1);
+            std::vector<uint8_t> missed(NE, 0);
+            for (int e : ids) missed[e] = !tab[e];
+            const int m = (int) std::count(missed.begin(), missed.end(), 1);
+            std::vector<unsigned long long> want = tab;
+            int card = 0;
+            for (int e = 0; e < NE && card < take[m]; ++e)
+                if (missed[e] && ram[e]) want[e] = ram[e], ++card;
+            const auto host_pair = [&](int i) { return want[ids[i]] == 0; };
+            std::fill_n(h->ids, n, -2);
+            std::fill_n(h->x, r * W, -2.f);
+            auto* di = dev(ids);
+            moe_ring(di, r, K, dtab, dx, W, 9, d->x, d->ids, &d->bell, seq, nullptr, false, nullptr, split);
+            ok &= cudaDeviceSynchronize() == cudaSuccess && host(mix, NE) == want;
+            if (m == card) {   // nothing for the host
+                ok &= !ring.load() && ticket.load() == visits;
+                cudaFree(di);
+                continue;
+            }
+            until([&] { return ring.load(std::memory_order_acquire) != 0; });
+            ok &= ring.load() == (1u | 9u << 8 | (uint32_t) r << 16) && ticket.load() == ++visits && taken.load() == (uint32_t) card;
+            for (int i = 0; i < n; ++i) ok &= h->ids[i] == (want[ids[i]] && !tab[ids[i]] ? -1 : ids[i]);
+            for (int q = 0; q < r; ++q) {
+                bool any = false;
+                for (int i = q * K; i < (q + 1) * K; ++i) any |= host_pair(i);
+                for (int c = 0; c < W; ++c) ok &= h->x[q * W + c] == (any ? x[q * W + c] : -2.f);
+            }
+            ring.store(0, std::memory_order_relaxed);
+            cudaMemset(out, 0, (size_t) n * W * sizeof(float));
+            moe_merge(di, r, K, mix, d->rows, out, W, &d->bell, seq, nullptr, nullptr, 0, PeerLink{}, true);
+            (void) cudaStreamQuery(nullptr);   // submit it now: the driver can hold queued work until a query
+            until([&] { return reached.load(std::memory_order_acquire) == visits; });
+            done.store(visits, std::memory_order_release);
+            const auto got = host(out, (size_t) n * W);
+            for (int i = 0; i < n * W; ++i) ok &= got[i] == (host_pair(i / W) ? rows[i] : 0.f);
+            cudaFree(di);
+        }
+    for (int r : {1, 9}) {
+        std::vector<int32_t> ids(r * K);
+        for (int i = 0; i < r * K; ++i) ids[i] = i * 37 % NE;
+        auto* di = dev(ids);
+        const auto us = [&](const RamSplit& s) {
+            return time_us([&] { moe_ring(di, r, K, dtab, dx, W, 9, d->x, d->ids, &d->bell, seq, nullptr, false, nullptr, s); }, 200);
+        };
+        const double alone = us(RamSplit{}), with = us(split);
+        std::printf("bench moe_ring %d rows x %d: %.2f us, %.2f us with a split\n", r, W, alone, with);
+        cudaFree(di);
+    }
+    cudaFree(out), cudaFree(seq), cudaFree(mix), cudaFree(dtake), cudaFree(dram), cudaFree(dtab), cudaFree(dx), cudaFreeHost(h);
+    return ok;
+}
 
 inline bool test_moe_ring() {
     constexpr int W = 768, K = 10, R = kBatchCap;

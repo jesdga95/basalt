@@ -4,6 +4,7 @@
 #include "models/mistral5/experts_learn.hpp"
 
 #include "basalt/core/doorbell_nap.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -25,11 +27,13 @@
 
 namespace basalt::models::mistral5 {
 namespace cpu = kernels::cpu;
+namespace policy = core::policy;
 
 namespace {
 // Step-0 RAM fallback pays off when the drafter has most experts off-card and the card's attention and shared MLP hide
 // most of the host round-trip. Larger cards finish the GPU side sooner and expose the CPU wait.
 constexpr int kDraftRamMaxSms = 96;
+constexpr float kShareMoved = 0.02f;   // half an expert of the 25 a layer of a wide window misses
 }  // namespace
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
@@ -41,6 +45,20 @@ struct TierExperts::Impl {
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
+    // The card's part of the experts in RAM (RamSplit); null where the CPU computes them all: beside a second card, or
+    // without a RAM copy the card can read.
+    unsigned long long* d_split = nullptr;   // [layer][n_expert] the copies as the card addresses them, then the windows' tables
+    unsigned long long* h_split = nullptr;   // the copies' staging
+    uint16_t* d_take = nullptr;              // [policy::kBusRegimes][n_expert + 1] RamSplit::take, made from share_sent
+    uint16_t* h_take = nullptr;
+    cudaEvent_t take_sent = nullptr;
+    bool share_fixed = false;                // --reproducible: the share stays where it starts
+    float share[policy::kBusRegimes] = {}, share_sent[policy::kBusRegimes] = {};
+    uint32_t share_moves[policy::kBusRegimes] = {};
+    // From the doorbell's thread, since the last window: the split layers by the side that came last (the CPU's at 1), and
+    // the experts the card took.
+    std::atomic<int> ended[policy::kBusRegimes][2] = {};
+    std::atomic<int64_t> card_reads{0};
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by a second card
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
@@ -100,9 +118,12 @@ struct TierExperts::Impl {
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
+        if (d_split) cudaFree(d_split);
+        if (d_take) cudaFree(d_take);
+        if (take_sent) cudaEventDestroy(take_sent);
         if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
-        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
+        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log, (void*) h_split, (void*) h_take})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
     }
@@ -181,14 +202,20 @@ struct TierExperts::Impl {
             }
         }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done);
+        std::atomic_ref<uint32_t> taken(bell->taken), reached(bell->reached);
         auto busy = std::chrono::steady_clock::now();
         uint32_t seen = nap.wakes_relaxed(), spins = 0;
         for (;;) {
             if (const uint32_t w = ring.load(std::memory_order_acquire)) {
-                const uint32_t visit = ticket.load(std::memory_order_relaxed);
+                const uint32_t visit = ticket.load(std::memory_order_relaxed), card = taken.load(std::memory_order_relaxed);
                 ring.store(0, std::memory_order_relaxed);
                 run((int) (w >> 8 & 0xffu), (int) (w >> 16), (w & 2u) != 0);
                 fin.store(visit, std::memory_order_release);
+                if (card > 0 && (int) (w >> 8 & 0xffu) < learn_layers) {   // (the tier counts no choice of the drafter's)
+                    const bool card_waits = reached.load(std::memory_order_acquire) == visit;
+                    ended[policy::bus_regime((int) (w >> 16))][card_waits].fetch_add(1, std::memory_order_relaxed);
+                    card_reads.fetch_add(card, std::memory_order_relaxed);
+                }
                 busy = std::chrono::steady_clock::now();
                 continue;
             }
@@ -201,6 +228,34 @@ struct TierExperts::Impl {
     }
 
     size_t tab_n() const { return (size_t) n_layers * n_expert; }
+
+    // Whether the windows split the experts in RAM with the card. The captured graphs' keys carry all_on_card, so each graph
+    // was made with this answer.
+    bool splits() const { return d_split != nullptr && !residency.all_on_card; }
+
+    // Before a window: how many experts the card takes. Its share grows when the CPU came last in most of the layers split
+    // since the last window and shrinks when the card did. The counts hold for a whole window, so the share moves once a
+    // window: a step for each layer would carry it far past the balance before the next counts are out.
+    bool send_take(cudaStream_t stream, std::string& err) {
+        if (!d_take || cudaEventQuery(take_sent) == cudaErrorNotReady) return true;   // (the last counts are still on their way)
+        bool moved = false;
+        for (int r = 0; r < policy::kBusRegimes; ++r) {
+            const int card_last = ended[r][0].exchange(0, std::memory_order_relaxed);
+            const int cpu_last = ended[r][1].exchange(0, std::memory_order_relaxed);
+            if (card_last + cpu_last > 0 && !share_fixed)
+                share[r] = policy::update_bus_share(share[r], card_last > cpu_last, share_moves[r]++);
+            if (std::abs(share[r] - share_sent[r]) < kShareMoved) continue;
+            for (int m = 0; m <= n_expert; ++m) h_take[r * (n_expert + 1) + m] = (uint16_t) policy::card_read_count(m, share[r]);
+            share_sent[r] = share[r];
+            moved = true;
+        }
+        if (!moved) return true;
+        cudaError_t ce = cudaMemcpyAsync(d_take, h_take, take_bytes(), cudaMemcpyHostToDevice, stream);
+        if (ce == cudaSuccess) ce = cudaEventRecord(take_sent, stream);
+        if (ce != cudaSuccess) err = std::string("mistral5: the card's part of the experts in RAM: ") + cudaGetErrorString(ce);
+        return ce == cudaSuccess;
+    }
+    size_t take_bytes() const { return (size_t) policy::kBusRegimes * (n_expert + 1) * sizeof(uint16_t); }
 
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err, bool window = false) {
@@ -236,6 +291,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
                 blob[base + e] = hb;
+                if (h_split) h_split[base + e] = (unsigned long long) tier->pinned_device(l, e);
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) {
@@ -249,6 +305,14 @@ struct TierExperts::Impl {
                                                     cudaMemcpyHostToDevice, stream);
             if (ce != cudaSuccess) {
                 err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
+                residency.fail();
+                return false;
+            }
+        }
+        if (h_split && !incremental) {   // (RAM stays put through the incremental passes)
+            const cudaError_t ce = cudaMemcpyAsync(d_split, h_split, tab_n() * sizeof(unsigned long long), cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("mistral5: the RAM copies' table: ") + cudaGetErrorString(ce);
                 residency.fail();
                 return false;
             }
@@ -349,6 +413,7 @@ struct TierExperts::Impl {
             },
             [&](std::string& e) { return tier->await_reads(e); }, err);
         if (!ok) return false;
+        tier->read_by_card(card_reads.exchange(0, std::memory_order_relaxed));
         log_rows = 0;
         return true;
     }
@@ -357,7 +422,8 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic, std::string& err) {
+std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic,
+                                               bool reproducible, std::string& err) {
     const Geometry& g = m.geo();
     const int n_layers = (int) m.pack().experts.size();
     const int rows_cap = m.window_rows();
@@ -426,6 +492,23 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
+    bool readable = false;   // some expert's RAM copy is the card's to read
+    for (size_t i = 0; i < tab_n && !readable && tier.peers().empty() && p.n_expert <= kSplitExperts; ++i)
+        readable = tier.pinned_device((int) (i / p.n_expert), (int) (i % p.n_expert)) != nullptr;
+    if (readable) {
+        if (cudaMalloc(&p.d_split, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaHostAlloc((void**) &p.h_split, tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(&p.d_take, p.take_bytes()) != cudaSuccess ||
+            cudaHostAlloc((void**) &p.h_take, p.take_bytes(), cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p.take_sent, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "mistral5: cannot set up the split of the experts in RAM";
+            return nullptr;
+        }
+        std::fill(std::begin(p.share), std::end(p.share), policy::kBusShareInit);
+        p.share_fixed = reproducible;
+        if (!p.send_take(nullptr, err)) return nullptr;
+    }
     if (!tier.peers().empty()) {
         std::string why;
         p.pd = PeerDirect::make(tier, g, m.batch_rows(), why);
@@ -448,7 +531,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
     else
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
-                          tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
+                          tier.pool()->workers(),
+                          tier.peer() ? ", beside the second card's" : p.d_split ? ", beside the card, which reads its part from RAM" : "");
     return out;
 }
 
@@ -484,6 +568,10 @@ bool TierExperts::draft_ram_step0() const {
     return p.mtp_on_card * 4 < p.n_expert * 3;
 }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+const unsigned long long* TierExperts::window_tab(int l) const {
+    const Impl& p = *impl_;
+    return p.splits() ? p.d_split + p.tab_n() + (size_t) l * p.n_expert : tab(l);
+}
 
 int32_t* TierExperts::choices(int l, int rows) const {
     // Keep the drafter beyond the entire verification log, regardless of the preceding window's width.
@@ -510,7 +598,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert))
             return true;
     }
-    return p.ready(stream, err, true);
+    return p.ready(stream, err, true) && p.send_take(stream, err);
 }
 
 bool TierExperts::launch_peers(int rows, std::string& err) {
@@ -528,8 +616,12 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
 
 void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream) {
     Impl& p = *impl_;
+    RamSplit split;
+    if (p.splits())
+        split = {p.d_split + (size_t) l * p.n_expert, p.d_take + (size_t) policy::bus_regime(rows) * (p.n_expert + 1),
+                 p.d_split + p.tab_n() + (size_t) l * p.n_expert, p.n_expert};
     moe_ring(choices(l, rows), rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
-             p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr);
+             p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr, split);
 }
 
 bool TierExperts::peer() const { return impl_->tier->peer() != nullptr; }
@@ -548,8 +640,8 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
 void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
                         size_t warm_bytes) {
     Impl& p = *impl_;
-    moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
-              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+    moe_merge(choices(l, rows), rows, p.k, window_tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
+              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{}, p.splits());
     if (l >= p.learn_layers) return;   // draft experts do not participate in promotions
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;

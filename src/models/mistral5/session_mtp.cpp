@@ -120,13 +120,13 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         // peer wait), merged after them; on one card there is no peer wait to hide
         const bool fork = m_.experts()->off_card() && m_.experts()->peer();
         if (fork) {
-            const int32_t* ids = moe_route(w, mt.moe, w.xr, rows, false);
+            const Routed routed = moe_route(w, mt.moe, w.xr, rows, false);
             cudaEventRecord(fork_ev_, stream_);
             cudaStreamWaitEvent(side_, fork_ev_, 0);
             std::swap(stream_, side_);
             {
                 const bk::PdlScope pdl(true, true);
-                decode_own(w, mt.moe, rows, ids);
+                decode_own(w, mt.moe, rows, routed);
             }
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
