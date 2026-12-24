@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from serve.engine.errors import EngineStarting, ModelBusy
-from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, images_of, mark_think_literals, media_of,
+from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, forced_call, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
@@ -37,8 +38,20 @@ def continued_reply(messages, thinking: bool) -> tuple[list, str]:
     return list(messages[:-1]), str(content)
 
 
+@dataclass(frozen=True)
+class _DisabledTools:
+    """Declarations kept in the prompt prefix on a turn that cannot call them."""
+    declarations: list[dict]
+
+
 class ServicePrompt:
     """Service's prompt work: render and encode a request, place its media, fit it, note it and report progress."""
+
+    def chat_tools(self, choice, tools):
+        """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
+        offered, force = forced_call(choice, tools, self.dialect.forced_opening)
+        prompt_tools = _DisabledTools(tools) if tools and offered is None else tools
+        return prompt_tools, offered, force
 
     def template_args(self, kwargs) -> dict:
         """The request's template kwargs as the model's template takes them."""
@@ -127,8 +140,15 @@ class ServicePrompt:
         A reply the request has begun (continued_reply) follows the reply's header as plain text, tokenized afresh from
         its start as the model's own reply would be: the model goes on writing it."""
         messages, lead = continued_reply(messages, self.thinking_on(kwargs))
+        disabled = isinstance(tools, _DisabledTools)
+        if disabled:
+            tools = tools.declarations
         if isinstance(tools, ToolsWithDeferred):
             tools = tools.eager
+        if disabled and tools:
+            # State the restriction after the shared history, before any assistant prefill.
+            role = "system" if self.dialect.late_system else "user"
+            messages = [*messages, {"role": role, "content": "Do not call tools on this turn. Answer directly."}]
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
             prompt, plain, cuts = segmented(messages, tools=tools, **self.template_args(kwargs))
