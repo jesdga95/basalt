@@ -227,9 +227,9 @@ max-running.help = "--serve: the most requests that run at once (default 1; vLLM
 prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 0, models = ["qwen4exp", "museglimmer"]}
 prompt-cache-every.help = "--serve: keep up to four checkpoints inside a long message, every N\ntokens (Muse Glimmer: multiples of 2048, default {default}: off)"
 prompt-cache-every.doc = {type = "tokens", default = "`0` (off)", text = "On one card, keep up to four checkpoints in RAM at multiples of N tokens so a changed message can resume before the edit. Requires `--prompt-cache`. Muse Glimmer needs a multiple of 2048 to align with its prompt chunks. Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B) need every expert in the expert cache and can round differently when a read is cut at a checkpoint."}
-late-edit-checkpoint.flag = {models = ["mistral5"]}
-late-edit-checkpoint.help = "--serve: keep one extra checkpoint for edits near the end of a long\ndocument (requires --prompt-cache-root 1 to 256, off by default)"
-late-edit-checkpoint.doc = {type = "switch", default = "off", text = "Mistral 5 Nano only. Save a checkpoint after a completed prompt pass so an edit near the end of a long document can reuse the unchanged prefix. Requires `prompt-cache-root` from 1 to 256, a spare checkpoint and no RAM or disk conversation tier. See [repeated documents](../models/mistral5.md#memory)."}
+late-edit-checkpoint.flag = {models = ["mistral5", "museglimmer"]}
+late-edit-checkpoint.help = "--serve: keep one extra checkpoint near the end of a long text read\n(one running slot and a spare checkpoint, off by default)"
+late-edit-checkpoint.doc = {type = "switch", default = "off", text = "Save one earlier boundary for edits near the end of a long text read. Requires one slot, a spare checkpoint and no RAM or disk conversation tier. [Mistral 5 Nano](../models/mistral5.md#memory) uses a completed prompt pass with `prompt-cache-root` from 1 to 256. [Muse Glimmer](../models/museglimmer.md#memory) uses the last complete chunk before the turn on one card with `kv-resident` set to `host` and `prompt-cache-every` off."}
 turn-token.flag = {value = "ID", type = "i64", default = -1}
 turn-token.help = "--serve: the token that opens a chat turn (default the pack's)"
 turn-token.doc = {type = "token id", default = "the pack's", text = "The token that opens a chat turn; checkpoints go at the last one."}
