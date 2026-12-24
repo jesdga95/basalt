@@ -38,7 +38,7 @@ int main_chunks(int rows, int chunk, int cap, int window_rows) {
 }  // namespace
 
 int main() {
-    // a read runs in chunks from 1,024 rows with experts off the card, else from two decode windows
+    // a read runs in chunks above 1,024 rows with experts off the card, else above two decode windows
     expect(kPromptChunkFromOffCard, 1024, "off-card chunk threshold");
     expect(prompt_chunk_from(true, W), 1024, "off-card: short reads stay on decode windows");
     expect(prompt_chunk_from(true, 31), 1024, "off-card: threshold does not follow the window size");

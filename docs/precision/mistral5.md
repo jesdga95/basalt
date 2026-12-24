@@ -38,9 +38,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
-  fewer runs as decode windows, and with experts off the card so does a read of up to 1,024 rows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
-  a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
-  FP32 bits; both are within 1e-6 of an FP64 reference.
+  fewer runs as decode windows, and with experts off the card reads of up to 1,024 rows do too. A prompt chunk's DeltaProduct
+  scan sums a row's dot products of the state in a different order from a window's scan (all of a row's dots together, the
+  steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last FP32 bits; both are
+  within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 524,288 visible keys, eligible prompt panels estimate a
   cutoff from a sample, score every key and keep a prefix of the score order, breaking ties by position.
@@ -83,8 +84,8 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
-card in the same way as the main card's.
+`--kv int8` and a second card (`--gpu-mode peer`) are not in the table above; the peer's experts are the same bits and compute
+on the card in the same way as the main card's.
 
 The prompt row path's 1,024-row cutoff was scored paired on the full suite against the build with the 320-row cutoff, both on
 peer placement with `--kv fp8` and the same reference: mean KLD 0.005995 ± 0.000160 against 0.006046 ± 0.000157 (paired A-B

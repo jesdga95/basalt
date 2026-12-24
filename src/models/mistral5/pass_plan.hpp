@@ -6,9 +6,9 @@
 
 namespace basalt::models::mistral5 {
 
-/// The rows from which a prompt read runs as a chunk rather than windows: a chunk copies in every expert the card lacks,
-/// while a decode window streams its rows through the tier and, in a batch slot, folds into the decode rounds beside other
-/// requests. With experts off the card a read is a chunk from kPromptChunkFromOffCard rows, else from two windows.
+/// The read length above which a prompt read runs as a chunk rather than windows: a chunk copies in every expert the card lacks,
+/// while a decode window streams its rows through the tier; a short read in a batch slot folds into the decode rounds beside
+/// other requests. A read longer than this is a chunk: above kPromptChunkFromOffCard rows with experts off the card, else two windows.
 inline constexpr int kPromptChunkFromOffCard = 1024;
 inline int prompt_chunk_from(bool experts_off, int window_rows) {
     return experts_off ? kPromptChunkFromOffCard : 2 * window_rows;
