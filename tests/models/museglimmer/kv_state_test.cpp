@@ -198,6 +198,7 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode, bool 
     req.kv_host_vmm = kv_host_vmm;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
     if (mode == Mode::Tensor) {
         req.gpus.mode = program::GpuMode::Tensor;
         for (int d = 0; d < 2; ++d) {
@@ -208,7 +209,6 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode, bool 
             req.gpus.cards.push_back(card);
         }
     } else if (mode == Mode::Split) {
-    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
         req.gpus.mode = program::GpuMode::Split;
         req.gpus.given = {0.5, 0.5};
         for (int i = 0; i < 2; ++i) {
