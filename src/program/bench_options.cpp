@@ -110,6 +110,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
         else if (a == "--hardware") o.hardware = true;
         else if (a == "--submitter") o.submitter = next("--submitter");
+        else if (a == "--notes") o.notes = next("--notes");
         else if (a == "--community-dir") o.community_dir = next("--community-dir");
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "-o") o.format = next("-o");
@@ -208,6 +209,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         // an engine flag is refused first (in main, which asks the engine whether it is lossy): a run with one needs no submitter
         if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
     }
+    if (!o.notes.empty() && !o.community) { err = "--notes needs --community"; return false; }
     if (!o.community_dir.empty() && !o.community) { err = "--community-dir needs --community"; return false; }
     if (o.reps < 1) { err = "-r needs N >= 1"; return false; }
     if (o.format != "md" && o.format != "json") { err = "-o takes md or json"; return false; }
@@ -244,9 +246,10 @@ bool config_defaults(const Options& o, const std::string& engine, std::vector<st
         return false;
     }
     bool keep = false;
+    const std::vector<std::string> given = args;   // (the config may have a flag several times: --adapter)
     for (const auto& word : split(*reply, '\0')) {
         if (word.starts_with("--"))
-            keep = !has_arg(args, word) && !(word == "--gpu" && !o.gpu.empty()) &&
+            keep = !has_arg(given, word) && !(word == "--gpu" && !o.gpu.empty()) &&
                    !(word == "--gpu-mode" && !o.gpu_mode.empty()) && !(word == "--gpu-share" && !o.gpu_share.empty());
         if (keep) args.push_back(word);
     }

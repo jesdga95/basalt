@@ -569,6 +569,7 @@ int main() {
     test_engram();
     test_indexer();
     test_select_long();
+    test_select_crowded_bin();
     bench_indexer_batch();
     test_fp8();
     test_query();

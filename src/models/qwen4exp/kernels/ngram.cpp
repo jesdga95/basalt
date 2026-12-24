@@ -21,6 +21,7 @@
 #include <chrono>
 #endif
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <memory>
 #include <thread>
@@ -163,13 +164,14 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
+enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, F8_E4M3, EXL3 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     PleFormat fmt = PleFormat::IQ4_NL;
+    float f8_scale = 1.f;
     mutable std::atomic<uint64_t> bytes_read{0};
     // Direct mode: the mapping above is released after the header parse and every row comes
     // from an SSD read into `raw` (see PleReader).
@@ -227,6 +229,9 @@ struct PleTable::Impl {
         case PleFormat::Q8_0:
             for (int b = 0; b < hd / 32; ++b) basalt::dequantize_q8_0(row + (size_t) b * 34, out160 + b * 32);
             break;
+        case PleFormat::F8_E4M3:
+            for (int j = 0; j < hd; ++j) out160[j] = basalt::e4m3_to_fp32(row[j]) * f8_scale;
+            break;
         case PleFormat::BF16:
             for (int j = 0; j < hd; ++j) {
                 uint16_t u;
@@ -253,18 +258,20 @@ bool parse_ple_format(const TensorInfo& t, int hd, PleFormat& fmt, int& exl3_k, 
     else if (std::strcmp(t.type_name(), "Q5_1") == 0) fmt = PleFormat::Q5_1;
     else if (std::strcmp(t.type_name(), "Q8_0") == 0) fmt = PleFormat::Q8_0;
     else if (std::strcmp(t.type_name(), "BF16") == 0) fmt = PleFormat::BF16;
+    else if (std::strcmp(t.type_name(), "F8_E4M3") == 0) fmt = PleFormat::F8_E4M3;
     else if (t.type > (uint32_t) PLE_EXL3_TYPE_BASE && t.type <= (uint32_t) PLE_EXL3_TYPE_BASE + 8) {
         fmt = PleFormat::EXL3;
         exl3_k = (int) t.type - PLE_EXL3_TYPE_BASE;
     } else {
         return false;
     }
-    rb = fmt == PleFormat::EXL3   ? (uint32_t) ple_exl3_row_bytes(exl3_k, hd)
-         : fmt == PleFormat::Q8_0 ? (uint32_t) (hd / 32) * 34
-         : fmt == PleFormat::Q5_0 ? (uint32_t) (hd / 32) * 22
-         : fmt == PleFormat::Q5_1 ? (uint32_t) (hd / 32) * 24
-         : fmt == PleFormat::BF16 ? (uint32_t) hd * 2
-                                  : (uint32_t) (hd / 32) * 18;
+    rb = fmt == PleFormat::EXL3       ? (uint32_t) ple_exl3_row_bytes(exl3_k, hd)
+         : fmt == PleFormat::Q8_0     ? (uint32_t) (hd / 32) * 34
+         : fmt == PleFormat::Q5_0     ? (uint32_t) (hd / 32) * 22
+         : fmt == PleFormat::Q5_1     ? (uint32_t) (hd / 32) * 24
+         : fmt == PleFormat::F8_E4M3  ? (uint32_t) hd
+         : fmt == PleFormat::BF16     ? (uint32_t) hd * 2
+                                      : (uint32_t) (hd / 32) * 18;
     return rb > 0;
 }
 }  // namespace
@@ -315,11 +322,23 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     impl_->hd = (int) t->shape[0];
     const int hd = impl_->hd;
-    // IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows
+    // IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, scaled F8_E4M3 or EXL3 rows
     if (!parse_ple_format(*t, hd, impl_->fmt, impl_->exl3_k, impl_->rb)) {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 or EXL3R_<K>";
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() +
+              ", not IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, F8_E4M3 or EXL3R_<K>";
         close();
         return false;
+    }
+    if (impl_->fmt == PleFormat::F8_E4M3) {
+        // The codes share one table scale. Reading them without it silently changes every embedding.
+        const MetaValue* v = impl_->file->get("basalt.ple.scale");
+        const double scale = v && v->is_num() && v->type != MetaType::BOOL ? v->num() : 0.;
+        if (!(scale > 0 && scale <= (std::numeric_limits<float>::max)() && (float) scale > 0)) {
+            err = "F8_E4M3 per_layer_token_embd.weight needs a positive finite FP32 basalt.ple.scale";
+            close();
+            return false;
+        }
+        impl_->f8_scale = (float) scale;
     }
     if (impl_->fmt == PleFormat::EXL3) {
         // each head's bias is its own small tensor beside the table
@@ -400,7 +419,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = nullptr;
         core::LoadPlan own;
         if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
-                             io.reads != nullptr ? *io.reads : own, err)) {
+                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr)) {
             close();
             return false;
         }
@@ -484,8 +503,17 @@ void PleTable::close() {
     impl_->rb = PLE_ROW_BYTES;
     impl_->hd = PLE_HEAD_DIM;
     impl_->fmt = PleFormat::IQ4_NL;
+    impl_->f8_scale = 1.f;
     impl_->exl3_k = 0;
     impl_->head_bias.clear();
+}
+
+bool PleTable::await_ready(std::string& err) {
+    if (!ram_staged()) return true;
+    if (!impl_->ram.await_ready(err)) return false;
+    impl_->data = impl_->ram.data();   // a private fallback replaced the shared mapping
+    impl_->locked = impl_->ram.held();
+    return true;
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
@@ -495,7 +523,7 @@ const char* PleTable::format() const {
     return impl_->fmt == PleFormat::EXL3 ? ggml_type_name((uint32_t) (PLE_EXL3_TYPE_BASE + impl_->exl3_k))
          : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
            : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
-           : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
+           : impl_->fmt == PleFormat::BF16 ? "BF16" : impl_->fmt == PleFormat::F8_E4M3 ? "F8_E4M3" : "IQ4_NL";
 }
 PleIo PleTable::mode() const { return impl_->mode; }
 
@@ -661,13 +689,13 @@ GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
 void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.store(us); }
 #endif
 
-bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
-        if (!impl_->reader.collect(ticket, err)) return false;
+        if (!impl_->reader.collect(ticket, err, spin)) return false;
         for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
@@ -709,11 +737,11 @@ uint64_t PleTable::cache_rows() const {
     return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.cache_capacity() : 0;
 }
 
-bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode != PleIo::Direct) {
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
-        return gather_rows(rows, n_tokens, out, err);
+        return gather_rows(rows, n_tokens, out, err, spin);
     }
     // Fast path: the requested tokens are exactly the in-flight prefetches, so collect those instead of issuing
     // a second request. The tickets are claimed under the lock and collected outside it.
@@ -732,7 +760,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     }
     if (n_claimed > 0) {
         bool ok = true;
-        for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err) && ok;
+        for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err, spin) && ok;
         if (!ok) return false;
         for (size_t i = 0; i < n; ++i)
             impl_->decode(impl_->prefetch_keys[i], impl_->prefetch_raw + i * impl_->rb, out + i * impl_->hd);
@@ -740,7 +768,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         return true;
     }
     wait_prefetches();
-    return gather_rows(rows, n_tokens, out, err);
+    return gather_rows(rows, n_tokens, out, err, spin);
 }
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }

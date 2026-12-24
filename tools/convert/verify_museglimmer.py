@@ -1,5 +1,5 @@
-"""Read a museglimmer pack back against Meta's NVFP4 release it was built from: this file as a command, or
-tools/convert/convert.py --verify PACK --checkpoint DIR.
+"""Read a museglimmer pack back against the checkpoint it was built from (Meta's NVFP4 release, or a BF16 checkpoint for
+an 8-bit pack): this file as a command, or tools/convert/convert.py --verify PACK --checkpoint DIR.
 
   * every section's SHA-256 (the header's) against its bytes, and the section alignments;
   * the release's shards (names, sizes, fingerprints) and config.json against what the meta records;
@@ -10,7 +10,10 @@ tools/convert/convert.py --verify PACK --checkpoint DIR.
     zero padding rows checked and dropped, the block scales taken back out of their tiles) and compared byte for byte with
     the release's tensors, and every text and vision tensor of the release found in the pack;
   * with --drafter DIR (the pack carries dflash.*), the drafter release likewise: its file and config against the meta,
-    every dflash.* tensor repeated from it, and every drafter tensor byte for byte.
+    every dflash.* tensor repeated from it, and every drafter tensor byte for byte;
+  * an 8-bit pack (text matrices MXFP8, rounded from BF16): the rounding repeated and compared byte for byte in the
+    repeated conversion above, the norms as the release's bits; with --vision-from DIR (the pack carries v.*), that
+    release's files and config against the meta and its tower's bits as an NVFP4 pack's.
 Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
@@ -36,7 +39,7 @@ import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 
 
-def verify(pack: str, checkpoint: str, drafter: str | None = None) -> bool:
+def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: str | None = None) -> bool:
     import tokenizer
     t0 = time.time()
     problems: list[str] = []
@@ -87,10 +90,27 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None) -> bool:
         for name in dh:
             bad(f"drafter {name}: a source of the pack the drafter release lacks")
     g = M.Geometry(ck)
-    plan = M.Plan(ck, g, dck)
+    vck = None
+    if ("vision" in meta) != bool(vision_from):
+        bad("the pack's tower is another release's: give --vision-from DIR" if vision_from is None
+            else "the pack records no --vision-from release")
+    elif vision_from:
+        vck = M.Checkpoint(vision_from)
+        rec = meta["vision"]
+        if rec["config_sha256"] != hashlib.sha256((vck.dir / "config.json").read_bytes()).hexdigest():
+            bad("--vision-from config.json: differs from the one the pack was built from")
+        vh = {s["path"]: s for s in rec.get("sources", [])}
+        for p in vck.shards:
+            s = vh.pop(p.name, None)
+            if s is None or s["size"] != p.stat().st_size or \
+                    s["fingerprint_sha256_first_last_64mib_and_size"] != convert_job.fingerprint(p):
+                bad(f"--vision-from {p.name}: differs from the source the pack records")
+        for name in vh:
+            bad(f"--vision-from {name}: a source of the pack the release lacks")
+    plan = M.Plan(ck, g, dck, vck)
     if [it[0] for it in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
-    kv = M.model_kv(ck, g, meta["name"], plan.dg)
+    kv = M.model_kv(ck, g, meta["name"], plan.dg, vck)
     gpath, goff, _ = m.at("gguf")
     gmap = np.memmap(gpath, dtype=np.uint8, mode="r")
     with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +140,7 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None) -> bool:
             if at - goff - t["offset"] != nbytes:
                 bad(f"{name}: {at - goff - t['offset']} bytes repeated, the table has {nbytes}")
     print(f"  gguf: {len(plan.items)} tensors repeated from the release", flush=True)
-    n_src = release_bits(meta, gmap, goff, ck, bad, dck)
+    n_src = release_bits(meta, gmap, goff, ck, bad, dck, plan)
     print(f"  bits: {n_src} release tensors byte-identical in the pack", flush=True)
     print(f"{'OK' if not problems else 'FAILED: %d problems' % len(problems)} ({time.time() - t0:.0f} s)")
     return not problems
@@ -133,15 +153,17 @@ def untile(planes: np.ndarray, R: int, K: int) -> tuple[np.ndarray, np.ndarray]:
     return codes, np.ascontiguousarray(t.transpose(0, 3, 2, 1, 4)).reshape(R, K // 16)
 
 
-def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None) -> int:
-    """Each release tensor a pack tensor holds, rebuilt from the pack's bytes alone and compared with the release's."""
+def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None, plan=None) -> int:
+    """Each release tensor a pack tensor holds, rebuilt from the pack's bytes alone and compared with the release's.
+    `plan` (an 8-bit pack's) names the BF16 matrices its MXFP8 tensors were rounded from and its tower's release."""
     covered = set()
+    vck = plan.vck if plan is not None and plan.g.mx8 else ck      # the tower's release: none for a pack without one
 
     def tensor(name):
         t = meta["tensors"][name]
         return gmap[goff + t["offset"]:goff + t["offset"] + t["bytes"]], t
 
-    def same(src, got: np.ndarray):
+    def same(src, got: np.ndarray, ck=ck):
         covered.add(src)
         want = np.frombuffer(ck.raw(src), np.uint8)
         if want.size != got.size or not np.array_equal(want, got.reshape(-1)):
@@ -155,6 +177,10 @@ def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None) -> int:
             continue                                  # the vision tower's, below
         if t["type"] == "NVFP4_PLANES":
             continue                                  # with its .scale below
+        if how == "mxfp8_own":
+            # rounded, so the release's bits are not in the pack: verify() repeated the rounding and compared it
+            covered.update(s for it in plan.items if it[0] == name for s in it[5])
+            continue
         if how == "as_stored":
             src = {"output_norm.weight": M.TEXT + "norm.weight"}.get(name)
             if src is None:
@@ -202,10 +228,11 @@ def release_bits(meta: dict, gmap, goff: int, ck, bad, dck=None) -> int:
     text = {k for k in ck.t if k.startswith((M.TEXT, "lm_head"))}
     for k in sorted(text - covered)[:8]:
         bad(f"{k}: a release text tensor the pack lacks")
-    V.release_bits(meta, tensor, ck, same, bad, untile)
-    vision = V.release_names(ck)
-    for k in sorted(vision - covered)[:8]:
-        bad(f"{k}: a release vision tensor the pack lacks")
+    if vck is not None:
+        V.release_bits(meta, tensor, vck, lambda src, got: same(src, got, vck), bad, untile)
+        vision = V.release_names(vck)
+        for k in sorted(vision - covered)[:8]:
+            bad(f"{k}: a release vision tensor the pack lacks")
     n = len(covered)
     if dck is not None:
         n += len(D.release_bits(meta, tensor, dck, bad, untile))
@@ -219,9 +246,10 @@ def main():
     ap.add_argument("pack")
     ap.add_argument("--checkpoint", required=True, help="the release directory the pack was built from")
     ap.add_argument("--drafter", help="the drafter release directory the pack's dflash.* tensors were built from")
+    ap.add_argument("--vision-from", help="an 8-bit pack's: the NVFP4 release directory its v.* tensors were built from")
     a = ap.parse_args()
     try:
-        sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter) else 1)
+        sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter, a.vision_from) else 1)
     except S.ConvertError as e:
         print("error:", e, file=sys.stderr)
         sys.exit(1)

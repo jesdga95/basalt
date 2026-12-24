@@ -24,6 +24,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "cache_rows.cuh"
 #include "mqa_tc_helpers.cuh"
 
@@ -148,7 +149,7 @@ struct RowF16 {
     }
 };
 // ---- Split-K FP16 Tensor Core chunk (16 heads x 64 keys in 4x16 sub-chunks) ----
-using mqa_tc::e4m3x2_to_h2;
+using mqa_tc::e4m3x8_to_h8;
 using mqa_tc::fp4x8_to_h8;
 using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
@@ -158,12 +159,15 @@ constexpr int kTcHeads = 16;
 constexpr int kTcTile = 16;
 constexpr int kTcLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for ldmatrix)
 constexpr int kTcPLd = kTcTile + 8;       // 24 halves (48 bytes = 16-byte aligned, zero bank conflicts)
+constexpr int kMaxMergeChunks = 16;
 
 // Single-read Split-K TC chunk: loads each FP8/FP4/F16 KV row once into FP16 smem, runs FP16-accumulating MMA
 // (flushed to FP32 every 32 dims for QK^T and every 16 keys for PV) with online softmax across 4x16 sub-chunks.
 template <bool kPacked>
-__device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, const float* q_ptr, float scale,
-                                             const int* rowid, float* mlp0, size_t ml_head, float* o0, size_t o_head) {
+__device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* __restrict__ base,
+                                             const float* __restrict__ q_ptr, float scale,
+                                             const int* rowid, uint32_t sub_mask, float* __restrict__ mlp0,
+                                             size_t ml_head, float* __restrict__ o0, size_t o_head) {
     __shared__ alignas(128) uint16_t qh[kTcHeads * kTcLd];
     __shared__ alignas(128) uint16_t ks[kTcTile * kTcLd];
     __shared__ alignas(128) uint16_t ph[kTcHeads * kTcPLd];
@@ -178,6 +182,69 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, 
     const int kh = w >> 1;      // 0..3: 128 dims/warp in QK^T
     const int dq = w;           // 0..7: 64 output dims/warp in PV
     const int c_load = tid >> 4, l16 = tid & 15;   // 16 threads per key row
+
+    // Stage raw global KV bytes for a sub-chunk into registers so loads overlap Q staging and prior-sub MMA.
+    auto load_row_raw = [&](int r, uint4& u0, uint4& u1, uint4& u2, uint4& u3, uint32_t& sc) {
+        if (r < 0) return;
+        if constexpr (kPacked) {
+            if (kWindow) {
+                const uint8_t* row = base + (size_t) r * kWinRowBytes;
+                u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
+                u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
+                sc = row[kLatent + l16];
+            } else {
+                const uint8_t* row = base + (size_t) r * kCompRowBytes;
+                u0 = reinterpret_cast<const uint4*>(row)[l16];
+                sc = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
+            }
+        } else {
+            const uint4* src = reinterpret_cast<const uint4*>(base + (size_t) r * kAttnHeadDim * 2) + l16 * 4;
+            u0 = src[0];
+            u1 = src[1];
+            u2 = src[2];
+            u3 = src[3];
+        }
+    };
+
+    auto store_ks = [&](int r, const uint4& u0, const uint4& u1, const uint4& u2, const uint4& u3, uint32_t sc) {
+        uint16_t* dst = ks + c_load * kTcLd + l16 * 32;
+        if (r >= 0) {
+            if constexpr (kPacked) {
+                if (kWindow) {
+                    const __half2 hs = __float2half2_rn(rows::ue8m0_value(sc));
+                    *reinterpret_cast<uint4*>(dst) = e4m3x8_to_h8(u0.x, u0.y, hs);
+                    *reinterpret_cast<uint4*>(dst + 8) = e4m3x8_to_h8(u0.z, u0.w, hs);
+                    *reinterpret_cast<uint4*>(dst + 16) = e4m3x8_to_h8(u1.x, u1.y, hs);
+                    *reinterpret_cast<uint4*>(dst + 24) = e4m3x8_to_h8(u1.z, u1.w, hs);
+                } else {
+                    const __half2 hs01 = kernels::nv4_scale_pair(sc);
+                    const __half2 hs0 = __low2half2(hs01), hs1 = __high2half2(hs01);
+                    *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(u0.x, hs0);
+                    *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(u0.y, hs0);
+                    *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(u0.z, hs1);
+                    *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(u0.w, hs1);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(dst) = u0;
+                *reinterpret_cast<uint4*>(dst + 8) = u1;
+                *reinterpret_cast<uint4*>(dst + 16) = u2;
+                *reinterpret_cast<uint4*>(dst + 24) = u3;
+            }
+        } else {
+            const uint4 z = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(dst) = z;
+            *reinterpret_cast<uint4*>(dst + 8) = z;
+            *reinterpret_cast<uint4*>(dst + 16) = z;
+            *reinterpret_cast<uint4*>(dst + 24) = z;
+        }
+    };
+
+    // Issue the first active sub-chunk's KV global loads ahead of Q staging so both overlap.
+    const int first_sub = __ffs(sub_mask) - 1;
+    int r_cur = rowid[first_sub * kTcTile + c_load];
+    uint4 u0_cur{}, u1_cur{}, u2_cur{}, u3_cur{};
+    uint32_t sc_cur = 0;
+    load_row_raw(r_cur, u0_cur, u1_cur, u2_cur, u3_cur, sc_cur);
 
     // Load scaled Q [16, 512] -> FP16 smem (8 float4/thread).
     const float4* qg4 = reinterpret_cast<const float4*>(q_ptr);
@@ -200,66 +267,16 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, 
     for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
 
 #pragma unroll 1
-    for (int sub = 0; sub < kAttnChunk / kTcTile; ++sub) {
-        const int r = rowid[sub * kTcTile + c_load];
-        const bool any_sub = __syncthreads_or(r >= 0);
-        if (!any_sub) continue;
+    for (int sub = first_sub; sub < kAttnChunk / kTcTile; ) {
+        if (sub != first_sub) __syncthreads();
+        if (l16 == 0) row_ok[c_load] = r_cur >= 0 ? 1 : 0;
+        store_ks(r_cur, u0_cur, u1_cur, u2_cur, u3_cur, sc_cur);
 
-        if (l16 == 0) row_ok[c_load] = r >= 0 ? 1 : 0;
-        uint16_t* dst = ks + c_load * kTcLd + l16 * 32;
-        if constexpr (kPacked) {
-            if (r >= 0) {
-                if (kWindow) {
-                    const uint8_t* row = base + (size_t) r * kWinRowBytes;
-                    const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
-                    const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
-                    const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
-                    *reinterpret_cast<uint4*>(dst) = make_uint4(
-                        e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
-                        e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
-                    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
-                        e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
-                        e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
-                    *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
-                        e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
-                        e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
-                    *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
-                        e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
-                        e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
-                } else {
-                    const uint8_t* row = base + (size_t) r * kCompRowBytes;
-                    const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
-                    const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
-                    const __half2 hs0 =
-                        __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
-                    const __half2 hs1 =
-                        __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
-                    *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
-                    *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
-                    *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
-                    *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(q.w, hs1);
-                }
-            } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
-            }
-        } else {
-            if (r >= 0) {
-                const uint4* src = reinterpret_cast<const uint4*>(base + (size_t) r * kAttnHeadDim * 2) + l16 * 4;
-                *reinterpret_cast<uint4*>(dst) = src[0];
-                *reinterpret_cast<uint4*>(dst + 8) = src[1];
-                *reinterpret_cast<uint4*>(dst + 16) = src[2];
-                *reinterpret_cast<uint4*>(dst + 24) = src[3];
-            } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
-            }
+        const uint32_t rem = sub_mask >> (sub + 1);
+        const int next_sub = rem ? sub + 1 + (__ffs(rem) - 1) : kAttnChunk / kTcTile;
+        if (next_sub < kAttnChunk / kTcTile) {
+            r_cur = rowid[next_sub * kTcTile + c_load];
+            load_row_raw(r_cur, u0_cur, u1_cur, u2_cur, u3_cur, sc_cur);
         }
         __syncthreads();
 
@@ -339,6 +356,7 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, 
                 acc[2 * jj + 1][2] += f11.x; acc[2 * jj + 1][3] += f11.y;
             }
         }
+        sub = next_sub;
     }
 
     if (k16 == 0) {
@@ -357,7 +375,7 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, 
 
 template <bool kPacked>
 __global__ void __launch_bounds__(kBlockThreads, 2)
-mqa_tc_partial_kernel(MqaArgs a, int n_win, int n_chunks_total, float* o_part, float* ml) {
+mqa_tc_partial_kernel(MqaArgs a, int n_win, int n_chunks_total, float* __restrict__ o_part, float* __restrict__ ml) {
     const int slot = (int) blockIdx.x;
     const bool kWindow = slot < n_win;
     const int c = kWindow ? slot : slot - n_win;
@@ -366,6 +384,7 @@ mqa_tc_partial_kernel(MqaArgs a, int n_win, int n_chunks_total, float* o_part, f
     const int tid = (int) threadIdx.x;
 
     __shared__ int rowid[kAttnChunk];
+    __shared__ uint32_t sub_lo, sub_hi;
     int r = -1;
     if (tid < kAttnChunk) {
         const int j = c * kAttnChunk + tid;
@@ -380,11 +399,15 @@ mqa_tc_partial_kernel(MqaArgs a, int n_win, int n_chunks_total, float* o_part, f
             if (id >= 0 && id < a.comp_limit[t]) r = id;
         }
         rowid[tid] = r;
+        const uint32_t b = __ballot_sync(0xffffffffu, r >= 0);
+        if (tid == 0) sub_lo = (b & 0xffffu ? 1u : 0u) | (b & 0xffff0000u ? 2u : 0u);
+        else if (tid == 32) sub_hi = (b & 0xffffu ? 4u : 0u) | (b & 0xffff0000u ? 8u : 0u);
     }
-    const bool any = __syncthreads_or(tid < kAttnChunk && r >= 0);
+    __syncthreads();
+    const uint32_t sub_mask = sub_lo | sub_hi;
     const int head0 = g * kTcHeads;
     float* mlp0 = ml + (((size_t) t * kAttnHeads + head0) * n_chunks_total + slot) * 2;
-    if (!any) {
+    if (sub_mask == 0u) {
         if (tid < kTcHeads) {
             float* m = mlp0 + (size_t) tid * n_chunks_total * 2;
             m[0] = -INFINITY;
@@ -394,13 +417,14 @@ mqa_tc_partial_kernel(MqaArgs a, int n_win, int n_chunks_total, float* o_part, f
     }
     const float* q_ptr = a.q + ((size_t) t * kAttnHeads + head0) * kAttnHeadDim;
     float* o0 = o_part + (((size_t) t * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
-    mqa_tc_chunk<kPacked>(kWindow, static_cast<const uint8_t*>(kWindow ? a.win : a.comp), q_ptr, a.scale, rowid, mlp0,
-                          (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
+    mqa_tc_chunk<kPacked>(kWindow, static_cast<const uint8_t*>(kWindow ? a.win : a.comp), q_ptr, a.scale, rowid,
+                          sub_mask, mlp0, (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
 }
 
 template <bool kPacked>
 __global__ void __launch_bounds__(kBlockThreads, 2)
-mqa_tc_partial_batch_kernel(MqaBatchArgs a, int row0, int n_win, int n_chunks_total, float* o_part, float* ml) {
+mqa_tc_partial_batch_kernel(MqaBatchArgs a, int row0, int n_win, int n_chunks_total, float* __restrict__ o_part,
+                            float* __restrict__ ml) {
     const int slot = (int) blockIdx.x;
     const bool kWindow = slot < n_win;
     const int c = kWindow ? slot : slot - n_win;
@@ -412,6 +436,7 @@ mqa_tc_partial_batch_kernel(MqaBatchArgs a, int row0, int n_win, int n_chunks_to
     const int lt = a.row_local[gr];
 
     __shared__ int rowid[kAttnChunk];
+    __shared__ uint32_t sub_lo, sub_hi;
     int r = -1;
     if (tid < kAttnChunk) {
         const int j = c * kAttnChunk + tid;
@@ -429,11 +454,15 @@ mqa_tc_partial_batch_kernel(MqaBatchArgs a, int row0, int n_win, int n_chunks_to
             if (id >= 0 && id < lim) r = id;
         }
         rowid[tid] = r;
+        const uint32_t b = __ballot_sync(0xffffffffu, r >= 0);
+        if (tid == 0) sub_lo = (b & 0xffffu ? 1u : 0u) | (b & 0xffff0000u ? 2u : 0u);
+        else if (tid == 32) sub_hi = (b & 0xffffu ? 4u : 0u) | (b & 0xffff0000u ? 8u : 0u);
     }
-    const bool any = __syncthreads_or(tid < kAttnChunk && r >= 0);
+    __syncthreads();
+    const uint32_t sub_mask = sub_lo | sub_hi;
     const int head0 = g * kTcHeads;
     float* mlp0 = ml + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * 2;
-    if (!any) {
+    if (sub_mask == 0u) {
         if (tid < kTcHeads) {
             float* m = mlp0 + (size_t) tid * n_chunks_total * 2;
             m[0] = -INFINITY;
@@ -443,8 +472,8 @@ mqa_tc_partial_batch_kernel(MqaBatchArgs a, int row0, int n_win, int n_chunks_to
     }
     const float* q_ptr = a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim;
     float* o0 = o_part + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
-    mqa_tc_chunk<kPacked>(kWindow, static_cast<const uint8_t*>(kWindow ? sg.win : sg.comp), q_ptr, a.scale, rowid, mlp0,
-                          (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
+    mqa_tc_chunk<kPacked>(kWindow, static_cast<const uint8_t*>(kWindow ? sg.win : sg.comp), q_ptr, a.scale, rowid,
+                          sub_mask, mlp0, (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
 }
 
 // Blocks [0, n_win) are window chunks (rows of type W, indexing the ring), the rest compressed chunks (rows of type C,
@@ -555,25 +584,111 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_batch_kernel(MqaBat
                     (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
 }
 
-// ---- merge of the chunks with the sink, then the inverse RoPE -------------------------------------------------
+// ---- merge of the chunks with the sink, inverse RoPE, and optional Q8_1 quantization --------------------------
 
-__global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, const float* ml, int n_chunks,
-                                                        const float* sinks, const int32_t* pos, RopeTable rope,
-                                                        float* out) {
+// Half-warp Q8_1 store matching native_quantize_q8_1 bit for bit: each of 16 consecutive threads holds two consecutive
+// values (2 * l16, 2 * l16 + 1) of a 32-value block; XOR steps 8, 4, 2, 1 across lanes then pair combine reproduce
+// q8_1_store_fm's 32-lane XOR tree (16, 8, 4, 2, 1) in exact order.
+__device__ __forceinline__ void q8_1_store_pair_fm(float v0, float v1, kernels::Q81Fm* __restrict__ y, size_t ib,
+                                                   int l16) {
+    using namespace kernels;
+    float am0 = fm_abs(v0), am1 = fm_abs(v1);
+    float s0 = v0, s1 = v1;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        am0 = fm_max(am0, __shfl_xor_sync(0xffffffffu, am0, o));
+        am1 = fm_max(am1, __shfl_xor_sync(0xffffffffu, am1, o));
+        s0 = fm_add(s0, __shfl_xor_sync(0xffffffffu, s0, o));
+        s1 = fm_add(s1, __shfl_xor_sync(0xffffffffu, s1, o));
+    }
+    const float amax = fm_max(am0, am1);
+    const float sum = fm_add(s0, s1);
+    const float scale = q8_1_finite(fm_div(amax, 127.0f));
+    const uint16_t pair = (uint16_t) ((uint8_t) q8_1_code_fm(v0, scale, amax) |
+                                      ((uint16_t) (uint8_t) q8_1_code_fm(v1, scale, amax) << 8));
+    reinterpret_cast<uint16_t*>(y[ib].qs)[l16] = pair;
+    if (l16 == 0) y[ib].ds = q8_1_ds(scale, sum);
+}
+
+template <bool kWriteF32, bool kWriteQ8>
+__global__ void __launch_bounds__(256) mqa_merge_kernel(const float* __restrict__ o_part,
+                                                        const float* __restrict__ ml, int n_chunks,
+                                                        const float* __restrict__ sinks,
+                                                        const int32_t* __restrict__ pos, RopeTable rope,
+                                                        float* __restrict__ out,
+                                                        kernels::Q81Fm* __restrict__ xq_out) {
+    __shared__ float ew[kMaxMergeChunks];
+    __shared__ float s_inv;
     const int h = blockIdx.x, t = blockIdx.y;
     const int tid = threadIdx.x;
     const size_t head = (size_t) t * kAttnHeads + h;
-    float2 o[1];
-    mqa::merge<1, false>(o_part + head * n_chunks * kAttnHeadDim, 0, ml + head * n_chunks * 2, 0, n_chunks, sinks + h, nullptr, o);
-    float acc0 = o[0].x, acc1 = o[0].y;
+    const float* o = o_part + head * n_chunks * kAttnHeadDim;
+    const float* mlp = ml + head * n_chunks * 2;
+    if (tid == 0) {
+        const float sink = sinks[h];
+        float M = sink;
+        for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, mlp[2 * c]);
+        float denom = expf(sink - M);
+        for (int c = 0; c < n_chunks; ++c) {
+            const float m = mlp[2 * c];
+            if (m == -INFINITY) {
+                ew[c] = -1.f;
+            } else {
+                const float e = expf(m - M);
+                denom = fmaf(mlp[2 * c + 1], e, denom);
+                ew[c] = e;
+            }
+        }
+        s_inv = 1.0f / denom;
+    }
+    __syncthreads();
+    float acc0 = 0.f, acc1 = 0.f;
+    int c = 0;
+    for (; c + 3 < n_chunks; c += 4) {
+        const float e0 = ew[c], e1 = ew[c + 1], e2 = ew[c + 2], e3 = ew[c + 3];
+        const float2 v0 = e0 >= 0.f ? reinterpret_cast<const float2*>(o + (size_t) (c + 0) * kAttnHeadDim)[tid]
+                                    : make_float2(0.f, 0.f);
+        const float2 v1 = e1 >= 0.f ? reinterpret_cast<const float2*>(o + (size_t) (c + 1) * kAttnHeadDim)[tid]
+                                    : make_float2(0.f, 0.f);
+        const float2 v2 = e2 >= 0.f ? reinterpret_cast<const float2*>(o + (size_t) (c + 2) * kAttnHeadDim)[tid]
+                                    : make_float2(0.f, 0.f);
+        const float2 v3 = e3 >= 0.f ? reinterpret_cast<const float2*>(o + (size_t) (c + 3) * kAttnHeadDim)[tid]
+                                    : make_float2(0.f, 0.f);
+        if (e0 >= 0.f) { acc0 = fmaf(v0.x, e0, acc0); acc1 = fmaf(v0.y, e0, acc1); }
+        if (e1 >= 0.f) { acc0 = fmaf(v1.x, e1, acc0); acc1 = fmaf(v1.y, e1, acc1); }
+        if (e2 >= 0.f) { acc0 = fmaf(v2.x, e2, acc0); acc1 = fmaf(v2.y, e2, acc1); }
+        if (e3 >= 0.f) { acc0 = fmaf(v3.x, e3, acc0); acc1 = fmaf(v3.y, e3, acc1); }
+    }
+    for (; c < n_chunks; ++c) {
+        const float e = ew[c];
+        if (e >= 0.f) {
+            const float2 v = reinterpret_cast<const float2*>(o + (size_t) c * kAttnHeadDim)[tid];
+            acc0 = fmaf(v.x, e, acc0);
+            acc1 = fmaf(v.y, e, acc1);
+        }
+    }
+    const float inv = s_inv;
+    acc0 *= inv;
+    acc1 *= inv;
     const int d = 2 * tid;
     if (d >= kAttnNopeDim) rotate_pair(acc0, acc1, (float) pos[t], rope.step[(d - kAttnNopeDim) / 2], rope.mscale, true);
-    reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
+    if constexpr (kWriteF32) reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
+    if constexpr (kWriteQ8) q8_1_store_pair_fm(acc0, acc1, xq_out, head * (kAttnHeadDim / 32) + (size_t) (tid >> 4), tid & 15);
 }
 
 void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+void launch_merge(const float* o_part, const float* ml, int n_chunks, const float* sinks, const int32_t* pos,
+                  const RopeTable& rope, float* out, void* xq_out, int n_tokens, cudaStream_t s) {
+    auto* xq = static_cast<kernels::Q81Fm*>(xq_out);
+    const dim3 g(kAttnHeads, n_tokens);
+    if (out && xq) mqa_merge_kernel<true, true><<<g, 256, 0, s>>>(o_part, ml, n_chunks, sinks, pos, rope, out, xq);
+    else if (xq) mqa_merge_kernel<false, true><<<g, 256, 0, s>>>(o_part, ml, n_chunks, sinks, pos, rope, out, xq);
+    else mqa_merge_kernel<true, false><<<g, 256, 0, s>>>(o_part, ml, n_chunks, sinks, pos, rope, out, xq);
+    check_launch("mqa_merge");
 }
 
 int sm_count_dev() {
@@ -623,7 +738,7 @@ void launch_partial_batch(const MqaBatchArgs& a, int row0, int tile_rows, int n_
 void rope_rows(float* rows, int n_rows, int row_stride, int rows_per_pos, const int32_t* pos, const RopeTable& rope,
                bool inverse, void* stream) {
     rope_rows_kernel<<<n_rows, 32, 0, (cudaStream_t) stream>>>(rows, n_rows, row_stride, rows_per_pos, pos, rope,
-                                                                inverse);
+                                                               inverse);
     check_launch("rope_rows");
 }
 
@@ -640,6 +755,7 @@ size_t sparse_mqa_workspace_floats(int n_tokens, int n_sel) {
 void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     if (a.n_tokens < 1 || a.n_tokens > kAttnMaxTokens) throw std::invalid_argument("sparse_mqa: n_tokens");
     if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa: n_sel");
+    if (!a.out && !a.xq_out) throw std::invalid_argument("sparse_mqa: null outputs");
     cudaStream_t s = (cudaStream_t) stream;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     const int nw = win_chunks();
@@ -661,8 +777,7 @@ void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     } else if (w == LatentType::F16 && c == LatentType::F32) launch_partial<RowF16, RowF32>(a, nw, n_chunks, o_part, ml, s);
     else if (w == LatentType::F32 && c == LatentType::F32) launch_partial<RowF32, RowF32>(a, nw, n_chunks, o_part, ml, s);
     else throw std::invalid_argument("sparse_mqa: latent types");
-    mqa_merge_kernel<<<dim3(kAttnHeads, a.n_tokens), 256, 0, s>>>(o_part, ml, n_chunks, a.sinks, a.pos, a.rope, a.out);
-    check_launch("mqa_merge");
+    launch_merge(o_part, ml, n_chunks, a.sinks, a.pos, a.rope, a.out, a.xq_out, a.n_tokens, s);
 }
 
 void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void* stream) {
@@ -670,6 +785,7 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
     if (a.n_segs < 1 || a.n_segs > kAttnMaxRows) throw std::invalid_argument("sparse_mqa_batch: n_segs");
     if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa_batch: n_sel");
     if (a.win_cap < 1 || a.pos_stride < 1 || ws_cap < 1) throw std::invalid_argument("sparse_mqa_batch: bad stride/cap");
+    if (!a.out && !a.xq_out) throw std::invalid_argument("sparse_mqa_batch: null outputs");
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     for (int r = 0; r < a.n_rows; ++r) {
         const int si = a.row_seg[r];
@@ -698,9 +814,11 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
         } else if (w == LatentType::F16 && c == LatentType::F32) launch_partial_batch<RowF16, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else throw std::invalid_argument("sparse_mqa_batch: latent types");
-        mqa_merge_kernel<<<dim3(kAttnHeads, tr), 256, 0, s>>>(
-            o_part, ml, n_chunks, a.sinks, a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
-        check_launch("mqa_merge");
+        float* out_tile = a.out ? a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim : nullptr;
+        void* xq_tile = a.xq_out
+                            ? static_cast<kernels::Q81Fm*>(a.xq_out) + (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32)
+                            : nullptr;
+        launch_merge(o_part, ml, n_chunks, a.sinks, a.qpos + r0, a.rope, out_tile, xq_tile, tr, s);
     }
 }
 

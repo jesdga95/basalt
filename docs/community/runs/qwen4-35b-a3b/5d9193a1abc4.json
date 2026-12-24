@@ -1,0 +1,48 @@
+{
+  "submitter": "kolianik",
+  "date": "2026-12-23",
+  "commit": "c9724bfbc9",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 525,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 26.1,
+      "sm_mhz": 2970,
+      "mem_mhz": 15051
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 525,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 24.7,
+      "sm_mhz": 3007,
+      "mem_mhz": 15051
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 79.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11818.6,
+  "prefill_64k_tps": 12614.5,
+  "decode_tps": 1207.8,
+  "decode_conv_tps": 732.2,
+  "decode_struct_tps": 1587.0,
+  "decode_prose_tps": 589.2,
+  "accept_conv_pct": 61.6,
+  "accept_struct_pct": 94.0,
+  "accept_prose_pct": 51.8,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8",
+  "notes": "Best decode of 10. Tensor mode, DFlash 2, Russian Fix rank 1. Experts in VRAM. No GPU P2P. Compared with 1 GPU on v0.11.0, median decode rose 4.8% and 64K prefill fell 63.5% (10 runs each)."
+}

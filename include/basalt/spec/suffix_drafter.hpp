@@ -6,8 +6,9 @@
 //
 // Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in an
 // open-addressing table, and so does every LONG_ORDER-gram in a second one: a common trigram's few slots
-// fill with recent repeats, while the longer key still finds an old source of the text being quoted. The tables double as
-// the history grows, up to 128 to 256 bytes per token of capacity (8 more per token used); appends are amortized O(1).
+// fill with recent repeats, while the longer key still finds an old source of the text being quoted. A slot holds the
+// latest position itself; only a repeated key takes an entry in older_ for the others. The tables double as the history
+// grows; appends are amortized O(1).
 // A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
 // A generation that quotes its input follows one source position for hundreds of tokens, so the drafter also keeps
@@ -36,19 +37,20 @@ public:
         return room < lookup ? (int) room : lookup;
     }
 
-    /// The proposals that let a lookup window replace a drafter's launch: as many as the window carries (window - 1
-    /// tokens), and no more than LONG_ORDER when the window is wider. A proposal never holds more than window - 1, so a
-    /// test against LONG_ORDER cannot pass in a window of 8 or narrower: the narrowest window that can is 9.
-    static constexpr int fill_tokens(int window) { return window - 1 < LONG_ORDER ? window - 1 : LONG_ORDER; }
+    /// The proposals that let a lookup window replace a drafter's launch: the window's own room (window - 1 tokens) up
+    /// to the drafter's fill cap. The cap is LONG_ORDER unless the model raises it (ModelSession::lookup_fill_cap): a
+    /// model with a per-token side table fills its window's whole room, every other model asks at most LONG_ORDER's.
+    int fill_tokens(int window) const { return window - 1 < fill_cap_ ? window - 1 : fill_cap_; }
 
     /// Whether a lookup proposal may replace this round's drafter launch: a long match behind the tail, proposals that
     /// fill the window (fill_tokens), and a policy that trusts the lookup. A request whose grammar is on never skips:
     /// the grammar may prune every lookup proposal, and the launch is what leaves the neural drafts behind them.
-    static constexpr bool replaces_launch(int match, int proposals, int window, bool policy_trusts, bool grammar) {
+    bool replaces_launch(int match, int proposals, int window, bool policy_trusts, bool grammar) const {
         return window >= 2 && !grammar && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window);
     }
 
-    explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
+    explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19,
+                           int fill_cap = LONG_ORDER);
 
     void reset();
     /// Synchronize the history to `tokens[0..n)`: extends incrementally if the current history is a prefix, else resets.
@@ -66,8 +68,14 @@ public:
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
 
     /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
+    /// With prompt_numbers, one irregular numeric field may follow an unambiguous list in the prompt.
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
-                       const std::function<int32_t(std::string_view)>& piece) const;
+                       const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false) const;
+
+    /// Reordered fields from the prompt, when three completed reply rows agree on one mapping.
+    /// A control token has no bytes. The encoder uses only immutable tables and local scratch.
+    int propose_fields(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
+                       const std::function<bool(std::string_view, std::vector<int32_t>&)>& encode) const;
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
@@ -76,22 +84,26 @@ public:
 private:
     struct Slot {
         uint64_t key = 0;             // trigram hash + 1 (0 = empty)
-        uint32_t pos[WAYS] = {};      // end positions, most recent first
-        uint8_t n = 0;
+        uint32_t latest = 0;          // most recent end position (0 = none: the first trigram ends at 2)
+        uint32_t older = 0;           // index + 1 into older_ (0 = the key was seen once)
     };
     Slot* find_slot(std::vector<Slot>& table, uint64_t key, bool insert);
     const Slot* find_slot_ro(const std::vector<Slot>& table, uint64_t key) const;
-    static void push(Slot* s, size_t end);
+    void push(Slot* s, size_t end);
     uint64_t key_at(size_t end) const;
     uint64_t long_key_at(size_t end) const;
     void grow();   // both tables twice as wide, the keys in again
     bool is_prefix_of(const int32_t* tokens, size_t n) const;
     void sync_prefix(const int32_t* tokens, size_t n, bool extend);
 
-    int min_match_, max_match_;
+    int min_match_, max_match_, fill_cap_;
     std::vector<int32_t> hist_;
     static constexpr uint32_t kLongBit = 1u << 31;
     std::vector<Slot> table_, long_;
+    struct Older {
+        uint32_t pos[WAYS - 1] = {};  // the end positions before latest, most recent first (0 = none)
+    };
+    std::vector<Older> older_;
     std::vector<uint32_t> dirty_;   // the slots in use (long table flagged), so a reset clears only those
     size_t mask_ = 0;
     static constexpr size_t kFirstCap = 1u << 13;   // the tables start this wide and double with the history

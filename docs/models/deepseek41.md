@@ -47,7 +47,7 @@ python3 tools/convert/convert.py --checkpoint DeepSeek-V4.1-Flash-1214 --stream-
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) to reduce loaded RAM + VRAM footprint while keeping KLD low (see measured WikiText-2 KLD and sizes in [precision](../precision/deepseek41.md#1214-stq-packs)).
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) to reduce loaded RAM + VRAM footprint while keeping KLD low (see measured WikiText-2 KLD and sizes in [precision](../precision/deepseek41.md#1214-stq-packs)). PAIR1 experts may use a 16-bit codeword window (`192..212`, plus appended sub-24 rates `213..216`), an 18-bit window at rates 44..64 (`217..227`), or both per expert in a `16+18` pack; all three forms decode bit-exactly on GPU and CPU.
 
 **1214 checkpoint packs** — directly quantized from `deepseek-ai/DeepSeek-V4.1-Flash-1214`, keeping the native `MXFP8/BF16` trunk, `BF16` vision projector, `Q8_0` DSpark drafter and a `Q6_K` Engram table (`150.2 GiB`, streamed directly from NVMe with `--ple-io direct`, `0 GiB` RAM). Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) ([precision](../precision/deepseek41.md#1214-stq-packs)):
 
@@ -141,9 +141,12 @@ modes it runs.
 ## Long prompts
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
-- A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
+- A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
   order; if the card can no longer hold them, that is an error, not a smaller tier.
+- On one integrated GPU with all-STQ experts spilling directly to SSD, the read keeps the extra experts that fit beside
+  its workspace, KV growth and memory reserve. With virtual memory it can release just the tail of that allocation.
+  Returning to decode reuses the weights in compatible slots and reads the remaining experts from disk.
 - With a peer card, each layer of a chunk splits its experts: the card holding that layer computes its own and a share of the
   RAM ones, read over its own PCIe link, while the main card computes the rest; the share is priced from each card's link and SM
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized.
@@ -165,10 +168,21 @@ modes it runs.
 With tools offered, the server discards a DSML call block whose first parameter has no enclosing invocation.
 Text after the block remains visible. An unrecognized opening marker can still arrive as text. Never execute
 tool syntax extracted from prose. Use the API's structured calls and validate the tool name and arguments.
+When the request offers no tools, a call stays in the thinking or answer as text.
 
 Use `tool_choice: "required"` only on turns that must call a tool. With automatic choice, prose remains valid.
 Setting `strict: true` enables the tools grammar when it is off. It adds no second grammar when already on.
 `--force-call-on-reopen` applies to block-based thinking dialects and has no effect here.
+
+### A reply that opens with `</think>`
+
+With thinking on, a reply may start with a close tag. The server holds the text after it until it can tell an empty
+thinking block from reasoning that started late: a second `</think>` makes the held text the reasoning, and an offered tool's call or
+the end of the reply releases it as the answer. Leading whitespace before the first tag counts as no reasoning.
+The tag cannot settle every case, so the characters around the second one decide. A tag between quotes or backticks,
+or with a space on both sides or a space before it and punctuation after it (`the </think> tag`, `Use </think>.`), is
+a literal tag in the answer, and the text before it stays in the answer. A space on one side only, or none, ends the
+reasoning. A genuinely empty block with no later boundary holds its answer until the reply ends.
 
 ## Drafting
 

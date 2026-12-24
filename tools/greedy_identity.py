@@ -98,6 +98,32 @@ def set_args(args: list[str], extra: list[str]) -> list[str]:
     return out
 
 
+def solo_reply(lines, tokens: int) -> list[int]:
+    """Only compare complete replies, including an early EOS or a context-limited RESUME."""
+    got: list[int] = []
+    cap = tokens
+    for line in lines:
+        f = line.split()
+        if not f:
+            continue
+        if f[0] == "RESUME" and len(f) >= 4:
+            if not f[3].isdigit() or not 0 < int(f[3]) <= tokens:
+                raise RuntimeError(f"bad generation budget: {line.strip()}")
+            cap = int(f[3])
+        elif f[0] == "T":
+            if len(f) != 2 or not f[1].isdigit() or len(got) >= cap:
+                raise RuntimeError(f"bad token: {line.strip()}")
+            got.append(int(f[1]))
+        elif f[0] == "DONE":
+            if (not got or len(f) < 6 or f[1] != str(len(got)) or f[5] not in ("stop", "length")
+                    or (f[5] == "length" and len(got) != cap)):
+                raise RuntimeError(f"incomplete reply ({len(got)} tokens, cap {cap}): {line.strip()}")
+            return got
+        elif f[0] in ("ERR", "FATAL"):
+            raise RuntimeError(line.strip())
+    raise RuntimeError("engine ended before DONE")
+
+
 def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens: int, logs: Path) -> list[list[int]] | None:
     """One engine session over the prompts: the generated ids of each, or None when the engine failed."""
     err = open(logs / f"{label}.err", "w")
@@ -113,22 +139,13 @@ def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens
         for ids in prompts:
             proc.stdin.write(f"GEN {tokens} temperature=0 {ids}\n")
             proc.stdin.flush()
-            got: list[int] = []
-            for line in proc.stdout:
-                if line.startswith("T "):
-                    got.append(int(line.split()[1]))
-                elif line.startswith("DONE"):
-                    break
-                elif line.startswith("ERR"):
-                    print(f"{label}: {line.strip()}", file=sys.stderr)
-                    return None
-            else:
-                return None
-            out.append(got)
+            out.append(solo_reply(proc.stdout, tokens))
         proc.stdin.write("QUIT\n")
         proc.stdin.flush()
-        proc.wait(timeout=120)
-        return out
+        return out if proc.wait(timeout=120) == 0 else None
+    except RuntimeError as exc:
+        print(f"{label}: {exc}", file=sys.stderr)
+        return None
     except (BrokenPipeError, subprocess.TimeoutExpired):
         return None
     finally:
@@ -174,11 +191,7 @@ class Engine:
 
     def gen(self, ids: str, tokens: int) -> list[int]:
         self.send(f"GEN {tokens} temperature=0 {ids}")
-        got: list[int] = []
-        while not (line := self.read()).startswith("DONE"):
-            if line.startswith("T "):
-                got.append(int(line.split()[1]))
-        return got
+        return solo_reply(iter(self.read, ""), tokens)
 
     def batch(self, placement: dict[int, str], tokens: int) -> dict[int, list[int]]:
         """The prompts of `placement` ({slot: ids}) admitted in that order and decoded together until each is done."""

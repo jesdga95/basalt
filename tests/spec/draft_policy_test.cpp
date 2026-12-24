@@ -156,6 +156,27 @@ int run_draft_policy_test() {
         const float sure[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
         check(!p.choose_window(sure, 7, 5, 4).lookup, "drafter vs lookup: a failing short copy loses to sure drafts");
     }
+    {   // The cost of a second row is 0.35. Both near ties are inside the 1.5% rate band.
+        DraftPolicy p(DraftPolicy::kMaxT, 0.03, true, 1.0, true);
+        DraftPolicy ordinary(DraftPolicy::kMaxT), fixed(DraftPolicy::kMaxT, 0.03, false, 1.0, true);
+        const float below = 0.34f, above = 0.36f, weak = 0.30f, strong = 0.69f;
+        for (int i = 0; i < 7; ++i) p.observe_cost(2, 1.35);
+        check(p.window(&below, 1) == 1, "no width preference during warmup");
+        p.observe_cost(2, 1.35);
+        for (int i = 0; i < 8; ++i) {
+            ordinary.observe_cost(2, 1.35);
+            fixed.observe_cost(2, 1.35);
+        }
+        check(ordinary.window(&below, 1) == 1 && fixed.window(&below, 1) == 1, "ordinary and untimed policies keep the best rate");
+        check(p.window(&below, 1) == 2 && p.may_verify(&below, 0, 1), "near tie keeps the second row and allows its draft");
+        check(p.window(&weak, 1) == 1 && !p.may_verify(&weak, 0, 1), "a clear loss still drops the second row");
+        // Lookup expects 1.75 tokens. It beats 1.69 by the 3% margin only at the unadjusted neural rate.
+        check(p.choose_window(&strong, 1, 1, 4).lookup, "lookup competes against the unadjusted rate");
+        p.observe_cost(1, 1.0);
+        check(p.window(&above, 1) == 1 && !p.may_verify(&above, 0, 1), "near tie keeps a single row and stops early");
+        p.observe_cost(1, 0.0);
+        check(p.window(&above, 1) == 2, "a round without a timing clears the preference");
+    }
     {   // may_verify: a draft it rules out is in no window of any later chances, and stopping there keeps the window
         std::mt19937 rng(11);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);

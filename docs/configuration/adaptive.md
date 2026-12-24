@@ -13,6 +13,7 @@ drafts' outcomes, never the clock, so greedy replay depends on both the [startin
 and the session history (the same requests in the same order). A
 different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in several
 slots still depend on when each arrives.
+[Frozen tier and reproducible mode](placement.md) compares the two flags that make runs repeatable, their limits and their cost.
 
 ## Settings
 

@@ -1,0 +1,39 @@
+{
+  "submitter": "joukosalo-pixel",
+  "date": "2026-12-21",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 6.9,
+      "sm_mhz": 2790,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "Intel Xeon Gold 6138, 20 cores",
+  "ram_gbps": 73.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3135.2,
+  "prefill_64k_tps": 5981.6,
+  "decode_tps": 330.0,
+  "decode_conv_tps": 206.0,
+  "decode_struct_tps": 443.6,
+  "decode_prose_tps": 153.6,
+  "accept_conv_pct": 62.5,
+  "accept_struct_pct": 92.8,
+  "accept_prose_pct": 50.9,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Dell Precision 7820, PCIe 3.0 x8 slots, pack on a SATA SSD. Not a dedicated host: other services were running, and the second card held a loaded model server during the run."
+}

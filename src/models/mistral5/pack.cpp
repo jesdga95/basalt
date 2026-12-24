@@ -18,18 +18,21 @@ constexpr int kTypeMxfp4 = 39;
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
     blocks.clear();
     n_moe = 0;
+    int mixers = 0;
     for (size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
         Block b;
         b.layer = (int) i;
         if (c == 'M' || c == '*') {
             b.kind = c == 'M' ? Kind::Gdp : Kind::Sdsa;
+            b.mixer = mixers++;
             if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
                 b.moe = n_moe++;
                 ++i;
             }
         } else if (c == '-') {
             b.kind = Kind::Mlp;
+            b.mixer = std::max(mixers - 1, 0);
         } else {
             err = std::string("layer pattern: sublayer ") + std::to_string(i) + " is '" + c + "' (M, *, - or E after a mixer)";
             return false;

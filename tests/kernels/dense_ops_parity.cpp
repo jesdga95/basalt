@@ -8,6 +8,7 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -157,6 +158,52 @@ int main() {
                 want_s.push_back(a / (1 + std::exp(-a)) * b);
             }
         report("swiglu_clamped strided", got, want_s, 1e-4);
+        // swiglu_clamped_q8_1: bitwise identical to swiglu_clamped + native_quantize_q8_1 at real shared-expert width.
+        {
+            const int sh_w = 2304;
+            for (int nt : {1, 6, 8}) {
+                const int64_t n = (int64_t) nt * sh_w;
+                std::vector<float> sg((size_t) n), su((size_t) n);
+                for (int64_t i = 0; i < n; ++i) {
+                    sg[(size_t) i] = nrm(local);
+                    su[(size_t) i] = nrm(local);
+                }
+                // Include an all-zero block to verify zero-scale handling.
+                for (int i = 0; i < 32; ++i) sg[(size_t) i] = 0.f, su[(size_t) i] = 0.f;
+                float *dsg = up(sg), *dsu = up(su), *dsh = nullptr;
+                void *dq_ref = nullptr, *dq_fused = nullptr;
+                const size_t qb = basalt::kernels::native_q8_1_bytes(sh_w, nt);
+                cudaMalloc(&dsh, (size_t) n * sizeof(float));
+                cudaMalloc(&dq_ref, qb);
+                cudaMalloc(&dq_fused, qb);
+                cudaMemsetAsync(dq_ref, 0xA5, qb, S);
+                cudaMemsetAsync(dq_fused, 0x5A, qb, S);
+                basalt::kernels::swiglu_clamped(dsg, dsu, limit, dsh, 1, n, n, S);
+                basalt::kernels::native_quantize_q8_1(dsh, dq_ref, sh_w, nt, S);
+                basalt::kernels::swiglu_clamped_q8_1(dsg, dsu, limit, dq_fused, n, S);
+                const auto b_ref = down(static_cast<const uint8_t*>(dq_ref), qb);
+                const auto b_fused = down(static_cast<const uint8_t*>(dq_fused), qb);
+                const bool bit_same = std::memcmp(b_ref.data(), b_fused.data(), qb) == 0;
+                if (!bit_same) ++fails;
+                std::printf("  %-24s T=%d  %s (%zu bytes)\n", "swiglu_clamped_q8_1", nt,
+                            bit_same ? "BITWISE OK" : "FAIL", qb);
+                if (nt == 6) {
+                    float* d_deq = nullptr;
+                    cudaMalloc(&d_deq, (size_t) n * sizeof(float));
+                    basalt::kernels::dequant_q8_1_rows(dq_fused, d_deq, n, S);
+                    const auto deq = down(d_deq, (size_t) n);
+                    std::vector<double> want_q((size_t) n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double a = std::min((double) sg[(size_t) i], (double) limit);
+                        const double b = std::min(std::max((double) su[(size_t) i], -(double) limit), (double) limit);
+                        want_q[(size_t) i] = a / (1.0 + std::exp(-a)) * b;
+                    }
+                    report("swiglu_clamped_q8_1 deq", deq, want_q, 0.1);
+                    cudaFree(d_deq);
+                }
+                cudaFree(dsg); cudaFree(dsu); cudaFree(dsh); cudaFree(dq_ref); cudaFree(dq_fused);
+            }
+        }
         cudaFree(dg); cudaFree(du); cudaFree(dgs); cudaFree(dus); cudaFree(dh);
     }
     {   // bf16_rows_dot (the GDN gates' and the selector's projections)

@@ -14,8 +14,30 @@ int g_fail = 0;
 }  // namespace
 
 int main() {
+    // A release can resolve a shortage on only one rank. Either rank staying short rules out the pair.
+    CHECK(kv_pair_fits_after(-1, -1) == -1);
+    CHECK(kv_pair_fits_after(1, -1) == 1);
+    CHECK(kv_pair_fits_after(-1, 1) == 1);
+    CHECK(kv_pair_fits_after(1, 1) == 1);
+    for (int other = -1; other <= 1; ++other) {
+        CHECK(kv_pair_fits_after(0, other) == 0);
+        CHECK(kv_pair_fits_after(other, 0) == 0);
+    }
+
     constexpr uint64_t kFloor = 1024ull << 20;
     constexpr uint64_t kPrompt = 4937ull << 20;
+
+    // A small KV extension must not evict and refill a whole decode allocation
+    // when the next prompt can recover all the room it needs from the copies.
+    {
+        KvEnsureState st;
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kPrompt / 2) == kFloor + kPrompt / 2);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kPrompt) == kFloor);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kPrompt + 1) == kFloor);
+        CHECK(kv_ensure_keep_free(kFloor, 0, st, kPrompt) == kFloor);
+        st.keep_prompt = false;
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, 1) == kFloor);
+    }
 
     // Homes on card with no borrowable copies left: try shrink once to keep prompt_room, then drop prompt_room down to
     // free_floor() instead of refusing, and refuse only if free_floor() itself cannot be met.

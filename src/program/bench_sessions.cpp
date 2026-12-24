@@ -54,8 +54,9 @@ WinStats window_stats(const LogBlock& b) {
     for (const auto& v : by) n_all += v.size();
     for (size_t t = 0; t < by.size(); ++t) {
         if (by[t].empty()) continue;
-        std::sort(by[t].begin(), by[t].end());
-        s.verify_ms[t] = by[t][by[t].size() / 2];
+        const auto mid = by[t].begin() + by[t].size() / 2;
+        std::nth_element(by[t].begin(), mid, by[t].end());
+        s.verify_ms[t] = *mid;
         s.share[t] = (double) by[t].size() / (double) std::max<size_t>(n_all, 1);
         s.mix += s.share[t] * s.verify_ms[t];
     }

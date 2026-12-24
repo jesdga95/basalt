@@ -10,6 +10,7 @@
 
 #include "basalt/core/diag.hpp"
 
+#include <cfloat>
 #include <cmath>
 
 #if defined(__CUDACC__)
@@ -33,6 +34,7 @@ enum class DraftCumTable : int {
 ///    experts from RAM pays for every extra verified token in expert reads, so the lower values (shorter windows)
 ///    give more tokens a second there.
 DRAFT_CUM_HD inline float draft_cum_acc(DraftCumTable t, float p) {
+    if (!(p >= 0.0f)) return 0.12f;
     if (t == DraftCumTable::Dflash2)
         return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
              : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
@@ -110,14 +112,17 @@ struct DraftRule {
 constexpr int kDraftRuleWords = (int) (sizeof(DraftRule) / 4);
 
 DRAFT_CUM_HD inline float draft_rule_chance(float hist, float p) {
-    const float pc = p < 0.01f ? 0.01f : p > 0.99f ? 0.99f : p;
-    const float x = 0.35f * logf(hist / (1.0f - hist)) + 0.65f * logf(pc / (1.0f - pc));
+    const float hc = !(hist >= 0.02f) ? 0.02f : hist > 0.98f ? 0.98f : hist;
+    const float pc = !(p >= 0.01f) ? 0.01f : p > 0.99f ? 0.99f : p;
+    const float x = 0.35f * logf(hc / (1.0f - hc)) + 0.65f * logf(pc / (1.0f - pc));
     return 1.0f / (1.0f + expf(-x));
 }
 
 /// Whether draft j stays: probs[0..j] are the drafts' own probabilities.
 DRAFT_CUM_HD inline bool draft_rule_keep(const float* probs, int j, const DraftRule& r) {
-    if (j + 2 > kDraftRuleMax + 1) return false;
+    if (!(r.on > 0.5f) || j < 0 || j >= kDraftRuleMax) return false;
+    const float current = r.cost[j + 1], next = r.cost[j + 2];
+    if (!(current > 0.0f && current <= FLT_MAX && next > 0.0f && next <= FLT_MAX)) return false;
     float c = 1.0f, e = 1.0f;
     for (int i = 0; i < j; ++i) {
         c = c * draft_rule_chance(r.hist[i], probs[i]);
@@ -149,8 +154,13 @@ struct DraftRuleAdapt {
             accepts[j] += j < accepted ? 1.0f : 0.0f;
         }
     }
+    /// Clears per-sequence acceptance history while keeping learned round-time estimates.
+    void reset_sequence() {
+        for (int j = 0; j < kDraftRuleMax; ++j) { attempts[j] = 0.0f; accepts[j] = 0.0f; }
+        top1 = -1.0f;
+    }
     void observe_ms(int t, double round_ms) {
-        if (t < 0 || t > kDraftRuleMax + 1 || !(round_ms > 0.0)) return;   // t 0: a round that made no drafts
+        if (t < 0 || t > kDraftRuleMax + 1 || !std::isfinite(round_ms) || !(round_ms > 0.0)) return;   // t 0: a round that made no drafts
         if (warm[t] < 2) { ++warm[t]; return; }   // a size's first rounds capture its graphs
         constexpr double kA = 0.1, kDecay = 0.995;
         for (int k = 0; k <= kDraftRuleMax + 1; ++k) n[k] *= kDecay;   // sizes not taken lately weigh less
@@ -192,10 +202,13 @@ struct DraftRuleAdapt {
     /// Whether a window without drafts pays best before any draft is made: the survival by depth alone (no draft's
     /// own probability yet), against the measured round times, up to `cap` rows.
     static bool skip_drafts(const DraftRule& r, int cap) {
+        if (!(r.on > 0.5f) || !std::isfinite(r.cost[0]) || !(r.cost[0] > 0.0f)) return false;
         double c = 1.0, e = 1.0;
         const double one = 1.0 / r.cost[0];
         for (int t = 2; t <= cap && t <= kDraftRuleMax + 1; ++t) {
-            c *= r.hist[t - 2];
+            if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0f)) return false;
+            const float h = !(r.hist[t - 2] >= 0.02f) ? 0.02f : r.hist[t - 2] > 0.98f ? 0.98f : r.hist[t - 2];
+            c *= h;
             e += c;
             if (e / r.cost[t] > one) return false;
         }
@@ -203,9 +216,11 @@ struct DraftRuleAdapt {
     }
     /// The window (1 + up to n drafts) with the most expected tokens per ms.
     static int window(const DraftRule& r, const float* probs, int n, int cap) {
+        if (!(r.on > 0.5f) || !std::isfinite(r.cost[1]) || !(r.cost[1] > 0.0f)) return 1;
         double c = 1.0, e = 1.0, best = 1.0 / r.cost[1];
         int best_t = 1;
         for (int t = 2; t <= n + 1 && t <= cap && t <= kDraftRuleMax + 1; ++t) {
+            if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0f)) break;
             c *= draft_rule_chance(r.hist[t - 2], probs[t - 2]);
             e += c;
             if (e / r.cost[t] > best) { best = e / r.cost[t]; best_t = t; }

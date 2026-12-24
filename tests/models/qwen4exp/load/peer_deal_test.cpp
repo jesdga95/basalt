@@ -90,6 +90,23 @@ void copies_take_only_the_room_left() {
     CHECK(pick.experts == hottest);
 }
 
+// Compare the dry run's per-slot costs to the loader's picks, including the reverse order of copies.
+void ranked_bytes_match_the_deal() {
+    const std::vector<LayerExpert> ranked{{1, 0}, {1, 1}, {0, 0}, {1, 2}, {0, 1}};
+    const auto bytes = [](LayerExpert pr) -> uint64_t { return pr.first ? 512 : 256; };
+    std::vector<uint64_t> sizes;
+    for (const auto& pr : ranked) sizes.push_back(bytes(pr));
+    for (size_t main = 0; main <= ranked.size(); ++main) {
+        const std::set<LayerExpert> held(ranked.begin(), ranked.begin() + main);
+        for (bool copies : {false, true}) {
+            const auto d = peer_deal_list(ranked, [&](int32_t l, int32_t e) { return held.count({l, e}); }, copies);
+            std::vector<uint64_t> want;
+            for (const auto& pr : d.experts) want.push_back(bytes(pr));
+            CHECK(basalt::models::qwen4exp::engine_local::peer_deal_bytes(sizes, main, copies) == want);
+        }
+    }
+}
+
 void each_card_counts_its_own_copies() {
     const PeerDealList d = peer_deal_list(profile(), main_holds, true);
     const std::vector<int> owner = basalt::model::deal_experts(unit_bytes(d, 10), {40, 40}, {0.5, 0.5});
@@ -110,6 +127,7 @@ int main() {
     copies_alone_when_the_main_card_holds_every_expert();
     copies_take_only_the_room_left();
     each_card_counts_its_own_copies();
+    ranked_bytes_match_the_deal();
     if (failures) {
         std::fprintf(stderr, "peer_deal_test: %d check(s) failed\n", failures);
         return 1;

@@ -1,3 +1,4 @@
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "state.hpp"
 #include "layout.hpp"
@@ -37,6 +38,8 @@ void Prefill::release() {
     const core::OnDevice od(impl_->device);
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->history_copy) cudaStreamSynchronize(impl_->history_copy);
+    impl_->history_busy = false;
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
     impl_->peer_stage.release();
     impl_->stager.reset();
@@ -52,6 +55,9 @@ void Prefill::release() {
         impl_->ple_emb_host[b] = nullptr;
     }
     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
+    if (impl_->history_copy) { cudaStreamDestroy(impl_->history_copy); impl_->history_copy = nullptr; }
+    for (cudaEvent_t* ep : {&impl_->stage_available, &impl_->stage_append_done, &impl_->history_done})
+        if (*ep) { cudaEventDestroy(*ep); *ep = nullptr; }
     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
     if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
     if (impl_->cpu_s) { cudaStreamDestroy(impl_->cpu_s); impl_->cpu_s = nullptr; }
@@ -181,8 +187,20 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         for (int b = 0; b < 2; ++b) m.ahead_slot[b].assign((size_t) m.g->n_expert, -1);
     }
-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
-        const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+    if (const auto& qs0 = ss.qsa_states[ss.qsa_primary()]; qs0.kv_mode == 1) {   // KV streaming: staging identity table & async copy stream
+        if (qs0.kv_disk == nullptr) {
+            if (!m.history_copy && cudaStreamCreateWithFlags(&m.history_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+            for (cudaEvent_t* ep : {&m.stage_available, &m.stage_append_done, &m.history_done})
+                if (!*ep && cudaEventCreateWithFlags(ep, cudaEventDisableTiming) != cudaSuccess) ok = false;
+            m.history_busy = false;
+            const core::DeviceRates rates = core::device_rates(m.device);
+            if (m.link_gbps <= 0.0 && rates.link_bytes > 0.0) {
+                constexpr double kCopyShare = 0.9;   // host-to-device copy share of the driver's link rate (load/helpers)
+                m.link_gbps = rates.link_bytes * kCopyShare / 1e9;
+            }
+            m.card_bw_gbps = rates.mem_bytes / 1e9;
+        }
+        const int64_t pages = qs0.n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
         if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess) {

@@ -276,7 +276,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     }
     pdl_wait();
     // the float4 query loads need a 16-byte aligned base (the rows' offsets are whole multiples of 4 floats)
-    if (!burst || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
+    // Two tiles of INT8-cache queries benefit from wide loads too. The
+    // cache itself keeps the original one-at-a-time staging above.
+    const bool vector_q = burst || (kDyn && I8 && !F4);
+    if (!vector_q || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
         for (int idx = tid; idx < R * HD; idx += 128) {
             const int i = idx / HD, d = idx - i * HD, m = m0 + i;
             const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;

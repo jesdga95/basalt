@@ -131,8 +131,11 @@ class EngineRun:
                     except OSError:
                         pass
                     break                                   # publish EOF, never the trailing DONE
-                if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
+                if line.startswith(("PROMPT ", "PHEAD ")):  # input-thread answers, for whoever sent them
                     prompt_q.put(line)
+                    continue
+                if line.startswith("WAIT "):                # bounded heartbeat: the scheduler waits for room, not hung
+                    self.batch_progress = time.monotonic()
                     continue
                 if slot_q and slot_progress(line):
                     # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
@@ -161,3 +164,5 @@ class EngineRun:
             cache_q.put(None)
             for q in slot_q:
                 q.put(None)
+            with slot_cv:
+                slot_cv.notify_all()

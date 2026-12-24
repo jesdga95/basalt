@@ -77,7 +77,7 @@ __global__ void gated_q8_planes_vec4_kernel(const float* __restrict__ g, const f
     char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
             (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
     *reinterpret_cast<char4*>(codes + off) = q;
-    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+    basalt::prefill::q8::store_act_scale<8>(scales + k * sc_ld, r, rows, sc_ld, d);
 }
 
 // A warp per row.

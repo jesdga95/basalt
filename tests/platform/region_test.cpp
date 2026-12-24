@@ -7,6 +7,10 @@
 #include <cstring>
 #include <string>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 namespace {
 int failures = 0;
 void check(bool ok, const std::string& what) {
@@ -63,7 +67,42 @@ int main() {
     uint64_t n2 = 7;
     void* r = alloc_region(bytes, backing, note2, "region_test_no_such_dir/arena", 0, b2, n2);
     check(r == nullptr && b2 == nullptr && n2 == 0 && !note2.empty(), "a shared arena without a hash is refused");
+#if !defined(_WIN32)
+    // a shared arena file says it is filled only once that was recorded, and only for the pack it was made for
+    {
+        const std::string file = "/tmp/basalt-region-test-" + std::to_string((long long) getpid()) + ".arena";
+        std::remove(file.c_str());
+        const uint64_t sbytes = 1ull << 20;
+        void* sb = nullptr;
+        uint64_t sn = 0;
+        std::string snote;
+        uint8_t* sp = (uint8_t*) alloc_region(sbytes, backing, snote, file, 0x1234, sb, sn);
+        check(sp != nullptr, "a shared arena file is mapped");
+        if (sp != nullptr) {
+            check(!shared_region_fill_id(sb, 0x1234), "a new shared arena is not filled");
+            sp[0] = 0x42;
+            mark_shared_region_filled(sb, 0x1234, 0x5678);
+            check(shared_region_fill_id(sb, 0x1234) == 0x5678, "a marked shared arena is filled");
+            check(!shared_region_fill_id(sb, 0x9999), "it is not filled for another pack");
+            free_region(sb, sn);
+            void* tb = nullptr;
+            uint64_t tn = 0;
+            uint8_t* tp = (uint8_t*) alloc_region(sbytes, backing, snote, file, 0x1234, tb, tn);
+            check(tp != nullptr && tp[0] == 0x42 && shared_region_fill_id(tb, 0x1234) == 0x5678,
+                  "the next mapping sees the bytes and the mark");
+            if (tp != nullptr) free_region(tb, tn);
+        }
+        std::remove(file.c_str());
+    }
+#endif
 
+    constexpr uint64_t GiB = 1ull << 30;
+    check(pin_reserve(0, PinMapping::SingleVmm) == GiB + GiB / 2 &&
+          pin_reserve(47 * GiB, PinMapping::SingleVmm) == GiB + GiB / 2 &&
+          pin_reserve(100 * GiB, PinMapping::SingleVmm) == 2 * GiB + GiB / 2,
+          "single-adapter host VMM keeps a 512 MiB cushion above the larger of 1 GiB and two percent");
+    check(pin_reserve(100 * GiB) == 5 * GiB && pin_reserve(100 * GiB, PinMapping::Shared) == 5 * GiB,
+          "portable registrations and shared mappings keep five percent");
     uint64_t limit = 0;
     std::string why;
     const bool budgeted = pin_budget(limit, why);

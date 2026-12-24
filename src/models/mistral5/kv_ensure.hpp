@@ -5,6 +5,12 @@
 
 namespace basalt::models::mistral5 {
 
+/// Combine two populated pools' kv_pool_fits_after results. A pool already fitting (-1) needs no release.
+constexpr int kv_pair_fits_after(int a, int b) {
+    if (a == 0 || b == 0) return 0;
+    return a == 1 || b == 1 ? 1 : -1;
+}
+
 enum class KvEnsureStep {
     Shrink,
     PartialLend,
@@ -22,9 +28,11 @@ struct KvEnsureState {
     bool needs_restore() const { return lent || shrunk; }
 };
 
-/// Free-memory floor for the current KV backing attempt.
-inline uint64_t kv_ensure_keep_free(uint64_t free_floor, uint64_t prompt_room, const KvEnsureState& st) {
-    return free_floor + (st.keep_prompt ? prompt_room : 0);
+/// Prompt staging gives up the temporary copies before allocating. Count that space
+/// toward the soft prompt reserve, never toward the card's free-memory floor.
+inline uint64_t kv_ensure_keep_free(uint64_t free_floor, uint64_t prompt_room, const KvEnsureState& st,
+                                    uint64_t copies = 0) {
+    return free_floor + (st.keep_prompt && prompt_room > copies ? prompt_room - copies : 0);
 }
 
 /// Next recovery step after KV backing failed for device room (not a full KV pool, and the KV pool is usable).

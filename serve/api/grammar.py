@@ -35,6 +35,11 @@ def _strict(value) -> bool:
     return False
 
 
+def tool_grammar_enabled(enabled: bool, raw_tools) -> bool:
+    """A strict tool requests a grammar even when the default is off."""
+    return enabled or _strict(raw_tools)
+
+
 def _as_function(tool: dict) -> dict:
     """A tool in the OpenAI function-object shape, opening non-strict parameters without mutating `tool`."""
     wrapped = tool.get("type") == "function" and isinstance((fn := tool.get("function")), dict)
@@ -56,7 +61,8 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format, 
     tool_choice is none); `raw_tools`: the request's tools as received, for strict; `response_format`: the chat
     path's shape ({"type": "json_schema", "json_schema": {...}} or {"type": "json_object"}), None for text.
     A JSON format with tools under tool_choice auto: the answer is tool calls or the JSON value. `parallel` false
-    (parallel_tool_calls: false) limits a reply to one call: the spec says "parallel": false."""
+    (parallel_tool_calls: false, on Messages tool_choice.disable_parallel_tool_use: true) limits a reply to one call:
+    the spec says "parallel": false."""
     answer = None
     kind = response_format.get("type") if isinstance(response_format, dict) else None
     if kind == "json_schema":
@@ -69,7 +75,7 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format, 
         return answer
     kind_tc, forced_name = tool_choice_of(tool_choice)
     use_answer = bool(answer and kind_tc == "auto")
-    if not use_answer and not enabled and not _strict(raw_tools):
+    if not use_answer and not tool_grammar_enabled(enabled, raw_tools):
         return None
     calls = [_as_function(t) for t in tools]
     if use_answer:

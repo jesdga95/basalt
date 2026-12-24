@@ -4,6 +4,7 @@
 // picture sent by its name alone is read from the conversation that holds it, and asked for where none does.
 #include "session_runtime.hpp"
 
+#include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 
 #include <cstdio>
@@ -41,6 +42,23 @@ struct FakeSession final : basalt::model::ModelSession {
     std::vector<RecordedEmbed> mixed_spans;
     int prefill_calls = 0;
     int decode_calls = 0;
+    std::vector<int> text_parts;
+    int pass_callbacks = 0;
+
+    int grid = 0;
+    int64_t lag = 0, interval = 0;
+    std::vector<int64_t> saved;
+
+    bool document_checkpoints() const override { return lag == 0; }
+    int prefill_window_rows() const override { return grid; }
+    int64_t checkpoint_lag_rows() const override { return lag; }
+    int64_t prompt_checkpoint_rows() const override { return interval; }
+    size_t running_bytes() const override { return lag > 0 ? 1 : 0; }
+    basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& state) override {
+        if (save) saved.push_back(pos);
+        state.head = {1};
+        return {};
+    }
 
     bool prefill_mixed_images() const override { return mixed; }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
@@ -54,6 +72,11 @@ struct FakeSession final : basalt::model::ModelSession {
 
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& req) override {
         ++prefill_calls;
+        text_parts.push_back(req.n_tokens);
+        if (req.checkpoint) {
+            CHECK(req.pos == 0 && req.n_tokens == 40960);
+            ++pass_callbacks;
+        }
         for (int i = 0; i < req.n_images; ++i) {
             const auto& sp = req.images[i];
             mixed_spans.push_back({sp.pos, sp.n_rows, sp.rows && sp.n_rows > 0 ? sp.rows[0] : 0.0f});
@@ -179,6 +202,68 @@ int main() {
         std::filesystem::path p;
         ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
     } cleanup{dir};
+
+    // A text document keeps the same cuts with either setting. Without a callback, a model cannot
+    // hand off an intermediate state for transfer. The final question never receives the callback.
+    for (bool enabled : {false, true}) {
+        Harness h(false, -1, 4);
+        CHECK(!h.opts.late_edit_checkpoint);
+        h.opts.late_edit_checkpoint = enabled;
+        h.opts.max_context = 65536;
+        h.opts.batch = 1;
+        h.opts.prompt_cache_root = 256;
+        h.opts.turn_token = 3;
+        h.rt->bs.resize(1);
+        h.rt->check_pool = 5;
+        h.rt->conversations.emplace(0, 0);
+        CHECK(h.rt->text_tokenizer.load(R"({"a":1,"?":5,"\n":6})", "", "[1,1,1,1,1,1,1]", h.err));
+        h.rt->line = "GEN 1 temperature=0 1,3";
+        for (int i = 2; i < 40959; ++i) h.rt->line += ",1";
+        h.rt->line += ",6,1,1,1,5,4";
+        SessionRequest req(*h.rt);
+        CHECK(req.execute() == Flow::next);
+        CHECK(h.sess->text_parts == std::vector<int>({40960, 4}));
+        CHECK(h.sess->pass_callbacks == (enabled ? 1 : 0));
+    }
+
+    // A retained window can save behind a completed read. Both settings preserve the turn checkpoint
+    // and the prefill calls. Explicit intervals have their own cuts and take precedence.
+    enum class Mode { Off, On, Periodic, NoRoom, Tier, Device, Auto, Split, Reproducible, LowRam };
+    for (Mode mode : {Mode::Off, Mode::On, Mode::Periodic, Mode::NoRoom, Mode::Tier, Mode::Device, Mode::Auto,
+                      Mode::Split, Mode::Reproducible, Mode::LowRam}) {
+        Harness h(false, -1, 4);
+        h.opts.late_edit_checkpoint = mode != Mode::Off;
+        h.opts.max_context = 32768;
+        h.opts.batch = 1;
+        h.opts.turn_token = 3;
+        h.opts.reply_role_token = 4;
+        h.opts.kv_host_vmm = mode != Mode::Device;
+        h.opts.kv_host_vmm_auto = mode == Mode::Auto;
+        h.opts.prompt_cache_every = mode == Mode::Periodic ? 2048 : 0;
+        h.opts.reproducible = mode == Mode::Reproducible;
+        h.opts.conversation_cache_min_free_mib = mode == Mode::LowRam ? INT32_MAX : 0;
+        h.rt->bs.resize(1);
+        h.rt->check_pool = mode == Mode::NoRoom ? 4 : 7;
+        h.rt->check_bytes = 1;
+        if (mode != Mode::Tier) h.rt->conversations.emplace(0, 0);
+        h.sess->lag = 2048;
+        h.sess->grid = mode == Mode::Split ? 0 : 2048;
+        h.sess->interval = h.opts.prompt_cache_every;
+        h.rt->line = "GEN 1 temperature=0 1,3";
+        for (int i = 2; i < 9214; ++i) h.rt->line += ",1";
+        h.rt->line += ",3,4";
+        SessionRequest req(*h.rt);
+        CHECK(req.execute() == Flow::next);
+        if (mode == Mode::Periodic) {
+            CHECK(h.sess->text_parts == std::vector<int>({2048, 2048, 2048, 3071}));
+            CHECK(h.sess->saved == std::vector<int64_t>({2048, 4096, 6144, 9214}));
+        } else {
+            CHECK(h.sess->text_parts == std::vector<int>({9215}));
+            const bool admitted = mode == Mode::On &&
+                h.rt->capture_admit(1 + 2 * 8192 * sizeof(int32_t), h.rt->untiered_park_floor());
+            CHECK(h.sess->saved == (admitted ? std::vector<int64_t>{8192, 9214} : std::vector<int64_t>{9214}));
+        }
+    }
 
     // 1. Legacy .sve: two adjacent images with no separator token between them.
     {
@@ -387,6 +472,62 @@ int main() {
         Harness h;
         CHECK(h.run_geni(file, {1, kImagePad, kImagePad, kImagePad, 4}) == Flow::next);
         CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
+    }
+
+    // 13. Respell growth and shrink before the first image shift SessionRequest blocks_.at and req_imgs consistently,
+    // preserving media hashes.
+    {
+        const auto man = dir / "respell_grow.svm";
+        Harness h(/*mixed=*/false, kVideoPad);
+        h.opts.prompt_cache = 2;
+        h.rt->bs.resize(1);
+        h.rt->admit_slot = -1;
+        h.rt->solo_slot = 0;
+        h.opts.batch = 1;
+        const std::string vocab_json =
+            "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"<|image_pad|>\":10,\"<|video_pad|>\":11,\"<sys>\":12,\"hi\":13}";
+        const std::string types = "[1,1,1,1,1,1,1,1,1,1,3,3,1,1]";
+        std::string terr;
+        CHECK(h.rt->text_tokenizer.load(vocab_json, "", types, terr));
+        const std::string h1 = put_block(*h.rt, 2, 9.0f, 0xABCD);
+        write_manifest(man, {h1});
+        h.rt->bs[0].ids = {12, 13, 1, 2};
+        h.rt->bs[0].cached = true;
+        const std::vector<int64_t> ids = {12, 13, 3, kImagePad, kImagePad, 5, 6};
+        CHECK(h.run_geni(man, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1);
+        CHECK(h.rt->req_imgs.size() == 1);
+        if (h.rt->req_imgs.size() == 1)
+            CHECK(h.rt->req_imgs[0].start == 4 && h.rt->req_imgs[0].hash == 0xABCD);
+        CHECK(h.sess->embeds.size() == 1);
+        if (h.sess->embeds.size() == 1)
+            CHECK(h.sess->embeds[0].pos == 4 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 9.0f);
+    }
+    {
+        const auto man = dir / "respell_shrink.svm";
+        Harness h(/*mixed=*/false, kVideoPad);
+        h.opts.prompt_cache = 2;
+        h.rt->bs.resize(1);
+        h.rt->admit_slot = -1;
+        h.rt->solo_slot = -1;
+        const std::string vocab_json =
+            "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"<|image_pad|>\":10,\"<|video_pad|>\":11,\"<sys>\":12,\"hi\":13}";
+        const std::string types = "[1,1,1,1,1,1,1,1,1,1,3,3,1,1]";
+        std::string terr;
+        CHECK(h.rt->text_tokenizer.load(vocab_json, "", types, terr));
+        const std::string h1 = put_block(*h.rt, 2, 7.0f, 0xBEEF);
+        write_manifest(man, {h1});
+        h.rt->live = {12, 13, 3};
+        h.rt->live_ok = true;
+        const std::vector<int64_t> ids = {12, 13, 1, 2, kImagePad, kImagePad, 5, 6};
+        CHECK(h.run_geni(man, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1);
+        CHECK(h.rt->req_imgs.size() == 1);
+        if (h.rt->req_imgs.size() == 1)
+            CHECK(h.rt->req_imgs[0].start == 3 && h.rt->req_imgs[0].hash == 0xBEEF);
+        CHECK(h.sess->embeds.size() == 1);
+        if (h.sess->embeds.size() == 1)
+            CHECK(h.sess->embeds[0].pos == 3 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 7.0f);
     }
 
     if (g_fail) {

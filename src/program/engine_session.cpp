@@ -435,8 +435,7 @@ std::string arg_value(const std::vector<std::string>& args, const std::string& f
 // every value the engine keeps (each `--exp` adds its settings) is appended each time.  A word that does not begin
 // with "--" after a flag is its value.
 void merge_args(std::vector<std::string>& args, const std::vector<std::string>& add) {
-    static const std::vector<std::string> kept = {"--exp", "--control-vector", "--control-vector-scaled", "--image",
-                                                  "--image-at"};
+    static const std::vector<std::string> kept = {"--exp", "--image", "--image-at", "--adapter"};
     for (size_t i = 0; i < add.size(); ++i) {
         const bool value = i + 1 < add.size() && add[i + 1].rfind("--", 0) != 0;
         if (add[i].rfind("--", 0) != 0) { args.push_back(add[i]); continue; }
@@ -467,18 +466,22 @@ std::string engine_failure(const std::string& log_path) {
 bool read_id_lines(const std::string& path, std::vector<std::vector<int64_t>>& lines, std::string& err) {
     std::ifstream f(path);
     if (!f) { err = "cannot read " + path; return false; }
+    const auto separator = [](char c) { return c == ',' || c == ' ' || c == '\t' || c == '\r'; };
     std::string line;
     while (std::getline(f, line)) {
         std::vector<int64_t> v;
-        const char* p = line.c_str();
-        char* e = nullptr;
-        for (;;) {
-            while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r') ++p;
-            if (*p == '\0') break;
-            const long long x = std::strtoll(p, &e, 10);
-            if (e == p) { err = path + ": not a list of token ids"; return false; }
-            v.push_back(x);
-            p = e;
+        const char* p = line.data();
+        const char* end = p + line.size();
+        while (p != end) {
+            if (separator(*p)) { ++p; continue; }
+            int32_t id = 0;
+            const auto [next, ec] = std::from_chars(p, end, id);
+            if (ec != std::errc{} || id < 0 || (next != end && !separator(*next))) {
+                err = path + ": not a list of token ids";
+                return false;
+            }
+            v.push_back(id);
+            p = next;
         }
         if (!v.empty()) lines.push_back(std::move(v));
     }

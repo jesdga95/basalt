@@ -92,6 +92,14 @@ __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], ui
 // of an ldmatrix read sit in distinct banks
 __device__ __forceinline__ int um_at(int row, int chunk) { return row * UM_BK + ((chunk ^ ((row >> 1) & 3)) << 3); }
 
+// The weight row staged as column g (0..31) of a block's tile: a warp's 16 columns are its two 8-column MMA tiles, and
+// tile db column c holds d = 4 (c / 2) + 2 db + c % 2, so the lane that owns columns 2 q, 2 q + 1 of both tiles holds
+// the four adjacent d = 4 q .. 4 q + 3.
+__device__ __forceinline__ int um_col(int g) {
+    const int s = g & 15, db = s >> 3, c = s & 7;
+    return (g & 16) + 4 * (c >> 1) + 2 * db + (c & 1);
+}
+
 template <class RT>
 __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ w_up,
                                 const RT* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
@@ -114,7 +122,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int id = tid + i * 256, row = id >> 2, ch = id & 3;
-            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
+            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + um_col(row % UM_BD);
             um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
         }
         um_commit();
@@ -161,8 +169,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                     for (int db = 0; db < 2; ++db) um_mma(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
         }
     }
-    // the mix: a thread holds tokens g and g + 8 of each 16-token tile and columns 2q, 2q + 1 of each 8-column tile,
-    // for every stream
+    // um_col puts the same lane's two pairs next to each other in the residual and output rows.
     const int g = lane >> 2, q = lane & 3;
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
@@ -172,31 +179,35 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
             if (t >= T) continue;
             const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
             const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+            const int d = d0 + wn * 16 + 4 * q;
+            float s4[4] = {};
 #pragma unroll
-            for (int db = 0; db < 2; ++db) {
-                const int d = d0 + wn * 16 + db * 8 + 2 * q;
-                float s0 = 0.0f, s1 = 0.0f;
+            for (int c = 0; c < HC; ++c) {
+                const float4 r = rv4(R + t * D + c * N + d);
+                const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+                const float rv[4] = {r.x, r.y, r.z, r.w}, wv4[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
-                for (int c = 0; c < HC; ++c) {
-                    const float2 r = rv2(R + t * D + c * N + d);
-                    const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
-                    const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;   // gr_norm_kernel's value
-                    s0 = fmaf(x0, sigm(acc[mt][c][db][rh * 2]), s0);
-                    s1 = fmaf(x1, sigm(acc[mt][c][db][rh * 2 + 1]), s1);
+                for (int j = 0; j < 4; ++j) {
+                    const float x = rv[j] * rsc[c] * wv4[j];
+                    s4[j] = fmaf(x, sigm(acc[mt][c][j >> 1][rh * 2 + (j & 1)]), s4[j]);
                 }
-                s0 /= (float) HC;
-                s1 /= (float) HC;
-                const int64_t i = t * N + d;
-                if (mixed) *reinterpret_cast<float2*>(mixed + i) = make_float2(s0, s1);
-                if (mixed16) {
-                    const uint16_t h0 = bf(s0), h1 = bf(s1);
-                    *reinterpret_cast<uint32_t*>(mixed16 + i) = (uint32_t) h0 | ((uint32_t) h1 << 16);
-                    if (mixed16_lo)
-                        *reinterpret_cast<uint32_t*>(mixed16_lo + i) =
-                            (uint32_t) bf_lo(s0, h0) | ((uint32_t) bf_lo(s1, h1) << 16);
-                }
-                if (mixed_h) *reinterpret_cast<uint32_t*>(mixed_h + i) = (uint32_t) hf(s0) | ((uint32_t) hf(s1) << 16);
             }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s4[j] /= (float) HC;
+            const int64_t i = t * N + d;
+            if (mixed) *reinterpret_cast<float4*>(mixed + i) = make_float4(s4[0], s4[1], s4[2], s4[3]);
+            if (mixed16) {
+                const uint16_t h0 = bf(s4[0]), h1 = bf(s4[1]), h2 = bf(s4[2]), h3 = bf(s4[3]);
+                *reinterpret_cast<uint2*>(mixed16 + i) = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16),
+                                                                    (uint32_t) h2 | ((uint32_t) h3 << 16));
+                if (mixed16_lo)
+                    *reinterpret_cast<uint2*>(mixed16_lo + i) =
+                        make_uint2((uint32_t) bf_lo(s4[0], h0) | ((uint32_t) bf_lo(s4[1], h1) << 16),
+                                   (uint32_t) bf_lo(s4[2], h2) | ((uint32_t) bf_lo(s4[3], h3) << 16));
+            }
+            if (mixed_h)
+                *reinterpret_cast<uint2*>(mixed_h + i) = make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
+                                                                    (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
         }
 }
 template <class RT>
@@ -227,13 +238,6 @@ __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], ui
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-// The weight row staged as column g (0..31) of a block's tile: a warp's 16 columns are its two 8-column MMA tiles, and
-// tile db column c holds d = 4 (c / 2) + 2 db + c % 2, so the lane that owns columns 2 q, 2 q + 1 of both tiles holds
-// the four adjacent d = 4 q .. 4 q + 3.
-__device__ __forceinline__ int um_col(int g) {
-    const int s = g & 15, db = s >> 3, c = s & 7;
-    return (g & 16) + 4 * (c >> 1) + 2 * db + (c & 1);
 }
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
 template <bool F8>

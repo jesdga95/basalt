@@ -594,6 +594,7 @@ __device__ void top_select_f32_sampled(SampShared& sm, const float* __restrict__
     }
 
     // Compact exact `take` unique indices, then sort ascending via 11-bit MSB bucket sort (safe bitonic fallback).
+    __syncthreads();   // with n_gt == take no barrier came since the count was read: a warp still reading it must not see the clear
     if (tid == 0) sm.n_gt = 0u;
     __syncthreads();
     const bool use_hist = (take <= 2048u);

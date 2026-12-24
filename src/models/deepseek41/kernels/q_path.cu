@@ -31,38 +31,56 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-// y = x * rsqrt(mean(x^2) + eps) * w, in place, one block per row, and y's q8_1 blocks (n is a multiple of 32: a warp
-// holds whole blocks).
-__global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* w, int n, float eps,
-                                                            kernels::Q81Fm* xq) {
-    float* row = x + (size_t) blockIdx.x * n;
+// Stage: y = x * rsqrt(mean(x^2) + eps) * w, in place, one block per row, and y's q8_1 blocks (kAttnQRank = 5 * 256).
+__device__ __forceinline__ void rms_norm_1280_row(float* row, const float* w, float eps, size_t block0,
+                                                  kernels::Q81Fm* __restrict__ xq) {
+    static_assert(kAttnQRank == 5 * 256, "5 elements per thread");
+    const int tid = (int) threadIdx.x;
+    float v[5];
     float ss = 0.f;
-    for (int i = threadIdx.x; i < n; i += 256) ss = fmaf(row[i], row[i], ss);
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const float xk = row[tid + k * 256];
+        v[k] = xk;
+        ss = fmaf(xk, xk, ss);
+    }
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
     __shared__ float part[8];
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
+    if ((tid & 31) == 0) part[tid >> 5] = ss;
     __syncthreads();
     float tot = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) tot += part[i];
-    const float scale = rsqrtf(tot / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float y = row[i] * scale * w[i];
+    const float scale = rsqrtf(tot / (float) kAttnQRank + eps);
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int i = tid + k * 256;
+        const float y = v[k] * scale * __ldg(w + i);
         row[i] = y;
-        kernels::q8_1_store_fm(y, xq, ((size_t) blockIdx.x * n + i) / 32, threadIdx.x & 31);
+        kernels::q8_1_store_fm(y, xq, block0 + (size_t) (i >> 5), tid & 31);
     }
+}
+
+__global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* __restrict__ w, float eps,
+                                                            kernels::Q81Fm* __restrict__ xq) {
+    const size_t row_idx = (size_t) blockIdx.x;
+    rms_norm_1280_row(x + row_idx * kAttnQRank, w, eps, row_idx * (kAttnQRank / 32), xq);
 }
 
 }  // namespace
 
 size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kAttnQRank, n_tokens); }
 
+void q_latent_norm(const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
+    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, w.rms_eps,
+                                                                      static_cast<kernels::Q81Fm*>(qr_q8_1));
+}
+
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
     kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
-    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, kAttnQRank, w.rms_eps,
-                                                                       static_cast<kernels::Q81Fm*>(qr_q8_1));
+    q_latent_norm(w, n_tokens, qr, qr_q8_1, stream);
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,

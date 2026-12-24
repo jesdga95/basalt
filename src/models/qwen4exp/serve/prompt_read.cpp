@@ -75,13 +75,9 @@ struct Engine::LoanEvents {
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
-    for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
-            return false;
-        if (assign) rt_.host_res[(size_t) i] = slot;
-    }
+    if (!p.cache->refill_queued(*rt_.srcp, p.lent, e)) return false;
+    if (assign)
+        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
     return true;
 }
 
@@ -141,10 +137,12 @@ bool PromptRead::refill(std::string& e) {
 }
 
 bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
-    // Only the single-slot doorbell path is known to send a temporarily missing expert to the CPU.
+    // Only the doorbell path is known to send a temporarily missing expert to the CPU. A multi-slot server
+    // takes the async return too, but every window then waits for the return's full publication before it
+    // routes (batch.cpp, solo.cpp), so no window sees a temporarily missing expert.
     LoanReturn& job = loan_return_;
     if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
-        o.batch > 1 || o.no_pool || o.diag_fixed_experts ||
+        o.no_pool || o.diag_fixed_experts ||
         turns || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
         d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
         srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
@@ -206,8 +204,26 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
         return;
     }
     const auto& layout = basalt::kernels::cpu::expert_layout();
+#ifdef BASALT_TEST_INJECTION
+    // Test-only failure injection (BASALT_TEST_INJECTION builds only): BASALT_TEST_LOAN_FAIL_BATCH=N
+    // fails the copies of batch N (0-based) as if a fill had errored there, for the multi-slot
+    // loan-return regression test. Malformed values parse as unset, never as batch 0.
+    static const long fail_batch = [] {
+        const char* v = std::getenv("BASALT_TEST_LOAN_FAIL_BATCH");
+        if (v == nullptr || *v == '\0') return -1L;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return (end != v && *end == '\0') ? parsed : -1L;
+    }();
+#endif
     size_t batch = 0;
     for (size_t first = 0; first < job.state.entries.size();) {
+#ifdef BASALT_TEST_INJECTION
+        if (static_cast<long>(batch) == fail_batch) {
+            job.copy_error = "injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)";
+            break;
+        }
+#endif
         const size_t last = loan_return_batch_end(first, job.state.entries.size());
         for (size_t i = first; i < last; ++i) {
             const auto& [expert, slot] = job.state.entries[i];
@@ -240,6 +256,10 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
 
 bool Engine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
+    if (auto latched = latched_loan_return_error(wait, o.batch > 1, job.failed)) {
+        e = *latched;
+        return false;
+    }
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
     cudaError_t upload_error = cudaSuccess;
@@ -252,6 +272,8 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
         }
         return !job.residency_pending;
     };
+    bool copy_failed = false;
+    std::string copy_error_text;
     if (!job.state.active()) {
         if (upload()) return true;
     } else {
@@ -259,6 +281,9 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
         const size_t total = job.state.entries.size();
         if (const auto restored = job.state.finish(wait, events, host_res, upload)) {
             const std::string& copy_error = job.copy_error.empty() ? events.error : job.copy_error;
+            copy_failed = !copy_error.empty();
+            copy_error_text = copy_error;
+            if (copy_failed) job.failed = copy_error;
             if (!copy_error.empty() || upload_error != cudaSuccess) {
                 basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
                                   *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
@@ -271,6 +296,14 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
             job.windows = 0;
             job.tail = nullptr;
             job.copy_error.clear();
+        }
+    }
+    // A multi-slot window was promised the whole publication; a failed copy leaves experts missing, so the
+    // turn fails instead of routing around them (the single-slot partial path still warns and continues).
+    if (copy_failed) {
+        if (auto latched = latched_loan_return_error(wait, o.batch > 1, copy_error_text)) {
+            e = *latched;
+            return false;
         }
     }
     if (!job.residency_pending) return true;
@@ -328,6 +361,13 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // an idle engine.
     beside_ = false;   // a read owns the card: the slots wait for it (the shared engine reads one prompt at a time)
     if (rt_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+    // Idle conversations parked for this read still back their cells, because a loan was out. A part longer than the loan's
+    // chunk gives the loan back and takes that room before it plans its own.
+    if (rt_.stages.empty() && tokens > rt_.o.prefill_chunk && rt_.trims_due()) {
+        if (!refill(e)) return false;
+        rt_.trims_due_apply();
+        rt_.room_take();
+    }
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);

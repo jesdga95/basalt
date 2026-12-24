@@ -9,6 +9,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <algorithm>
+#include <vector>
 
 namespace basalt::prefill {
 using namespace detail;
@@ -99,14 +100,18 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
         }
         t.n = e - e0;
         if (k > k0) {   // one copy stream, in order: the batch's last blob covers the others
-            wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         core::progress_beat();
         mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, m.cs);
+        if (chunk.expert_steps) {
+            std::vector<int32_t> of((size_t) t.n);
+            for (int i = 0; i < t.n; ++i) of[(size_t) i] = e0 + i;
+            chunk.adapt_experts(l, of.data(), t.n, T * K * t.n / E, off_dev + e0, p.hf, basalt::adapter::Num::F32, 0, m.Dm, basalt::adapter::Num::F32);
+        }
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
-            cudaEventRecord(m.used[rel], m.cs);
+            if (!chunk.record_used(rel, m.cs)) return false;
             for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);
@@ -115,9 +120,9 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
     return true;
 }
 
-void Prefill::Run::Chunk::Experts::Group::mx8_flush() {
-    if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+bool Prefill::Run::Chunk::Experts::Group::mx8_flush() {
+    if (fp4_n == 0) return true;
+    if (gg_nslots > 0 && !experts.chunk.wait_copy(gg_slots[gg_nslots - 1])) return false;
     const Mx8Ptrs p = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
     mxfp8::BlobTable t;
     t.n = fp4_n;
@@ -125,13 +130,16 @@ void Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     // prepare_products' absolute bounds of the walk's experts: the group's rows are contiguous
     const int64_t rows = m.bounds_host[fp4_j0 + (size_t) fp4_n] - m.bounds_host[fp4_j0];
     mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, m.cs);
+    chunk.adapt_experts(l, order.data() + fp4_j0, t.n, rows, m.bounds_dev + fp4_j0, p.hf, basalt::adapter::Num::F32, 0, m.Dm,
+                        basalt::adapter::Num::F32);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
-        cudaEventRecord(m.used[rel_slot], m.cs);
+        if (!experts.chunk.record_used(rel_slot, m.cs)) return false;
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel_slot;
         gg_nslots = 0;
     }
     fp4_n = 0;
+    return true;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_mx8(size_t j, const uint8_t* blob_dev, int slot) {
@@ -141,8 +149,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mx8(size_t j, const uint8_t* b
     // groups of MMQ_GROUP experts in the staged and resident walks (the staging ring holds two groups, each copy
     // waited for before its expert joins); the streamed walk gives each slot back after its own expert
     if (!stream_all && j % MMQ_GROUP != MMQ_GROUP - 1 && j + 1 < order.size()) return true;
-    mx8_flush();
-    return true;
+    return mx8_flush();
 }
 
 }  // namespace basalt::prefill
