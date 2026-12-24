@@ -236,8 +236,13 @@ Serve `bench.sh` (the second pass of a server), RTX 5090 at 400 W with an RTX 50
 
 ### STQ `4.000 bpw` pack
 
-`basalt-bench` (`-p 8192 -t conv,struct,prose --seed 1 --kv fp8 --max-context 16384`, DFly2 on, 2× RTX 5070 Ti 16 GB at
-300 W):
+Production `v2` (`Hy4-Flash-STQ-4.000bpw-v2.basalt`, SHA-256 `f0ab6e8d…`, 2× RTX 5070 Ti 16 GB `split`, `--kv fp16`, DFly2 on,
+5,945 VRAM slots, 71.2 GiB RAM, 0% disk spill): `pp8192` 1,441 tok/s, `pp16384` 1,801 tok/s, decode `conv` 52.0 / `struct`
+95.9 / `prose` 51.9 tok/s (DFly2 acceptance 73.5% / 98.2% / 59.8%); 100-chunk wikitext gate (`hy4flash-bf16-base.kld`, `--kv
+fp16`): mean KLD 0.1601 (median 0.0220), top-1 87.82%, PPL 19.83 (BF16 18.42).
+
+Archived `v1` (`Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt`, SHA-256 `661502de…`, Git tag `v1`) placement comparison across modes
+(`basalt-bench -p 8192 -t conv,struct,prose --seed 1 --kv fp8 --max-context 16384`, DFly2 on, 2× RTX 5070 Ti 16 GB at 300 W):
 
 | Mode | VRAM slots (GPU 0 + peer) | RAM tier | `pp8192` | `conv` | `struct` | `prose` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -245,6 +250,7 @@ Serve `bench.sh` (the second pass of a server), RTX 5090 at 400 W with an RTX 50
 | 2-GPU `split` | 5,945 | 71.2 GiB | 1,464.7 tok/s | **59.5 tok/s** | **115.3 tok/s** | **61.1 tok/s** |
 | 2-GPU `peer` | 5,740 (1,476 + 4,264) | 56.8 GiB | **1,518.0 tok/s** | 43.0 tok/s | 59.8 tok/s | 44.2 tok/s |
 
-100-chunk wikitext gate (`split`): mean KLD 0.1741 (median 0.0241), top-1 87.05%, PPL 19.66 (BF16 18.42); 20-chunk gate
-(`peer`): mean KLD 0.1830 (median 0.0228), top-1 88.10%, PPL 19.38 (BF16 17.60); verified with `--vision dynamic`,
-continuous batching (`--max-running 2`), and a 26K-token needle pass ([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)).
+Archived `v1` wikitext gate (`--kv fp8`): 100 chunks (`split`) mean KLD 0.1741 (median 0.0241), top-1 87.05%, PPL 19.66 (BF16
+18.42); 20 chunks (`peer`) mean KLD 0.1830 (median 0.0228), top-1 88.10%, PPL 19.38 (BF16 17.60); verified with `--vision
+dynamic`, continuous batching (`--max-running 2`), and a long-context needle pass
+([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)).

@@ -120,7 +120,7 @@ dual 16 GB Blackwell split):
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 25L-Q6_K / 16L-NVFP4 | 169.6 GiB | 100.0 GiB (107.2) | 0.13973 | 0.01590 | 2.4752 | 89.29% | 0.21104 |
 | 25L-Q5_K / 16L-Q4_K-Q5_K | 159.7 GiB | 91.0 GiB (98.2) | 0.14435 | 0.01673 | 2.4083 | 88.86% | 0.21779 |
-| [STQ-Trellis 4.000 bpw (`v2`)](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | 138.6 GiB | 69.6 GiB (79.6) | 0.16009 | 0.02198 | 2.5586 | 87.82% | - |
+| [STQ-Trellis 4.000 bpw (`v2`, `--kv fp16`)](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | 138.6 GiB | 69.6 GiB (79.6) | 0.16009 | 0.02198 | 2.5586 | 87.82% | - |
 | Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | 0.209 | - | ~3.21 | 86.14% | - |
 | 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | 0.23735 | 0.03671 | 3.7949 | 85.08% | 0.32346 |
 
@@ -161,17 +161,20 @@ multi-domain Hessian-calibrated STQ-Trellis coding (uniform 4.000 bpw, activatio
 BF16 dense trunk, SigLIP2 vision tower, E4M3 Engram table and DFly2 drafter as published.
 SHA-256 `f0ab6e8d9929df6c2cc9a32eea3d679359deb81abfd7ce0eeed274ddbfd53be8` *(superseded `v1` archived under tag `v1`)*.
 
-Measured against the BF16 reference (`hy4flash-bf16-base.kld`, 25,500 rows, `--kv fp16`, DFly2 on) and the 36-conversation
-multi-domain suite (13,334 assistant rows vs. `Q5_K/Q4_K` reference):
+Measured against the BF16 wikitext reference (`hy4flash-bf16-base.kld`, 100 chunks / 25,500 rows, T 1, dual 16 GB Blackwell
+`split`, 5,945 VRAM slots, 0% disk spill). The archived `v1` (`FullLDLQ`) pack is listed separately because it was measured with
+`--kv fp8` on an earlier build:
 
-| Pack / Gate | Chunks / Rows | Mean KLD | Median KLD | p99 KLD | Top-1 | PPL (Ref) |
-|---|---:|---:|---:|---:|---:|---:|
-| STQ `4.000 bpw` `v2` (WikiText-2 vs. BF16) | 100 / 25,500 | 0.1601 | 0.0220 | 2.559 | 87.82% | 19.83 (18.42) |
-| STQ `4.000 bpw` `v2` (Multi-Domain vs. `Q5_K/Q4_K`) | 36 / 13,334 | 0.0135 | 0.000047 | - | 97.05% | 1.0098x |
-| STQ `4.000 bpw` `v1` (WikiText-2 vs. BF16, archived) | 100 / 25,500 | 0.1741 | 0.0241 | 2.870 | 87.05% | 19.66 (18.42) |
+| Pack (SHA-256 prefix) | KV | Mean KLD | Median KLD | p99 KLD | Top-1 | PPL (BF16 base) |
+|---|---|---:|---:|---:|---:|---:|
+| `Hy4-Flash-STQ-4.000bpw-v2.basalt` (`f0ab6e8d`) | `fp16` | 0.1601 | 0.0220 | 2.559 | 87.82% | 19.83 (18.42) |
+| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` (`661502de`, archived `v1`) | `fp8` | 0.1741 | 0.0241 | 2.870 | 87.05% | 19.66 (18.42) |
 
-16K loop stability (0 severe loops across 8/8 tests with loop-guard off, including greedy `temp=0.0`), live `--vision dynamic`,
-parallel tool calls (2/2), and an 18.3K-token needle-in-a-haystack pass (`temp=0.0`) all pass. The prompt path's arithmetic:
+Separately (not a BF16 comparison), a 36-conversation multi-domain teacher-forced probe (`13,334` assistant rows, `--kv fp16`)
+scored `v2` against the `25L-Q5_K / 16L-Q4_K-Q5_K` hybrid pack at mean KLD `0.0135` (median `0.000047`), top-1 `97.05%`, PPL
+ratio `1.0098x` (archived `v1`: mean KLD `0.0155`, top-1 `96.85%`, PPL ratio `1.0120x`). Live `--vision dynamic`, parallel tool
+calls (`2/2`), continuous batching (`--max-running 2`), and an 18.3K-token needle-in-a-haystack check (`temp=0.0`) all pass.
+The prompt path's arithmetic:
 experts of 24 rows or fewer run fused over the compressed blob (fp32 activations, fp32 sums); larger experts dequantize to
 FP16 and run the gate/up GEMM, the clamped SwiGLU (limit 10) and the down GEMM in FP16 with fp32 sums; a `peer` chunk may
 take the activations in FP16 for the second card's copies. Throughput on dual 16 GB Blackwell split (`--kv fp16`, DFly2 on,

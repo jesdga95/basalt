@@ -41,6 +41,9 @@ constexpr uint64_t kBlobRate36 = 2009088;
 // rate 40 (200) and rate 64 (212): 1536 * 1536 * n / 128 per matrix, the same tail.
 constexpr uint64_t kBlobRate40 = 2230272;
 constexpr uint64_t kBlobRate64 = 3557376;
+// sub-24 rate 16 (type 213) and W18 rate 56 (type 223): 18432 * (3 * n + 1).
+constexpr uint64_t kBlobRate16Sub24 = 903168;
+constexpr uint64_t kBlobRate56W18 = 3115008;
 
 }  // namespace
 
@@ -150,6 +153,27 @@ int main() {
     check(basalt::kernels::cpu::native_fmt(212, 212, 1536, 1536, f4, err, 10.0f) && f4.bytes == kBlobRate64 &&
               f4.swiglu_limit == 10.0f,
           "PAIR1: rate 64 (4.000 bpw) at the hand-computed size with clamp");
+    basalt::kernels::cpu::NativeFmt f5;
+    check(basalt::kernels::cpu::native_fmt(213, 213, 1536, 1536, f5, err, 10.0f) && f5.bytes == kBlobRate16Sub24 &&
+              f5.swiglu_limit == 10.0f,
+          "PAIR1 sub-24: type 213 (n=16, 1.000 bpw) at hand-computed size");
+    basalt::kernels::cpu::NativeFmt f6;
+    check(basalt::kernels::cpu::native_fmt(223, 223, 1536, 1536, f6, err, 10.0f) && f6.bytes == kBlobRate56W18 &&
+              f6.swiglu_limit == 10.0f,
+          "PAIR1 W18: type 223 (n=56, 3.500 bpw) at hand-computed size");
+    const std::string v8_w18 =
+        "# experts v8\n"
+        "4 213 213 0 3115008 213\n"
+        "5 223 223 10000000 3115008 223\n"
+        "e 4 0 213 213 213 903168\n"
+        "e 4 1 196 196 196 1787904\n"
+        "e 4 2 223 223 223 3115008\n"
+        "e 4 3 223 223 223 3115008\n"
+        "e 5 0 223 223 223 3115008\ne 5 1 223 223 223 3115008\n"
+        "e 5 2 223 223 223 3115008\ne 5 3 223 223 223 3115008\n";
+    check(parse_experts_layout(v8_w18, g, section, out, err) && out[4].gu_type_of(0) == 213 &&
+              out[4].gu_type_of(2) == 223 && out[4].blob_bytes == kBlobRate56W18,
+          "v8: mixed sub-24 (213), W16 (196), and W18 (223) layout parsed");
 
     // The STQ peer prefill split planner: symmetric dual-GPU rate balancing at Hy4's 1536-wide latent.
     {
