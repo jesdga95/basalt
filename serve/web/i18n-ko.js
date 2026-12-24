@@ -309,6 +309,8 @@ window.BASALT_LOCALES.ko = {
   "cfg.discard": "저장 안 함",
   "cfg.edit": "편집",
   "cfg.leave": "편집 내용을 저장하지 않고 닫을까요?",
+  "chat.statIn": "입력 {n}",
+  "chat.statOut": "출력 {n}",
   "chat.statTokens": "{n} 토큰",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

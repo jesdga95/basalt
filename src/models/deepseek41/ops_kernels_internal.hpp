@@ -113,6 +113,8 @@ struct CardScratch {
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
+    int32_t* ad_rows = nullptr;                      // with adapters: each window row's,
+    float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
     bool experts = false;
     bool has_exl3 = false, has_gguf = false, has_v8 = false;
@@ -289,6 +291,11 @@ public:
         return shared_impl(il, 1, x, out, stream, err);
     }
     bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
+    void set_adapter(int adapter) override { adapter_ = adapter; }
+    void stage_adapters(std::span<const int32_t> rows, void* stream) override;
+    void adapt_window(int il, At at, const float* x, float* y, int rows, void* stream) override { adapt(il, {{at, y}}, x, rows, 0, stream); }
+    bool adapts_chunk(int il, At at) const override { return adapter_ >= 0 && m_.adapters()->host(place_of(il, at), adapter_) != nullptr; }
+    void adapt_chunk(int il, At at, const float* x, float* y, int64_t rows, void* stream) override;
 
 private:
     /// The rows layer `il`'s caches hold for `positions` positions.
@@ -298,6 +305,10 @@ private:
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;
     }
     bool shared_iws(size_t bytes);
+    /// An adapter of the window's rows changes `at`.
+    bool touched(int il, At at) const { return adapted_ && m_.adapters()->touches(place_of(il, at)); }
+    /// A window's steps on scratch CardScratch::ad_z[region].
+    void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int rows, int region, void* stream);
     bool alloc(void** p, size_t bytes);
     static bool oom(std::string& err);
 
@@ -343,6 +354,8 @@ private:
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;
+    int adapter_ = -1;       // the conversation's
+    bool adapted_ = false;   // the window's rows have adapters
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;

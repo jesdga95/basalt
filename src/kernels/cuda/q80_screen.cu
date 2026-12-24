@@ -422,6 +422,7 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
             if (tid < 256) f.hist[tid] = 0;
             __syncthreads();
             const unsigned long long want = f.want;
+            const int need = f.need;   // snapshot before the histogram barrier and winning lane's update
             for (int i = tid; i < nc; i += 512) {
                 const float2 c = __ldcg(&cand[i]);
                 if (!(c.x > ninf && c.x >= lo)) continue;
@@ -439,7 +440,7 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
                     const int v = __shfl_up_sync(0xffffffffu, incl, o);
                     if (lane >= o) incl += v;
                 }
-                const int need = f.need, excl = incl - sum;
+                const int excl = incl - sum;
                 if (excl < need && incl >= need) {
                     int a = excl, j = 0;
                     while (a + b[j] < need) a += b[j++];
