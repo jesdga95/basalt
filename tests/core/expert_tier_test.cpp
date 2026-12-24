@@ -165,9 +165,16 @@ int main() {
         core::ExpertTier::Reserve reserve;
         bool ok = tier.open(reserve, h_rows, plan, err);
         if (ok) {
+            const auto* host = tier.host_blob(0, kSlots);
+            CHECK(host && !tier.pinned_blob(0, kSlots));
             core::Loader loader;
             ok = loader.run(plan, err);
-            if (ok) CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // attach records CUDA pinning
+            // The loader may register a completed layer before attach.
+            if (ok && host) {
+                cudaPointerAttributes attr{};
+                CHECK(cudaPointerGetAttributes(&attr, host) == cudaSuccess);
+                CHECK(tier.pinned_blob(0, kSlots) == (attr.type == cudaMemoryTypeHost ? host : nullptr));
+            }
             if (ok) ok = tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
