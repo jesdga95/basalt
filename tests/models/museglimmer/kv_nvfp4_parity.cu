@@ -301,12 +301,13 @@ void prompt(int64_t pos0, int rows) {
 
 
 // ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
-enum class Stage { Expanded, Inline, HostRaw, HostStrided };
+enum class Stage { Expanded, Inline, HostRaw, HostStrided, DevicePacked };
 void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0, int64_t rows,
-                           const char* kind, Stage stage, int64_t stage_cells = 0) {
+                           const char* kind, Stage stage, int64_t stage_cells = 0, bool prefetched = false) {
     const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
     const bool raw = stage == Stage::HostRaw;
-    const int64_t stride = raw ? cb : cb * 26;   // contiguous or interleaved K+V across 13 global layers
+    const bool packed = raw || prefetched || stage == Stage::DevicePacked;
+    const int64_t stride = packed ? cb : cb * 26;   // contiguous or interleaved K+V across 13 global layers
     std::mt19937 g(313 + (unsigned) kt + (unsigned) window + (unsigned) pos0);
     std::normal_distribution<float> nd(0.f, 0.25f);
     std::uniform_int_distribution<int> bd(1, 254);
@@ -350,6 +351,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     const int64_t cells = std::min<int64_t>(cap, pos0 + rows);
     // Exercise the host dispatch on device allocations. A strided cache cannot take the packed copy.
     a.host_vmm = raw || stage == Stage::HostStrided;
+    a.prefetched = prefetched;
     const size_t stage_bytes = raw ? (size_t) cells * cb : (size_t) (stage_cells ? stage_cells : cells) * KV * HD * sizeof(__half);
     const size_t state_bytes = (size_t) rows * H * 4 * 2 * sizeof(float);
     void *sk = nullptr, *sv = nullptr, *state = nullptr;
@@ -390,7 +392,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     state_fallback_ok = state_fallback_ok &&
                         (state_fallback.empty() || std::memcmp(state_fallback.data(), oi.data(), q.size() * sizeof(float)) == 0);
     bool planes_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
-    if (stage == Stage::Inline) planes_ok = untouched(sk) && untouched(sv);
+    if (stage == Stage::Inline || stage == Stage::DevicePacked) planes_ok = untouched(sk) && untouched(sv);
     if (raw) {
         const auto copied = [&](const void* plane, const std::vector<uint8_t>& cache) {
             const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
@@ -402,7 +404,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     std::snprintf(what, sizeof what, "prompt bits, staging and fallback (%s, %s)", label, kind);
     const bool finite = std::all_of(os.begin(), os.end(), [](float x) { return std::isfinite(x); });
     check(eq && fallback_ok && state_fallback_ok && planes_ok && finite, what);
-    if (stage_cells && cells <= 4096) {
+    if ((stage_cells || prefetched) && cells <= 4096) {
         const auto decoded = [&](const std::vector<uint8_t>& cache) {
             std::vector<float> values((size_t) cells * KV * HD);
             for (int64_t c = 0; c < cells; ++c) {
@@ -425,7 +427,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
             }
             return values;
         };
-        std::snprintf(what, sizeof what, "multi-stage %s against the double reference", label);
+        std::snprintf(what, sizeof what, "%s, %s against the double reference", label, kind);
         prompt_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, what);
     }
     if (window == 0) {   // the chunk in two parts
@@ -527,6 +529,8 @@ int main(int argc, char** argv) {
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 128, "expanded ring wrap", Stage::Expanded);
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 3971, 128, "expanded ring partial tile", Stage::Expanded);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short global", Stage::Inline);
+        if (c.kt != mg::KvType::I8)
+            prompt_staged_bitwise(c.kt, c.label, 0, 4155, 4096, 59, "other prefetched format", Stage::Inline, 0, true);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short packed host", Stage::HostRaw);
         prompt_staged_bitwise(c.kt, c.label, 0, 4096, 3968, 128, "global, small planes", Stage::Expanded, 256);
         prompt_staged_bitwise(c.kt, c.label, 0, 106496, 106367, 129, "global, exact fit", Stage::Expanded);
@@ -540,6 +544,20 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Prefix and tail together on device. Exercise one and two positions per block and both sides of a wave.
+    int dev = 0, sms = 0;
+    ck(cudaGetDevice(&dev));
+    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    const auto short_stage = sms == 170 ? Stage::Expanded : Stage::Inline;
+    const auto i8 = mg::KvType::I8;
+    prompt_staged_bitwise(i8, "int8", 0, 4095, 4036, 59, "prefetched, below threshold", Stage::Inline, 0, true);
+    prompt_staged_bitwise(i8, "int8", 0, 4096, 4037, 59, "prefetched, exact threshold", short_stage, 0, true);
+    for (int rows : {1, 47, 65, 85, 86, 127, 128, 129, 169, 170, 171})
+        prompt_staged_bitwise(i8, "int8", 0, 8193 + rows, 8193, rows, "prefetched, partial tile",
+                               rows >= 128 ? Stage::Expanded : short_stage, 0, true);
+    prompt_staged_bitwise(i8, "int8", 0, 8192, 4096, 65, "partial cache", Stage::Inline, 0, true);
+    prompt_staged_bitwise(i8, "int8", 2048, 4128, 4063, 65, "ring", Stage::Inline, 0, true);
+    prompt_staged_bitwise(i8, "int8", 0, 4155, 4096, 59, "packed device cache", Stage::DevicePacked);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "strided host, partial block", Stage::HostStrided, 256);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);
