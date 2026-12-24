@@ -10,7 +10,7 @@ import uuid
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, media_of
+from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed
@@ -439,7 +439,7 @@ class RawRoutes:
         """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
-        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        tools, _, _ = self.svc.chat_tools(req.get("tool_choice"), tools)
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
@@ -449,7 +449,7 @@ class RawRoutes:
     def _count_tokens(self, req):
         """Anthropic's token count: include visual rows without generating a reply."""
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+        tools, _, force = self.svc.chat_tools(req.get("tool_choice"), tools)
         stop_strings(req)                                 # same 400 as the request itself
         kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted
         kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
