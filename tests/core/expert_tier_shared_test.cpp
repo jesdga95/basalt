@@ -10,6 +10,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/shared_ram.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
@@ -21,7 +22,6 @@
 #include <fstream>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 using namespace basalt;
@@ -266,7 +266,7 @@ int main() {
         CHECK(checked > 0);
     };
 
-    const std::string token = "basalt-tier-shared-test-" + std::to_string((long long) getpid());
+    const std::string token = "basalt-tier-shared-test-" + std::to_string((long long) platform::process_id());
     uint64_t owner_hash = 0;
     auto churn = [&](core::ExpertTier& tier, uint64_t seed) {
         Lcg r{seed};
