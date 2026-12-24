@@ -135,6 +135,38 @@ bus copies and CPU. The CPU pool's GB/s measures its own expert batches. Check t
 tokens per second too, since the CPU and GPUs work concurrently. The [original Hy4-flash speed
 figures](#speed) use a warmed server, so use the same benchmark and warm-up for both packs.
 
+#### Q6_K CPU scheduling with DFly2.1
+
+On a Core Ultra 9 285K the shared CPU expert kernels use AVX-VNNI for a single Q6_K token.
+For multiple tokens on the same expert, CPUs with AVX-VNNI-INT8 can reuse centered weights
+across signed dot products. Hybrid CPUs split Q6_K batches into smaller pieces so faster cores
+can take more work. The pack and its activation format stay the same.
+
+In `kq_cpu_rows_test --bench` (one thread, 1,024 × 5,120 weights, median of five),
+two tokens took 158.2 µs at 27.19 GB/s with AVX-VNNI and 148.0 µs at 29.05 GB/s
+with signed dots. One token took 95.4 and 99.7 µs respectively. This is why the
+dispatcher keeps the single-token specialization. Both kernels matched ggml bit for bit.
+
+The table compares `c7d05afe2` (A) and `6fea3910d` (B) in run order. Use the two-GPU
+command above with `--spec 8`, `--kv fp16`, 15 workers, 768 MiB reserved on **each** GPU
+(`--vram-reserve-mib 768 --peer-reserve-mib 768`), 3,731 main copies and promotions enabled
+(omit `--diag-tier-frozen`). Each run started with 861 peer experts. The RTX 5090 and RTX 5060 Ti
+had power limits of 475 W and 180 W. Each workload column gives tok/s, ms/window and passes/s.
+
+| Run | Conversation | Prose | CPU pool MB | Batch ms | GB/s |
+| --- | --- | --- | ---: | ---: | ---: |
+| A1 | 50.54 / 38.24 / 26.15 | 54.98 / 26.85 / 37.25 | 1,516,896 | 27,606.3 | 54.9 |
+| B1 | 49.70 / 35.65 / 28.05 | 55.62 / 26.51 / 37.73 | 1,649,176 | 29,351.1 | 56.2 |
+| B2 | 50.27 / 35.52 / 28.15 | 55.50 / 26.30 / 38.02 | 1,643,591 | 29,106.8 | 56.5 |
+| A2 | 50.13 / 38.23 / 26.16 | 54.60 / 27.51 / 36.35 | 1,605,004 | 29,323.6 | 54.7 |
+
+The effective rate includes dispatch and host synchronization. It rose 2.8%, though the CPU
+also handled more expert bytes. Conversation acceptance fell from 1,099/1,467 to 1,049/1,478.
+Mean conversation throughput fell 0.7% and prose rose 1.4%. With only two runs per build
+and different token sequences, these small changes may reflect sampling variation.
+In a separate greedy check with frozen placement, all 128 output IDs matched on a
+512-token WikiText prompt.
+
 ### Original Hy4-flash
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
