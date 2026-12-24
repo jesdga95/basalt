@@ -286,6 +286,10 @@ private:
     // Only the STQ path uses these banks. A bank is writable after the last H2D
     // from it, independently of the two device stages consumed by the kernels.
     core::FileReads stq_reads_;
+    // Every other pack's experts from the file: read around the file cache, so a prompt neither copies them through it
+    // nor empties it, and the CPU stays free for the experts in RAM.
+    core::FileReads blob_reads_;
+    bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
     std::vector<const uint8_t*> primed_;

@@ -418,24 +418,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             B.h_w_dn[q] = dst + L.down_off;
         }
         if (!from_file.empty()) {
-            std::atomic<bool> read_ok{true};
-            std::atomic<size_t> next{0};
-            auto worker = [&] {
-                for (size_t i; (i = next.fetch_add(1)) < from_file.size();) {
-                    const int q = from_file[i];
-                    const int e = used[b0 + (size_t) q];
-                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
-                }
-            };
-            std::vector<std::thread> th;
-            for (int i = 1; i < std::min<int>(kReadThreads, (int) from_file.size()); ++i) th.emplace_back(worker);
-            worker();
-            for (std::thread& t : th) t.join();
-            if (!read_ok) {
-                err = "deepseek41: short read of an expert blob";
-                return false;
+            std::vector<core::FileReads::Blob> blobs;
+            for (int q : from_file) {
+                const uint64_t e = (uint64_t) used[b0 + (size_t) q];
+                blobs.push_back({m_.pack().experts_range.offset + el.offset + e * el.blob_bytes, (uint64_t) L.bytes, B.host + slot_ * (size_t) q});
             }
+            if (!read_blobs(blobs, err)) return false;
             for (int q : from_file)
                 if (!stage_ok(cudaMemcpyAsync(destination(q), B.host + slot_ * (size_t) q, L.bytes, cudaMemcpyHostToDevice,
                                               copy_), err)) return false;

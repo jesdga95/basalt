@@ -2,6 +2,8 @@
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include <cstdlib>
+
 namespace basalt::models::deepseek41 {
 
 // The second card that computes layer `tl`'s peer experts in --gpu-mode peer or --gpu-mode split, or null without one.
@@ -655,6 +657,26 @@ void PrefillFfnImpl::stop_prefetch() {
     pf_on_ = false;
 }
 
+bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
+    static const bool cached = std::getenv("LAB_CACHED_READS") != nullptr;   // lab: as before, for comparisons
+    if (cached) {
+        std::atomic<bool> ok{true};
+        std::atomic<size_t> next{0};
+        auto worker = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < blobs.size();)
+                if (!platform::pread_all(m_.experts_fd(), blobs[i].dst, blobs[i].bytes, blobs[i].off)) ok = false;
+        };
+        std::vector<std::thread> th;
+        for (int i = 1; i < std::min<int>(kReadThreads, (int) blobs.size()); ++i) th.emplace_back(worker);
+        worker();
+        for (std::thread& t : th) t.join();
+        return ok;
+    }
+    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    blob_reads_.start(blobs);
+    return blob_reads_.wait(err);
+}
+
 void PrefillFfnImpl::prefetch_loop(int nl) {
     for (int l = 0; l < nl; ++l) {
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
@@ -670,18 +692,12 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             }
             const size_t i1 = std::min(list.size(), i0 + (size_t) room);
             auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
-            std::atomic<bool> ok{true};
-            std::atomic<size_t> next{i0};
-            auto worker = [&] {
-                for (size_t i; (i = next.fetch_add(1)) < i1;) {
-                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
-                }
-            };
-            std::vector<std::thread> th;
-            for (int i = 1; i < std::min<int>(kReadThreads, (int) (i1 - i0)); ++i) th.emplace_back(worker);
-            worker();
-            for (std::thread& t : th) t.join();
+            std::vector<core::FileReads::Blob> blobs;
+            for (size_t i = i0; i < i1; ++i)
+                blobs.push_back({m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes, el.blob_bytes, at(i)});
+            std::string why;
+            const bool ok = read_blobs(blobs, why);
+            if (!ok) basalt::log::error("basalt", "deepseek41: a prompt's experts: %s", why.c_str());
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (!ok) pf_failed_ = true;
             pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;
