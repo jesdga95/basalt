@@ -40,9 +40,15 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         std::string err;
         if (!m_.tier_experts->ready(st_.stream, err)) return fail(m_.o.arch + ": " + err);
     }
-    if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
+    if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) {
+        cells_valid_ = 0;
+        return r;
+    }
     // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
-    if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (cudaStreamSynchronize(st_.stream) != cudaSuccess) {
+        cells_valid_ = 0;
+        return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    }
     return {};
 }
 
@@ -76,6 +82,14 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
         ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
         if (!ss[(size_t) i] || &ss[(size_t) i]->m_ != &m_) return ModelSession::draft_batch(peers, anchors, pos, n, count);
     }
+    struct Cells {
+        const std::vector<Session*>& ss;
+        bool complete = false;
+        ~Cells() {
+            if (!complete)
+                for (Session* s : ss) s->cells_valid_ = 0;
+        }
+    } cells{ss};
     for (int i = 0; i < count; ++i)
         if (!ss[(size_t) i]->done_ && cudaEventCreateWithFlags(&ss[(size_t) i]->done_, cudaEventDisableTiming) != cudaSuccess)
             return fail(m_.o.arch + ": no event");
@@ -159,6 +173,7 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
         }
     cudaEventRecord(ss[0]->done_, s0);
     for (int i = 1; i < count; ++i) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[0]->done_, 0);
+    cells.complete = true;
     return {};
 }
 
@@ -295,8 +310,10 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
         return {};
     }
     if (cudaMemcpyAsync(h, st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                        st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                        st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess) {
+        cells_valid_ = 0;
         return fail(m_.o.arch + ": the drafter failed");
+    }
     for (int k = 0; k < n; ++k) {
         const float* r = h + (size_t) k * kernels::kLogprobStride;
         int32_t id;
