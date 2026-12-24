@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "slot_read.hpp"
 #include "../load/window_rows.hpp"
 #include <utility>
 #include <vector>
@@ -50,14 +51,6 @@ Session::~Session() {
         const basalt::core::OnDevice head(e_.hist_dev);
         cudaFree(bias_buffer_);
     }
-}
-
-uint64_t Session::adapter_id(const std::string& name, bool& known) const {
-    return basalt::adapter::id_of(e_.g.adapters, name, known);
-}
-
-void Session::set_adapter(uint64_t id) {
-    if (e_.g.adapters != nullptr) e_.slot_adapter[(size_t) b_] = e_.g.adapters->by_id(id);
 }
 
 void Session::reset() {
@@ -173,7 +166,7 @@ cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
 bool Session::batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) {
     if (r.pos == 0) clear_drawn();
     if (!e_.commit_settle(err)) return false;
-    return r.pos > 0 || e_.zero_slot(b_, err);
+    return r.pos > 0 ? e_.privatize_slot(b_, r.pos, err) : e_.zero_slot(b_, err, r.n_tokens);
 }
 
 bool Session::batch_forward(const basalt::model::BatchView& v, std::string& err) {
@@ -270,7 +263,8 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {Status::Error, err};
+    if (r.pos > 0 && !e_.privatize_slot(b_, r.pos, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.chain(0).out[r.n_tokens - 1];
@@ -711,7 +705,7 @@ Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     clear_drawn();
     std::string err;
-    if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
+    if (!e_.slot_running_restored(b_, pos, head, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     return {};
 }
 
@@ -805,7 +799,7 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     const Session* f = dynamic_cast<const Session*>(&from);
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
     std::string err;
-    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
+    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     return {};
 }
 
@@ -913,7 +907,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r.pos == 0 && !e_.zero_slot(b_, err, read_positions(0, r.n_tokens, r.total_tokens)))
+        return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
@@ -983,6 +978,7 @@ Session::ExpertCounts Session::expert_counts() const {
     o.lookups = c.lookups;
     o.offloaded = c.offloaded;
     o.files = c.files;
+    o.peer = c.peer;
     return o;
 }
 

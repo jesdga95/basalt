@@ -133,7 +133,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     ra.k = g_.n_used;
     ra.weight_scale = g_.weight_scale;
     if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
-        ra.held = lossy_->held_tabs(il);
+        ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
         ra.prior = lossy_->route_prior();
     }
 

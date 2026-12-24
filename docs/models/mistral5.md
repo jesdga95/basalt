@@ -105,10 +105,16 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+  For text-only loads with one GPU and one running slot, if even two layers of staging cannot fit after loading the weights,
+  the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
+  The context budget and VRAM floor still apply. With `--vision dynamic`, the planner keeps the staging reserve
+  because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
-  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
-  saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
-  question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
+  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
+  server saves the prefix through the newline before a final line of 4 to 64 tokens containing `?`. The prefix must
+  span at least 384 tokens from the user marker and the newline must end a token. After restoring a system prompt of
+  at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
+  1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
@@ -120,6 +126,18 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
+
+### Lending VRAM
+
+With one running slot and a segmented, unfrozen expert cache, the server advertises `vram.elastic` in
+`GET /v1/status`. Send `{"reserve_mib": 5376}` to [`POST /v1/vram`](../running.md#lending-vram-post-v1vram)
+to ask for 5376 MiB of free space on the main card. Wait for the resize to apply before starting the other
+workload. Send `{"reserve_mib": null}` after it finishes to return to the startup reserve.
+
+Raising the reserve above the startup value first backs the slot's full context. A large context leaves fewer
+expert copies to lend and can make the request too large. While the reserve is raised, prompt staging borrows
+from the remaining copies one layer at a time. Long prompts can slow down or fall back to decode windows.
+The reserve is a free-memory target at resize time. Other processes can use that memory.
 
 ## Chat format
 
@@ -134,10 +152,15 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   model always reasons first; `none` asks for `low`.
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
-  call for the model; `none` leaves the tools out of the prompt. In a stream, each call is sent when the next call
+  call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
+  thinking or answer as text. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. This includes a JSON string that swallows a second call header made of the actual
-  `[TOOL_CALLS]` and `[ARGS]` control tokens. Quoting the same characters as ordinary text is fine.
+  to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
+  header, the server keeps any preceding prose and asks the model to try again once in place of the rejected
+  calls. Neither fragment runs. A valid call anywhere in the reply prevents the retry. The retry needs room
+  for the note and at least 64 more tokens, with no forced call or stop strings.
+  If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
+  as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
@@ -204,8 +227,10 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
-  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
+  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
+  three identify a unique next numeric token. The model verifies every token and keeps only the matching
+  prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

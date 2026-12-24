@@ -494,6 +494,8 @@ def test_repo_the_lockup_image_belongs_to_the_models_whose_tests_read_it(repo_ow
 
 @pytest.mark.parametrize("path", [
     "tools/check_isa_isolation.py",         # the build job runs it
+    "tools/check_spills.py",                # the build job runs it
+    "tools/spill_baseline.txt",             # the data that gate checks against
     "tools/tokenizer.py", "tools/check_benchmarks.py", "tools/iq_fixture.py",
 ])
 def test_repo_tools_the_cpu_tests_or_the_build_run_are_shared(repo_own, path):

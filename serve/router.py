@@ -40,6 +40,7 @@ from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
+from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
@@ -144,6 +145,7 @@ class Router(RouterStatus):
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
+        self.session_dates = SessionDates(POOL_SESSION_LIMIT)   # one pin per session, shared by all replicas
 
     def replicas_for(self, svc):
         return self.pools.get(base_of(svc), (base_of(svc),))
@@ -214,11 +216,6 @@ class Router(RouterStatus):
     @property
     def multi(self) -> bool:
         return max(len(self.services), len(self.registry.slots) if self.registry else 0) > 1
-
-    @property
-    def one_name(self) -> bool:
-        """One model and no adapter entry on it: a request need not name it."""
-        return not (self.multi or self.adapted or self.registry and any(s.adapted for s in self.registry.slots))
 
     @property
     def registering(self) -> bool:

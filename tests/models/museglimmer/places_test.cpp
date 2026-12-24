@@ -2,6 +2,7 @@
 // engine looks it up by, under the names files use; and what a start without one takes. No device.
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
+#include "models/museglimmer/prompt.hpp"
 
 #include <cstdio>
 #include <set>
@@ -36,9 +37,9 @@ int main() {
     const auto& embed = p.list[(size_t) embed_place(g)];
     check(stream.kind == basalt::adapter::Place::Kind::Residual && stream.in == stream.out && embed.layer == -1 && embed.in == g.n_vocab,
           "the residual stream and the embedding");
-    const uint64_t without = attach_bytes(pack, 4096, KvType::I8, 4, false);
+    const uint64_t without = PromptPath::bytes(g, false, false, 0);
     g.adapter_rank = 16;
-    check(attach_bytes(pack, 4096, KvType::I8, 4, false) > without, "only an adapter adds to the scratch");
+    check(PromptPath::bytes(g, false, false, 0) > without, "only an adapter adds to the scratch");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

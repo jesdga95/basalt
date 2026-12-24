@@ -89,7 +89,7 @@ __device__ __forceinline__ void shrink(const F* a, int rank, int in, const X* x,
 template <int R, bool Full, int C, class F, class Y>
 __device__ __forceinline__ void expand_rows(const F* b, const float* bias, float scale, int rank, int out, int lo, int hi, Y* y,
                                             int64_t ld, unsigned mask, const float* z, int64_t z_ld) {
-    constexpr int U = 4;
+    constexpr int U = R * C > 64 ? 2 : 4;   // ranks at a time: the sums of a wide block leave registers for two
     for (int j0 = lo + (int) threadIdx.x; j0 < hi; j0 += C * kThreads) {
         float s[C][R] = {};
         for (int r0 = 0; r0 < rank; r0 += U) {

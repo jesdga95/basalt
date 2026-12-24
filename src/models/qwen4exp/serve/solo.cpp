@@ -146,7 +146,8 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
-    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
+    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e, r.n_tokens))) return {Status::Error, e};
+    if (r.pos > 0 && !privatize_slot(b, r.pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
         make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
         if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
@@ -349,7 +350,8 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     // A sampled solo window verifies against the dedicated solo proposal bank.
     // Only draft() writes that bank. The batch graph writes the session's proposal instead.
     // Restrict the default to native WDDM (StayAwake::supported() is false on Linux and WSL2).
-    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported();
+    // A solo miss can still reuse the session-independent graphs between attention calls.
+    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported() && dflash2.solo_batch_ready(sess, pos);
     uint64_t batch_gen = 0;
     if (use_batch_graph) {
         if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))

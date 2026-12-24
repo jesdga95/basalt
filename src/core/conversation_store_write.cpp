@@ -348,6 +348,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
 }
 
 void ConversationStore::writer() {
+    // Favor foreground reads while allowing saves to progress on a busy drive.
+    platform::low_priority_thread_io();
     for (;;) {
         std::shared_ptr<Job> job;
         // one write at a time: a write() holds the files until it has finished, and one that waits goes first

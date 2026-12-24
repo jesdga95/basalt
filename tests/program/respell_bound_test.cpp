@@ -7,6 +7,7 @@
 #include "basalt/core/conversation_cache.hpp"
 
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -38,11 +39,12 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
-    bool park_current(size_t, int64_t) override { return false; }
+    bool park_current(size_t, int64_t) override { return true; }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
-    bool slot0_solo() const override { return false; }
+    bool solo0 = false;
+    bool slot0_solo() const override { return solo0; }
     void enc_command(const std::string&) override {}
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
@@ -54,10 +56,29 @@ struct TestRequest final : Request {
     using Request::Request;
     using Request::prepare_prompt;
     using Request::respell_prompt;
+    using Request::restore;
+    using Request::geni;
+    using Request::ppl;
     using Request::ids;
     using Request::ids32;
     using Request::n;
+    using Request::req_reply;
+    using Request::reply_drawn;
     using Request::max_new;
+    using Request::resume;
+    using Request::resumed_partial;
+    using Request::resumed_from0;
+    using Request::resumed_chunk;
+    int shift_calls = 0;
+    int64_t shift_delta = 0;
+    void shift_media(int64_t delta) override { ++shift_calls; shift_delta = delta; }
+    std::function<Flow()> on_admit;
+    int32_t restored_first = -1;
+    Flow admit_room() override { return on_admit ? on_admit() : Flow::proceed; }
+    Flow restore_image() override {
+        if (incoming && !incoming->live.ids.empty()) restored_first = incoming->live.ids.front();
+        return Flow::proceed;
+    }
     Flow prepare_image() override { return Flow::proceed; }
     Flow decode() override { return Flow::proceed; }
     Flow set_sampling() override { return Flow::proceed; }
@@ -143,6 +164,253 @@ int main() {
         h.rt.live = {10, 11, 1, 2};
         h.req.respell_prompt();
         CHECK(h.req.n == 6);
+    }
+    {   // A longer spelling before the first image shifts both image positions and preserves their hashes.
+        Harness h({10, 11, 3, 4, 5, 4, 6}, 8);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}, {5, 43}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 8);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5, 4, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}, {6, 43}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    {   // GENI shrink before first image: req_imgs shifts back by -1, hash preserved.
+        Harness h({10, 11, 1, 2, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{4, 42}};
+        h.rt.live = {10, 11, 3};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == -1);
+    }
+    {   // GENI continues a two-token reply. Growing or shrinking its prompt preserves the draw index.
+        for (bool grow : {true, false}) {
+            const std::vector<int32_t> joined = {10, 11, 3, 4, 5, 6, 1, 2};
+            const std::vector<int32_t> split = {10, 11, 1, 2, 4, 5, 6, 1, 2};
+            Harness h(grow ? joined : split, 9);
+            h.opts.image_pad_id = 4;
+            h.req.geni = true;
+            h.req.req_reply = h.req.n - 2;
+            h.rt.req_imgs = {{grow ? 3 : 4, 42}};
+            h.rt.live = grow ? std::vector<int32_t>{10, 11, 1, 2} : std::vector<int32_t>{10, 11, 3};
+            h.req.respell_prompt();
+            CHECK(h.req.n == (grow ? 9 : 8));
+            CHECK(h.req.reply_drawn() == 2);
+            CHECK(h.rt.req_imgs.front().start == (grow ? 4 : 3));
+        }
+    }
+    {   // The held token ab would join the last prompt token a to the first reply token b.
+        Harness h({10, 11, 1, 2, 4, 5}, 6);
+        h.req.req_reply = 3;
+        h.rt.live = {10, 11, 3};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.req.reply_drawn() == 3);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5}));
+    }
+    {   // A prefix ending exactly at the boundary may move it. An empty reply stays empty too.
+        for (int64_t reply : {3, 6}) {
+            Harness h({10, 11, 3, 4, 5, 6}, 7);
+            h.req.req_reply = reply;
+            h.rt.live = {10, 11, 1, 2};
+            h.req.respell_prompt();
+            CHECK(h.req.n == 7);
+            CHECK(h.req.reply_drawn() == 6 - reply);
+        }
+    }
+    {   // GENI with multiple images after respelled text: all image starts shift consistently and keep hashes.
+        Harness h({10, 11, 3, 4, 5, 4, 6}, 8);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}, {5, 99}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 8);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}, {6, 99}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    {   // GENI refusal when media starts earlier than meet.resume: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{2, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{2, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when admit_backed is insufficient: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 6);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when PPL gate is active: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.req.ppl = &basalt::program::PplGate::get();
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        h.req.ppl = nullptr;
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when held text introduces a configured media pad token.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 1;   // ordinary token "a" appears in held={10, 11, 1, 2}
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when an earlier media pad appears before req_imgs.front().start.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.video_pad_id = 11;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when req_imgs is empty but ids contain a configured media pad token.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // Partial/yield resume after respell before first image matches partial_prompt and partial_imgs post-respell.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.opts.prompt_cache = 2;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(1);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {10, 11, 1, 2};
+        h.rt.bs[0].partial = true;
+        h.rt.bs[0].partial_from0 = true;
+        h.rt.bs[0].partial_chunk = 2;
+        h.rt.bs[0].partial_prompt = {10, 11, 1, 2, 4, 5, 6};
+        h.rt.bs[0].partial_imgs = {{4, 42}};
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 4);
+        CHECK(h.req.resumed_partial);
+        CHECK(h.req.resumed_from0);
+        CHECK(h.req.resumed_chunk == 2);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    auto make_parked = [](std::vector<int32_t> toks) {
+        basalt::core::SavedConversation s;
+        s.live.ids = std::move(toks);
+        s.live.state_a.resize(64, 7);
+        s.adapter = 0;
+        basalt::core::ConversationCheckpoint root;
+        root.source = basalt::core::ConversationCheckpoint::kRoot;
+        root.ids = {s.live.ids.front()};
+        root.state_a.resize(64, 7);
+        s.checkpoints = {root};
+        return s;
+    };
+    {   // Deferred admit_room() parks a third conversation and evicts the initially selected RAM entry:
+        // restore() must reselect after admission instead of taking the wrong shifted index.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({1, 2, 3}), 2);
+        h.rt.conversations->put_slot(make_parked({9, 8, 7}), 2);
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.conversations->put_slot(make_parked({5, 6, 7}), 2);   // evicts {1,2,3}, shifts {9,8,7} to index 0
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(admit_calls == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(admit_calls == 1);
+        CHECK(h.req.resume == 0);
+        CHECK(h.rt.live.empty());
+        CHECK(h.req.restored_first == -1);
+    }
+    {   // Deferred admit_room() evicts an unrelated older entry, shifting the matching entry from index 1 to 0:
+        // reselecting after admission takes the matching conversation at its new index.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({9, 8, 7}), 2);
+        h.rt.conversations->put_slot(make_parked({1, 2, 3}), 2);
+        h.req.on_admit = [&] {
+            h.rt.conversations->put_slot(make_parked({5, 6, 7}), 2);   // evicts {9,8,7}, shifts {1,2,3} to index 0
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 3);
+        CHECK(h.rt.live == std::vector<int32_t>({1, 2, 3}));
+        CHECK(h.req.restored_first == 1);
+    }
+    {   // Deferred path clears admit_backed before respell_prompt(): a growing spelling must not be refused
+        // as PastCells, and deferred admit_room() must see and back the grown prompt length.
+        Harness h({10, 3, 4}, 0, 1000);   // "<sys> ab <end>" -> 3 tokens; held {10, 1, 2} grows it to 4 tokens
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({10, 1, 2}), 2);
+        int64_t saw_n = 0;
+        h.req.on_admit = [&] {
+            saw_n = h.req.n;
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.rt.admit_backed == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.n == 4);
+        CHECK(saw_n == 4);
+        CHECK(h.rt.admit_backed == 8);
+        CHECK(h.req.ids32 == std::vector<int32_t>({10, 1, 2, 4}));
+        CHECK(h.req.resume == 3);
+        CHECK(h.rt.live == std::vector<int32_t>({10, 1, 2}));
+        CHECK(h.req.restored_first == 10);
     }
     if (g_fail) return 1;
     std::printf("respell_bound_test: ok\n");

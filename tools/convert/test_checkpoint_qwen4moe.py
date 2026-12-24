@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
+import test_checkpoint_qwen35 as Q35T  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
 
@@ -567,6 +568,39 @@ class StandalonePackTest(unittest.TestCase):
             meta = json.loads(ModelFile(str(out)).read("meta"))
             self.assertEqual([s["path"] for s in meta["sources"]],
                              ["model-00001-of-00001.safetensors", "model-00001-weights.safetensors"])
+
+    def test_vision_tower_image_settings_from_either_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            d, qwen35 = t / "ck", t / "qwen35"
+            d.mkdir()
+            qwen35.mkdir()
+            tower = {k: v for k, v in Q35T.Fixture(qwen35).tens.items() if k.startswith("model.visual.")}
+            spec, _ = build(d, extra=tower)
+            tokenizer_files(d, spec.vocab)
+            cfg = json.loads((d / "config.json").read_text())
+            (d / "config.json").write_text(json.dumps(dict(cfg, vision_config=Q35T.VISION_CONFIG)))
+            settings = {"image_mean": [0.5] * 3, "image_std": [0.25] * 3}
+
+            def convert(out, *options):
+                return subprocess.run([sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", str(d), "--out",
+                                       str(t / out), "--workers", "2", *options], capture_output=True, text=True)
+            packs = []
+            for name, content in (("preprocessor_config.json", settings), ("processor_config.json", {"image_processor": settings})):
+                (d / name).write_text(json.dumps(content))
+                run = convert(name + ".basalt")
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                packs.append(ModelFile(str(t / (name + ".basalt"))).read("vision/mmproj"))
+                (d / name).unlink()
+            self.assertEqual(*packs)
+            before = set(t.iterdir())
+            run = convert("neither.basalt")
+            self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
+            self.assertEqual(run.stderr, f"convert: {d}: the vision tower needs image_mean and image_std in "
+                                         "preprocessor_config.json or processor_config.json; --no-vision leaves the tower out\n")
+            self.assertEqual(set(t.iterdir()), before)
+            run = convert("text.basalt", "--no-vision")
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
 
 
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:

@@ -205,6 +205,14 @@ bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest
     return slot_windows_s0(ss, reqs, n, 0, w, e) && slot_windows_s1(w, e);
 }
 
+uint64_t Session::adapter_id(const std::string& name, bool& known) const {
+    return basalt::adapter::id_of(e_.g.adapters, name, known);
+}
+
+void Session::set_adapter(uint64_t id) {
+    if (e_.g.adapters != nullptr) e_.slot_adapter[(size_t) b_] = e_.g.adapters->by_id(id);
+}
+
 bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, int c, WinArgs& w, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     struct SlotDrawn { bool valid; int64_t pos; int32_t anchor; int n; int bank; } drawn[MR];
