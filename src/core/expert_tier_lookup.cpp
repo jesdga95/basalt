@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -93,7 +95,15 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
+        // the refill wait is the second card's transfer time: no extra timing in the path, only this span
+        const auto t0 = evict_auto_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         peers_[(size_t) m.card]->read_until(m.in_mark, err);
+        if (evict_auto_) {
+            const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+            evict_costs_.peer.add(m.in_bytes + m.out_bytes, ns);
+        }
         apply(m);
     }
     peer_moves_.resize(keep);
@@ -174,10 +184,14 @@ void ExpertTier::begin_token(int n_tokens) {
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
-    if (evict_auto_ && evict_window_.lookups() >= core::policy::kEvictWindowLookups) {
-        const core::policy::EvictPolicy next = evict_choice_.observe(evict_window_);
-        evict_window_ = {};
-        use_evict_policy(next);
+    if (evict_auto_) {
+        const bool was_prompt = evict_windows_.prompt_phase;
+        evict_windows_.begin((uint64_t) std::max(n_tokens, 1));
+        core::policy::EvictWindow done;
+        if (evict_windows_.take_full(done))
+            close_evict_window(done);   // a full window is always scored
+        else if (!was_prompt && evict_windows_.prompt_phase)
+            evict_windows_.drop_partial();   // a decode window does not span a prompt
     }
 }
 
@@ -188,6 +202,31 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+}
+
+// The measured cost of each source is folded in where its duration already occurs: the file reads'
+// batches (read thread), the second card's refill waits (land), the CPU share's join (finish_cpu).
+// A window is scored with the costs measured up to its close; the file batches land a window late at
+// worst, because the read is awaited by the next lookup.
+void ExpertTier::close_evict_window(const core::policy::EvictWindow& w) {
+    uint64_t bytes = 0, ns = 0;
+    if (reads_.is_open() && reads_.take_measured(bytes, ns)) evict_costs_.file.add(bytes, ns);
+    use_evict_policy(evict_choice_.observe(w, evict_costs_));
+}
+
+std::string ExpertTier::evict_report() const {
+    if (!evict_auto_) return {};
+    const core::policy::EvictCosts& c = evict_costs_;
+    char buf[256];
+    std::snprintf(buf, sizeof buf,
+                  ", eviction %s after %llu windows; ns/byte peer %.2f (%llu), RAM %.2f (%llu), file %.2f (%llu), "
+                  "peer link %s, prompt lookups apart %llu",
+                  core::policy::evict_policy_name(evict_choice_.current()),
+                  (unsigned long long) evict_choice_.windows(), c.peer.ns_per_byte,
+                  (unsigned long long) c.peer.samples, c.ram.ns_per_byte, (unsigned long long) c.ram.samples,
+                  c.file.ns_per_byte, (unsigned long long) c.file.samples, c.peer_p2p ? "P2P" : "host memory",
+                  (unsigned long long) evict_windows_.prompt_seen());
+    return buf;
 }
 
 void ExpertTier::use_evict_policy(core::policy::EvictPolicy p) {
@@ -241,13 +280,17 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.host[i] = nullptr;
             ++hits_;
             ++n_main_hits;
-            if (evict_auto_) ++evict_window_.main;
+            if (evict_auto_) ++evict_windows_.active().main;
         } else if (!peers_.empty() && (lk.peer[i] = peer_blob(layer, e))) {
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
             ++n_peer_hits;
-            if (evict_auto_) ++evict_window_.peer;
+            if (evict_auto_) {
+                core::policy::EvictWindow& ew = evict_windows_.active();
+                ++ew.peer;
+                ew.peer_bytes += blob_bytes_at(layer, e);
+            }
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
@@ -256,7 +299,16 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
                                            : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
             ++(file ? file_hits_ : ram_hits_);
-            if (evict_auto_) ++(file ? evict_window_.file : evict_window_.ram);
+            if (evict_auto_) {
+                core::policy::EvictWindow& ew = evict_windows_.active();
+                if (file) {
+                    ++ew.file;
+                    ew.file_bytes += blob_bytes_at(layer, e);
+                } else {
+                    ++ew.ram;
+                    ew.ram_bytes += blob_bytes_at(layer, e);
+                }
+            }
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
@@ -267,6 +319,10 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         ema_main_[(size_t) layer] += alpha * ((float) n_main_hits - ema_main_[(size_t) layer]);
         ema_peer_[(size_t) layer] += alpha * ((float) n_peer_hits - ema_peer_[(size_t) layer]);
         rebalance_peer(layer, ids, k);
+    }
+    if (evict_auto_) {   // the window closes at a fixed lookup count, never at begin_token alone
+        core::policy::EvictWindow done;
+        if (evict_windows_.take_full(done)) close_evict_window(done);
     }
     return true;
 }
@@ -366,6 +422,7 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        if (evict_auto_) cpu_bytes_ += blob_bytes_at(layer, lk.experts[i]);
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
         cpu_jobs_[n].blob = lk.host[i];
         cpu_jobs_[n].nt = 1;
@@ -407,6 +464,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        if (evict_auto_) cpu_bytes_ += blob_bytes_at(layer, lk.experts[i]);
         for (int j = start[i]; j < start[i + 1]; ++j) {
             if ((j - start[i]) % kernels::cpu::MAXT == 0) {   // a job takes MAXT rows: the expert's next rows start another
                 if (n == kMaxJobs) break;
@@ -441,10 +499,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
     for (int i0 = 0; i0 < lk.k; ++i0) {
         if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.dropped[i0] || lk.reading[i0] != reading) continue;
         // Only if a layer genuinely mixes incompatible activation formats (e.g. GGUF + STQ) do we finish the previous batch.
-        if (cpu_batch_active_) {
-            cpu_batch_active_ = false;
-            pool_->finish_split_multi_native();
-        }
+        if (cpu_batch_active_) join_cpu_batch();
         const kernels::cpu::NativeFmt& f = fmt_at_[base + (size_t) lk.experts[i0]];
         const bool fam0 = is_exl3_fam(f.gu_type);
         bool quantized[kMaxRows] = {};
@@ -454,6 +509,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
             const kernels::cpu::NativeFmt& fi = fmt_at_[base + (size_t) lk.experts[i]];
             if (fi.gu_act != f.gu_act || is_exl3_fam(fi.gu_type) != fam0) continue;
             done[i] = true;
+            if (evict_auto_) cpu_bytes_ += blob_bytes_at(layer, lk.experts[i]);
             if (start == nullptr) {
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];
@@ -488,12 +544,22 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
     }
 }
 
+// The join is where the CPU share's RAM reads and compute already take their time: timed once per batch.
+void ExpertTier::join_cpu_batch() {
+    cpu_batch_active_ = false;
+    const auto t0 = evict_auto_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    pool_->finish_split_multi_native();
+    if (!evict_auto_ || cpu_bytes_ == 0) return;
+    const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    evict_costs_.ram.add(cpu_bytes_, ns);
+    cpu_bytes_ = 0;
+}
+
 void ExpertTier::finish_cpu() {
     const bool had_cpu = cpu_batch_active_;
-    if (cpu_batch_active_) {
-        cpu_batch_active_ = false;
-        pool_->finish_split_multi_native();
-    }
+    if (cpu_batch_active_) join_cpu_batch();
     if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
     const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
     const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();

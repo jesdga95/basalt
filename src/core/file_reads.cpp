@@ -6,6 +6,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <exception>
 
@@ -132,12 +133,27 @@ void FileReads::run() {
         if (quit_) return;
         ready_ = false;
         lk.unlock();
+        // the batch's own bytes and duration: the only place the file read's time occurs, off the caller's thread
+        const auto t0 = std::chrono::steady_clock::now();
         const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+        uint64_t bytes = 0;
+        for (const Blob& b : batch_) bytes += b.bytes;
+        bytes_done_.fetch_add(bytes, std::memory_order_relaxed);
+        ns_done_.fetch_add(ns, std::memory_order_relaxed);
         lk.lock();
         ok_ = ok;
         done_ = true;
         cv_.notify_all();
     }
+}
+
+bool FileReads::take_measured(uint64_t& bytes, uint64_t& ns) {
+    bytes = bytes_done_.exchange(0, std::memory_order_relaxed);
+    ns = ns_done_.exchange(0, std::memory_order_relaxed);
+    return bytes > 0;
 }
 
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {

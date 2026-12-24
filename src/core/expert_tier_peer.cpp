@@ -77,6 +77,13 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
             }
         }
         if (ok) {
+            // Whether the main card reaches this one device to device: CUDA peer access, enabled at startup
+            // (card_link.cpp). Without it every second-card copy crosses pinned host memory.
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, device_, device) != cudaSuccess || !can) {
+                (void) cudaGetLastError();
+                evict_costs_.set_peer_p2p(false);
+            }
             peers_.push_back(std::move(p));
             ok = open_share(card - 1, pe);
         }

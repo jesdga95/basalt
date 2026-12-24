@@ -58,6 +58,9 @@ public:
     /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
     /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
     int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
+    /// Takes the bytes and nanoseconds of the batches read since the last take (false when none): the read thread
+    /// times each batch where it reads it, so a tier can price its file source without timing the hot path.
+    bool take_measured(uint64_t& bytes, uint64_t& ns);
 
 private:
     struct Piece {
@@ -84,6 +87,7 @@ private:
     std::vector<Blob> batch_;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     bool started_ = false;        ///< caller side: a batch is out
+    std::atomic<uint64_t> bytes_done_{0}, ns_done_{0};   ///< the read thread's measured batches, taken by the tier
 };
 
 }  // namespace basalt::core

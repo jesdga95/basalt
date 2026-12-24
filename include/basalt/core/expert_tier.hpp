@@ -651,9 +651,18 @@ private:
     bool freq_evict() const { return evict_policy_ == policy::EvictPolicy::Freq; }
     bool evict_auto_ = false;               ///< --expert-evict auto: the policy follows the measured windows (EvictChooser)
     policy::EvictChooser evict_choice_{policy::EvictPolicy::Lru};  ///< the measured choice (cold start from the card's VRAM)
-    policy::EvictWindow evict_window_;      ///< the window being counted: its service per source (main/peer/ram/file)
+    policy::EvictPhaseWindows evict_windows_;  ///< the window being counted: decode (scored) and prompt (apart)
+    policy::EvictCosts evict_costs_;        ///< the measured price per source and whether the cards reach each other
+    uint64_t cpu_bytes_ = 0;                ///< blob bytes the CPU's started batch serves (join_cpu_batch times it)
+    /// Joins the CPU share's running batch and folds its measured span over cpu_bytes_ into the RAM source's cost.
+    void join_cpu_batch();
+    /// The eviction model in one clause for report(): the policy, the windows and each source's measured price
+    /// (empty unless --expert-evict auto).
+    std::string evict_report() const;
     /// Switches the running policy, allocating the use counts when freq first runs.
     void use_evict_policy(policy::EvictPolicy p);
+    /// Scores a finished decode window with the measured costs and switches to the policy it returns.
+    void close_evict_window(const policy::EvictWindow& w);
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
