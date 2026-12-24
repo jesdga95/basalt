@@ -7,7 +7,7 @@
 //    {0,1,2,3,8,9,10,11} for ch0, {4,5,6,7,12,13,14,15} for ch1) and high 128-bit lane = output g + 8
 //    with the identical input order.
 // 2. Pure-integer exact FP16 halfSum decode (zero vcvtph2ps, zero vpgatherdd / L2 LUT contention across
-//    shared E-core L2 clusters): every PAIR1 mask (n = 24..64) clears FP16 exponent bits 14..12, so each
+//    shared E-core L2 clusters): every PAIR1 mask (n = 16..64) clears FP16 exponent bits 14..12, so each
 //    masked half has exponent e in {0, 1, 2, 3}.  Scaled by 2^24, its magnitude is sig * {1, 1, 2, 4}[e]
 //    where sig = (h & 0x3ff) | min(h & 0xc00, 1024).  Applying sign via vpsignw and summing both halves per
 //    dword via vpmaddwd(sig, sc) yields w * 4096 (max |w * 4096| = 15464).
@@ -124,7 +124,7 @@ STQ_FORCEINLINE __m256i extract8(__m256i v, __m256i bctl, __m256i bshr) {
 constexpr float kInvBlockScale = 1.0f / 4096.0f;   // 1 / 4096 (q15 pre-quantized in stq_prep)
 
 // Exact pure-integer decode of 16 FP16 halves from `raw` masked by `mask_abs = mask & 0x0fff0fff`.
-// Every PAIR1 mask (n = 24..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
+// Every PAIR1 mask (n = 16..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
 // equals 1024*e + m (e in 0..3, m in 0..1023) in a single vpand, and sign bit 15 of `raw` matches `raw & mask`.
 // Chained saturation: u = x + max(x - 2048, 0) gives {x, x, 2x-2048, 2x-2048}; then u + max(u - 4096, 0) adds
 // 2*(x - 3072) only for e == 3, yielding exact {m, 1024+m, 2048+2m, 4096+4m} <= 8188 in 6 instructions (down from 8).
@@ -136,7 +136,7 @@ STQ_FORCEINLINE __m256i half_signed_from_raw(__m256i raw, __m256i mask_abs) {
 }
 
 // Pure-integer decode of 8 PAIR1 products (codeword * mult) into their signed halves, scaled by 4096: w0 = s0.lo + s0.hi,
-// w1 = s1.lo + s1.hi.  All 21 PAIR1 rates have rot in {3, 19}; since rotl32(x, 19) is rotl32(x, 3) with swapped 16-bit
+// w1 = s1.lo + s1.hi.  All 25 PAIR1 rates have rot in {3, 19}; since rotl32(x, 19) is rotl32(x, 3) with swapped 16-bit
 // halves and we sum the two halves commutatively, pre-swapping `mask1`'s halves for rot == 19 collapses all rates to a
 // single rot == 3 shift.
 STQ_FORCEINLINE void decode8_split_s01(__m256i prod, __m256i v_m0, __m256i v_m1, __m256i& s0, __m256i& s1) {
@@ -146,11 +146,14 @@ STQ_FORCEINLINE void decode8_split_s01(__m256i prod, __m256i v_m0, __m256i v_m1,
 }
 
 // The same products as 8 packed `(int16_t w0, int16_t w1)` pairs (exact, |w_q| <= 15464).
+// Each half satisfies |s| <= 8188 and |s_lo + s_hi| <= 15464 < INT16_MAX, so vpmaddwd with ones yields the exact sum in
+// the low 16 bits of each dword without saturation (4 ops vs 5 ops for shift/add/blend).
 STQ_FORCEINLINE __m256i decode8_int_i16(__m256i prod, __m256i v_m0, __m256i v_m1) {
     __m256i s0, s1;
     decode8_split_s01(prod, v_m0, v_m1, s0, s1);
-    const __m256i w0 = _mm256_add_epi16(s0, _mm256_srli_epi32(s0, 16));   // low 16 bits of each dword
-    const __m256i w1 = _mm256_add_epi16(s1, _mm256_slli_epi32(s1, 16));   // high 16 bits of each dword
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i w0 = _mm256_madd_epi16(s0, ones);
+    const __m256i w1 = _mm256_slli_epi32(_mm256_madd_epi16(s1, ones), 16);
     return _mm256_blend_epi16(w0, w1, 0xAA);
 }
 
@@ -168,6 +171,15 @@ STQ_FORCEINLINE void reduce8_f32(const __m256 (&acc)[8], __m256& lo, __m256& hi)
     }
     lo = _mm256_permute2f128_ps(q[0], q[1], 0x20);   // outputs 0 .. 7
     hi = _mm256_permute2f128_ps(q[0], q[1], 0x31);   // outputs 8 .. 15
+}
+
+// Horizontally sum 4 groups' 4-lane float accumulators in the same tree order as reduce8_f32's halves.
+STQ_FORCEINLINE __m256 reduce4_f32(const __m256 (&x)[4]) {
+    const __m256 b01 = _mm256_add_ps(_mm256_unpacklo_ps(x[0], x[1]), _mm256_unpackhi_ps(x[0], x[1]));
+    const __m256 b23 = _mm256_add_ps(_mm256_unpacklo_ps(x[2], x[3]), _mm256_unpackhi_ps(x[2], x[3]));
+    const __m256 lo64 = _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(b01), _mm256_castps_pd(b23)));
+    const __m256 hi64 = _mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(b01), _mm256_castps_pd(b23)));
+    return _mm256_add_ps(lo64, hi64);
 }
 
 STQ_FORCEINLINE __m256i stq_dpwssd(__m256i acc, __m256i w, __m256i q) {
@@ -275,7 +287,7 @@ STQ_FORCEINLINE void group_split(const GroupTables& gt, const uint8_t* blk_base,
     }
 }
 
-// NT >= 2: one group's 8 tiles, each codeword vector decoded once into (w0, w1) pairs; NT >= 5 accumulates a decoded
+// NT >= 3: one group's 8 tiles, each codeword vector decoded once into (w0, w1) pairs; NT >= 5 accumulates a decoded
 // quarter in two spill-free token groups (accum_quarter).
 template<int NT, int SH, bool WRAP>
 STQ_FORCEINLINE void group_pairs(const GroupTables& gt, const uint8_t* blk_base, size_t tile, size_t tile_stride,
@@ -306,7 +318,7 @@ STQ_FORCEINLINE void group_pairs(const GroupTables& gt, const uint8_t* blk_base,
     }
 }
 
-template<int NT, int SH>
+template<int NT, int SH, bool WRAP0>
 STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                       size_t tile_stride, const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
                                       const Exl3Act* const* a, int b, __m256 (&facc)[NT][2]) {
@@ -314,29 +326,46 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
     const __m256i v_mult = _mm256_set1_epi32((int) p.mult);
     const __m256i v_m0 = _mm256_set1_epi32((int) (p.mask0 & 0x0fff0fffu));
     const __m256i v_m1 = _mm256_set1_epi32((int) (m1_raw & 0x0fff0fffu));
-    __m256 blk[NT][8];
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 1
-#endif
-    for (int g = 0; g < 8; ++g) {
-        const GroupTables gt = group_tables(tb, g);
-        const bool wrap = (g == 0 && (gt.off0 < 0 || (SH == 1 && gt.off1 < 0)));
-        __m256 bsum[NT];
-        for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-        if (!wrap) group_pairs<NT, SH, false>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
-        else group_pairs<NT, SH, true>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
-        for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];
+    __m256 q[2][NT];
+    {
+        __m256 blk0[NT][4];
+        {
+            const GroupTables gt0 = group_tables(tb, 0);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_pairs<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
+            for (int t = 0; t < NT; ++t) blk0[t][0] = bsum[t];
+        }
+        for (int gi = 1; gi < 4; ++gi) {
+            const GroupTables gt = group_tables(tb, gi);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_pairs<NT, SH, false>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
+            for (int t = 0; t < NT; ++t) blk0[t][gi] = bsum[t];
+        }
+        for (int t = 0; t < NT; ++t) q[0][t] = reduce4_f32(blk0[t]);
+    }
+    {
+        __m256 blk1[NT][4];
+        for (int gi = 0; gi < 4; ++gi) {
+            const GroupTables gt = group_tables(tb, 4 + gi);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_pairs<NT, SH, false>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
+            for (int t = 0; t < NT; ++t) blk1[t][gi] = bsum[t];
+        }
+        for (int t = 0; t < NT; ++t) q[1][t] = reduce4_f32(blk1[t]);
     }
     for (int t = 0; t < NT; ++t) {
-        __m256 s0, s1;
-        reduce8_f32(blk[t], s0, s1);
+        const __m256 s0 = _mm256_permute2f128_ps(q[0][t], q[1][t], 0x20);
+        const __m256 s1 = _mm256_permute2f128_ps(q[0][t], q[1][t], 0x31);
         const __m256 d = _mm256_set1_ps(a[t]->d[b] * kInvBlockScale);
         facc[t][0] = _mm256_fmadd_ps(s0, d, facc[t][0]);
         facc[t][1] = _mm256_fmadd_ps(s1, d, facc[t][1]);
     }
 }
 
-template<int NT, int SH>
+template<int NT, int SH, bool WRAP0>
 STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                             size_t tile_stride, const __m256i (&qa0)[8][NT], const __m256i (&qa1)[8][NT],
                                             const __m256i (&qb0)[8][NT], const __m256i (&qb1)[8][NT],
@@ -345,22 +374,64 @@ STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& 
     const __m256i v_mult = _mm256_set1_epi32((int) p.mult);
     const __m256i v_m0 = _mm256_set1_epi32((int) (p.mask0 & 0x0fff0fffu));
     const __m256i v_m1 = _mm256_set1_epi32((int) (m1_raw & 0x0fff0fffu));
-    __m256 blk[NT][8];
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 1
-#endif
-    for (int g = 0; g < 8; ++g) {
-        const GroupTables gt = group_tables(tb, g);
-        const bool wrap = (g == 0 && (gt.off0 < 0 || (SH == 1 && gt.off1 < 0)));
-        __m256 bsum[NT];
-        for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-        if (!wrap) group_split<NT, SH, false>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
-        else group_split<NT, SH, true>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
-        for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];
+    if constexpr (NT == 1) {
+        __m256 blk[NT][8];
+        {
+            const GroupTables gt0 = group_tables(tb, 0);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_split<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            for (int t = 0; t < NT; ++t) blk[t][0] = bsum[t];
+        }
+        for (int g = 1; g < 8; ++g) {
+            const GroupTables gt = group_tables(tb, g);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_split<NT, SH, false>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];
+        }
+        for (int t = 0; t < NT; ++t) {
+            __m256 s0, s1;
+            reduce8_f32(blk[t], s0, s1);
+            const __m256 d = _mm256_set1_ps(a[t]->d[b] * kInvBlockScale);
+            facc[t][0] = _mm256_fmadd_ps(s0, d, facc[t][0]);
+            facc[t][1] = _mm256_fmadd_ps(s1, d, facc[t][1]);
+        }
+        return;
+    }
+    __m256 q[2][NT];
+    {
+        __m256 blk0[NT][4];
+        {
+            const GroupTables gt0 = group_tables(tb, 0);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_split<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            for (int t = 0; t < NT; ++t) blk0[t][0] = bsum[t];
+        }
+        for (int gi = 1; gi < 4; ++gi) {
+            const GroupTables gt = group_tables(tb, gi);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_split<NT, SH, false>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            for (int t = 0; t < NT; ++t) blk0[t][gi] = bsum[t];
+        }
+        for (int t = 0; t < NT; ++t) q[0][t] = reduce4_f32(blk0[t]);
+    }
+    {
+        __m256 blk1[NT][4];
+        for (int gi = 0; gi < 4; ++gi) {
+            const GroupTables gt = group_tables(tb, 4 + gi);
+            __m256 bsum[NT];
+            for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
+            group_split<NT, SH, false>(gt, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            for (int t = 0; t < NT; ++t) blk1[t][gi] = bsum[t];
+        }
+        for (int t = 0; t < NT; ++t) q[1][t] = reduce4_f32(blk1[t]);
     }
     for (int t = 0; t < NT; ++t) {
-        __m256 s0, s1;
-        reduce8_f32(blk[t], s0, s1);
+        const __m256 s0 = _mm256_permute2f128_ps(q[0][t], q[1][t], 0x20);
+        const __m256 s1 = _mm256_permute2f128_ps(q[0][t], q[1][t], 0x31);
         const __m256 d = _mm256_set1_ps(a[t]->d[b] * kInvBlockScale);
         facc[t][0] = _mm256_fmadd_ps(s0, d, facc[t][0]);
         facc[t][1] = _mm256_fmadd_ps(s1, d, facc[t][1]);
@@ -400,8 +471,8 @@ STQ_FORCEINLINE void prep_block_q_split(const Exl3Act* const* a, int b, __m256i 
     }
 }
 
-template<int NT, int SH>
-void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
+template<int NT, int SH, bool WRAP0>
+void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
     const OddTables& tb = odd_tables(n);
     const StqPair& p = stq_pair_row(n);
     const int it = n_in / 16;
@@ -421,17 +492,18 @@ void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, flo
         }
         for (int b = 0; b < it / 8; ++b) {
             const size_t blk_off = (size_t) (8 * b) * tile_stride;
-            if constexpr (NT == 1) {
+            if constexpr (NT <= 2) {
                 __m256i qa0[8][NT], qa1[8][NT], qb0[8][NT], qb1[8][NT];
                 prep_block_q_split<NT>(a, b, qa0, qa1, qb0, qb1);
                 for (int j = 0; j < n_bands; ++j)
-                    accum_band_block_split<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride, qa0, qa1, qb0, qb1,
-                                                   a, b, facc[j]);
+                    accum_band_block_split<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                                                          qa0, qa1, qb0, qb1, a, b, facc[j]);
             } else {
                 __m256i qa[8][NT], qb[8][NT];
                 prep_block_q<NT>(a, b, qa, qb);
                 for (int j = 0; j < n_bands; ++j)
-                    accum_band_block<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride, qa, qb, a, b, facc[j]);
+                    accum_band_block<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                                                    qa, qb, a, b, facc[j]);
             }
         }
         for (int j = 0; j < n_bands; ++j)
@@ -441,6 +513,14 @@ void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, flo
             }
         band += n_bands;
     }
+}
+
+template<int NT, int SH>
+void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1) {
+    const OddTables& tb = odd_tables(n);
+    const bool wrap0 = (tb.c[0].boff < 0 || (SH == 1 && tb.c[1].boff < 0));
+    if (wrap0) stq_rows_nt_wrap<NT, SH, true>(n, w, n_in, a, out, r0, r1);
+    else stq_rows_nt_wrap<NT, SH, false>(n, w, n_in, a, out, r0, r1);
 }
 
 template<int SH>

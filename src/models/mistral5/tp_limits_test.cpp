@@ -56,7 +56,7 @@ int main() {
     CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
     CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
     Pack pack;
-    pack.geo.blocks = {{0, Kind::Mlp, -1}, {1, Kind::Gdp, 0}, {2, Kind::Sdsa, 1}};
+    pack.geo.blocks = {{0, 0, Kind::Mlp, -1}, {1, 0, Kind::Gdp, 0}, {2, 1, Kind::Sdsa, 1}};
     const auto add = [&](const char* name, uint64_t bytes) {
         TensorRef t;
         t.bytes = bytes;

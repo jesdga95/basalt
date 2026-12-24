@@ -170,6 +170,7 @@ bool Mistral5Model::open_tier_cards(const model::LoadRequest& req, const Sizing&
     experts_.clear();
     experts_.resize((size_t) ncards);
     tier_rows_.assign((size_t) ncards, nullptr);
+    prompt_reserve_card_.assign((size_t) ncards, 0);
     // With every part on card 0 (--diag-gpu-same), each tier keeps its own part's need and every later part's free:
     // a tier opened first must not take room the later parts' tiers and sessions still need.
     std::vector<uint64_t> reserved;
@@ -205,7 +206,12 @@ bool Mistral5Model::open_tier_cards(const model::LoadRequest& req, const Sizing&
                            : sizing.need);
         Sizing szc = sizing;
         szc.need = card_need;
-        const core::ExpertTier::Reserve res = tier_reserve(g, szc, ctx_, slot);
+        if (split()) {
+            szc.slot = slot;
+            szc.prompt_room = PromptPath::reserve_bytes(g, ctx_);
+        }
+        prompt_reserve_card_[(size_t) c] = szc.prompt_room;
+        const core::ExpertTier::Reserve res = tier_reserve(szc);
         if (!tier->open(res, rows, reads, err)) return false;
         tiers_[(size_t) c] = std::move(tier);
     }

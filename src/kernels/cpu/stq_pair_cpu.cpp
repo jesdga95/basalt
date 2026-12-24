@@ -25,8 +25,13 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64; scale 4096).
-constexpr StqPair kPairRows[21] = {
+// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64; scale 4096),
+// with n = 16, 18, 20, 22 prepended reusing the n24/n26 row.
+constexpr StqPair kPairRows[25] = {
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n16
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n18
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n20
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n22
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n24
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n26
     {0x7AA2BE15u, 3, 0x8ED78C13u, 0x8ECE8C03u},   // n28

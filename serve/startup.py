@@ -48,15 +48,19 @@ class Slot:
     svc: object | None = None
     names: list[str] = field(default_factory=list)
     max_context: int = 0
+    adapted: list[str] = field(default_factory=list)    # the names of the adapter entries on this model
+    views: list = field(default_factory=list)           # their services (serve/adapted.py), once this one is ready
 
     def answers_to(self, name: str) -> bool:
-        return name == self.name or name == self.file or name in self.names
+        return name == self.name or name == self.file or name in self.names or name in self.adapted
 
 
 class Registry:
-    def __init__(self, entries: list[tuple[str, str] | tuple[str, str, int]]):
-        """`entries`: (name, model file name[, configured max_context]) of each configured model, in order."""
-        self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0) for e in entries]
+    def __init__(self, entries: list[tuple]):
+        """`entries`: (name, model file name[, configured max_context[, names of its adapter entries]]) of each configured
+        model, in order."""
+        self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0, adapted=list(e[3]) if len(e) > 3 else [])
+                      for e in entries]
         self.cv = threading.Condition()
         self.done = False                       # every slot has left `starting`
         self.fatal: str | None = None           # a failure of the whole start, not of one model: the server ends
@@ -68,9 +72,10 @@ class Registry:
                     return slot
         return None
 
-    def ready(self, index: int, svc) -> None:
+    def ready(self, index: int, svc, views=()) -> None:
         with self.cv:
             slot = self.slots[index]
+            slot.views = list(views)
             slot.state, slot.svc, slot.names, slot.name = READY, svc, svc.served_names(), svc.model
             self.cv.notify_all()
 
@@ -123,3 +128,7 @@ class Registry:
         if slot.max_context:
             row["context_length"] = slot.max_context
         return row
+
+    def adapted_rows(self, slot: Slot, created: float) -> list[dict]:
+        """placeholder() for the adapter entries on that model."""
+        return [{**self.placeholder(slot, created), "id": name, "parent": slot.name} for name in slot.adapted]

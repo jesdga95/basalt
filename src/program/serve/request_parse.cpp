@@ -55,7 +55,6 @@ Flow Request::parse() {
     req_bias_present = false;
     req_reply = -1;         // reply=N: the ids past the first N are the reply this request continues, the server's close tokens included
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
-    req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
@@ -71,6 +70,7 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
+    std::string adapter_name;   // adapter=NAME: the adapter this request runs with
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -96,7 +96,7 @@ Flow Request::parse() {
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
-            else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "adapter") adapter_name = tok.substr(eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
             else if (key == "think_close") req_think_close = std::atoi(tok.c_str() + eq + 1);
@@ -139,6 +139,10 @@ Flow Request::parse() {
             // unknown keys are skipped: the ids start at the first token without '='
         }
     }
+
+    bool known = true;
+    req_adapter = runtime_.adapter_id(adapter_name, known);
+    if (!known) { std::printf("ERR adapter: no adapter has the name '%s'\n", adapter_name.c_str()); return Flow::next; }
 
     // a sampling value out of range is refused, never changed (the server refuses it first: config.checked_sampling)
     const char* bad = nullptr;

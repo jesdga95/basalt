@@ -3,6 +3,7 @@
 // mapped host memory, the routed experts (MXFP4 as released) where core::ExpertTier places them.
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
@@ -93,6 +94,9 @@ struct MtpWeights {
     MoeWeights moe;
 };
 
+/// The refusal of --adapter with --gpu-mode tensor, whose pair holds the projections in halves.
+inline constexpr const char* kNoAdapters = "--adapter: this model's --gpu-mode tensor takes no adapter";
+
 struct Sizing;
 class TierExperts;
 class PromptPath;
@@ -114,6 +118,8 @@ public:
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     const Pack& pack() const { return pack_; }
+    /// The adapters served beside the weights; null: none.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }
     /// A card's share of the geometry: geo() on one card or peer; in --gpu-mode tensor the DeltaProduct heads, the attention
     /// heads and the MLP width halved.
@@ -239,6 +245,16 @@ public:
         return card >= 0 && card < (int) prompt_reserve_card_.size() ? prompt_reserve_card_[(size_t) card] : 0;
     }
     int reserve_mib() const { return reserve_mib_; }
+    // Unified memory can raise the initial floor above the configured VRAM reserve without a loan.
+    bool vram_loan() const {
+        for (const auto& t : tiers_)
+            if (t && t->above_start_floor()) return true;
+        return false;
+    }
+    bool vram_loan(int card) const {
+        const core::ExpertTier* t = tier(card);
+        return t && t->above_start_floor();
+    }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
@@ -340,6 +356,7 @@ private:
     bool upload_ksplit_tp2(std::string& err);
 
     Pack pack_;
+    adapter::Bank bank_;
     Geometry local_geo_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
@@ -377,6 +394,7 @@ private:
     std::mutex dctx_mu_;
     const float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
+    uint64_t adapter_dense_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
@@ -436,16 +454,19 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
+    uint64_t slot = 0, prompt_room = 0;
 };
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
-/// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
+int verify_window_rows(const model::LoadRequest& req, int drafts);
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
+                  const std::vector<ExpertLayer>& layers, uint64_t free_b);
+/// The aligned bytes of one expert slot across `layers` (the largest blob).
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
-/// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot);
+/// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve).
+core::ExpertTier::Reserve tier_reserve(const Sizing& sizing);
 /// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
 /// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
 /// expert slots the tier opens with (or the `expert_cache` the user gave).
-uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing, int64_t context,
+uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
                      int expert_cache, uint64_t free, uint64_t reserve);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.

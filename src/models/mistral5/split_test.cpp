@@ -250,6 +250,67 @@ void test_plan_maps_and_accounting() {
                   p1.spec.fixed[2] == p0.spec.fixed[2],
               "the vision room adds to card 0's fixed part only");
     }
+    // The dense adapter table is charged once to each distinct physical device.
+    {
+        const uint64_t dense = 3 * kMiB;
+        const std::vector<uint64_t> free = equal_free(cards_n, 8 * kGiB);
+        const SplitPlan zero = split_spec_of(pack, g, req, KvFmt::Fp8, ctx, slots, 0, true, free, cards, false, reserve_mib);
+        const SplitPlan with = split_spec_of(pack, g, req, KvFmt::Fp8, ctx, slots, 0, true, free, cards, false, reserve_mib, dense);
+        bool fixed_ok = with.ok() && with.spec.fixed.size() == (size_t) cards_n;
+        for (int c = 0; c < cards_n && fixed_ok; ++c)
+            fixed_ok = with.spec.fixed[(size_t) c] == zero.spec.fixed[(size_t) c] + dense &&
+                       with.cut.need[(size_t) c] == zero.cut.need[(size_t) c] + dense;
+        check(fixed_ok, "a dense adapter table adds its bytes once to every distinct device's fixed part and need");
+        check(zero.spec.fixed == pl.spec.fixed && zero.cut.need == pl.cut.need && zero.cut.first == pl.cut.first,
+              "the default zero adapter_dense leaves the split plan unchanged");
+
+        std::vector<model::GpuCards::Card> dup = make_cards(2, 8 * kGiB);
+        dup[1].device = dup[0].device;
+        model::LoadRequest req2 = equal_request(2);
+        req2.gpus.diag_cut = 3;
+        const std::vector<uint64_t> free2 = equal_free(2, 8 * kGiB);
+        const SplitPlan dup0 = split_spec_of(pack, g, req2, KvFmt::Fp8, ctx, 1, 0, true, free2, dup, false, reserve_mib);
+        const SplitPlan dup1 = split_spec_of(pack, g, req2, KvFmt::Fp8, ctx, 1, 0, true, free2, dup, false, reserve_mib, dense);
+        check(dup1.ok() && dup1.spec.fixed[0] == dup0.spec.fixed[0] + dense &&
+                  dup1.spec.fixed[1] == dup0.spec.fixed[1] &&
+                  dup1.cut.need[0] == dup0.cut.need[0] + dense && dup1.cut.need[1] == dup0.cut.need[1],
+              "a duplicate device (--diag-gpu-same) pays the adapter table once");
+        check(dup0.cut.first == dup1.cut.first, "the duplicate-device cut is unchanged by the adapter table");
+
+        // Distinct original devices with --diag-gpu-same: both parts run on cards[0]'s
+        // device, so the adapter table is charged once, on card 0 only.
+        {
+            const std::vector<model::GpuCards::Card> distinct = make_cards(2, 8 * kGiB);
+            model::LoadRequest same_req = equal_request(2);
+            same_req.gpus.diag_same = true;
+            same_req.gpus.diag_cut = 3;
+            const SplitPlan same0 = split_spec_of(pack, g, same_req, KvFmt::Fp8, ctx, 1, 0, true, free2, distinct, true, reserve_mib);
+            const SplitPlan same1 = split_spec_of(pack, g, same_req, KvFmt::Fp8, ctx, 1, 0, true, free2, distinct, true, reserve_mib, dense);
+            check(same1.ok() && same1.spec.fixed[0] == same0.spec.fixed[0] + dense && same1.spec.fixed[1] == same0.spec.fixed[1] &&
+                  same1.cut.need[0] == same0.cut.need[0] + dense && same1.cut.need[1] == same0.cut.need[1] &&
+                  (same1.cut.need[0] + same1.cut.need[1]) == (same0.cut.need[0] + same0.cut.need[1]) + dense,
+                  "--diag-gpu-same with distinct original devices charges the adapter table once, on the effective device");
+        }
+        model::GpuCards gpus = req.gpus;
+        gpus.cards = cards;
+        gpus.mode = program::GpuMode::Split;
+        std::vector<model::CardRoom> rooms;
+        for (int i = 0; i < cards_n; ++i) {
+            model::CardRoom r;
+            r.device = cards[(size_t) i].device;
+            r.visible = cards[(size_t) i].index;
+            r.free = 8 * kGiB;
+            r.total = 16 * kGiB;
+            rooms.push_back(r);
+        }
+        model::SplitKv sk;
+        model::MemoryPlan mp;
+        const model::SplitCut cut = model::plan_split(gpus, rooms, with.spec, sk, mp);
+        bool weights_ok = cut.need == with.cut.need && mp.cards.size() == (size_t) cards_n;
+        for (int c = 0; c < cards_n && weights_ok; ++c)
+            weights_ok = mp.cards[(size_t) c].weights == with.cut.need[(size_t) c];
+        check(weights_ok, "model::plan_split reports each card's split need as its weights");
+    }
 }
 
 void test_refusals_and_flags() {
@@ -810,6 +871,43 @@ void test_dry_run_split() {
     plan_memory_from_pack(vask, vpack, vplan);
     check(vplan.reason.find("mistral5: v.patch_embd is missing") != std::string::npos && vplan.cards.empty(),
           "the split dry run refuses --vision when a vision tensor is missing");
+    // With every vision tensor present (1 byte each), the pinned host memory is exactly the
+    // token embedding plus ImageEncoder::staged_bytes, once, in the split dry run.
+    {
+        Geometry gv2 = base_geometry();
+        add_block(gv2, Kind::Gdp, true);
+        add_block(gv2, Kind::Sdsa, false);
+        add_block(gv2, Kind::Gdp, true);
+        add_block(gv2, Kind::Sdsa, false);
+        add_block(gv2, Kind::Sdsa, true);
+        add_block(gv2, Kind::Gdp, true);
+        gv2.vision = true;
+        gv2.v_layers = 2;
+        gv2.v_width = 768;
+        gv2.v_ff = 2048;
+        gv2.v_heads = 12;
+        gv2.v_patch = 14;
+        gv2.v_image = 1540;
+        gv2.v_merge = 2;
+        Pack vpack2 = make_pack(gv2, kBlockBytes);
+        complete_dry_run_pack(vpack2, gv2, kBlockBytes);
+        vpack2.experts.resize((size_t) gv2.n_moe);
+        for (ExpertLayer& e : vpack2.experts) e.blob_bytes = 8 * kMiB;
+        add_tensor(vpack2, "output", 16 * kMiB);
+        for (const char* n : {"v.patch_embd", "v.ln_pre", "v.pre_proj_norm", "v.merger", "v.adapter_in", "v.adapter_out"})
+            add_tensor(vpack2, n, 1);
+        for (int l = 0; l < gv2.v_layers; ++l)
+            for (const char* n : {"attn_qkv", "attn_out", "ffn_gate_up", "ffn_down", "attn_norm", "ffn_norm"})
+                add_tensor(vpack2, "v.blk." + std::to_string(l) + "." + n, 1);
+        add_tensor(vpack2, "token_embd", 32 * kMiB);
+        model::MemoryAsk vask2 = ask;
+        vask2.req.vision = true;
+        model::MemoryPlan vplan2;
+        plan_memory_from_pack(vask2, vpack2, vplan2);
+        check(vplan2.reason.empty() && vplan2.why.empty() && !vplan2.cards.empty() &&
+              vplan2.host.pinned == 32 * kMiB + ImageEncoder::staged_bytes(gv2),
+              "the split dry run counts the staged vision bytes once in pinned host memory");
+    }
 }
 
 // The dry run's validation at its own entry, the one-card and peer plans, and its refusals.
@@ -858,6 +956,41 @@ void test_dry_run_one_peer_and_refusals() {
               peer.cards[0].role == "main" && peer.cards[1].role == "peer" &&
               peer.cards[0].weights == blk_bytes + head_bytes + vhead && peer.host.pinned == 32 * kMiB && peer.host.experts == 0,
           "the peer dry run plans the main card and a peer, with the embedding only in host memory");
+    // Vision with every tensor present (1 byte each): one-card and peer pinned host memory
+    // is exactly the token embedding plus ImageEncoder::staged_bytes, once.
+    {
+        Geometry gv = g;
+        gv.vision = true;
+        gv.v_layers = 2;
+        gv.v_width = 768;
+        gv.v_ff = 2048;
+        gv.v_heads = 12;
+        gv.v_patch = 14;
+        gv.v_image = 1540;
+        gv.v_merge = 2;
+        Pack vpack = make_pack(gv, kBlockBytes);
+        complete_dry_run_pack(vpack, gv, kBlockBytes);
+        vpack.experts.resize((size_t) gv.n_moe);
+        for (ExpertLayer& e : vpack.experts) e.blob_bytes = 8 * kMiB;
+        add_tensor(vpack, "output", head_bytes);
+        for (const char* n : {"v.patch_embd", "v.ln_pre", "v.pre_proj_norm", "v.merger", "v.adapter_in", "v.adapter_out"})
+            add_tensor(vpack, n, 1);
+        for (int l = 0; l < gv.v_layers; ++l)
+            for (const char* n : {"attn_qkv", "attn_out", "ffn_gate_up", "ffn_down", "attn_norm", "ffn_norm"})
+                add_tensor(vpack, "v.blk." + std::to_string(l) + "." + n, 1);
+        add_tensor(vpack, "token_embd", 32 * kMiB);
+        const uint64_t want_pinned = 32 * kMiB + ImageEncoder::staged_bytes(gv);
+        model::MemoryAsk one_vis = ask_for(program::GpuMode::One, 1);
+        one_vis.req.vision = true;
+        const model::MemoryPlan one_v = plan_of(one_vis, &vpack);
+        check(one_v.reason.empty() && one_v.why.empty() && !one_v.cards.empty() && one_v.host.pinned == want_pinned,
+              "the one-card dry run counts the staged vision bytes once in pinned host memory");
+        model::MemoryAsk peer_vis = ask_for(program::GpuMode::Peer, 2);
+        peer_vis.req.vision = true;
+        const model::MemoryPlan peer_v = plan_of(peer_vis, &vpack);
+        check(peer_v.reason.empty() && peer_v.why.empty() && !peer_v.cards.empty() && peer_v.host.pinned == want_pinned,
+              "the peer dry run counts the staged vision bytes once in pinned host memory");
+    }
 
     model::MemoryAsk bad_kv = one_ask;
     bad_kv.kv = "bogus";

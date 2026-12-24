@@ -39,7 +39,7 @@ struct SplitShared {
         Work work;                         ///< [window_rows] rows on this card
         std::vector<void*> bufs;           ///< the work's device allocations
         cudaEvent_t stage_ev[kStage] = {}; ///< pinned staging slots
-        int32_t* io_h = nullptr;           ///< pinned [kStage][2][window_rows]
+        int32_t* io_h = nullptr;           ///< pinned [kStage][3][window_rows]
         uint64_t stage_n = 0;
     };
     struct Hand {
@@ -60,8 +60,9 @@ struct SplitShared {
     const Card& card(int card) const { return cards[(size_t) card]; }
     Hand& hand_into(int card) { return into[(size_t) card]; }
     const Hand& hand_into(int card) const { return into[(size_t) card]; }
-    /// Stage `rows` tokens and positions into card `card`'s Work.io from its pinned slot.
-    bool stage(int card, const int32_t* tokens, int rows, int64_t pos0, std::string& err);
+    /// Stage `rows` tokens and positions into card `card`'s Work.io from its pinned slot, with the adapter
+    /// index (-1: no adapter) in the third plane.
+    bool stage(int card, const int32_t* tokens, int rows, int64_t pos0, std::string& err, int adapter_idx = -1);
 };
 
 }  // namespace basalt::models::mistral5

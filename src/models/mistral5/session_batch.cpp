@@ -96,6 +96,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         if (TierExperts* ex = m_.experts(c)) all_on_card = all_on_card && ex->all_on_card();
     append_batch_graph_key(key, any_head_, all_on_card);
     const bool same = m_.split() && m_.split_same();
+    adapted_ = std::any_of(segs_.begin(), segs_.end(), [](const Seg& sg) { return sg.s->adapter_ >= 0; });  // any segment's adapter, not just the leader's
     for (int c = 0; c < m_.cards(); ++c) {
         BatchCard& bc = b.card(c);
         const core::OnDevice on(m_.card_device(c));
@@ -103,11 +104,14 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         const int slot = (int) (bc.stage_n++ % kStage);
         core::window_sync::host_sync(bc.stage_ev[slot]);
         if (!(same && c > 0)) {
-            int32_t* io = bc.io_h + (size_t) slot * 2 * (size_t) bc.w.R;
+            int32_t* io = bc.io_h + (size_t) slot * 3 * (size_t) bc.w.R;
             std::fill(io, io + 2 * (size_t) bc.w.R, 0);
             std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
             std::copy(v.w.positions.begin(), v.w.positions.end(), io + bc.w.R);
-            cudaMemcpyAsync(bc.w.io, io, (size_t) 2 * (size_t) bc.w.R * 4, cudaMemcpyHostToDevice, st);
+            if (adapted_)
+                for (const Seg& sg : segs_)
+                    std::fill_n(io + 2 * bc.w.R + sg.row0, sg.rows, sg.s->adapter_);
+            cudaMemcpyAsync(bc.w.io, io, (size_t) (adapted_ ? 3 : 2) * (size_t) bc.w.R * 4, cudaMemcpyHostToDevice, st);
         }
         stage_row_kv(slot, false, c);
         cudaEventRecord(bc.stage_ev[slot], st);

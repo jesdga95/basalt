@@ -208,7 +208,7 @@ def _schemas() -> dict:
             "stream": {"type": "boolean", "description": "server-sent events of Anthropic's `message_*` events"},
             "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
             "tools": {"type": "array", "items": {"type": "object"}},
-            "tool_choice": {"type": "object"},
+            "tool_choice": {"type": "object", "description": "`disable_parallel_tool_use: true` limits a reply to one tool call, as `parallel_tool_calls: false` does on Chat Completions; both hold only where the reply has a grammar (the `grammar` setting on, or `strict: true`)"},
             "thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["enabled", "disabled"]},
                                                           "budget_tokens": {"type": "integer"}}},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
@@ -238,6 +238,7 @@ def _schemas() -> dict:
         "Model": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
             "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
+            "parent": {"type": "string", "description": "an adapter entry: the id of the model whose engine it runs on"},
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
                 "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},

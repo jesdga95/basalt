@@ -35,7 +35,10 @@ struct X81 {
 };
 
 // The level (0..3) of weight w at quantization step sh.
-__device__ __forceinline__ int level(float w, float sh) { return min(3, max(0, (int) floorf(w / sh + 2.0f))); }
+__device__ __forceinline__ int level(float w, float sh) {
+    if (sh == 0.0f) return 2;   // A rounded-zero step reconstructs every level as zero.
+    return min(3, max(0, (int) floorf(w / sh + 2.0f)));
+}
 
 // One 32-weight group's scale: four levels with the scale (of a few candidates) that leaves the least squared error.
 // `sh` gets the step the levels are taken at; the result is the stored scale.  UNSHRINK: the stored scale is then
@@ -210,6 +213,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
         if (tid < 256) f.hist[tid] = 0;
         __syncthreads();
         const unsigned long long want = f.want;
+        const int need = f.need;   // snapshot before the histogram barrier and winning lane's update
         for (int i = tid; i < nc; i += 512) {
             const float2 c = __ldcg(&cand[i]);
             if (!(c.x > ninf && c.x >= m - kDelta)) continue;
@@ -227,7 +231,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
                 const int v = __shfl_up_sync(0xffffffffu, incl, o);
                 if (lane >= o) incl += v;
             }
-            const int need = f.need, excl = incl - s;
+            const int excl = incl - s;
             if (excl < need && incl >= need) {
                 int acc = excl, j = 0;
                 while (acc + b[j] < need) acc += b[j++];

@@ -1,7 +1,7 @@
 // src/kernels/cuda/exl3_band_pair.cuh - fused band-pair cp.async.cg multi-rate PAIR1 kernel for exl3_kernels.cu.
 // Processes contiguous even/odd band pairs (2k, 2k+1) in one block, streams 16-byte chunks into warp-private SMEM
 // with a 2-stage cp.async.cg pipeline, reuses transformed activations 2x across both bands, and stays strictly
-// zero-spill (STACK:0) across both NARROW (nc <= 4) and 1-pass WIDE (nc = 5..8) paths for all 21 PAIR1 rates.
+// zero-spill (STACK:0) across both NARROW (nc <= 4) and 1-pass WIDE (nc = 5..8) paths for all 25 PAIR1 rates.
 #pragma once
 
 #include "exl3_rows.cuh"
@@ -522,7 +522,7 @@ __device__ __forceinline__ void exl3_pair_bands_v8_stage(const PairV8Args& a,
 
 // Band-pair multi-rate kernel: LOW_RATE=true handles KIND=1 batches (N <= 42) with compact 168-word SMEM stages
 // and hoisted WIDE activation loads; LOW_RATE=false handles mixed/high-rate batches up to N=64. Both stay strictly
-// STACK:0 across all 21 PAIR1 rates and all NWARP configurations.
+// STACK:0 across all 25 PAIR1 rates and all NWARP configurations.
 template<int NWARP, bool LOW_RATE>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3))
 exl3_pair_bands_v8_kernel(PairV8Args a) {

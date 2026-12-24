@@ -970,7 +970,9 @@ class SessionAffinity(PickSlot):
         self.assertEqual(self.pick(e, [1, 2, 3, 4, 5], session="s1"), 0)   # the slot holding the longer start
         self.assertEqual(self.pick(e, [1, 2, 9], session="s1"), 1)
         e.slot_used = [5.0, 1.0, 0.0]
-        self.assertEqual(self.pick(e, [7, 8], session="s1"), 1)            # no match: its least recently used
+        self.assertEqual(self.pick(e, [7, 8], session="s1"), 2)            # no match: the empty slot
+        self.hold(e, [[1, 2, 3, 4], [1, 2], [9]])
+        self.assertEqual(self.pick(e, [7, 8], session="s1"), 1)            # all occupied: its least recently used
 
     def test_no_session_behaves_exactly_as_before(self):
         e = self.engine(3)

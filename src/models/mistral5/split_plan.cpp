@@ -365,7 +365,8 @@ std::vector<CardCellSpan> card_cell_spans(const std::vector<CardCells>& layouts,
 
 SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
                         int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
-                        const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib) {
+                        const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
+                        uint64_t adapter_dense) {
     SplitPlan plan;
     const int n = (int) cards.size();
     const int L = (int) g.blocks.size();
@@ -403,6 +404,16 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
                 const MainCardBytes mb = main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision);
                 bytes += mb.total() - mb.embedding + batch_main_bytes(g, batch_rows, ctx, card0_has_mtp) + expert_add;
             }
+            const int dev_c = same ? cards[0].device : cards[(size_t) c].device;
+            bool first_device = true;
+            for (int p = 0; p < c; ++p) {
+                const int dev_p = same ? cards[0].device : cards[(size_t) p].device;
+                if (dev_p == dev_c) {
+                    first_device = false;
+                    break;
+                }
+            }
+            if (first_device) bytes += adapter_dense;
             fixed[(size_t) c] = bytes;
         }
         return fixed;

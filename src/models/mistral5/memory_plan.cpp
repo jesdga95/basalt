@@ -33,18 +33,6 @@ uint64_t tensor_bytes(const Pack& pack, const char* name) {
     return t ? t->bytes : 0;
 }
 
-// The image encoder's weights as ImageEncoder::stage pins them: the globals and every layer's slices, the patch
-// embedding widened from BF16 to FP32.
-uint64_t vision_host_bytes(const Pack& pack) {
-    uint64_t n = 0, patch = 0;
-    for (const auto& [name, t] : pack.tensors)
-        if (name.rfind("v.", 0) == 0) {
-            n += t.bytes;
-            if (name == "v.patch_embd") patch = t.bytes;
-        }
-    return n + patch;
-}
-
 
 // The ask's cards and mode: checked before a pack is read and again by the in-memory plan's own entry.
 bool check_ask(const model::MemoryAsk& ask, model::MemoryPlan& p) {
@@ -307,8 +295,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    const int vr = sz.verify_rows;
+    const int vr = verify_window_rows(req, drafts);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
@@ -435,8 +422,20 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         return;
     }
     if (mode == program::GpuMode::Tensor) {
+        if (!req.adapters.empty()) {
+            p.why = kNoAdapters;
+            return;
+        }
         plan_tensor(ask, pack, p);
         return;
+    }
+    adapter::Cost adapters;
+    if (std::string why; !req.adapters.empty()) {
+        if (!adapter::cost(adapter_places(g), req.adapters, adapters, why)) {
+            p.why = "--adapter: " + why;
+            return;
+        }
+        pack.geo.adapter_rank = std::max(1, adapters.rank);
     }
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
     const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
@@ -463,7 +462,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     const bool vision = req.vision && g.vision;
     p.host.available = ask.host_available;
     // the token embedding is pinned host memory: counted here alone, never in any card's weights
-    p.host.pinned = tensor_bytes(pack, "token_embd") + (vision ? vision_host_bytes(pack) : 0);
+    p.host.pinned = tensor_bytes(pack, "token_embd") + (vision ? ImageEncoder::staged_bytes(g) : 0);
 
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
@@ -531,7 +530,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         free_per_card.reserve(ask.cards.size());
         for (const model::CardRoom& r : ask.cards) free_per_card.push_back(r.free);
         const SplitPlan plan = split_spec_of(pack, g, flags, kv, want, slots, batch_rows, with_mtp, free_per_card, cards,
-                                             req.gpus.diag_same, reserve.mib);
+                                             req.gpus.diag_same, reserve.mib, adapters.dense);
         if (!plan.cut.error.empty()) {
             p.why = plan.cut.error;
             return;
@@ -647,13 +646,13 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    c.weights = d.bytes;
+    if (req.vision && !g.vision) p.why = "mistral5: --vision: the pack has no image encoder";
+    c.weights = d.bytes + adapters.dense;
 
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    if (c.free > c.weights + kContextBytes)   // the start reads the free memory with its context made
-        c.weights += vhead_bytes(g, experts, sz, want, req.expert_cache, c.free - c.weights - kContextBytes, c.reserve);
-    const uint64_t slot = expert_slot(experts);
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
+    c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
+    const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
@@ -662,15 +661,15 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
-    } else if (sz.need + c.reserve > free_b) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
+    } else if (sz.need + c.reserve > available) {
+        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(available >> 20) +
                 " MiB available; lower --max-context or use --kv int8";
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
     c.kv_per_token = cell_bytes(g, kv, with_mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
@@ -688,6 +687,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);
+        t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
         t.cgroup_limit = hm.cgroup_limit;
     } else {

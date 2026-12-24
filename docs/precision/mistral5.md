@@ -42,7 +42,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
-  itself reads the FP8 key and value rows.
+  itself reads the FP8 key and value rows. Above 524,288 visible keys, eligible prompt panels estimate a
+  cutoff from a sample, score every key and keep a prefix of the score order, breaking ties by position.
+  A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
 - **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
   `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
   If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries

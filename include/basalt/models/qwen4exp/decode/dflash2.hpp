@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -68,6 +69,45 @@ struct Dflash2Config {
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
     static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
                           std::string& err);
+};
+
+// Host decisions for the draft graphs. Looking up a solo window never reserves a batch entry.
+struct Dflash2GraphCache {
+    struct Batch {
+        std::vector<int> key;   // [out0, block, sess[0..count-1]]
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    static constexpr size_t kMaxBatch = 16;
+    std::vector<Batch> batches;
+
+    Batch* find(int out0, int block, const int* sess, int count) {
+        for (Batch& g : batches)
+            if (g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
+                std::equal(sess, sess + count, g.key.begin() + 2))
+                return &g;
+        return nullptr;
+    }
+
+    Batch* admit(int out0, int block, const int* sess, int count) {
+        if (Batch* g = find(out0, block, sess, count)) return g;
+        if (batches.size() >= kMaxBatch) return nullptr;
+        Batch& g = batches.emplace_back();
+        g.key.reserve((size_t) count + 2);
+        g.key.push_back(out0);
+        g.key.push_back(block);
+        g.key.insert(g.key.end(), sess, sess + count);
+        return &g;
+    }
+
+    bool solo_ready(int sess, int block) {
+        const Batch* g = find(0, block, &sess, 1);
+        return g ? g->exec != nullptr || !g->tried : batches.size() < kMaxBatch;
+    }
+
+    static bool position_ok(int64_t pos, int block, int window, int64_t from) {
+        return pos >= 0 && pos <= INT_MAX - block && (from <= 0 || pos - window >= from);
+    }
 };
 
 class Dflash2Drafter {
@@ -154,6 +194,8 @@ public:
     /// exact top-k proposal distribution and tokens into the dedicated solo bank.
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
                const kernels::CandidateDraw* draw = nullptr);
+    /// A solo window can use the batch drafter if its graph can run or still be captured.
+    bool solo_batch_ready(int sess, int64_t pos);
     static constexpr int kBatchSlots = 64;
     static size_t bank_offset(int bank, int drafts, int top_k) { return (size_t) bank * drafts * top_k; }
     const int32_t* slot_q_ids_dev(int sess, int out_bank = 0) const {
@@ -319,12 +361,8 @@ private:
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
-    struct BatchGraph {
-        std::vector<int> key;   // [out0, sess[0..count-1]]
-        cudaGraphExec_t exec = nullptr;
-        bool tried = false;
-    };
-    std::vector<BatchGraph> batch_graphs_;
+    bool graph_position_ok(int sess, int64_t pos, int block);
+    Dflash2GraphCache graph_cache_;
     std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
     bool graphs_ = true;
 };

@@ -132,7 +132,7 @@ bool SplitShared::init(const Mistral5Model& m, cudaStream_t main_stream, std::st
             return false;
         }
         void* io = nullptr;
-        if (cudaHostAlloc(&io, (size_t) kStage * 2 * (size_t) rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(&io, (size_t) kStage * 3 * (size_t) rows * 4, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
             err = "cannot pin the split's staging" + where;
             return false;
@@ -177,7 +177,7 @@ bool SplitShared::init(const Mistral5Model& m, cudaStream_t main_stream, std::st
     return true;
 }
 
-bool SplitShared::stage(int card, const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
+bool SplitShared::stage(int card, const int32_t* tokens, int rows, int64_t pos0, std::string& err, int adapter_idx) {
     if (card < 0 || card >= (int) cards.size()) {
         err = "a split window named a missing card";
         return false;
@@ -193,12 +193,13 @@ bool SplitShared::stage(int card, const int32_t* tokens, int rows, int64_t pos0,
         err = "the split staging failed";
         return false;
     }
-    int32_t* io = cd.io_h + (size_t) slot * 2 * (size_t) w.R;
+    int32_t* io = cd.io_h + (size_t) slot * 3 * (size_t) w.R;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens ? tokens[i] : 0;
         io[w.R + i] = (int32_t) (pos0 + i);
     }
-    if (cudaMemcpyAsync(w.io, io, (size_t) 2 * (size_t) w.R * 4, cudaMemcpyHostToDevice, cd.stream) != cudaSuccess ||
+    if (adapter_idx >= 0) std::fill_n(io + 2 * w.R, w.R, adapter_idx);
+    if (cudaMemcpyAsync(w.io, io, (size_t) (adapter_idx >= 0 ? 3 : 2) * (size_t) w.R * 4, cudaMemcpyHostToDevice, cd.stream) != cudaSuccess ||
         cudaEventRecord(cd.stage_ev[slot], cd.stream) != cudaSuccess) {
         cudaGetLastError();
         err = "the split staging copy failed";

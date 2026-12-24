@@ -1,7 +1,9 @@
 """Salty's config changes: the text edit, what may be proposed, and the file on disk."""
 import json
 import os
+import shlex
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -317,9 +319,10 @@ class File(unittest.TestCase):
         for n in ("Big.basalt", "Other.basalt", "Split-01.basalt", "Split-02.basalt", "notes.txt"):
             (self.dir / "a" / n).touch()
         e, a = self.editor(), str(self.dir / "a")
-        self.assertEqual(e.view(settings_view(str(self.path), []))["packs"], [f"{a}/Other.basalt", f"{a}/Split-01.basalt"])
+        packs = [os.path.join(a, "Other.basalt"), os.path.join(a, "Split-01.basalt")]
+        self.assertEqual(e.view(settings_view(str(self.path), []))["packs"], packs)
         # a name alone finds the one pack it can mean; not for a caller who may not save, who learns nothing about the disk
-        self.assertEqual(e.propose("new", {"model": "other"}, True)["changes"][0]["to"], f"{a}/Other.basalt")
+        self.assertEqual(e.propose("new", {"model": "other"}, True)["changes"][0]["to"], packs[0])
         self.assertEqual(e.propose("new", {"model": "other"}, False)["changes"][0]["to"], "other")
 
     def test_a_model_file_that_is_not_there(self):
@@ -411,8 +414,9 @@ class File(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), raw.replace(b"32768", b"65536"))
         prev = self.dir / "basalt_config.prev.json"
         self.assertEqual(prev.read_bytes(), raw)
-        for f in (self.path, prev):
-            self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o640)
+        if os.name == "posix":                            # Windows chmod keeps only the read-only bit, so the mode is not its own
+            for f in (self.path, prev):
+                self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o640)
         self.assertEqual(sorted(os.listdir(self.dir)), ["basalt_config.json", "basalt_config.prev.json"])
         # a second save keeps the version from before the first; an edit by hand in between is kept instead
         self.save(e, "engine", {"spec": 6})
@@ -499,7 +503,8 @@ class File(unittest.TestCase):
             e.propose("m", {"max-context": "lots"}, True)
         with self.assertRaisesRegex(ValueError, "leave out"):
             e.propose("m", {"kv": None}, True)
-        self.assertEqual(e.propose("m", {"alias": "my model"}, True)["add"], "--alias 'my model'")
+        self.assertEqual(e.propose("m", {"alias": "my model"}, True)["add"],
+                         (subprocess.list2cmdline if os.name == "nt" else shlex.join)(["--alias", "my model"]))
         for target, changes, remove in (("new", {"model": "x"}, False), ("m", None, True)):
             with self.assertRaisesRegex(ValueError, "without a config file"):
                 e.propose(target, changes, True, remove)

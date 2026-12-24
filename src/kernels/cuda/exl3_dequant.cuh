@@ -1,5 +1,5 @@
 // src/kernels/cuda/exl3_dequant.cuh - the dequantizer of exl3_kernels.cu: the kernel that rebuilds a matrix in its
-// original basis as fp16, and the shared-memory setup of its launches.
+// original basis as fp16, and its shared-memory layout.
 // The trellis layout, the mul1 codebook and the tile order are ExLlamaV3's (exllamav3_ext/quant, commit
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
 // kernels are Basalt's own.
@@ -10,23 +10,13 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::kernels {
 namespace {
 
-// One 128 x 128 block (input block kb, output block nb) of matrix M in the original basis: all the tile's 128 rows in
-// shared memory at once, a row's 129 floats apart so a warp's lanes, which take neighbouring rows, fall in different
-// banks.  Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
-// inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
-// with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
-constexpr int kDqRow = kHad + 1;
-constexpr int kDqHalf = kHad / 2;   // outputs a half
-constexpr int kDqT = 512;           // threads a block
-constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
-
+constexpr int kDqT = 512;   // threads a block: sixteen warps, two per 16-output group of the tile
 constexpr int kDqBatch = 4;   // experts one dequantizer launch covers
 
 // One matrix of one expert: its trellis, its two scale vectors and where its rows go.  A launch covers the gate and up
@@ -60,118 +50,205 @@ __device__ __forceinline__ void dq_bfly(float* v, int step = 1) {
             }
 }
 
+// The shared half of states8 for the four states a warp needs: B = 0 is the states 0..3 of the row group 16 n8 + g,
+// B = 1 the states 4..7 of 16 n8 + 8 + g.  st[i] is states8's st[4 B + i].  For PAIR1 only the odd entries are used.
+template<int K2, int N, int B>
+__device__ __forceinline__ void states4(const uint32_t* __restrict__ tile, int lane, uint32_t (&st)[4]) {
+    const int e0 = step_end_of<K2, N>(8 * lane - 1);
+    constexpr int kEnd[8] = {step_end_of<K2, N>(0), step_end_of<K2, N>(1), step_end_of<K2, N>(2), step_end_of<K2, N>(3),
+                             step_end_of<K2, N>(4), step_end_of<K2, N>(5), step_end_of<K2, N>(6), step_end_of<K2, N>(7)};
+    if constexpr (N > 0) {
+        st[0] = st[2] = 0;
+        if constexpr (kEnd[7] - kEnd[1] + 16 <= 32) {
+            const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
+            st[1] = (v >> (kEnd[7] - kEnd[4 * B + 1])) & 0xffffu;
+            st[3] = (v >> (kEnd[7] - kEnd[4 * B + 3])) & 0xffffu;
+        } else {
+            const uint32_t v = window32<K2, N>(tile, e0 + kEnd[4 * B + 3]);
+            st[1] = (v >> (kEnd[4 * B + 3] - kEnd[4 * B + 1])) & 0xffffu;
+            st[3] = v & 0xffffu;
+        }
+    } else if constexpr (kEnd[7] - kEnd[0] + 16 <= 32) {
+        const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) st[i] = (v >> (kEnd[7] - kEnd[4 * B + i])) & 0xffffu;
+    } else if constexpr (kEnd[3] - kEnd[0] + 16 <= 32 && kEnd[7] - kEnd[4] + 16 <= 32) {
+        const uint32_t v = window32<K2, N>(tile, e0 + kEnd[4 * B + 3]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) st[i] = (v >> (kEnd[4 * B + 3] - kEnd[4 * B + i])) & 0xffffu;
+    } else {
+        const uint64_t v = window<K2, N>(tile, e0 + kEnd[4 * B + 3]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) st[i] = (uint32_t) (v >> (kEnd[4 * B + 3] - kEnd[4 * B + i])) & 0xffffu;
+    }
+}
+
+// Static shared memory: 64 input columns x 8 groups of 16 output rows, each group padded by one float; 34,816 bytes,
+// so two blocks share an SM's 100 KiB.  The same storage stages the fp16 results for the coalesced uint4 stores.
+constexpr int kDqColStride = 8 * 17;   // floats a column occupies (8 row groups of 16 + 1 pad each)
+constexpr size_t kDqSmemF = (size_t) 64 * kDqColStride;
+constexpr size_t kDqSmem = kDqSmemF * sizeof(float);
+constexpr int kDqRowGrp = 17;          // floats a column's group of 16 rows occupies
+constexpr int kDqHalfRow = 72;         // halfs a staged row occupies (64 + 8 pad: 16-byte aligned rows)
+constexpr int kDqHalfK = 16 * kDqHalfRow;
+static_assert(8 * kDqHalfK * sizeof(__half) <= kDqSmem, "the fp16 staging layout must fit in the shared memory tile");
+
+// 1. Each warp owns all 8 kt of one (n8, output half): it decodes the tile's 64 trellis blocks with the inputs' stage
+//    1 folded into the codeword pair, runs the whole 128-point input transform in registers and warp shuffles (no
+//    shared memory, no barrier), then writes 64-input halves to shared memory.
+// 2. Each thread reads 16 rows of one input column, runs the outputs' stages 1..4 in registers and 5..7 in three
+//    shuffles, scales, and stores fp16 into the shared staging layout.
+// 3. Consecutive lanes read 8 halfs each (one uint4) of four rows and write them with 16-byte stores.
 template<int K2, int N>
-__device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
+__device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb, float* __restrict__ sm) {
     const uint32_t* __restrict__ w = M.w;
     const __half* __restrict__ suh = M.suh;
     const __half* __restrict__ svh = M.svh;
     uint16_t* __restrict__ dst = M.dst;
     const int n_in = M.n_in, row_mul = M.row_mul, row_add = M.row_add;
-    extern __shared__ float sm[];   // [output of the tile][input], rows kDqRow apart
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int kt_n = n_in / 16;
-    {   // the tile's 64 tiles over the warps; a lane's inputs r0, r0 + 1 and r0 + 8, r0 + 9 are stage 1's pairs
-        const int r0 = (lane & 3) * 2;
-#pragma unroll 1
-        for (int j = warp; j < 64; j += kDqT / 32) {
-            const int kt = j & 7, n8 = j >> 3;
-            const uint32_t* tp = w + band_words<K2, N>(8 * nb + n8, kt_n) + (size_t) (8 * kb + kt) * tile_stride<K2, N>();
-            uint32_t st[8];
-            states8<K2, N>(tp, lane, st);
-            float* o = sm + (16 * n8 + (lane >> 2)) * kDqRow + 16 * kt + r0;
+    const int n8 = warp >> 1, b = warp & 1, g = lane >> 2, p = lane & 3;
+    float v[8][2][2];   // [kt][8-wide half][pair element]: a row's stages 1..4 of the input transform
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float a, c;
-                if constexpr (N) {
-                    constexpr PairRow p = pair_row(N);
-                    const uint32_t bits = pair_bits(st[2 * i + 1], p.mult, p.rot, p.mask0, p.mask1);
-                    a = __half2float(__ushort_as_half((unsigned short) (bits & 0xffffu)));
-                    c = __half2float(__ushort_as_half((unsigned short) (bits >> 16)));
-                } else {
-                    a = mul1(st[2 * i]);
-                    c = mul1(st[2 * i + 1]);
+    for (int kt = 0; kt < 8; ++kt) {
+        const uint32_t* tp = w + band_words<K2, N>(8 * nb + n8, kt_n) + (size_t) (8 * kb + kt) * tile_stride<K2, N>();
+        uint32_t s0[4];
+        if (b) states4<K2, N, 1>(tp, lane, s0);
+        else states4<K2, N, 0>(tp, lane, s0);
+#pragma unroll
+        for (int h8 = 0; h8 < 2; ++h8) {
+            float a, c;
+            if constexpr (N) {
+                constexpr PairRow pr = pair_row(N);
+                const uint32_t bits = pair_bits(s0[2 * h8 + 1], pr.mult, pr.rot, pr.mask0, pr.mask1);
+                a = __half2float(__ushort_as_half((unsigned short) (bits & 0xffffu)));
+                c = __half2float(__ushort_as_half((unsigned short) (bits >> 16)));
+            } else {
+                a = mul1(s0[2 * h8]);
+                c = mul1(s0[2 * h8 + 1]);
+            }
+            v[kt][h8][0] = a + c;
+            v[kt][h8][1] = a - c;
+        }
+    }
+    // input stages 2 (pairs at distance 1) and 4 (distance 2): lanes of the same output row shuffle
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float x = v[kt][h8][e];
+                const float o = __shfl_xor_sync(0xffffffffu, x, 1);
+                v[kt][h8][e] = (lane & 1) ? o - x : x + o;
+            }
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float x = v[kt][h8][e];
+                const float o = __shfl_xor_sync(0xffffffffu, x, 2);
+                v[kt][h8][e] = (lane & 2) ? o - x : x + o;
+            }
+    // input stage 8: the two 8-wide halves of each 16-input block
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float a = v[kt][0][e], c = v[kt][1][e];
+            v[kt][0][e] = a + c;
+            v[kt][1][e] = a - c;
+        }
+    // input stages 16, 32 and 64: the eight 16-input blocks of the row
+#pragma unroll
+    for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+            if (!(m & h)) {
+#pragma unroll
+                for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float a = v[m][h8][e], c = v[m + h][h8][e];
+                        v[m][h8][e] = a + c;
+                        v[m + h][h8][e] = a - c;
+                    }
+            }
+
+    const bool vec = (((uintptr_t) dst & 15u) == 0) && ((n_in & 127) == 0);
+    __half* __restrict__ sh = (__half*) sm;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        // the half's 64 input columns as floats: [column][row group][row]
+        const int wrow = n8 * kDqRowGrp + 8 * b + g;
+#pragma unroll
+        for (int kl = 0; kl < 4; ++kl)
+#pragma unroll
+            for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int c = 16 * kl + 8 * h8 + 2 * p + e;
+                    sm[c * kDqColStride + wrow] = v[4 * h + kl][h8][e];
                 }
-                float* e = o + (i >> 1) * 8 * kDqRow + (i & 1) * 8;
-                e[0] = a + c;
-                e[1] = a - c;
+        __syncthreads();
+        // outputs' stages 1..4 in registers, stages 5..7 across the eight row groups of the column
+        const int cr = warp * 4 + (lane >> 3), kr = lane & 7;
+        const float* cp = sm + cr * kDqColStride + kr * kDqRowGrp;
+        float x[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) x[r] = cp[r];
+        dq_bfly<16>(x);
+#pragma unroll
+        for (int bit = 1; bit < 8; bit <<= 1)
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const float o = __shfl_xor_sync(0xffffffffu, x[r], bit);
+                x[r] = (kr & bit) ? o - x[r] : x[r] + o;
+            }
+        const float sc = __half2float(suh[kb * kHad + 64 * h + cr]);
+        const int rbase = nb * kHad + 16 * kr;
+#pragma unroll
+        for (int r = 0; r < 16; ++r)
+            x[r] = x[r] * 0.0078125f * sc * __half2float(svh[rbase + r]);
+        __syncthreads();
+        // fp16 into [row group][row + 2 k][column + 8]: rows 16-byte aligned for the uint4 reads below
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int rp = (r + 2 * kr) & 15;
+            sh[kr * kDqHalfK + rp * kDqHalfRow + cr] = __float2half(x[r]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int R = 4 * (warp + 16 * it) + (lane >> 3);
+            const int k = R >> 4, r = R & 15, q = lane & 7;
+            const int rp = (r + 2 * k) & 15;
+            const size_t roff = (size_t) (((nb * kHad + R) * row_mul + row_add)) * n_in;
+            const int col = kb * kHad + 64 * h + 8 * q;
+            const uint4 val = *(const uint4*) (sh + k * kDqHalfK + rp * kDqHalfRow + 8 * q);
+            if (vec) {
+                *(uint4*) (dst + roff + col) = val;
+            } else {
+                const __half* hv = (const __half*) &val;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dst[roff + col + j] = __half_as_ushort(hv[j]);
             }
         }
-    }
-    __syncthreads();
-    {   // the inputs' stages 2 to 16: a row's 8 groups of 16 values 2 apart, the tile's 1024 groups two a thread
-#pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int idx = t + kDqT * u;
-            const int g = idx >> 7;
-            float* e = sm + (idx & 127) * kDqRow + (g & 1) + ((g >> 1) << 5);
-            float v[16];
-#pragma unroll
-            for (int m = 0; m < 16; ++m) v[m] = e[2 * m];
-            dq_bfly<16>(v);
-#pragma unroll
-            for (int m = 0; m < 16; ++m) e[2 * m] = v[m];
-        }
-    }
-    __syncthreads();
-    {   // 8 outputs x 4 inputs 32 apart: the inputs' stages 32 and 64, then the outputs' stages 1 to 4
-        float* e = sm + (t >> 5) * 8 * kDqRow + (t & 31);
-        float v[32];   // [input][output]
-#pragma unroll
-        for (int m = 0; m < 32; ++m) v[m] = e[(m & 7) * kDqRow + (m >> 3) * 32];
-#pragma unroll
-        for (int r = 0; r < 8; ++r) dq_bfly<4>(v + r, 8);
-#pragma unroll
-        for (int c = 0; c < 4; ++c) dq_bfly<8>(v + 8 * c);
-#pragma unroll
-        for (int m = 0; m < 32; ++m) e[(m & 7) * kDqRow + (m >> 3) * 32] = v[m];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {   // an input's 16 outputs 8 apart: stages 8 to 32, then 64, the scales, the rounding
-        const int idx = t + kDqT * i;
-        const int k = idx & 127, j = idx >> 7;
-        float v[16];
-#pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            v[m] = sm[(8 * m + j) * kDqRow + k];
-            v[8 + m] = sm[(kDqHalf + 8 * m + j) * kDqRow + k];
-        }
-        dq_bfly<8>(v);
-        dq_bfly<8>(v + 8);
-        const int c = kb * kHad + k;
-        const float sc = __half2float(suh[c]);
-#pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            const int r = nb * kHad + 8 * m + j;
-            const float a = v[m], b = v[8 + m];
-            const float v0 = (a + b) * 0.0078125f * sc * __half2float(svh[r]);
-            const float v1 = (a - b) * 0.0078125f * sc * __half2float(svh[r + kDqHalf]);
-            dst[(size_t) (r * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v0));
-            dst[(size_t) ((r + kDqHalf) * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v1));
-        }
+        if (h == 0) __syncthreads();
     }
 }
 
 template<int K2, int N>
-__global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
+__global__ void exl3_dequant_kernel(DqArgs a) {
+    __shared__ __align__(16) float sm[kDqSmemF];
     int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
     while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
     const DqMat& M = a.m[i];
     const int idx = (int) blockIdx.x - M.base;
-    exl3_dequant_stage<K2, N>(M, idx % M.nkb, idx / M.nkb);
-}
-
-// the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory (per device)
-template<int K2, int N>
-void set_smem() {
-    int dev = 0;
-    (void) cudaGetDevice(&dev);
-    static std::atomic<uint64_t> done_mask{0};
-    if (dev >= 0 && dev < 64 && (done_mask.load(std::memory_order_acquire) & (1ull << dev))) return;
-    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kDqSmem);
-    check("exl3 dequantizer shared memory");
-    if (dev >= 0 && dev < 64) done_mask.fetch_or(1ull << dev, std::memory_order_release);
+    exl3_dequant_stage<K2, N>(M, idx % M.nkb, idx / M.nkb, sm);
 }
 
 }  // namespace

@@ -186,7 +186,7 @@ assert.match(edited, /that the config does not use:\n\/m\/A\.basalt\n\/m\/B\.bas
 const prop = { target: "models[0]", block: "entry", name: "q<b>", file: "basalt_config.json", revision: "r1",
   changes: [{ key: "gpu", from: 0, to: [0, 1] }, { key: "gpu-mode", from: null, to: "peer" }, { key: "spec", from: 4, to: null }], notes: [] };
 const told = chatProposalText(prop);
-assert.match(told, /^Not applied yet\. .*the entry of q<b>: gpu from 0 to \[0,1\], gpu-mode to "peer", remove spec\. They press Apply/);
+assert.match(told, /^Not applied yet\. .*the entry of q<b>: gpu from 0 to \[0,1\], gpu-mode to "peer", remove spec\. Apply there opens it in the config editor, and nothing is written until they press Save/);
 assert.match(chatProposalText({ ...prop, paste: "remote", notes: [{ kind: "own", key: "kv", names: ["a", "b"] }, { kind: "command-line", key: "gpu" }] }),
   /can't be applied from here \(this browser may not save\).*a, b set kv in their own entry.*--gpu on the server's command line wins/);
 const T = (k, p) => k.replace("chat.", "") + (p ? JSON.stringify(p) : "");
@@ -195,7 +195,7 @@ let cardHtml = chatCard({ p: prop, state: "open" }, 7, T);
 assert.equal(code(cardHtml), '<span class="rm">- &quot;gpu&quot;: 0</span><span class="ad">+ &quot;gpu&quot;: [0, 1]</span>'
   + '<span class="ad">+ &quot;gpu-mode&quot;: &quot;peer&quot;</span><span class="rm">- &quot;spec&quot;: 4</span>', "one line for each value: old, new, added, removed");
 assert.match(cardHtml, /^<div class="cfg" role="group" title="cfgEntry[^"]*q&lt;b&gt;[^"]*" aria-label="cfgEntry[^"]*q&lt;b&gt;/, "the target is the card's name");
-assert.deepEqual(bar(cardHtml).match(/data-c[vs]="7"/g), [`data-cv="7"`, `data-cs="7"`], "Show in file, then Apply");
+assert.equal(bar(cardHtml).match(/<button/g).length, 1);
 assert.match(bar(cardHtml), /data-cs="7".*>cfgApply<\/button>/);
 assert.ok(!cardHtml.replace(/<div class="cfg"[^>]*>/, "").includes("q&lt;b&gt;") && !cardHtml.includes("cft"));
 assert.match(chatCard({ p: { ...prop, block: "engine" }, state: "open" }, 7, T), /aria-label="cfgEngine"/);
@@ -425,7 +425,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     };
   }
 
-  // a suggested change in the drawer: Save sends the change and the revision, never text; a conflict shows the new lines and waits
+  // a suggested change in the drawer: Apply opens it in the config editor and posts nothing; the editor's Save (BTChat.apply)
+  // sends the change and the revision, never text; a conflict shows the new lines and waits
   {
     const msgs = () => [{ role: "user", content: "use both" }, { role: "assistant", content: "", tool_calls: [call("c1", "suggest_config", { target: "q" })] },
       { role: "tool", tool_call_id: "c1", content: "told", card: { p: prop, state: "open" } }, { role: "assistant", content: "Here." }];
@@ -438,13 +439,16 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
         const [status, body] = answer(posts.length);
         return { ok: status < 400, status, json: async () => body };
       } });
+      const opened = [], msg = i => h.ctx.BTChat.state().msgs[i];
+      h.ctx.BTConfig = { open: m => opened.push(m), cards() {} };
       h.ctx.BTChat.toggle(); h.flushRaf();
-      return { ...h, posts };
+      return { ...h, posts, opened, msg, saveIn: i => h.ctx.BTChat.apply(msg(i)) };
     };
     let h = boot(() => [200, { status: "saved", backup: "b.prev.json" }]), html = await settle(h);
     assert.match(html, /<div class="cm a wc"><div class="bb">.*Here\.<\/p>\s*<div class="cfg"[^>]*title="Model: q&lt;b&gt;".*data-cs="2".*<\/div><\/div><\/div><\/div>$/s, "in the bubble, under the words");
-    assert.equal(h.posts.length, 0, "nothing is saved until Apply is pressed");
-    h.click(["data-cs"], { cs: "2" }); h.click(["data-cs"], { cs: "2" });
+    h.click(["data-cs"], { cs: "2" }); await settle(h);
+    assert.deepEqual([h.opened.length, h.opened[0] === h.msg(2), h.posts.length, h.msg(2).card.state], [1, true, 0, "open"], "Apply opens the editor and writes nothing");
+    h.saveIn(2); h.saveIn(2);
     html = await settle(h);
     assert.deepEqual(h.posts, [["api/salty/save", { target: "models[0]", changes: { gpu: [0, 1], "gpu-mode": "peer", spec: null }, revision: "r1" }, "application/json"]], "two presses save once");
     assert.ok(html.includes("Restart the server to use it.<") && html.includes("</svg>Applied<") && !html.includes("data-cs"), html);
@@ -452,17 +456,17 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
 
     const newer = { ...prop, revision: "r2", changes: [{ key: "gpu", from: 1, to: [0, 1] }] };
     h = boot(n => n === 1 ? [409, { error: { message: "changed" }, proposal: newer }] : [200, { backup: "b" }]);
-    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    h.saveIn(2); html = await settle(h);
     assert.ok(html.includes("The file changed in the meantime") && html.includes("- &quot;gpu&quot;: 1<") && html.includes("data-cs"));
     assert.equal(h.posts.length, 1, "a conflict never saves by itself");
-    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    h.saveIn(2); html = await settle(h);
     assert.equal(h.posts[1][1].revision, "r2"); assert.ok(html.includes("</svg>Applied<") && !html.includes("in the meantime"));
 
     // removing a model sends the removal, not its keys
     const gone = msgs();
     gone[2].card.p = entry("remove", true, false);
     h = boot(() => [200, { backup: "b" }], gone);
-    h.click(["data-cs"], { cs: "2" }); await settle(h);
+    h.saveIn(2); await settle(h);
     assert.deepEqual(h.posts[0][1], { target: "models[0]", revision: "r1", remove: true });
 
     // two changes in one reply: a card each, then the stats under the bubble; pressing one leaves the other
@@ -472,14 +476,18 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     twoMsgs[4].stats = { tokens: 5 };
     h = boot(() => [200, { backup: "b" }], twoMsgs); html = await settle(h);
     assert.match(html, /<div class="bb">.*data-cs="2".*data-cs="3".*<\/div><\/div><\/div><div class="st">5 tok/s);
-    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    h.saveIn(2); html = await settle(h);
     assert.ok(!html.includes('data-cs="2"') && html.includes('data-cs="3"'));
 
     h = boot(n => n === 1 ? [403, { error: { message: "no <key>" } }] : [200, { backup: "b" }]);
-    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    h.saveIn(2); html = await settle(h);
     assert.ok(html.includes("Not applied: no &lt;key&gt;") && html.includes("data-cs"));
-    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    h.saveIn(2); html = await settle(h);
     assert.ok(html.includes("</svg>Applied<") && !html.includes("Not applied"), "an error can be tried again");
+    h.click(["data-cs"], { cs: "2" }); assert.equal(h.opened.length, 0, "an applied card opens nothing");
+    // saved with an edit of the person's own
+    h = boot(() => [500, {}]); h.ctx.BTChat.applied(h.msg(2), "b"); html = await settle(h);
+    assert.ok(html.includes("</svg>Applied<") && !h.posts.length);
   }
 
   // Bug 5a: private browsing (sessionStorage throws) reads API key from BTLock.key()
@@ -539,6 +547,25 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.click(["data-send"]);
     await new Promise(r => setImmediate(r));
     assert.ok(seenUrls.some(u => u === "http://127.0.0.1:9080/v1/chat/completions"), seenUrls.join(","));
+  }
+
+  // an error sent inside the stream (its headers were already out) ends the reply with the failure line, after the text that came
+  for (const text of ["Paris is the", ""]) {
+    const frames = [...(text ? [{ choices: [{ delta: { content: text } }] }] : []), { error: { type: "server_error", message: "not enough <VRAM>" } }];
+    const chunks = [": keep-alive\n\n", ...frames.map(f => `data: ${JSON.stringify(f)}\n\n`), "data: [DONE]\n\n"].map(s => new TextEncoder().encode(s));
+    const h = bootChat({
+      onFetch: async url => url.startsWith("api/docs/search") ? { ok: true, status: 200, json: async () => ({ results: [] }) }
+        : { ok: true, status: 200, body: { getReader: () => ({ read: async () => chunks.length ? { value: chunks.shift(), done: false } : { value: undefined, done: true } }) } },
+    });
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    h.flushRaf();
+    const html = h.html()[1];
+    assert.ok(html.includes('<p class="er">Request failed: not enough &lt;VRAM&gt;</p>'), html);
+    assert.ok(html.includes(text), "the text that came stays");
+    assert.equal(h.ctx.BTChat.state().msgs[1].content, text);
   }
 
   // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")
@@ -620,12 +647,14 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(h.html()[5].includes("chunk_4"), "live turn updated");
 
     // Finish stream
-    pushSSE('data: {"usage":{"completion_tokens":5},"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"usage":{"prompt_tokens":1006,"completion_tokens":5},"choices":[]}\n\n');
     pushSSE("data: [DONE]\n\n");
     closeSSE();
     await new Promise(r => setImmediate(r));
     h.flushRaf();
-    assert.ok(h.html()[5].includes("120.0"), "completed turn includes stats line");
+    assert.ok(h.html()[5].includes("1,006 in · 5 out · 120.0 tok/s · TTFT 30 ms"), "the usage frame labels both counts");
+    assert.ok(h.html()[1].includes("10 tok · "), "saved turns without input counts keep their stats");
 
     // Toggle thinking open on turn 1 -> ONLY turn 1 re-parses (body + think = 2 calls), other 5 turns hit cache
     h.resetParseCount();
@@ -649,6 +678,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.click([], { th: "1" }); // trigger draw(false)
     h.flushRaf();
     assert.ok(h.html()[0].includes("Edited <strong>prompt</strong>"), "edited user turn invalidates cache");
+
+    // A changed input count alone invalidates the cached footer.
+    const last = h.ctx.BTChat.state().msgs.at(-1);
+    last.stats.prompt = 0;
+    h.click([], { th: "1" });
+    h.flushRaf();
+    assert.ok(h.html()[5].includes("0 in · 5 out"), "zero input is different from an absent count");
 
     // Retry (replacing last assistant turn) invalidates cached turn
     const msgs = h.ctx.BTChat.state().msgs;

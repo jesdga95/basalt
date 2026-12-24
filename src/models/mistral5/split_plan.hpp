@@ -160,6 +160,7 @@ std::string split_part_text(size_t card, uint64_t need, bool drafter, bool visio
 /// rooms are left to the model's fit.
 SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
                         int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
-                        const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib);
+                        const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
+                        uint64_t adapter_dense = 0);
 
 }  // namespace basalt::models::mistral5

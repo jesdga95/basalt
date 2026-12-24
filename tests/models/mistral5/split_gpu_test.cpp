@@ -7,8 +7,11 @@
 // and a picture through the vision tower.
 // Needs the pack (argument or BASALT_MISTRAL5_PACK), or generates it with tools/convert/mistral5_tiny_pack.py, and two
 // sm_120 GPUs; exits 77 without them.
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/model/adapter.hpp"
+#include "models/mistral5/model.hpp"
+#include "models/mistral5/split_run.hpp"
 
 #include <cuda_runtime.h>
 
@@ -209,6 +212,7 @@ struct Setup {
     int tier_vram = -1;   // --diag-tier-vram: caps card expert slots per layer (2: half the tiny pack's experts off-card)
     int slots = 2;
     int prompt = 352;   // longer than chunk_from() so the prompt runs the chunked split prompt path
+    int adapter_mode = 0;  // 0: none, 1: every session adapted, 2: only the second session adapted (mixed batch)
 };
 
 struct Out {
@@ -244,6 +248,43 @@ model::GpuCards cards_of(const Setup& su, const std::vector<int>& devs, program:
     }
     return c;
 }
+std::string adapter_path() {
+    if (const char* e = std::getenv("BASALT_MISTRAL5_ADAPTER"); e && *e && file_nonempty(e)) return e;
+    return "";
+}
+
+void add_adapter(model::LoadRequest& req, const std::string& path) {
+    std::vector<basalt::adapter::Named> named;
+    std::string err;
+    if (!basalt::adapter::parse(path + ",name=tiny", named, err)) die("adapter parse", err);
+    req.adapters = named;
+}
+
+uint64_t adapter_id_of(model::ModelSession& s) {
+    bool known = false;
+    const uint64_t id = s.adapter_id("tiny", known);
+    if (!known || id == 0) die("adapter_id", "the 'tiny' adapter is not known");
+    return id;
+}
+
+model::Started start_model(const model::ModelAdapter& a, const std::string& pack, const Setup& su,
+                           const std::vector<int>& devs, bool adapted) {
+    cudaSetDevice(devs[0]);
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = 1024;
+    req.sessions = su.slots;
+    req.draft = su.mtp;
+    req.spec = su.mtp ? 4 : 0;
+    if (su.int8) req.kv = "int8";
+    if (su.tier_vram >= 0) req.diag_tier_vram = su.tier_vram;
+    if (su.cards > 1) req.gpus = cards_of(su, devs, program::GpuMode::Split);
+    if (adapted) add_adapter(req, adapter_path());
+    model::Started started;
+    if (const model::Result e = a.start(req, started); !e.ok()) die("start", e.message);
+    return started;
+}
+
 
 Out run(const model::ModelAdapter& a, const std::string& pack, const Setup& su, const std::vector<int>& devs) {
     cudaSetDevice(devs[0]);
@@ -256,11 +297,19 @@ Out run(const model::ModelAdapter& a, const std::string& pack, const Setup& su, 
     if (su.int8) req.kv = "int8";
     if (su.tier_vram >= 0) req.diag_tier_vram = su.tier_vram;
     if (su.cards > 1) req.gpus = cards_of(su, devs, program::GpuMode::Split);
+    if (su.adapter_mode > 0) add_adapter(req, adapter_path());
     model::Started started;
     if (const model::Result e = a.start(req, started); !e.ok()) die("start", e.message);
     if ((int) started.sessions.size() < su.slots) die("start", "fewer sessions than asked");
     std::unique_ptr<model::ModelSession>& s = started.sessions[0];
     std::unique_ptr<model::ModelSession>& s2 = started.sessions[1];
+    if (su.adapter_mode == 1) {
+        const uint64_t aid = adapter_id_of(*s);
+        s->set_adapter(aid);
+        s2->set_adapter(aid);
+    } else if (su.adapter_mode == 2) {
+        s2->set_adapter(adapter_id_of(*s2));
+    }
     if (const model::Result e = s->prepare(); !e.ok()) die("prepare", e.message);
     if (const model::Result e = s2->prepare(); !e.ok()) die("prepare", e.message);
     const int V = (int) started.model->desc().n_vocab;
@@ -355,7 +404,217 @@ void compare(const Out& ref, const Out& got, const std::string& tag) {
           "the window after the checkpoint is restored matches (" + tag + ")");
     check(ref.batch == got.batch, "two sessions in one batch window match (" + tag + ")");
 }
+// One adapted split window on a fresh start: the first decode window stages slot 0 on every card,
+// so the third plane of each card's pinned staging must hold the adapter index (0 for the single adapter).
+void check_split_first_window_plane(const model::ModelAdapter& a, const std::string& pack, const std::vector<int>& devs) {
+    Setup su;
+    su.cards = 2;
+    su.cut = 2;
+    su.slots = 1;
+    su.prompt = 32;
+    model::Started started = start_model(a, pack, su, devs, true);
+    std::unique_ptr<model::ModelSession>& s = started.sessions.front();
+    s->set_adapter(adapter_id_of(*s));
+    if (const model::Result e = s->prepare(); !e.ok()) die("plane prepare", e.message);
+    const int V = (int) started.model->desc().n_vocab;
+    const std::vector<int32_t> prompt = make_prompt(su.prompt);
+    model::PrefillRequest p;
+    p.tokens = prompt.data();
+    p.n_tokens = su.prompt - 1;
+    p.total_tokens = p.n_tokens;
+    if (const model::Result e = s->prefill_chunk(p); !e.ok()) die("plane prefill", e.message);
+    std::vector<int32_t> picks;
+    std::vector<uint64_t> logits;
+    int32_t tok = prompt.back();
+    (void) window(*s, &tok, 1, su.prompt - 1, V, picks, logits);
+    const auto* mm = dynamic_cast<const models::mistral5::Mistral5Model*>(started.model.get());
+    check(mm != nullptr && mm->split_shared() != nullptr, "the split model exposes its shared staging");
+    if (!mm || !mm->split_shared()) return;
+    const models::mistral5::SplitShared* sp = mm->split_shared();
+    bool plane_ok = (int) sp->cards.size() == 2;
+    for (const auto& card : sp->cards) {
+        cudaSetDevice(card.dev);
+        if (card.stream && cudaStreamSynchronize(card.stream) != cudaSuccess) plane_ok = false;
+        plane_ok = plane_ok && card.io_h != nullptr && card.stage_n >= 1 && card.io_h[2 * (size_t) card.work.R] == 0;
+    }
+    check(plane_ok, "an adapted split window stages the adapter index in slot 0's third plane on every card");
+}
 
+// Adapted windows, then a checkpoint restore and set_adapter(0): the next window must match an
+// always-base session's window at the same restored position.
+void check_adapted_to_base_reset(const model::ModelAdapter& a, const std::string& pack, const std::vector<int>& devs) {
+    Setup su;
+    su.cards = 2;
+    su.cut = 2;
+    su.slots = 1;
+    su.prompt = 32;
+    model::Started started = start_model(a, pack, su, devs, true);
+    std::unique_ptr<model::ModelSession>& s = started.sessions.front();
+    const uint64_t aid = adapter_id_of(*s);
+    s->set_adapter(0);
+    if (const model::Result e = s->prepare(); !e.ok()) die("reset prepare", e.message);
+    const int V = (int) started.model->desc().n_vocab;
+    const std::vector<int32_t> prompt = make_prompt(su.prompt);
+    model::PrefillRequest p;
+    p.tokens = prompt.data();
+    p.n_tokens = su.prompt - 1;
+    p.total_tokens = p.n_tokens;
+    if (const model::Result e = s->prefill_chunk(p); !e.ok()) die("reset prefill", e.message);
+    const std::vector<int32_t> tokens = make_prompt(4);
+    const int64_t pos = su.prompt - 1;
+    const Saved mid = save_state(*s, pos);
+    const auto from_mid = [&](uint64_t adapter, std::vector<int32_t>& picks, std::vector<uint64_t>& logits) {
+        restore_state(*s, pos, mid);
+        s->set_adapter(adapter);
+        (void) window(*s, tokens.data(), (int) tokens.size(), pos, V, picks, logits);
+    };
+    std::vector<int32_t> base_picks, adapted_picks, reset_picks;
+    std::vector<uint64_t> base_logits, adapted_logits, reset_logits;
+    from_mid(0, base_picks, base_logits);
+    from_mid(aid, adapted_picks, adapted_logits);
+    from_mid(0, reset_picks, reset_logits);
+    check(adapted_picks != base_picks || adapted_logits != base_logits,
+          "adapted window differs from the base window from one checkpoint");
+    check(reset_picks == base_picks && reset_logits == base_logits,
+          "set_adapter(0) restores the base window from the same checkpoint");
+}
+
+// Mixed batch (base leader, adapted peer) against independent one-card decode_window references,
+// plus the device third plane each card stages: base rows -1, adapted rows the adapter's bank index.
+void check_mixed_batch_oracle(const model::ModelAdapter& a, const std::string& pack, const std::vector<int>& devs) {
+    constexpr int T = 4;
+    const std::vector<int32_t> prompt = make_prompt(32);
+    const std::vector<int32_t> tokens = make_prompt(T);
+    const int64_t pos = (int64_t) prompt.size() - 1;
+    const auto prefill = [&](model::ModelSession& s, std::string& err) {
+        model::PrefillRequest p;
+        p.tokens = prompt.data();
+        p.n_tokens = (int) prompt.size() - 1;
+        p.total_tokens = p.n_tokens;
+        const model::Result e = s.prefill_chunk(p);
+        if (!e.ok()) err = e.message;
+        return e.ok();
+    };
+    struct Ref {
+        uint64_t rows = 0;
+        uint64_t logits = 0;
+    };
+    Ref base_ref, adapted_ref;
+    {
+        Setup refsu;
+        refsu.cards = 1;
+        refsu.slots = 2;
+        refsu.prompt = (int) prompt.size();
+        model::Started started = start_model(a, pack, refsu, devs, true);
+        std::unique_ptr<model::ModelSession>& s0 = started.sessions[0];
+        std::unique_ptr<model::ModelSession>& s1 = started.sessions[1];
+        const uint64_t aid = adapter_id_of(*s1);
+        s1->set_adapter(aid);
+        if (const model::Result e = s0->prepare(); !e.ok()) die("mixed ref prepare", e.message);
+        if (const model::Result e = s1->prepare(); !e.ok()) die("mixed ref prepare", e.message);
+        std::string err;
+        if (!prefill(*s0, err)) die("mixed ref prefill", err);
+        if (!prefill(*s1, err)) die("mixed ref prefill", err);
+        const int V = (int) started.model->desc().n_vocab;
+        const auto reference = [&](model::ModelSession& s) {
+            std::vector<int32_t> rows((size_t) T, -1);
+            std::vector<float> lg((size_t) V, 0.f);
+            model::DecodeRequest r;
+            r.tokens = tokens.data();
+            r.n_tokens = T;
+            r.pos = pos;
+            r.row_tokens = rows.data();
+            r.logits = lg.data();
+            if (const model::Result e = s.decode_window(r); !e.ok()) die("mixed ref decode", e.message);
+            return Ref{fnv(rows.data(), rows.size() * sizeof(int32_t)), fnv(lg.data(), (size_t) V * sizeof(float))};
+        };
+        base_ref = reference(*s0);
+        adapted_ref = reference(*s1);
+    }
+    Setup su;
+    su.cards = 2;
+    su.cut = 2;
+    su.slots = 2;
+    su.prompt = (int) prompt.size();
+    su.adapter_mode = 2;
+    model::Started started = start_model(a, pack, su, devs, true);
+    std::unique_ptr<model::ModelSession>& s0 = started.sessions[0];
+    std::unique_ptr<model::ModelSession>& s1 = started.sessions[1];
+    const uint64_t aid = adapter_id_of(*s1);
+    s0->set_adapter(0);
+    s1->set_adapter(aid);
+    if (const model::Result e = s0->prepare(); !e.ok()) die("mixed prepare", e.message);
+    if (const model::Result e = s1->prepare(); !e.ok()) die("mixed prepare", e.message);
+    std::string err;
+    if (!prefill(*s0, err)) die("mixed prefill", err);
+    if (!prefill(*s1, err)) die("mixed prefill", err);
+    const int V = (int) started.model->desc().n_vocab;
+    const auto* mm = dynamic_cast<const models::mistral5::Mistral5Model*>(started.model.get());
+    check(mm != nullptr && mm->adapters() != nullptr, "the mixed batch model exposes its adapter bank");
+    if (!mm || !mm->adapters()) return;
+    const int adapted_idx = mm->adapters()->by_id(aid);
+    models::mistral5::BatchScratch& bs = mm->batch();
+    struct Stage {
+        int slot = 0;
+        int device = 0;
+    };
+    std::vector<Stage> stages;
+    for (models::mistral5::BatchCard& bc : bs.cards) {
+        const int slot = (int) (bc.stage_n % (uint64_t) models::mistral5::kStage);
+        if (cudaSetDevice(bc.device) != cudaSuccess) die("mixed plane", "cudaSetDevice failed");
+        if (cudaDeviceSynchronize() != cudaSuccess) die("mixed plane", "cudaDeviceSynchronize failed");
+        std::vector<int32_t> poison((size_t) bc.w.R, adapter::Bank::kUnknown);
+        if (cudaMemcpy(bc.w.io + 2 * (size_t) bc.w.R, poison.data(), poison.size() * sizeof(int32_t),
+                       cudaMemcpyHostToDevice) != cudaSuccess)
+            die("mixed plane", "cannot poison the third plane");
+        stages.push_back({slot, bc.device});
+    }
+    if (cudaSetDevice(devs[0]) != cudaSuccess) die("mixed plane", "cudaSetDevice failed");
+    std::vector<int32_t> rows0((size_t) T, -1), rows1((size_t) T, -1);
+    std::vector<float> l0((size_t) V, 0.f), l1((size_t) V, 0.f);
+    model::DecodeRequest r[2];
+    for (int i = 0; i < 2; ++i) {
+        r[i].tokens = tokens.data();
+        r[i].n_tokens = T;
+        r[i].pos = pos;
+    }
+    r[0].row_tokens = rows0.data();
+    r[0].logits = l0.data();
+    r[1].row_tokens = rows1.data();
+    r[1].logits = l1.data();
+    model::ModelSession* peers[2] = {s0.get(), s1.get()};
+    if (const model::Result e = s0->decode_batch(peers, r, 2); !e.ok()) die("mixed decode_batch", e.message);
+    check(fnv(rows0.data(), rows0.size() * sizeof(int32_t)) == base_ref.rows &&
+          fnv(l0.data(), (size_t) V * sizeof(float)) == base_ref.logits,
+          "mixed batch base segment matches its independent one-card reference");
+    check(fnv(rows1.data(), rows1.size() * sizeof(int32_t)) == adapted_ref.rows &&
+          fnv(l1.data(), (size_t) V * sizeof(float)) == adapted_ref.logits,
+          "mixed batch adapted peer matches its independent one-card reference");
+    bool base_plane_ok = (int) bs.cards.size() == su.cards;
+    bool adapted_plane_ok = base_plane_ok;
+    for (size_t c = 0; c < bs.cards.size(); ++c) {
+        models::mistral5::BatchCard& bc = bs.cards[c];
+        if (cudaSetDevice(stages[c].device) != cudaSuccess ||
+            cudaEventSynchronize(bc.stage_ev[stages[c].slot]) != cudaSuccess) {
+            base_plane_ok = adapted_plane_ok = false;
+            continue;
+        }
+        std::vector<int32_t> io((size_t) 3 * (size_t) bc.w.R, 0);
+        if (cudaMemcpy(io.data(), bc.w.io, io.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            base_plane_ok = adapted_plane_ok = false;
+            continue;
+        }
+        const int32_t* plane = io.data() + 2 * (size_t) bc.w.R;
+        for (int t = 0; t < T; ++t) {
+            if (plane[t] != adapter::Bank::kBase) base_plane_ok = false;
+            if (plane[T + t] != adapted_idx) adapted_plane_ok = false;
+        }
+    }
+    check(base_plane_ok,
+          "mixed batch base segment stages -1 in the device third plane on every card");
+    check(adapted_plane_ok,
+          "mixed batch adapted peer stages its own adapter index in the device third plane on every card");
+}
 std::vector<uint8_t> make_bmp(int w, int h) {
     const size_t row = ((size_t) w * 3 + 3) & ~(size_t) 3;
     const size_t bytes = 54 + row * (size_t) h;
@@ -615,6 +874,45 @@ int main(int argc, char** argv) {
               "the vision encoder's rows match (" + std::to_string(refv.rows) + " rows)");
         check(refv.picks == gotv.picks && refv.logits == gotv.logits,
               "a picture and the windows after it match on 2 cards");
+    }
+    if (!adapter_path().empty()) {
+        // Adapted parity: one card against a two-card split (this host has no peer access,
+        // so the card-aware adapter-table selection is exercised, not masked by peer reads).
+        {
+            Setup su = ref_su;
+            su.adapter_mode = 1;
+            const Out ref_ad = run(*a, pack, su, devs);
+            Setup sv = su;
+            sv.cards = 2;
+            sv.cut = 2;
+            compare(ref_ad, run(*a, pack, sv, devs), "adapted, 2 cards, cut 2, MTP on");
+        }
+        // Adapted long prompt with experts spilling off-card (tier_vram 2).
+        {
+            Setup su = ref_su;
+            su.adapter_mode = 1;
+            su.tier_vram = 2;
+            const Out ref_spill_ad = run(*a, pack, su, devs);
+            Setup sv = su;
+            sv.cards = 2;
+            sv.cut = 2;
+            compare(ref_spill_ad, run(*a, pack, sv, devs), "adapted, 2 cards, cut 2, MTP on, experts spilling off-card");
+        }
+        // Mixed batch: session 0 base, session 1 adapted.
+        {
+            Setup su = ref_su;
+            su.adapter_mode = 2;
+            const Out ref_mixed = run(*a, pack, su, devs);
+            Setup sv = su;
+            sv.cards = 2;
+            sv.cut = 2;
+            compare(ref_mixed, run(*a, pack, sv, devs), "mixed batch (base leader, adapted peer), 2 cards, cut 2");
+        }
+        check_split_first_window_plane(*a, pack, devs);
+        check_adapted_to_base_reset(*a, pack, devs);
+        check_mixed_batch_oracle(*a, pack, devs);
+    } else {
+        std::printf("skip adapted split cases: no BASALT_MISTRAL5_ADAPTER\n");
     }
     try_peer(*a, pack, devs);
     try_peer3(*a, pack, devs);

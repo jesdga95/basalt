@@ -74,6 +74,11 @@ static_assert(sizeof(basalt::kernels::SegRow) % sizeof(int32_t) == 0 && sizeof(b
               "a segment table row is whole int32 words");
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
+/// Where layer 0's GDN state of session `s` would be: a stage's session holds its own layers' only (SegRow::gdn).
+inline float* gdn_layer0(const ModelGeometry& g, const SessionState& s) {
+    const uint64_t floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    return (float*) ((uintptr_t) s.gdn_state - (uintptr_t) s.gdn_ord0 * floats * sizeof(float));
+}
 // a batch window's GDN layers run the segmented split recurrence, where a one-row segment writes its state back in place
 // and its commit is the conv history alone; Flash-Next's width keeps its own batch path
 inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048; }

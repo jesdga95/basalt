@@ -82,7 +82,7 @@ class DeepseekParser:
         self.reasoned = False
         self.pending: list[str] | None = None
         self.buf = ""
-        self.tools_offered = bool(tools)
+        self.tools_offered = bool(tools)    # none offered: a call is text as written
         self.stream_tools = stream_tools
         self.sub = "between"            # inside a call block: between | invoke | value
         self.call: ToolCall | None = None
@@ -117,7 +117,7 @@ class DeepseekParser:
             out.append(Event("reasoning", buf))
             self.buf = ""
             return False
-        end, calls = buf.find(THINK_END), buf.find(CALLS_START)
+        end, calls = buf.find(THINK_END), buf.find(CALLS_START) if self.tools_offered else -1
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("reasoning", buf[:end]))
@@ -152,7 +152,7 @@ class DeepseekParser:
           - anything else, including a space on one side only (`draft </think>answer`): a boundary.
         A second close that ends the reply after a space or quote waits for the next character."""
         buf = self.buf
-        end, calls = buf.find(THINK_END), buf.find(CALLS_START)
+        end, calls = buf.find(THINK_END), buf.find(CALLS_START) if self.tools_offered else -1
         if calls >= 0 and (end < 0 or calls < end):
             self.buf = "".join(self.pending) + buf
             self.pending = None
@@ -189,7 +189,7 @@ class DeepseekParser:
             out.append(Event("content", buf))
             self.buf = ""
             return False
-        calls = buf.find(CALLS_START)
+        calls = buf.find(CALLS_START) if self.tools_offered else -1
         if calls >= 0:
             text = buf[:calls].rstrip("\n")
             if text:
@@ -252,7 +252,7 @@ class DeepseekParser:
                 self.buf, self.state = s[len(CALLS_END):], "content"
                 return True
             # A parameter outside an invoke has no recipient. Never infer a tool from its arguments.
-            if self.tools_offered and s:
+            if s:
                 if s.startswith(PARAM_PREFIX):
                     self.sub = "orphan"
                     return True
