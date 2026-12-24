@@ -77,7 +77,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   as decode windows.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
-  rows beside it: drafting gives plain decoding's tokens.
+  rows beside it: drafting gives plain decoding's tokens. Where the fused greedy pick cannot run (a device
+  without thread-block clusters), the drafter takes the same pick unfused instead of failing the window.
 
 ## Memory
 
