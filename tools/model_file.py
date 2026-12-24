@@ -209,10 +209,12 @@ def _write_zeros(f, n: int) -> None:
         n -= k
 
 
-def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str) -> None:
+def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str, *,
+                   expected_source: tuple[int, bytes] | None = None, expected_meta: bytes | None = None) -> None:
     """Adds a section to a file without moving or changing any other: the section and `new_meta` go past the file's end,
     then one write replaces the header and table, then the old meta's bytes, now a gap, are zeroed. Until that one write the
-    file reads as it did. `undo_dir` (new) keeps what undo_append restores."""
+    file reads as it did. `undo_dir` (new) keeps what undo_append restores. A caller deriving metadata from the
+    inputs can bind the append to the source (size, SHA-256) and the old metadata SHA-256."""
     m = ModelFile(path)
     if len(m.parts) > 1:
         raise ValueError(f"{path}: a pack of several parts takes no new section; join it first (tools/resplit.py)")
@@ -220,6 +222,8 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
         raise ValueError(f"{path}: cannot add a section named {name}")
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
+    if os.path.samefile(src, path):
+        raise ValueError(f"{path}: cannot append a file to itself")
     with open(path, "r+b") as f:
         head = f.read(HEADER_BYTES)
         magic, version, n, file_bytes, _part, _extra, _, _pid = HEADER.unpack_from(head, 0)
@@ -227,19 +231,23 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             raise ValueError(f"{path}: the section table is full")
         if os.path.getsize(path) != file_bytes:
             raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
-        if not m.verify("meta"):
+        old_meta = m.read("meta")
+        digest = hashlib.sha256(old_meta).digest()
+        if digest != m.sections["meta"][2]:
             raise ValueError(f"{path}: its meta section does not match its hash")
+        if expected_meta is not None and digest != expected_meta:
+            raise ValueError(f"{path}: pack metadata changed before append")
         old_off, old_size = m.section("meta")
         os.makedirs(undo_dir)
         with open(os.path.join(undo_dir, "header.bin"), "wb") as u:
             u.write(head)
             _sync(u)
         with open(os.path.join(undo_dir, "meta.bin"), "wb") as u:
-            u.write(m.read("meta"))
+            u.write(old_meta)
             _sync(u)
 
-        committed = False
         header_touched = False
+        clearing_meta = False
         try:
             off = _align(file_bytes)
             f.seek(file_bytes)
@@ -248,9 +256,13 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             size = 0
             with open(src, "rb") as s:
                 while b := s.read(COPY_CHUNK):
+                    if expected_source is not None and size + len(b) > expected_source[0]:
+                        raise ValueError(f"{src}: source changed during append")
                     h.update(b)
                     f.write(b)
                     size += len(b)
+            if expected_source is not None and (size, h.digest()) != expected_source:
+                raise ValueError(f"{src}: source changed during append")
             meta_off = _align(off + size)
             _write_zeros(f, meta_off - (off + size))
             f.write(new_meta)
@@ -261,26 +273,31 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             table += [(name, 0, off, size, h.digest()),
                       ("meta", 0, meta_off, len(new_meta), hashlib.sha256(new_meta).digest())]
             new_head = build_header(0, 0, b"\0" * 32, end, table, version=version)
+            if expected_meta is not None and (not os.path.samestat(os.fstat(f.fileno()), os.stat(path))
+                                              or _read_head(path) != head):
+                raise ValueError(f"{path}: pack changed during append")
             header_touched = True
             f.seek(0)
             f.write(new_head)
             _sync(f)
-            committed = True
-        except BaseException:
-            if not committed:
-                try:
-                    if header_touched:
-                        f.seek(0)
-                        f.write(head)
-                    f.truncate(file_bytes)
+            clearing_meta = True
+            f.seek(old_off)
+            _write_zeros(f, old_size)
+            _sync(f)
+        except BaseException as error:
+            try:
+                if clearing_meta:
+                    f.seek(old_off)
+                    f.write(old_meta)
                     _sync(f)
-                except OSError:
-                    pass
+                if header_touched:
+                    f.seek(0)
+                    f.write(head)
+                f.truncate(file_bytes)
+                _sync(f)
+            except OSError as restore:
+                raise OSError(f"{error}. Could not restore {path}: {restore}. Undo data in {undo_dir}") from error
             raise
-
-        f.seek(old_off)
-        _write_zeros(f, old_size)
-        _sync(f)
 
 
 def undo_append(path: str, undo_dir: str) -> None:

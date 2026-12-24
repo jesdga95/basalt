@@ -12,7 +12,13 @@
 python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR
 ```
 
-`--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
+Use a new undo directory and keep it until you have checked the result. The converter checks the size and SHA-256
+of the bytes it appends against the drafter it inspected before it switches the section table. Keep the pack and
+drafter unchanged during the conversion. To undo the append, run
+
+```sh
+python3 tools/convert/convert.py --roll-back --into PACK.basalt --undo-dir DIR
+```
 
 To replace a drafter or add one to a multipart pack, write a separate pack. Pass the first part or the single input file.
 
@@ -21,13 +27,18 @@ python3 tools/convert/convert.py --splice BASE-01.basalt --dspark DRAFTER.gguf -
 ```
 
 Allow space for a full copy on the output filesystem. The converter checks the drafter's geometry, projections, expert
-triples and vocabulary against the target before copying. It checks the copied target weights and vision projector against
-their SHA-256 hashes, verifies the drafter bytes and updates the metadata. The input files stay intact.
+triples and token IDs against the target before copying. It updates the metadata and reads back every section of
+every output part, including the vision projector, to verify its SHA-256 before publishing. The input files stay intact.
 The [drafter formats](../models/deepseek41.md#drafting) can differ from the target's quantization.
 
 Use `--max-part-gb` to limit each output part. The converter splits and verifies the copy in a temporary directory
 before publishing the numbered files, with `NEW-01.basalt` last. Use a fresh output name for a new set of parts.
-`--force` permits replacing only the path given to `--out`. Existing sibling parts and split journals block the conversion.
+`--force` permits replacing only the path given to `--out`. Existing sibling parts and split journals block the conversion
+even for a single-file result. Finish an interrupted split before reusing its name.
+
+An abrupt stop can leave a `.dspark-splice-*` directory or later parts without part 01. Retry with a fresh output name.
+An interruption just after replacement can also leave a complete new pack. Check all its sections before removing
+any leftover files.
 
 ## DeepSeek native pack
 
