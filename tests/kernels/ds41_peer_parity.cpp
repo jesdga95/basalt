@@ -706,6 +706,156 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
         cudaFree(p);
 }
 
+void deferred_to_cpu_transition(float* h_x, float* h_rows, cudaStream_t s) {
+    constexpr int kTok = 3, kK = 2, kR = kTok * kK, kExp = 6;
+    std::mt19937 rng(701);
+    const kg::NativeExpertLayout L = kg::native_expert_layout(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, H, FF);
+    const size_t slot = (L.bytes + 255) & ~size_t(255);
+    uint8_t* pinned = nullptr;
+    ck(cudaHostAlloc(&pinned, (size_t) kExp * slot, cudaHostAllocPortable), "def pinned");
+    for (int e = 0; e < kExp; ++e) {
+        auto b = random_rows(GGML_TYPE_IQ2_XXS, FF, H, 0.002f, rng);
+        auto u = random_rows(GGML_TYPE_IQ2_XXS, FF, H, 0.002f, rng);
+        auto d = random_rows(GGML_TYPE_IQ2_XXS, H, FF, 0.0005f, rng);
+        b.insert(b.end(), u.begin(), u.end());
+        b.insert(b.end(), d.begin(), d.end());
+        check(b.size() == L.bytes, "def blob bytes");
+        std::memcpy(pinned + (size_t) e * slot, b.data(), L.bytes);
+    }
+    // Distinct activations for three consecutive layers so premature staging reuse immediately corrupts outputs.
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x_l[3];
+    float* d_xl[3] = {};
+    for (int l = 0; l < 3; ++l) {
+        x_l[l].resize((size_t) kTok * H);
+        for (float& v : x_l[l]) v = nd(rng);
+        d_xl[l] = dalloc<float>((size_t) kTok * H);
+        ck(cudaMemcpy(d_xl[l], x_l[l].data(), x_l[l].size() * sizeof(float), cudaMemcpyHostToDevice), "def xl");
+    }
+    std::vector<float> cpu_row(H);
+    for (int i = 0; i < H; ++i) cpu_row[(size_t) i] = 0.25f * (float) ((i % 17) - 8);
+    float* d_x_host = nullptr;
+    ck(cudaHostGetDevicePointer((void**) &d_x_host, h_x, 0), "def d_x_host");
+
+    basalt::core::PeerExperts base_peer, p2p_peer;
+    std::string err;
+    auto open_peer = [&](basalt::core::PeerExperts& p) {
+        check(p.open_plain(1, 1, kExp, H, FF, h_rows, err), "def open_plain");
+        check(p.open_slots(std::vector<int64_t>(4, (int64_t) L.bytes), err), "def open_slots");
+        check(p.open_scratch(2, L.bytes, err), "def open_scratch");
+        for (int e = 0; e < 4; ++e) {
+            p.admit(0, e, e);
+            const basalt::core::OnDevice od(1);
+            ck(cudaMemcpy(p.slot_ptr(e), pinned + (size_t) e * slot, L.bytes, cudaMemcpyHostToDevice), "def fill");
+        }
+    };
+    open_peer(base_peer);
+    open_peer(p2p_peer);
+
+    auto* p2p_rows = dalloc<float>((size_t) kR * H);
+    auto* p2p_join = dalloc<uint32_t>(16);
+    auto* d_cap_l0 = dalloc<float>((size_t) kR * H);
+    ck(cudaMemset(p2p_join, 0, 16 * sizeof(uint32_t)), "def join zero");
+    cudaStream_t s_chk = nullptr;
+    ck(cudaStreamCreateWithFlags(&s_chk, cudaStreamNonBlocking), "def chk stream");
+
+    const int32_t ids0[kR] = {0, 1, 2, 4, 3, 5}, ids1[kR] = {2, 5, 1, 4, 0, 3}, ids2[kR] = {3, 0, 4, 2, 1, 5};
+    const int32_t k_res[kR] = {2, 2, 0, 0, 2, 0}, k_fet[kR] = {2, 0, 2, 3, 2, 3};
+    const int32_t k_cpu[kR] = {2, 0, 2, 0, 0, 2};   // rows 1,3,4 served by CPU/file-backed layer into h_rows
+    kg::NativeExpertLayout Lp = L;
+    Lp.swiglu_limit = kLimit;
+
+    if (p2p_peer.enable_p2p_output(0, p2p_rows, p2p_join)) {
+        uint32_t seq = 0;
+        bool ok = true;
+        std::vector<float> ref0((size_t) kR * H), ref1((size_t) kR * H), ref2((size_t) kR * H);
+        std::vector<float> got0((size_t) kR * H), got1((size_t) kR * H), got2((size_t) kR * H);
+        const std::vector<float> sent((size_t) kR * H, -6.0f);
+        for (int cyc = 0; cyc < 4; ++cyc) {
+            const bool with_fetch = (cyc & 1) != 0;
+            const int32_t* k0 = with_fetch ? k_fet : k_res;
+            // 1. Host-join mapped-host baseline (finish() every layer).
+            auto run_base = [&](const std::vector<float>& xv, const int32_t* ids, const int32_t* kind, bool fet,
+                                bool fill_cpu, std::vector<float>& dst) {
+                std::memcpy(h_x, xv.data(), xv.size() * sizeof(float));
+                std::fill_n(h_rows, (size_t) kR * H, -6.0f);
+                ok = ok && base_peer.arm(Lp, h_x, kTok, kK, 2, err);
+                if (fet) ok = ok && base_peer.fetch(4, pinned + 4 * slot, L.bytes) != nullptr &&
+                              base_peer.fetch(5, pinned + 5 * slot, L.bytes) != nullptr;
+                ok = ok && base_peer.raise(0, ids, kind, err) && base_peer.run_fetched(err);
+                if (fill_cpu)
+                    for (int r : {1, 3, 4}) std::memcpy(h_rows + (size_t) r * H, cpu_row.data(), (size_t) H * 4);
+                ok = ok && base_peer.finish(nullptr, err);
+                std::memcpy(dst.data(), h_rows, dst.size() * sizeof(float));
+            };
+            run_base(x_l[0], ids0, k0, with_fetch, false, ref0);
+            run_base(x_l[1], ids1, k_cpu, false, true, ref1);
+            run_base(x_l[2], ids2, k_res, false, false, ref2);
+
+            // 2. Direct P2P layer 0 with DEFERRED finish -> CPU/file-backed layer 1 -> direct P2P layer 2.
+            std::memcpy(h_x, x_l[0].data(), x_l[0].size() * sizeof(float));
+            ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "def sent0");
+            const uint32_t sv0 = ++seq;
+            ok = ok && p2p_peer.prepare_for_copy_pump(err) && p2p_peer.arm(Lp, h_x, kTok, kK, 2, err);
+            if (with_fetch) ok = ok && p2p_peer.fetch(4, pinned + 4 * slot, L.bytes) != nullptr &&
+                                 p2p_peer.fetch(5, pinned + 5 * slot, L.bytes) != nullptr;
+            ok = ok && p2p_peer.raise(0, ids0, k0, err, sv0) && p2p_peer.run_fetched(err);
+            // GPU 0 waits on p2p_join, consumes layer 0 rows, then immediately overwrites h_x with layer 1's input.
+            kg::wait_word(p2p_join, sv0, s);
+            ck(cudaMemcpyAsync(d_cap_l0, p2p_rows, (size_t) kR * H * sizeof(float), cudaMemcpyDeviceToDevice, s), "def cap0");
+            ck(cudaMemcpyAsync(d_x_host, d_xl[1], (size_t) kTok * H * sizeof(float), cudaMemcpyDeviceToDevice, s), "def reuse hx");
+            (void) cudaStreamQuery(s);
+
+            // Transition directly to CPU/file-backed layer 1 WITHOUT calling layer 0's peer.finish():
+            // prepare_for_copy_pump() must block until layer 0's pending P2P transfer + signal have landed.
+            ok = ok && p2p_peer.prepare_for_copy_pump(err);
+            uint32_t join_after_prep = 0;
+            ck(cudaMemcpyAsync(&join_after_prep, p2p_join, sizeof(uint32_t), cudaMemcpyDeviceToHost, s_chk), "def chk join");
+            ck(cudaStreamSynchronize(s_chk), "def chk sync");
+            ok = ok && (join_after_prep == sv0);
+            // Sync primary stream (mirrors await_ids) so d_cap_l0 and layer 1's h_x have landed before staging reuse.
+            ck(cudaStreamSynchronize(s), "def sync l0");
+            ck(cudaMemcpy(got0.data(), d_cap_l0, got0.size() * sizeof(float), cudaMemcpyDeviceToHost), "def got0");
+
+            // Layer 1: CPU/file-backed hybrid layer (signal_val == 0), reusing p2p_rows and h_x.
+            ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "def sent1");
+            std::fill_n(h_rows, (size_t) kR * H, -6.0f);
+            ok = ok && p2p_peer.arm(Lp, h_x, kTok, kK, 2, err) && p2p_peer.raise(0, ids1, k_cpu, err, 0u);
+            for (int r : {1, 3, 4}) std::memcpy(h_rows + (size_t) r * H, cpu_row.data(), (size_t) H * 4);
+            ok = ok && p2p_peer.finish(nullptr, err);
+            uint32_t join_after_cpu = 0;
+            ck(cudaMemcpy(&join_after_cpu, p2p_join, sizeof(uint32_t), cudaMemcpyDeviceToHost), "def cpu join");
+            ok = ok && (join_after_cpu == sv0);
+            ck(cudaMemcpy(got1.data(), p2p_rows, got1.size() * sizeof(float), cudaMemcpyDeviceToHost), "def got1");
+            for (int r : {1, 3, 4}) std::memcpy(got1.data() + (size_t) r * H, h_rows + (size_t) r * H, (size_t) H * 4);
+
+            // Layer 2: back to direct P2P with signal sv2, drained as in end_window().
+            std::memcpy(h_x, x_l[2].data(), x_l[2].size() * sizeof(float));
+            ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "def sent2");
+            const uint32_t sv2 = ++seq;
+            ok = ok && p2p_peer.prepare_for_copy_pump(err) && p2p_peer.arm(Lp, h_x, kTok, kK, 2, err) &&
+                 p2p_peer.raise(0, ids2, k_res, err, sv2);
+            kg::wait_word(p2p_join, sv2, s);
+            ck(cudaMemcpyAsync(got2.data(), p2p_rows, got2.size() * sizeof(float), cudaMemcpyDeviceToHost, s), "def got2");
+            ck(cudaStreamSynchronize(s), "def sync l2");
+            ok = ok && p2p_peer.finish(nullptr, err);
+
+            ok = ok && !std::memcmp(got0.data(), ref0.data(), ref0.size() * sizeof(float)) &&
+                 !std::memcmp(got1.data(), ref1.data(), ref1.size() * sizeof(float)) &&
+                 !std::memcmp(got2.data(), ref2.data(), ref2.size() * sizeof(float));
+        }
+        check(ok, "deferred P2P -> CPU/file transition + staging reuse wait");
+        std::printf("deferred P2P -> CPU/file transition (4 cycles, resident+fetched, staging reuse wait): %s\n",
+                    ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+    }
+    base_peer.close();
+    p2p_peer.close();
+    cudaStreamDestroy(s_chk);
+    cudaFreeHost(pinned);
+    for (void* p : {(void*) d_xl[0], (void*) d_xl[1], (void*) d_xl[2], (void*) p2p_rows, (void*) p2p_join, (void*) d_cap_l0})
+        cudaFree(p);
+}
+
 void rejected_p2p_fallback(const float* h_x, float* h_rows, cudaStream_t s) {
     std::mt19937 rng(913);
     const kg::NativeExpertLayout L = kg::native_expert_layout(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, H, FF);
@@ -837,6 +987,7 @@ int main(int argc, char** argv) {
                             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4}};
     for (const auto& p : pairs) one_pair(p[0], p[1], bench, h_x, h_rows, s);
     stq_v8_mixed(h_x, h_rows, s);
+    deferred_to_cpu_transition(h_x, h_rows, s);
     rejected_p2p_fallback(h_x, h_rows, s);
     cudaStreamDestroy(s);
     cudaFreeHost(h_x);
