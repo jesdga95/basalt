@@ -278,6 +278,7 @@ int test_q8_0_extremes(const char* tag, KqRowsFn fn, bool exact_i8 = false) {
             std::printf("FAIL q8_0[%s] extreme int8 boundary mismatch (%s)\n", tag, label);
             return 1;
         }
+        std::printf("  q8_0   [%-9s] extremes (%s): PASS\n", tag, label);
         return 0;
     };
     if (!exact_i8) return run_case(patterns, false, "ggml");
@@ -531,6 +532,12 @@ int main(int argc, char** argv) {
     const bool vnni8 = cpu_avxvnni_int8_ok();
     std::printf("kq_cpu_rows_test: %s, AVX-VNNI %s, AVX-VNNI-INT8 %s\n", cpu_name().c_str(),
                 vnni ? "yes" : "no", vnni8 ? "yes" : "no");
+    std::printf("  direct functions: kq256_rows_base, kq256_gu_rows_base%s%s\n",
+                vnni ? ", kq256_rows_vnni, kq256_gu_rows_vnni" : "",
+                vnni8 ? ", kq256_rows_vnni_int8 (Q8_0/Q5_0), kq256_gu_rows_vnni_int8 (Q8_0/Q5_0)" : "");
+    std::printf("  dispatched kq256_rows/kq256_gu_rows: Q8_0/Q5_0 -> %s, other K-quants -> %s\n",
+                vnni8 ? "vnni_int8" : (vnni ? "vnni" : "base"),
+                vnni ? "vnni" : "base");
 
     int failures = 0;
     const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
@@ -558,6 +565,7 @@ int main(int argc, char** argv) {
     failures += test_q8_0_extremes("base", kq256_rows_base);
     if (vnni) failures += test_q8_0_extremes("vnni", kq256_rows_vnni);
     if (vnni8) failures += test_q8_0_extremes("vnni_int8", kq256_rows_vnni_int8, true);
+    failures += test_q8_0_extremes("disp", kq256_rows, vnni8);
 
     // Plain kq256_gu_rows check on all 8 uniform formats across base, vnni, vnni_int8, and dispatched paths
     for (ggml_type t : types) {
