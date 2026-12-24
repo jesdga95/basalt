@@ -194,10 +194,12 @@ with naturally low acceptance is not treated as recovering. A retry in progress 
 until it has steady observations to judge, and a retry closing during recovery neither restarts nor duplicates the
 cost. The policy compares expected tokens/ms over a fixed round horizon with the last measured switch cost charged
 before the steady mean, so a slow recovery is amortized rather than read as a permanently low drafted rate. Plain
-rounds must still beat drafted ones by a 4% margin before drafting is turned off; the initial plain exploration stops
-after one full run unless plain is clearly ahead, and a drafted lead wider than 15% delays the plain retry probe and
-backs off its wait; a retry that does not make the retried arm preferred blends its fresh mean in half and backs off
-instead of repeating every 16 runs. Graph-capture and uncaptured-first-run rounds stay out of the measured rates.
+rounds must still beat drafted ones by a 4% margin before drafting is turned off. The initial plain exploration stops
+after one full run unless plain is clearly ahead by 8%; while it stays stopped, plain is reconsidered only if the
+drafted mean drops enough for plain to be 8% ahead. Once both arms have full samples, a drafted lead wider than 15%
+delays the plain retry probe and backs off its wait, and a retry that does not make the retried arm preferred blends its
+fresh mean in half and backs off instead of repeating every 16 runs. Graph-capture and uncaptured-first-run rounds stay
+out of the measured rates.
 `--reproducible` keeps the fixed rules, and an adaptive model outside the `measured_rounds()` bandit path leaves a round
 that reads prompt rows on the fixed rule. The engine logs the policy's measured tokens/ms and diagnostic counters under
 `basalt batch`: per slot class and arm (drafted/plain) the rounds, windows, warm-up rounds and draft tokens
