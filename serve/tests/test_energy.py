@@ -190,6 +190,36 @@ class Split(unittest.TestCase):
         self.assertEqual(st["energy_j"], 0.0)                   # request 2 pays for no interval it did not run in
         self.assertEqual(svc.totals["energy_j"], 0.0)           # and request 1 had not been charged when it settled
 
+    def test_a_raw_completion_turnover_starts_a_fresh_generation_too(self):
+        """The same race on the raw path, where a single-slot model's request status IS the service's status dict:
+        a finished completion's interval must not ride onto the next one over the same object."""
+        svc, other = self.service(), self.service()
+        m, sampler = self.meter(svc)
+        m.router.services = [svc, other]
+        stop_first = threading.Event()                                  # batch 0: par False, one shared status
+        first = svc.run_raw([1, 2, 3], 10, {}, stop_first)
+        while not (svc.status.get("busy") and svc.status.get("energy_gen") is not None):
+            next(first)                                                 # drive it into the generating phase
+        m.tick()                                                        # baseline
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 40.0                   # the interval request 1 ran in
+        def replicas_for(service):                                      # the first completion ends and the second
+            if service is other and not getattr(replicas_for, "fired", False):   # starts while the meter walks on
+                replicas_for.fired = True
+                stop_first.set()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    for _ in first:                                     # settles request 1 (its status is svc.status)
+                        pass
+                second = svc.run_raw([4, 5, 6], 10, {}, threading.Event())
+                while not (svc.status.get("busy") and svc.status.get("energy_gen") is not None):
+                    next(second)                                        # request 2 takes over the same dict
+            return [service]
+
+        m.router.replicas_for = replicas_for
+        m.tick()
+        self.assertEqual(svc.status.get("energy_j") or 0.0, 0.0)        # request 2 pays for no interval it ran none in
+        self.assertEqual(svc.totals["energy_j"], 0.0)                   # request 1 settled before its credit could land
+
 
 class Settlement(unittest.TestCase):
     """A finished request carries its energy in its row and adds it to the totals, and the key is saved."""
