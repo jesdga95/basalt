@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <string>
 
+namespace basalt::adapter {
+class Bank;
+}
+
 namespace basalt::core {
 
 /// The model's geometry, taken from the model definition and the artifact's own metadata.  Every field here
@@ -72,6 +76,11 @@ struct ModelGeometry {
     int64_t ple_layer = 1;
     int64_t ple_dim = 160;
     int64_t ple_eos = 248044;
+
+    /// The adapters served beside the weights (adapters.hpp), null: none, and nothing of them exists. `adapter_rank`: their
+    /// highest rank, at least 1 with any, by which the windows' and the prompt's buffers for them are sized.
+    const adapter::Bank* adapters = nullptr;
+    int adapter_rank = 0;
 
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
