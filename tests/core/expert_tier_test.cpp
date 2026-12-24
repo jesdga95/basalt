@@ -413,6 +413,7 @@ int main() {
             CHECK(bytes_right());
             run(200);   // and the restored tier keeps working
             CHECK(bytes_right());
+            CHECK(check_retry_lend(tier, spec.lend_segment));
         }
         cudaFreeHost(h_rows);
     }
