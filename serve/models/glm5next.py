@@ -73,8 +73,8 @@ class GlmParser:
         self._text(out, self.state, upto)
 
     def set_forced_opening(self, opening: str) -> None:
-        # The name has no closing marker until the model opens a key or ends the call.
-        self.forced_name = opening.removeprefix(CALL)
+        # The forced prefix may already include the first key opener.
+        self.forced_name = opening.removeprefix(CALL).removesuffix(KEY)
 
     def _allowed(self) -> bool:
         return self.call is not None and (not self.forced_name or self.call.name == self.forced_name)
@@ -325,3 +325,11 @@ class Glm5Next(Dialect):
     def forced_opening(self, name):
         # The first argument or the end of a parameterless call follows the name.
         return CALL + (name or "")
+
+    def unguarded_opening(self, name, tools):
+        # Only a required argument guarantees that a key follows the name.
+        tool = next(t for t in tools if t.get("name") == name)
+        params = tool.get("parameters")
+        required = params.get("required") if isinstance(params, dict) else None
+        needs_key = isinstance(required, list) and any(isinstance(k, str) and k for k in required)
+        return self.forced_opening(name) + (KEY if needs_key else "")
