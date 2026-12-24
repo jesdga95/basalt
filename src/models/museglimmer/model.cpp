@@ -421,65 +421,6 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         embd_pinnable);
 }
 
-bool MuseGlimmerModel::mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
-                                       std::string& err) {
-    namespace nvfp4p = basalt::kernels::nvfp4p;
-    const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
-        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
-        return false;
-    }
-    void* hp = nullptr;
-    if (cudaHostAlloc(&hp, t->bytes, cudaHostAllocMapped) != cudaSuccess || !hp) {
-        err = "out of pinned host memory loading " + name;
-        return false;
-    }
-    embd_host_ = hp;
-    void* dp = nullptr;
-    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
-        err = "cannot map pinned host memory for " + name;
-        return false;
-    }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.host = static_cast<uint8_t*>(hp);
-    it.dev = nullptr;
-    reads.add(it);
-    m.w = static_cast<const uint8_t*>(dp);
-    m.rows = rows;
-    m.K = K;
-    host_embedding_bytes_ += t->bytes;
-    m.scale = small_f32(name + ".scale", reads, file, err);
-    return m.scale != nullptr;
-}
-
-bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
-                                    Mat& m, std::string& err) {
-    namespace nvfp4p = basalt::kernels::nvfp4p;
-    const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
-        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
-        return false;
-    }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.dev = dev_dst;
-    it.device = load_dev_;
-    reads.add(it);
-    m.w = static_cast<const uint8_t*>(dev_dst);
-    m.rows = rows;
-    m.K = K;
-    weight_bytes_ += t->bytes;
-    m.scale = small_f32(name + ".scale", reads, file, err);
-    return m.scale != nullptr;
-}
-
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
