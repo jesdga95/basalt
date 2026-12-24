@@ -249,7 +249,7 @@ int main(int argc, char** argv) {
         if (made != n) return 1;
         const auto t2 = std::chrono::steady_clock::now();
         if (rep < 2) continue;
-        std::printf("block %.2f ms (enqueue), heads %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count(),
+        std::printf("block %.2f ms (enqueue), block wait and heads %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count(),
                     std::chrono::duration<double, std::milli>(t2 - t1).count());
         std::vector<float> z((size_t) d.query_rows(n) * E);
         run->copy_block(z.data(), d.query_rows(n), st);
@@ -274,6 +274,36 @@ int main(int argc, char** argv) {
             std::printf("draft %d: token %d (reference %lld) confidence %.4f (reference %.4f)%s\n", j, tok[j], (long long) want, conf[j], wc,
                         tok[j] == want ? "" : "  DIFFERS");
             bad += tok[j] != want;
+        }
+        // Replay the same block with a policy stop at each slot. Shortening the input block
+        // would change its attention. Drain begin separately so its work is not charged to the head.
+        if (d.lc_rank) for (int stop = 0; stop <= n; ++stop) {
+            int32_t picks[kDflyMaxDrafts];
+            float chances[kDflyMaxDrafts];
+            int count = 0;
+            const auto need = [stop](const float*, int j) { return j < stop; };
+            const auto start = std::chrono::steady_clock::now();
+            if (!run->begin(anchor, T, n, *tap, 0, caches.data(), st, err)) {
+                std::fprintf(stderr, "draft block failed at stop %d: %s\n", stop, err.c_str());
+                return 1;
+            }
+            if (const auto rc = cudaStreamSynchronize(st); rc != cudaSuccess) {
+                std::fprintf(stderr, "draft block wait at stop %d: %s\n", stop, cudaGetErrorString(rc));
+                return 1;
+            }
+            const auto ready = std::chrono::steady_clock::now();
+            if (!run->finish(picks, chances, count, st, err, {}, need) || count != stop) {
+                std::fprintf(stderr, "draft stop %d made %d: %s\n", stop, count, err.c_str());
+                return 1;
+            }
+            const auto done = std::chrono::steady_clock::now();
+            if (!std::equal(picks, picks + count, tok) || !std::equal(chances, chances + std::min(stop + 1, n), conf)) {
+                std::fprintf(stderr, "draft stop %d changed the prefix or its stopping confidence\n", stop);
+                return 1;
+            }
+            std::printf("policy stop %d/%d: block %.3f ms, heads %.3f ms\n", stop, n,
+                        std::chrono::duration<double, std::milli>(ready - start).count(),
+                        std::chrono::duration<double, std::milli>(done - ready).count());
         }
     }
     // One wrong pick changes the next correction's embedding. Replay with the reference history to
