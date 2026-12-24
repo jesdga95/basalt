@@ -412,9 +412,21 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     static const bool avxvnni_int8 = cpu_avxvnni_int8_ok();
+    static const bool bmi2fast = cpu_bmi2_fast_ok();
     static const bool cpu512 = avx512;
     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
     const bool soft = f.gate_softcap > 0.f || f.up_softcap > 0.f;
+    // A clamped, uniform IQ layer has no fast plain-SwiGLU branch at one token.  Use the exact rows only on the
+    // AVX2+BMI2 rung; every other format and every other token count keeps its existing dispatch.
+    const bool single_token_gu =
+        nt == 1 && !avx512 && !avxvnni && avx2 && bmi2fast && f.up_type == f.gu_type && f.swiglu_limit > 0.f &&
+        f.tail == 0 && !soft && !f.gelu && f.n_embd > 0 && f.n_embd % 256 == 0 &&
+        f.gu_type == GGML_TYPE_IQ1_S &&
+        iq_any_exact_256_supported(f.gu_type) && iq_any_exact_256_supported(f.up_type);
+    if (single_token_gu) {
+        gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.up_type != f.gu_type) {   // gate and up of two types: each half on its type's row kernel
         if (f.swiglu_limit <= 0.f && f.tail == 0 && !soft && !f.gelu) {
             if (avx512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
