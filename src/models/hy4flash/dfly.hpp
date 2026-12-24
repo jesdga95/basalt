@@ -78,6 +78,8 @@ struct DflyDims {
     }
     bool q4_projections() const { return lc_rank == 0; }
     int query_rows(int n) const { return lc_rank ? n : n + 1; }
+    int fusion_rows() const { return lc_rank ? 3 : 1; }
+    int mask_rows() const { return query_rows(max_drafts()) - fusion_rows(); }
     std::string correction_prefix() const { return lc_rank ? "logit_correction." : "hidden_correction."; }
     int topk = 2048;                  ///< the target's selection width (dfly_target_index_topk)
     float rms_eps = 1e-5f, rope_base = 1e7f;

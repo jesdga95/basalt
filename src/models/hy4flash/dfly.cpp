@@ -295,7 +295,7 @@ struct DflyRunner::Impl {
     int32_t* pick = nullptr;
     float *h_emb = nullptr, *h_conf = nullptr;
     int32_t* h_tok = nullptr;
-    std::vector<float> mask;
+    float* mask = nullptr;   ///< immutable mask rows for fusion and the ungated tail
     float bias = 0.f;          ///< the confidence head's bias
     bool ready = false;        ///< the mask row and the bias are read (at the first block: a session is made before the weights are placed)
     int n = 0;                 ///< drafts of the block begin() enqueued
@@ -385,14 +385,14 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.act_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
     p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
     p.pick = (int32_t*) p.dev(1, ok);
-    p.h_emb = p.host(R * E, ok); p.h_conf = p.host(1, ok);
+    p.h_emb = p.host(E, ok); p.h_conf = p.host(1, ok);
+    p.mask = p.dev((size_t) d.mask_rows() * E, ok);
     p.h_tok = (int32_t*) p.host(1, ok);
     p.meta_h = (int32_t*) p.host(kDflyMaxLayers * 16, ok);
     if (!ok) {
         err = "out of memory for the drafter's scratch";
         return nullptr;
     }
-    p.mask.resize(E);
     return r;
 }
 
@@ -412,11 +412,17 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
     if (p.pending) cudaStreamSynchronize(st);   // the host rows the last block copied from are free again
     const int R = d.query_rows(n), E = d.E, H = d.heads;
     if (!p.ready) {   // a session is made before the load places the embedding and the weights: these are read now
-        if (!p.env.embed || !p.env.embed(d.mask_id, p.mask.data())) {
+        std::vector<float> mask((size_t) d.mask_rows() * E);
+        if (!p.env.embed || !p.env.embed(d.mask_id, mask.data())) {
             err = "no embedding row for the drafter's mask token";
             return false;
         }
-        basalt::core::device_copy(&p.bias, w.conf_b, 4, cudaMemcpyDeviceToHost);
+        for (int r = 1; r < d.mask_rows(); ++r) std::copy_n(mask.data(), E, mask.data() + (size_t) r * E);
+        if (core::device_copy(p.mask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            core::device_copy(&p.bias, w.conf_b, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "dfly: failed to initialize mask embeddings or confidence bias";
+            return false;
+        }
         p.ready = true;
     }
     try {
@@ -424,9 +430,9 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             err = "dfly: the anchor token has no embedding row";
             return false;
         }
-        for (int r = 1; r < R; ++r) std::memcpy(p.h_emb + (size_t) r * E, p.mask.data(), (size_t) E * 4);
         cudaMemcpyAsync(p.emb0, p.h_emb, (size_t) E * 4, cudaMemcpyHostToDevice, st);
-        if (R > 1) cudaMemcpyAsync(p.X + E, p.h_emb + E, (size_t) (R - 1) * E * 4, cudaMemcpyHostToDevice, st);
+        const int first = d.fusion_rows();
+        if (R > first) cudaMemcpyAsync(p.X + first * E, p.mask, (size_t) (R - first) * E * sizeof(float), cudaMemcpyDeviceToDevice, st);
 
         // Gated Fusion on the anchor's row: x0 = e + gate * eh_proj(enorm(e) :: hnorm(h))
         bk::rms_norm_rows(p.emb0, w.enorm, p.cat, 1, E, d.rms_eps, st, 2 * E);
@@ -434,10 +440,8 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
         p.mm(w.eh_proj, p.cat, 2 * E, p.fused, E, 2 * E, E, 1, st);
         dfly_gate_add(p.emb0, p.fused, w.fuse_gate, E, p.X, st);
         if (d.lc_rank && R > 1) {
-            // Use a separate mask row because gate_add's input and output must not alias.
-            cudaMemcpyAsync(p.X1, p.X + E, E * sizeof(float), cudaMemcpyDeviceToDevice, st);
-            dfly_gate_add(p.X1, p.fused, w.gate1, E, p.X + E, st);
-            if (R > 2) dfly_gate_add(p.X1, p.fused, w.gate2, E, p.X + 2 * E, st);
+            dfly_gate_add(p.mask, p.fused, w.gate1, E, p.X + E, st);
+            if (R > 2) dfly_gate_add(p.mask, p.fused, w.gate2, E, p.X + 2 * E, st);
         }
 
         MlaArgs a;

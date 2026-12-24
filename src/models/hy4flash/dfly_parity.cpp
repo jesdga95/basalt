@@ -577,7 +577,9 @@ void test_block(bool lc) {
     for (int n = 1; n <= d.max_drafts(); n += lc ? 1 : 2) {
         const int32_t anchor = 17;
         std::vector<const void*> caches = {dcache[0], dcache[1]};
+        reads = 0;
         const bool began = run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err);
+        CHECK(reads == (n == 1 ? 2 : 1));  // only the first block fetches the mask
         if (!began) std::printf("begin: %s\n", err.c_str());
         CHECK(began);
         int32_t ids[kDflyMaxDrafts];
