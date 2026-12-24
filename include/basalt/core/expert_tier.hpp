@@ -456,6 +456,7 @@ public:
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    uint64_t ext_bytes() const { return ext_per_layer_ > 0 ? (uint64_t) ext_.bytes() : 0; }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -503,6 +504,8 @@ public:
 
 private:
     bool plan_ext(std::string& err);
+    bool lend_ext_only(uint64_t beside);
+    int64_t clamp_ext_grow() const;
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     struct Pending {

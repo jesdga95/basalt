@@ -401,4 +401,25 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
     return true;
 }
 
+bool ExpertTier::lend_ext_only(uint64_t beside) {
+    settle();
+    const int64_t had = slots();
+    shrink();
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (permanent homes)",
+                      (double) beside / 1073741824.0, (long long) slots(), (long long) had);
+    return true;
+}
+
+int64_t ExpertTier::clamp_ext_grow() const {
+    if (homes_.main == 0) return ext_n_;
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    if (!core::device_memory(-1, free_b, total_b, why)) return 0;
+    const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
+    const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
+    const int64_t uniform = core::policy::grow_slots(free_b, 0, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+    const int64_t fit = any_per_expert() ? std::max(uniform, fit_tiered_ext_slots(free_b, 0, free_floor_, max_ext)) : uniform;
+    return std::min(ext_n_, fit);
+}
+
 }  // namespace basalt::core
