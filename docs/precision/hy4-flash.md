@@ -22,6 +22,29 @@ median 0.02861, p99 3.8803 and top-1 agreement **85.97%**. The target PPL was 32
 The reference PPL from the saved rows is 31.7396. The original BF16 run reported 32.7118 before
 the dump clipped logits more than 16 below each row maximum and encoded them as 16-bit integers.
 
+### Checking DFly2.1 at long context
+
+Compare greedy token IDs first. Use a file of space-separated token IDs for the prompt and choose a cache
+count that fits **with** the drafter loaded. The example used 5,289 copies on one RTX 5090 (475 W).
+
+```sh
+for t in 0 8; do
+    CUDA_VISIBLE_DEVICES=0 bin/basalt --model Hy4.1-flash-NVFP4.basalt --tokens-file "$PROMPT" \
+        --max-context 16384 --max-new 256 --greedy --spec "$t" --suffix-draft 0 \
+        --expert-cache 5289 --diag-tier-frozen > "tokens-$t.log" 2>&1 || exit 1
+    grep '^T ' "tokens-$t.log" > "tokens-$t.ids" || exit 1
+done
+diff -u tokens-0.ids tokens-8.ids
+```
+
+Check the per-layer copy counts in both logs. `--diag-tier-frozen` stops promotions after placement.
+The CLI's `--diag-logits` forces single-row decoding, so adding it to both commands would disable the
+drafted side of the test.
+
+At `f1b3a4c4eb`, both the 4,108- and 14,163-token WikiText-2 prefixes gave 256 identical picks with matched
+placement. With drafting disabled in both runs, raising capacity from 5,289 to 5,699 changed logits at
+zero-based rows 2 and 8 respectively. Both prefixes changed their first greedy pick at row 10.
+
 ## Summary
 
 The rest of this page covers the original Hy4-flash.
