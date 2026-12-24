@@ -87,6 +87,18 @@ void DsparkDrafter::Impl::run_body() {
 
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
 // it), their tokens and confidences (and proposal distributions when drawing stochastically) to the host.
+bool DsparkDrafter::Impl::make_w2_bytes(std::string& err) {
+    static const bool on = [] { const char* v = std::getenv("LAB_W2"); return v != nullptr && std::atoi(v) == 8; }();
+    if (!on || w2_bytes != nullptr) return true;
+    const size_t V = (size_t) main.geo().n_vocab;
+    if (!alloc((void**) &w2_scale, V * 4) || !alloc((void**) &w2_bytes, V * kMarkovR)) {
+        err = "dspark: no room for the Markov table as bytes (LAB_W2)";
+        return false;
+    }
+    dspark_w2_bytes(w2, (int) V, w2_bytes, w2_scale, st);
+    return true;
+}
+
 void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     if (n > 0) {
@@ -102,8 +114,16 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     }
     if (n > 0) after(br_st, st, ev_br[1]);
     const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
+    static const float least = [] { const char* v = std::getenv("LAB_CHAIN_LEAST"); return v != nullptr ? (float) std::atof(v) : 0.f; }();   // lab
     for (int i = 0; i < n; ++i) {
         const float* chp = conf_hp + (size_t) i * kMarkovR;
+        if (w2_bytes != nullptr) {
+            dspark_markov_bytes(w1, w2_bytes, w2_scale, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V, dconf, i, least,
+                                draw_stochastic ? col : nullptr, dtok + i + 1, dconf + i, markov_ws, st);
+            if (draw_stochastic)
+                dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax, d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
+            continue;
+        }
         if (draw_stochastic) {
             dspark_markov_bias_conf(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V, col,
                                     dconf + i, st);

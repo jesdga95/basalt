@@ -86,6 +86,8 @@ bool sm90_usable(const void* func) {
 // IQ3_XXS gate/up on int8 tensor cores (1), or only for the calls whose caller asks (2): off (0)
 constexpr int g_gu_mma = 0;
 thread_local int t_gu_mma_hint = 0;
+// The most tokens the activations of this thread's grouped calls hold (native_grouped_set_tokens; 0: not known)
+thread_local int t_tokens = 0;
 // Whether native_gu_mma_kernel runs on the current device at L's shapes: int8 MMA with device code for it in this
 // build, n_embd in whole chunks (rows 4-byte aligned), the shared memory without opt-in
 bool gu_mma_usable(const NativeExpertLayout& L) {
@@ -183,6 +185,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
 }
 
 #include "gu2.cuh"
+#include "iq1_window.cuh"
 
 template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
@@ -193,6 +196,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             const dim3 gm((unsigned) (2 * L.n_ff / kGmRows), grid.y);
             native_gu_mma_kernel<<<gm, 256, gu_mma_smem(L.n_embd), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L,
                                                                          gate, up);
+            return;
+        }
+    }
+    if constexpr (TG == 19) {
+        if (allow_mma && g_gu2 && !g_old_kernels && gu2_usable(L, 160) && iq1w::gu_takes(L, t_tokens)) {
+            iq1w::gu_kernel<<<iq1w::sms(), 32 * iq1w::kWarps, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
     }
@@ -286,6 +295,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             if (L.n_ff == 512) {   // 32 calls a row
                 if (dep) launch_dependent(native_down_sub8_kernel<40, true, 32>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
+        if constexpr (TD == 19) {
+            if (iq1w::down_takes(L)) {
+                if (dep) launch_dependent(iq1w::down_kernel<true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else iq1w::down_kernel<false><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }

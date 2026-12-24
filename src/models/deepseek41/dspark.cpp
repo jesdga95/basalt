@@ -280,9 +280,11 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
         cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
+        if (!d.make_w2_bytes(err)) return false;
         if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
         cudaEventRecord(d.ev1, d.st);
         d.block_live = true;
+        d.block_w = w;
         d.block_drawn = stochastic;
         d.block_pos = pos;
         d.block_anchor = anchor;
@@ -324,6 +326,14 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
             std::memcpy(out.q_ids[i], d.h_q_ids + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(int32_t));
             std::memcpy(out.q_p[i], d.h_q_p + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(float));
         }
+    }
+    // lab: a row that is not a number stays in the rings and silences every later block: the window starts anew behind it
+    bool bad = false;
+    for (int i = 0; i < d.n_out; ++i) bad = bad || !(out.conf[i] >= 0.0f);
+    if (bad) {
+        for (int i = 0; i < d.n_out; ++i) out.conf[i] = 0.0f;
+        reset(d.block_w);
+        basalt::log::warn("basalt deepseek41", "drafter: a block at position %lld came back broken (%ld so far): its memory starts anew", (long long) d.block_pos, ++d.bad_blocks);
     }
     return true;
 }

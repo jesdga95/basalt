@@ -124,6 +124,7 @@ struct CardScratch {
     int32_t *h_wants = nullptr, *d_wants_host = nullptr;   // lab: route_wants
     float *h_rw = nullptr, *d_rw_host = nullptr;           // lab: LAB_LATE_RAM: the routed weights beside the ids
     float *h_late[2] = {}, *d_late[2] = {};                // lab: the late experts' rows, of even and of odd layers
+    float* d_pend[2] = {};                                 // lab: LAB_PLAN_LATE: their weights, on the card
     float *h_logits = nullptr, *d_logits_host = nullptr;   // lab: LAB_TRACE_L, the router's logits of a window
     float *h_early = nullptr, *d_early_host = nullptr;     // lab: [layer][row][expert] the look ahead's logits
     int early_rows = 0;
@@ -225,6 +226,17 @@ public:
         settle();
         if (tier_) tier_->begin_token(n_tokens);
     }
+    void nan_report(int64_t pos, int n_tokens) override;
+    /// lab: LAB_NAN=2: a layer's rows as this window computes them: the inputs and the processor's rows are looked at here, the card's by it.
+    struct NanLayer { int T = 0, planned = 0; int32_t id[64]; const uint8_t* dev[64]; };
+    std::vector<NanLayer> nan_;
+    unsigned long long* nan_mask_ = nullptr;   // mapped: [layer] the card's rows, [n_layers + layer] the sum's
+    int nan_said_ = 0;
+    void nan_places(int il, const core::ExpertTier::Lookup& lk, bool reading, const char* what);   // does every expert the processor has just computed still own its place?
+    static bool nan_on() { static const bool on = [] { const char* v = std::getenv("LAB_NAN"); return v != nullptr && std::atoi(v) >= 2; }(); return on; }
+    void nan_inputs(int il, int T, int planned);
+    void nan_host(const char* what, int il, const core::ExpertTier::Lookup& lk, const int* start, const int* row, const float* rows, bool reading);
+    void nan_card(int il, int T, const core::ExpertTier::Lookup& lk, const int* uidx, const float* out, void* stream);
     void end_window() override {
         settle();
         if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
@@ -296,11 +308,37 @@ public:
         next_ctx_ = ctx;
     }
     void next_head(int tl, bool copies, cudaStream_t st);
-    void await_ids(cudaStream_t st, int n_ids);
+    bool await_ids(cudaStream_t st, int n_ids, bool blocked = false);
     int32_t* wants_out() override { return sc_->d_wants_host; }
     float* logits_out() override { return sc_->d_logits_host; }
     float* early_out(int il) override { return sc_->d_early_host ? sc_->d_early_host + (size_t) il * sc_->early_rows * g_.n_expert : nullptr; }
     void ask_early(int il, int T);   // lab
+    void set_named() override { named_ = true; }
+    void set_plan(const int32_t* ids) override;
+    bool plan_loaded_ = false;
+    void set_far(FarShared* far) override { far_ = far; }
+    void far_send(int il, int T, const float* x, void* stream) override;
+    void set_behind(void* event) override { behind_ = static_cast<cudaEvent_t>(event); }
+    void set_two_windows(bool on) override { two_windows_ = on; }
+    bool two_windows_ = false;
+    FarShared* far_ = nullptr;            // lab: LAB_FAR
+    cudaStream_t far_in_ = nullptr;       // the results that come in, beside the experts
+    cudaEvent_t far_ev_[2] = {};
+    cudaEvent_t behind_ = nullptr;
+    const int32_t* plan_ids_ = nullptr;   // lab: LAB_PLAN
+    bool planned_window(int il, int T, const float* w, float* out, float* shared_out, void* stream, std::string& err);
+    /// lab: LAB_PLAN_LATE=1: in planned windows the experts that RAM holds join the next layer's sum. The processor then has a layer's time for them and the card waits for none of
+    /// it. Not from a card's last layer: there is no sum behind it that could take them.
+    static bool plan_late() {
+        static const bool on = [] { const char* v = std::getenv("LAB_PLAN_LATE"); return v != nullptr && v[0] == '1'; }();
+        return on;
+    }
+    static float late_most() {   // LAB_LATE_MOST=x: one that carries this part of its token's weight or more is waited for all the same
+        static const float x = [] { const char* v = std::getenv("LAB_LATE_MOST"); return v != nullptr ? (float) std::atof(v) : 2.f; }();
+        return x;
+    }
+    bool late_open_ = false;   // the last layer left its experts from RAM to the next one's sum: the pool may still be at them
+    bool named_ = false;   // lab: LAB_WARM: this layer's head names the next layer's experts
     void set_ghost(const Ghost* g) override { ghost_ = g; }
     static float late_ram() {
         static const float x = [] { const char* v = std::getenv("LAB_LATE_RAM"); return v != nullptr ? (float) std::atof(v) : 0.f; }();
@@ -325,6 +363,9 @@ public:
     void lab_quiet(int il) const;
     int32_t want_[kLookupK] = {};   // the window's wishes, taken before a look ahead writes its own
     int n_want_ = 0;
+    void take_choices(int T);   // lab: LAB_RULE=1: what the router chose, by place, computed or left out
+    int32_t choice_[kLookupK] = {};
+    int n_choice_ = 0;
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {

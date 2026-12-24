@@ -5,6 +5,7 @@
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "expert_tier_internal.hpp"
 
@@ -138,6 +139,7 @@ void ExpertTier::settle() {
 }
 
 void ExpertTier::begin_token(int n_tokens) {
+    window_from_ = tick_ + 1;
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
@@ -153,6 +155,20 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+}
+
+std::string ExpertTier::lab_where(int l, int e, const uint8_t* bytes, bool on_card) const {
+    const size_t idx = (size_t) l * n_expert_ + (size_t) e;
+    const uint64_t n = blob_bytes_at(l, e);
+    std::vector<uint8_t> want(n), got(n);
+    std::string s = "slot " + std::to_string(res_[idx]) + ", place " + std::to_string(ram_idx_[idx]);
+    if (!bytes || !platform::pread_all(s_.fd, want.data(), n, blob_off_at(l, e))) return s + ", not compared";
+    if (on_card) (void) cudaMemcpy(got.data(), bytes, n, cudaMemcpyDeviceToHost);
+    else std::memcpy(got.data(), bytes, n);
+    uint64_t differ = 0, first = n, last = 0;
+    for (uint64_t i = 0; i < n; ++i)
+        if (got[i] != want[i]) ++differ, first = std::min(first, i), last = i;
+    return s + (differ == 0 ? ", bytes as in the file" : ", " + std::to_string(differ) + " of " + std::to_string(n) + " bytes differ, from " + std::to_string(first) + " to " + std::to_string(last));
 }
 
 void ExpertTier::check_held(int n) {
@@ -209,7 +225,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         if (!hot_.empty()) warm(idx, 1.0f);
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
-        const int32_t s = res_[idx];
+        const int32_t s = !published_ ? res_[idx] : held_pub_[idx] == 0 ? slot_pub_[idx] : -1;   // lab: what the card goes by; an expert that landed since then is the processor's once more
         lk.peer[i] = nullptr;
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
@@ -422,6 +438,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
             ++jb.nt;
         }
     }
+    if (aside_) return aside_start(f, n);   // lab
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
@@ -485,7 +502,43 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
     }
 }
 
+void ExpertTier::aside_start(const kernels::cpu::NativeFmt& f, int n) {
+    if (n <= 0) return;
+    aside_fmt_ = &f, aside_n_ = n, aside_active_ = true;
+    if (!aside_thread_.joinable())
+        aside_thread_ = std::thread([this] {
+            uint32_t seen = 0;
+            for (;;) {
+                uint32_t now = seen;
+                for (int spin = 0; (now = aside_go_.load(std::memory_order_acquire)) == seen;)   // the next batch comes within a layer as a rule: looked for a while before sleeping
+                    if (++spin < 4000) platform::cpu_relax();
+                    else aside_go_.wait(seen, std::memory_order_acquire);
+                seen = now;
+                if (aside_quit_.load(std::memory_order_acquire)) return;
+                pool_->run_split_multi_native(*aside_fmt_, cpu_jobs_, aside_n_, /*decode=*/true);
+                aside_done_.store(seen, std::memory_order_release);
+            }
+        });
+    aside_go_.fetch_add(1, std::memory_order_release);
+    aside_go_.notify_one();
+}
+
+void ExpertTier::aside_stop() {
+    if (!aside_thread_.joinable()) return;
+    if (aside_active_) finish_cpu();
+    aside_quit_.store(true, std::memory_order_release);
+    aside_go_.fetch_add(1, std::memory_order_release);
+    aside_go_.notify_one();
+    aside_thread_.join();
+}
+
 void ExpertTier::finish_cpu() {
+    if (aside_active_) {   // lab
+        aside_active_ = false;
+        const uint32_t want = aside_go_.load(std::memory_order_relaxed);
+        while (aside_done_.load(std::memory_order_acquire) != want) platform::cpu_relax();
+        return;
+    }
     const bool had_cpu = cpu_batch_active_;
     if (cpu_batch_active_) {
         cpu_batch_active_ = false;
@@ -618,15 +671,26 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
         for (const Guest& g : guests_)
             if (g.layer >= 0 && cudaEventQuery(g.in) != cudaSuccess) hold(g.layer, g.expert);
         const uint64_t need = s_.layers[(size_t) layer].blob_bytes;
+        const bool ruled = lab_rule() > 0 && !hot_.empty();
+        float best_worth = 0.0f;
         bool best_twice = false;
+        // What this window has asked for stays: a layer may still wait for its read, or the processor may be at it, while the layers after it are looked at and take places for
+        // theirs. By age it was safe by itself; by worth an expert just read for the first time would be the first to go.
+        for (const uint64_t from : {ruled ? window_from_ : ~0ull, ~0ull}) {
+        if (v >= 0) break;
         for (int64_t i = 0; i < (int64_t) ram_idx_.size(); ++i) {
             const int32_t p = ram_idx_[(size_t) i];
             if (p < 0) continue;
             const bool twice = res_[(size_t) i] >= 0;
-            if (v >= 0 && (twice != best_twice ? best_twice : stamp_[(size_t) i] >= stamp_[(size_t) v])) continue;
+            if (!twice && stamp_[(size_t) i] >= from) continue;
+            if (twice && published_ && held_pub_[(size_t) i] != 0) continue;   // lab: the card does not know yet that it has it: this window may still need the copy in RAM
+            const float w = ruled && from != ~0ull && !twice ? worth((size_t) i) : 0.0f;
+            if (v >= 0 && (twice != best_twice ? best_twice : w != best_worth ? w > best_worth : stamp_[(size_t) i] >= stamp_[(size_t) v])) continue;
             if (s_.layers[(size_t) (p / span_)].blob_bytes < need || std::find(held, held + n, (size_t) i) != held + n) continue;
             v = i;
             best_twice = twice;
+            best_worth = from == ~0ull && ruled ? 0.0f : w;   // the second time by age alone
+        }
         }
     }
     if (v < 0) return -1;
@@ -812,6 +876,17 @@ void ExpertTier::heat_add(int layer, const int32_t* ids, int n_tokens, int k) {
             if (const int e = ids[(size_t) t * k + j]; e >= 0 && e < n_expert_) h[e] += (float) w;
     if (!hot_.empty())   // the reply's count goes on from the prompt's; that one halves every prompt_heat() tokens, so it adds up to more
         for (int e = 0; e < n_expert_; ++e) hot_[(size_t) layer * n_expert_ + e] = h[e] * (float) (128.0 / prompt_heat()), hot_at_[(size_t) layer * n_expert_ + e] = token_;
+    if (sq_.empty()) return;
+    for (int e = 0; e < n_expert_; ++e) {   // the reply's tokens count on from here; the prompt's are older by the tokens behind them
+        const size_t id = (size_t) layer * n_expert_ + e;
+        for (int g3 = 0; g3 < 3; ++g3) sq_[id][(size_t) g3] *= ExpertTier::old(g3, token_ - sq_at_[id]) * ExpertTier::old(g3, (uint64_t) n_tokens);
+        sq_at_[id] = token_;
+    }
+    static constexpr float kPlace[6] = {0.091f, 0.044f, 0.026f, 0.018f, 0.013f, 0.010f};
+    for (int t = std::max(0, n_tokens - 4096); t < n_tokens; ++t)
+        for (int j = 0; j < k; ++j)
+            if (const int e = ids[(size_t) t * k + j]; e >= 0 && e < n_expert_)
+                for (int g3 = 0; g3 < 3; ++g3) sq_[(size_t) layer * n_expert_ + e][(size_t) g3] += kPlace[std::min(j, 5)] * ExpertTier::old(g3, (uint64_t) (n_tokens - 1 - t));
 }
 
 void ExpertTier::heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const {
@@ -920,9 +995,9 @@ void ExpertTier::learn_hot(int layer, const int32_t* wants, int n, const int32_t
         warm(id(w), 1.0f);
         if (wished_[id(w)]) continue;
         if ((int) wishes_.size() >= lab_hot()) {
-            const auto cold = std::min_element(wishes_.begin(), wishes_.end(), [&](const Wish& a, const Wish& b) { return hot_now(id(a)) < hot_now(id(b)); });
+            const auto cold = std::min_element(wishes_.begin(), wishes_.end(), [&](const Wish& a, const Wish& b) { return worth(id(a)) < worth(id(b)); });
             ++unlearned_;
-            if (hot_now(id(*cold)) >= hot_now(id(w))) continue;
+            if (worth(id(*cold)) >= worth(id(w))) continue;
             wished_[id(*cold)] = 0;
             wishes_.erase(cold);
         }
@@ -939,7 +1014,7 @@ void ExpertTier::learn_hot(int layer, const int32_t* wants, int n, const int32_t
         if (to == nullptr || mine >= learn_beside()) return;
         std::erase_if(wishes_, [&](const Wish& w) { return here(w) && (wished_[id(w)] = 0, true); });
         if (wishes_.empty()) return;
-        const auto best = std::max_element(wishes_.begin(), wishes_.end(), [&](const Wish& a, const Wish& b) { return hot_now(id(a)) < hot_now(id(b)); });
+        const auto best = std::max_element(wishes_.begin(), wishes_.end(), [&](const Wish& a, const Wish& b) { return worth(id(a)) < worth(id(b)); });
         const Wish w = *best;
         if (span_ == 0) land(w.layer);   // a copy to the card may still be read from the place that is given up
         const int32_t slot = take_place(w.layer, ids, k, false, layer);
@@ -969,7 +1044,7 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
         if (pinned(layer, e)) {   // left out though RAM holds it: a use toward a card all the same (promote counts the computed ones)
             if (std::find(ids, ids + k, e) != ids + k || std::find(stay.begin() + k, stay.end(), e) != stay.end()) continue;
             stamp_[base + e] = tick_;
-            if (cuda_pinned(layer) && core::policy::count_use(uses_[base + e], uses) &&
+            if (cuda_pinned(layer) && core::policy::count_use(uses_[base + e], uses) && earns_card(layer, e) &&
                 claim(layer, e, blob_of(layer, e), copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true) >= 0)
                 stay.push_back(e);
             continue;
@@ -1093,6 +1168,8 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     uint64_t best_cap = ~0ull;
     bool best_empty = false;
     const size_t base = (size_t) layer * n_expert_;
+    const bool ruled = lab_rule() > 0 && !hot_.empty();
+    float best_uses = 0.0f;
     auto scan = [&](int64_t lo, int64_t n) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
@@ -1101,6 +1178,13 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             const int32_t o = owner_[(size_t) s];
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
+            if (ruled) {   // lab: the least used of late
+                if (!empty && st == tick_) continue;
+                const float u = empty ? 0.0f : hot_now(base + o);
+                if (slot >= 0 && !(empty != best_empty ? empty : empty ? cap < best_cap : u != best_uses ? u < best_uses : st < best)) continue;
+                best = st, best_uses = u, best_cap = cap, best_empty = empty, slot = (int32_t) s;
+                continue;
+            }
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
                 const uint16_t lk = empty ? 0 : looks_[base + o];
@@ -1140,6 +1224,54 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
     if (slot < 0 && !looks_.empty()) best = tick_;
     return slot;
+}
+
+int ExpertTier::lab_rule() {
+    static const int n = [] { const char* v = std::getenv("LAB_RULE"); return v != nullptr ? std::atoi(v) : 0; }();
+    return n;
+}
+
+float ExpertTier::old(int half, uint64_t tokens) {
+    constexpr size_t kFar = 4096;
+    static const std::vector<float> t = [] {
+        std::vector<float> v(3 * kFar);
+        for (int h = 0; h < 3; ++h)
+            for (size_t d = 0; d < kFar; ++d) v[(size_t) h * kFar + d] = (float) std::exp2(-(double) d / (double) (32 << 2 * h));
+        return v;
+    }();
+    return t[(size_t) half * kFar + std::min<uint64_t>(tokens, kFar - 1)];
+}
+
+float ExpertTier::worth(size_t id) const {
+    if (sq_.empty()) return hot_now(id);
+    const uint64_t d = token_ - sq_at_[id];
+    const auto& s = sq_[id];
+    return 0.0214f * s[0] * old(0, d) + 0.0054f * s[1] * old(1, d) + 0.00135f * s[2] * old(2, d);
+}
+
+void ExpertTier::note_choices(int layer, const int32_t* ids, int n_tokens, int k, const float* reach) {
+    if (sq_.empty()) return;
+    static constexpr float kPlace[6] = {0.091f, 0.044f, 0.026f, 0.018f, 0.013f, 0.010f};   // the mean square of the part of a token's weight its first, second, ... choice has
+    for (int t = 0; t < n_tokens; ++t)
+        for (int j = 0; j < k; ++j) {
+            const int e = ids[t * k + j];
+            if (e < 0 || e >= n_expert_) continue;
+            const size_t id = (size_t) layer * n_expert_ + e;
+            const uint64_t d = token_ - sq_at_[id];
+            for (int h = 0; h < 3; ++h) sq_[id][(size_t) h] = sq_[id][(size_t) h] * old(h, d) + (reach != nullptr ? reach[t] : 1.0f) * kPlace[std::min(j, 5)];
+            sq_at_[id] = token_;
+        }
+}
+
+bool ExpertTier::earns_card(int layer, int e) const {
+    if (lab_rule() == 0 || hot_.empty()) return true;
+    static const float up = [] { const char* v = std::getenv("LAB_RULE_UP"); return v != nullptr ? (float) std::atof(v) : 4.0f; }();
+    uint64_t best = 0;
+    const int32_t s = oldest_slot(layer, /*homes_too=*/true, best, blob_bytes_at(layer, e));
+    if (s < 0) return false;
+    const int32_t o = owner_[(size_t) s];
+    const size_t base = (size_t) layer * n_expert_;
+    return o < 0 || hot_now(base + e) >= up * hot_now(base + o);
 }
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
@@ -1501,6 +1633,8 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
         static const int uses = [] { const char* v = std::getenv("LAB_USES"); return v ? std::atoi(v) : core::policy::kPromoteUses; }();
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]], uses) : !lk.again[i]) continue;
         if (move_to_peer(layer, lk.experts[i], lk.host[i])) continue;
+        if (published_ && res_[(size_t) layer * n_expert_ + lk.experts[i]] >= 0) continue;   // lab: it has landed, only the card did not know yet
+        if (!earns_card(layer, lk.experts[i])) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);

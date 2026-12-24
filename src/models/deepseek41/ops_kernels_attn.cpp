@@ -258,6 +258,19 @@ bool KernelOps::ensure_staging(std::string& err) {
                 return false;
             }
         }
+        if (plan_late()) {
+            const size_t late = (size_t) kLateRows * g_.n_embd * 4;
+            if (!c.h_rw && (!c.host((void**) &c.h_rw, kLookupK * 4, kMapped) || cudaHostGetDevicePointer((void**) &c.d_rw_host, c.h_rw, 0) != cudaSuccess)) {
+                err = "deepseek41: cannot allocate the lab's late rows";
+                return false;
+            }
+            for (int i = 0; i < 2; ++i)
+                if ((!c.h_late[i] && !c.host((void**) &c.h_late[i], late, kMapped)) || cudaHostGetDevicePointer((void**) &c.d_late[i], c.h_late[i], 0) != cudaSuccess ||
+                    !c.alloc((void**) &c.d_pend[i], (size_t) kLateRows * 4)) {
+                    err = "deepseek41: cannot allocate the lab's late rows";
+                    return false;
+                }
+        }
         if (std::getenv("LAB_TRACE_L") != nullptr && (!c.host((void**) &c.h_logits, (size_t) rows * g_.n_expert * 4, kMapped) ||
                                                       cudaHostGetDevicePointer((void**) &c.d_logits_host, c.h_logits, 0) != cudaSuccess)) {
             err = "deepseek41: cannot allocate the lab's logit buffer";

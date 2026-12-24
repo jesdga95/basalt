@@ -139,6 +139,19 @@ bool native_grouped_v1();
 int native_expert_phase();
 /// GU_MMA=2: this thread's next grouped calls take the tensor-core gate/up (where it applies) when on
 void native_grouped_set_mma_hint(bool on);
+/// lab: the most tokens the activations of this thread's grouped calls hold from now on (0: not known), for the kernels that stage them; returns what it was.
+int native_grouped_set_tokens(int tokens);
+/// ... while it lives.
+class GroupedTokens {
+public:
+    explicit GroupedTokens(int tokens) : was_(native_grouped_set_tokens(tokens)) {}
+    ~GroupedTokens() { native_grouped_set_tokens(was_); }
+    GroupedTokens(const GroupedTokens&) = delete;
+    GroupedTokens& operator=(const GroupedTokens&) = delete;
+
+private:
+    int was_;
+};
 /// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);

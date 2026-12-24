@@ -12,6 +12,7 @@
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -490,14 +491,45 @@ bool ExpertTier::open_route(std::string& err) {
         return false;
     }
     held_pub_.assign(n, -1);
+    if (lab_plan() && peers_.empty() && !any_per_expert()) {
+        if (cudaMalloc((void**) &addr_dev_, n * 8) != cudaSuccess || cudaHostAlloc((void**) &addr_pin_, n * 8, cudaHostAllocPortable) != cudaSuccess ||
+            cudaMemset(addr_dev_, 0, n * 8) != cudaSuccess) {
+            cudaGetLastError();
+            err = s_.name + ": cannot allocate the experts' addresses";
+            return false;
+        }
+        slot_pub_.assign(n, -1);
+    }
     route_tail_skip_ = s_.route_tail_skip;
     route_prior_ = s_.route_prior;
     return true;
 }
 
+bool ExpertTier::lab_plan() {
+    static const bool on = [] { const char* v = std::getenv("LAB_PLAN"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
+bool ExpertTier::waits_for_reads() const {
+    // from 0.4 of a row's weight on hardly any expert is missing: one that is counts as a part of the processor's share. Below it the look ahead (LAB_GHOST), which
+    // a planned window cannot do, is worth more than the launches ahead.
+    constexpr float kRare = 0.4f;
+    static const bool rare = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr && std::atof(v) >= kRare && std::strchr(v, ',') == nullptr; }();
+    return !rare || careful() || (care_fast_ >= 0.0f && care_fast_ < kRare) || route_tail_skip_ <= 0;
+}
+
 void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
+    if (addr_dev_ != nullptr && lands_late()) {   // lab: whatever has landed counts from this window on
+        size_t still = 0;
+        for (size_t i = 0; i < pending_.size(); ++i) {
+            const Pending p = pending_[i];
+            if (cudaEventQuery(events_[(size_t) p.event]) == cudaSuccess) apply(p);
+            else pending_[still++] = p;
+        }
+        pending_.resize(still);
+    }
     const size_t ne = (size_t) n_expert_;
     static const bool ram_counts = std::getenv("LAB_HELD_RAM") != nullptr;
     const bool flat = peers_.empty();
@@ -513,6 +545,14 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             pin[i] = pub[i] = v;
         }
         if (differs != 0) cudaMemcpyAsync(held_dev_, held_pin_, n * 4, cudaMemcpyHostToDevice, stream);
+        if (addr_dev_ != nullptr) {
+            int32_t moved = 0;
+            for (size_t i = 0; i < n; ++i) moved |= res[i] ^ slot_pub_[i];
+            if (moved != 0) {
+                for (size_t i = 0; i < n; ++i) slot_pub_[i] = res[i], addr_pin_[i] = res[i] >= 0 ? (unsigned long long) slot_ptr(res[i]) : 0ull;
+                cudaMemcpyAsync(addr_dev_, addr_pin_, n * 8, cudaMemcpyHostToDevice, stream);
+            }
+        }
     }
     for (int l = 0; !flat && l < n_layers_;) {
         // a run of layers that changed goes out in one copy
@@ -566,6 +606,9 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     }();
     static const float wait_ram = std::getenv("LAB_WAIT_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_RAM")) : 0.f;   // lab: the same for experts in RAM
     t.wait_ram = wait_ram;
+    static const int ram_most = std::getenv("LAB_RAM_MOST") != nullptr ? std::atoi(std::getenv("LAB_RAM_MOST")) : 0;   // lab: with LAB_RAM_UNDER=part
+    static const float ram_under = std::getenv("LAB_RAM_UNDER") != nullptr ? (float) std::atof(std::getenv("LAB_RAM_UNDER")) : 0.f;
+    t.ram_most = ram_most, t.ram_under = ram_under;
     static const float wait_draft = std::getenv("LAB_WAIT_DRAFT") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_DRAFT")) : 0.f;   // lab: for the drafts' rows (1: they never wait)
     t.wait_draft = wait_draft;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];

@@ -31,7 +31,9 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <chrono>
@@ -422,6 +424,9 @@ public:
     void start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row, float* rows,
                         bool reading = false);
     void finish_cpu();
+    /// lab (LAB_PLAN_LATE with two windows in flight): while on, start_cpu_rows hands its batch to a thread of its own, which gives the pool back as soon as it is done;
+    /// finish_cpu waits for it. Without it the pool belongs to this tier until finish_cpu, for a layer or so, and the other card's work waits.
+    void cpu_aside(bool on) { aside_ = on; }
     /// The promotions' copies, and the second card's exchanges, wait for the bus to idle: mark_gap notes the point of
     /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there (and at most
     /// core::policy::kPeerGapPieces exchange pieces on the second card's bus), after the next launches went out (the next
@@ -542,6 +547,15 @@ public:
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
     /// the window count from the next one. Only with route_lossy().
     void publish_held(cudaStream_t stream);
+    /// lab: LAB_PLAN=1: a decode window that waits for no read is computed by what publish_held told the card at its start: the card finds its experts
+    /// itself (card_addrs: [n_expert] the bytes' addresses, 0 where the card has none), and `lookup` with `published` gives the processor the rest, by the same table.
+    static bool lab_plan();
+    const unsigned long long* card_addrs(int layer) const { return addr_dev_ != nullptr ? addr_dev_ + (size_t) layer * n_expert_ : nullptr; }
+    bool waits_for_reads() const;   ///< may a row of this window wait for the drive more than once in a while?
+    void set_published(bool on) { published_ = on; }
+    bool lab_still(int layer, int e, const uint8_t* bytes) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0 && blob_of(layer, e) == bytes; }   ///< lab: does the expert still own the place it was computed from?
+    std::string lab_where(int layer, int e, const uint8_t* bytes, bool on_card) const;   ///< lab: do these bytes equal the file's, and where does the tier think the expert is?
+    bool published_in_ram(int layer, int e) const { return !held_pub_.empty() && held_pub_[(size_t) layer * n_expert_ + e] == 1; }   ///< does the card think so?
     /// `layer`'s held table as the routing kernels read it (empty without route_lossy()).
     kernels::ResidentTabs held_tabs(int layer) const;
     /// The tail skip's counters (basalt/kernels/route_lossy.hpp), device; null without route_lossy().
@@ -901,6 +915,22 @@ private:
     float hot_now(size_t id) const { return hot_[id] * std::exp2(-(float) (token_ - hot_at_[id]) / 128.0f); }
     void warm(size_t id, float by) { hot_[id] = hot_now(id) + by, hot_at_[id] = token_; }
     void learn_hot(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
+    /// lab: LAB_RULE (research-moe/math/README.md). 1: which expert leaves RAM and which wish is read first go by the squares of the weights it was
+    /// chosen with in the last 32, 128 and 512 tokens (by its place among the choices, whose squares are known on average). 2: by its uses, for a
+    /// tier that leaves nothing out. Both: an expert moves to a card only when it was used LAB_RULE_UP times (4) as often of late as the one that
+    /// has to leave there, the least used of the layer.
+    std::vector<std::array<float, 3>> sq_;   ///< [layer * n_expert + e] the squares, as of token sq_at_
+    std::vector<uint64_t> sq_at_;
+    static float old(int half, uint64_t tokens);   ///< what a count is worth after `tokens`: half: 0, 1, 2 for a half-life of 32, 128, 512
+    float worth(size_t id) const;
+    bool earns_card(int layer, int e) const;
+
+public:
+    static int lab_rule();
+    /// A window's choices [n_tokens][k], the heaviest first, whether they were computed or not (-1: not known). `reach`: how likely each row counts.
+    void note_choices(int layer, const int32_t* ids, int n_tokens, int k, const float* reach);
+
+private:
     uint32_t care_rows_ = 0;
     float care_fast_ = -1.0f, care_slow_ = -1.0f;
     int64_t learned_ = 0, unlearned_ = 0;
@@ -956,6 +986,14 @@ private:
     static constexpr int kMaxJobs = kMaxK + kMaxRows * 8 / kernels::cpu::MAXT;   ///< a window's experts, split in jobs of MAXT rows
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxJobs];   ///< the CPU share started and not yet joined
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
+    bool aside_ = false, aside_active_ = false;   ///< lab: cpu_aside
+    std::thread aside_thread_;
+    std::atomic<uint32_t> aside_go_{0}, aside_done_{0};
+    std::atomic<bool> aside_quit_{false};
+    const kernels::cpu::NativeFmt* aside_fmt_ = nullptr;
+    int aside_n_ = 0;
+    void aside_start(const kernels::cpu::NativeFmt& f, int n);
+    void aside_stop();
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
@@ -999,6 +1037,10 @@ private:
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
+    std::vector<int32_t> slot_pub_;          ///< lab: the slot (or -1) of every expert as published last
+    unsigned long long *addr_dev_ = nullptr, *addr_pin_ = nullptr;
+    bool published_ = false;                 ///< lab: lookups go by held_pub_
+    uint64_t window_from_ = 0;               ///< lab: the first stamp of the running window: what has it or a later one is in use
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
     unsigned long long* route_counts_ = nullptr;

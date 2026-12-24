@@ -23,6 +23,8 @@ struct ResidentTabs {
     float ram = 1.f;   ///< lab: the part of --route-prior an expert held in RAM (table value 1) gains; one on a card (0) gains all of it
     float wait = 0.f;  ///< lab: above 0, the tail is what carries less than this part of its token's weight, whatever its rank (1: all of it)
     float wait_ram = 0.f;   ///< lab: the same for an expert held in RAM (table value 1): below it the CPU does not compute it either
+    int ram_most = 0;         ///< lab: above 0, a layer's processor computes at most so many experts of a window for certain, the heaviest ones (the sum of the cubes of their parts of the rows' weights)
+    float ram_under = 0.f;    ///< lab: ... a further one is left out in the rows where it carries less than this part
     float wait_draft = 0.f; ///< lab: above 0, the drafts' rows (all but a window's first) wait for a missing expert only from this part on
     /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows
     /// whose bit is set in [2] (LAB_LOOK, LAB_WAIT_START). Read by every launch, so that a replayed graph sees this window's values.
@@ -51,7 +53,7 @@ struct ResidentTabs {
 };
 
 /// The most window entries (tokens x k) one route_tail_skip call takes.
-constexpr int kRouteTailSkipMax = 128;
+constexpr int kRouteTailSkipMax = 512;
 
 /// The rank (0-based) of entry i by router weight among its token's k entries: the heavier first, a tie to the lower slot.
 ROUTE_LOSSY_HD inline int route_weight_rank(const float* w, int i, int k) {

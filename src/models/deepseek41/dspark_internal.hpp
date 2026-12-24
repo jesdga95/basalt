@@ -90,6 +90,9 @@ struct DsparkDrafter::Impl {
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t *w1 = nullptr, *w2 = nullptr;
+    int8_t* w2_bytes = nullptr;    // lab: LAB_W2=8
+    float* w2_scale = nullptr;
+    bool make_w2_bytes(std::string& err);
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;
@@ -152,6 +155,8 @@ struct DsparkDrafter::Impl {
     uint16_t* store = nullptr;
     bool block_live = false;
     bool block_drawn = false;
+    int block_w = -1;            // lab: the window the running block belongs to
+    long bad_blocks = 0;
     int64_t block_pos = -1;
     int32_t block_anchor = -1;
     int n_out = kT;   // the rows the live block drafts

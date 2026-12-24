@@ -152,6 +152,7 @@ public:
                 s.set_card(c);
                 std::string e;
                 core::ExpertTier* t = on && s.op_[(size_t) c] ? s.op_[(size_t) c]->expert_tier(e) : nullptr;
+                if (!on && s.lossy_) s.lossy_->set_published(false);   // lab
                 s.lossy_ = t && t->route_lossy() ? t : nullptr;
             }
             s.set_card(was);
@@ -162,6 +163,7 @@ public:
     /// experts awaited (those from LAB_LOOK_WAIT of its weight on; all without it), before its pick counts: the window's first row at
     /// once, a later one as the next window's first row. The other rows wait from LAB_WAIT on.
     static float look_limit();
+    void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share, on the cards whose rules are on
     void set_care(uint32_t rows, int64_t pos);   ///< bit r: the window's row r is computed with care; `pos`: the window's first position
     static const std::vector<std::pair<float, int>>& wait_start();
     static const std::vector<uint8_t>& care_ids();   ///< [token] LAB_CARE_IDS=file: 1 the rows of this token are computed with care, 2 only behind such a one
@@ -340,6 +342,8 @@ private:
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     cudaGraphExec_t& head_graph(int il, bool with_prev_tail, int T);
+    bool names_next(int il) const;   // lab
+    bool far_ = false;               // lab: LAB_FAR: the other card computes this window's shared experts
     bool head_follows(int il, int T);   // lab
     bool ghost_run(int il);   // lab
     LayerOps::Ghost ghost_[2];

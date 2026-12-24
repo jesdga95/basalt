@@ -17,6 +17,8 @@ class ExpertTier;
 
 namespace basalt::models::deepseek41 {
 
+class FarShared;
+
 class DsModel;
 
 // True for the expert types that run through the EXL3 / STQ kernels.
@@ -130,6 +132,8 @@ public:
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
     virtual void end_window() {}
+    /// lab: LAB_NAN=2: logs where a window's values stopped being numbers (after the window's last sync).
+    virtual void nan_report(int64_t pos, int n_tokens) { (void) pos, (void) n_tokens; }
     /// A verify window: attention of the `n_tokens` staged rows; `x`, `out`: [n_tokens][n_embd].
     virtual bool attention_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// A batch window's attention on this card's shared scratch: the projections over all `rows` rows of `x` (`out`:
@@ -156,6 +160,17 @@ public:
     virtual float* logits_out() { return nullptr; }
     /// lab: where layer `il`'s look ahead goes for the host (DsModel::early_gate), or null.
     virtual float* early_out(int il) { (void) il; return nullptr; }
+    /// lab: LAB_WARM: the head being launched writes the next layer's names to early_out.
+    virtual void set_named() {}
+    /// lab: LAB_PLAN: this window's choices (device, null: off). The card then computes its share by them without asking the host.
+    virtual void set_plan(const int32_t* ids) { (void) ids; }
+    /// lab: LAB_FAR: this window's shared experts are computed by the other card (null: here). `far_send`: a layer's rows for it, on `stream` (capturable); a planned
+    /// window takes the result. `set_behind`: the next layer's sum also waits for this event.
+    virtual void set_far(FarShared* far) { (void) far; }
+    virtual void far_send(int layer, int n_tokens, const float* x, void* stream) { (void) layer, (void) n_tokens, (void) x, (void) stream; }
+    virtual void set_behind(void* event) { (void) event; }
+    /// lab: LAB_PLAN_LATE: another window runs on the other card meanwhile: the processor's late work must not keep the pool from it.
+    virtual void set_two_windows(bool on) { (void) on; }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.

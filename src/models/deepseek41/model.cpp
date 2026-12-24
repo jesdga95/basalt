@@ -221,6 +221,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             total += out.size() * 2;
         }
     }
+    if (FarShared::wanted() && cards() == 2) {   // lab
+        far_ = std::make_unique<FarShared>();
+        if (!far_->open(*this, embd_fd_, err)) return false;
+        total += far_->bytes();
+    }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
 

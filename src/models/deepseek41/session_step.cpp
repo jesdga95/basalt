@@ -177,6 +177,10 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+    if (far_) {   // lab: the shared expert's rows go to the other card; joined at the head's end
+        ops_->far_send(il, T, normed_, row_st_);
+        DS_CUDA(cudaEventRecord(row_ev_[0], row_st_));
+    }
     route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (float* to = ops_->logits_out()) copy_words(rlogits_, to, T * g_.n_expert, st);   // lab: ahead of the ids
     const bool learns = lossy_ && lossy_->learning();   // lab
@@ -194,7 +198,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     bool named = false;
     if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr) {   // lab: which experts will a later layer ask for?
         if (core::ExpertTier::lab_warm() > 0) {   // LAB_WARM: the next layer's first choices that RAM holds, named beside the shared expert
-            if (fused_ && il + 1 < g_.n_layers && m_.card_of(il + 1) == m_.card_of(il)) {
+            if (names_next(il) && !far_) {
                 DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
                 DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
                 router_logits_bf16(normed_, gate, T, ra, rlogits_, row_st_);
@@ -211,6 +215,10 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     // it needs no routing: it runs while the host finds the routed experts' places
     if (!fused_) return true;
+    if (far_) {
+        DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[0], 0));
+        return true;
+    }
     if (T == 1 ? !ops_->shared_expert(il, normed_, sh_out_, st, err_) : !ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_)) return false;
     if (named) DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     return true;
@@ -231,9 +239,15 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     return true;
 }
 
+// lab: LAB_WARM: does layer il's head name the experts the next layer will want?
+bool Session::names_next(int il) const {
+    return core::ExpertTier::lab_warm() > 0 && fused_ && il + 1 < g_.n_layers && m_.card_of(il + 1) == m_.card_of(il) && m_.early_gate(il) != nullptr && ops_->early_out(il) != nullptr;
+}
+
 cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
-    return head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
+    const size_t far = far_ ? (size_t) g_.n_layers * 4 * kMaxWindow : 0;   // lab
+    return head_g_[far + lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
 }
 
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
@@ -292,6 +306,7 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         feat_n_ = T;
     }
     if (!ok) {
+        if (m_.far()) m_.far()->release();   // lab: no card waits for the other any longer
         // Early reads and their deferred projection may have started before the failing operation.
         for (int c = 0; c < nc_; ++c) {
             ToCard there(*this, c);
@@ -409,6 +424,18 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     };
     hand_ghost();
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_late(graphs && T > 1);
+    int planned = 0;
+    for (int c = 0; c < nc_; ++c) {   // lab: LAB_PLAN
+        ToCard there(*this, c);
+        const bool plan = core::ExpertTier::lab_plan() && graphs && T > 1 && T * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads();
+        ops_->set_plan(plan ? ids_ : nullptr);
+        ops_->set_two_windows(false);
+        if (lossy_) lossy_->set_published(plan);
+        planned += plan;
+    }
+    far_ = planned == 2 && m_.far() != nullptr && T <= FarShared::kRows;   // lab: LAB_FAR
+    for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_far(far_ ? m_.far() : nullptr);
+    if (far_ && !m_.far()->begin(0, T, stream_)) return fail("deepseek41: the other card's shared experts did not start");
     for (int il = 0; il < g_.n_layers; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
@@ -423,6 +450,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             set_card(head_);
             hand_ghost();
             st = stream_;
+            if (far_ && !m_.far()->begin(1, T, stream_)) return fail("deepseek41: the other card's shared experts did not start");
             if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
         }
 
@@ -542,6 +570,21 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             } next_layer{this, il + 1, T, pos, token, &went};
             if (head_follows(il + 1, T))
                 ops_->set_next_head([](void* c) { auto* h = static_cast<Next*>(c); return *h->went = h->self->run_head(h->il, h->pos, h->token, true, h->T); }, &next_layer);
+            if (names_next(il)) ops_->set_named();
+            if (far_ && names_next(il)) {   // lab: the next layer's names, beside this layer's experts
+                RouterArgs ra;
+                ra.n_expert = g_.n_expert;
+                ra.n_embd = (int) n;
+                ra.k = g_.n_used;
+                ra.weight_scale = g_.weight_scale;
+                DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+                DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+                router_logits_bf16(normed_, m_.early_gate(il), T, ra, rlogits_, row_st_);
+                kernels::route_wants(rlogits_, wf(il + 1, "exp_probs_b.bias"), lossy_ ? lossy_->held_tabs(il + 1 - m_.tier_lo(card_)) : kernels::ResidentTabs{}, T, g_.n_expert,
+                                     LayerOps::kEarlyIds, (int32_t*) ops_->early_out(il), row_st_, lossy_ != nullptr);
+                DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+                ops_->set_behind(row_ev_[1]);
+            }
             const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);
@@ -576,7 +619,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (T > 1 && draw_kernel_ && sampling_.n_drawn > 0)
         DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
-    if (lossy_ && look_limit() > 0.0f) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
+    static const bool look_for_nan = std::getenv("LAB_NAN") != nullptr;   // lab
+    if ((lossy_ && look_limit() > 0.0f) || look_for_nan) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
     if (T > 1) {
         if (draw_kernel_) {
             kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
@@ -587,6 +631,14 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
         std::copy(h_next_, h_next_ + T, next);
+        if (look_for_nan) {
+            static long windows = 0, broken = 0;
+            bool bad = false;
+            for (int r = 0; r < T; ++r) bad = bad || !(h_sure_[r] > 0.0f);
+            ++windows, broken += bad;
+            for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->nan_report(pos, T); }
+            if (bad) basalt::log::warn("basalt deepseek41", "lab: the logits of a window of %d rows at position %lld are broken (%ld of %ld windows)", T, (long long) pos, broken, windows);
+        }
         return true;
     }
     if (next) {

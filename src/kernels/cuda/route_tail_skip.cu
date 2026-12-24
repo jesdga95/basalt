@@ -18,7 +18,9 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
                                                                            int32_t* __restrict__ wants) {
     __shared__ int32_t s_ids[kRouteTailSkipMax];
     __shared__ uint8_t s_tail[kRouteTailSkipMax];   // the entry's weight rank in its token is R or lower
+    __shared__ float s_part[kRouteTailSkipMax], s_worth[kRouteTailSkipMax];   // lab (ram_most): an expert in RAM: its part of the row's weight (2 in a row with care, -1: not in RAM), and its worth in the window
     const int tid = threadIdx.x;
+    s_part[tid] = -1.f;
     bool miss = false;
     if (tid < n) {
         const int32_t e = ids[tid];
@@ -34,12 +36,38 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
             for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
             s_tail[tid] = w[tid] < from * sum;
             miss = from > 0.f;
+            s_part[tid] = at != 1 ? -1.f : careful ? 2.f : w[tid] / (sum + 1e-20f);
         } else {
             s_tail[tid] = route_weight_rank(w, tid, k) >= R;
             miss = e >= 0 && e < n_expert && !held.held(e);
         }
     }
     __syncthreads();
+    if (held.ram_most > 0) {
+        float worth = -1.f;   // one entry stands for its expert: the first of the window
+        if (tid < n && s_part[tid] >= 0.f) {
+            bool first = true;
+            for (int j = 0; j < tid && first; ++j) first = s_ids[j] != s_ids[tid];
+            if (first) {
+                worth = 0.f;
+                for (int j = tid; j < n; ++j)
+                    if (s_ids[j] == s_ids[tid]) worth += s_part[j] * s_part[j] * s_part[j];
+            }
+        }
+        s_worth[tid] = worth;
+        __syncthreads();
+        bool light = false;
+        if (tid < n && s_part[tid] >= 0.f && s_part[tid] < held.ram_under) {
+            int f = 0;
+            while (s_ids[f] != s_ids[tid]) ++f;
+            int before = 0;
+            for (int j = 0; j < n; ++j) before += s_worth[j] > s_worth[f] || (s_worth[j] == s_worth[f] && j < f);
+            light = before >= held.ram_most;
+        }
+        __syncthreads();
+        if (light) s_tail[tid] = 1, miss = true;
+        __syncthreads();
+    }
     const bool drop = tid < n && route_tail_drop(s_ids, s_tail, n, tid, miss);
     const int n_miss = __syncthreads_count(miss), n_drop = __syncthreads_count(drop);
     if (drop && counts != nullptr) {   // lab: the weight that goes, in millionths of a token's
@@ -94,7 +122,7 @@ void route_wants(const float* logits, const float* bias, const ResidentTabs& hel
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream, int32_t* wants) {
     if (rank < 1 || rank >= k || n_entries < 1 || n_entries > kRouteTailSkipMax || k < 1) return;
-    route_tail_skip_kernel<<<1, kRouteTailSkipMax, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
+    route_tail_skip_kernel<<<1, n_entries <= 128 ? 128 : kRouteTailSkipMax, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
                                                                                n_expert, counts, wants);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
