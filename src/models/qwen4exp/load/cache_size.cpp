@@ -179,7 +179,7 @@ int cache_size(Context& context) {
                  ? (int64_t) basalt::core::Dflash2Drafter::bind_bytes(context.dflash2->config(), context.srcs->mtp_draft_vocab,
                                                                       g.n_embd, std::max(o.batch, 1), draft_form, n_vocab) : 0) +
             ((o.serve && *context.dm_on && native_head.loaded())
-                 ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(context.dmtp->config(), context.srcs->mtp_draft_vocab, g.n_embd,
+                 ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(*context.dmtp_config, context.srcs->mtp_draft_vocab, g.n_embd,
                                                                    head_form, n_vocab) : 0);
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
@@ -320,6 +320,19 @@ int cache_size(Context& context) {
         int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b;
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
+        if (context.prepare_dmtp) {
+            // Never trade resident experts for the drafter's conservative peak estimate.
+            // On a tight card allocate it now and size from the actual remaining VRAM.
+            if ((int64_t) free_b - reserve - blob * g.n_layers * g.n_expert >= (int64_t) context.dmtp_bytes) {
+                free_b -= context.dmtp_bytes;
+            } else {
+                if (!context.prepare_dmtp(err)) return fatal_start_error(err);
+                context.prepare_dmtp = {};
+                if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
+                    return fatal_start_error("cannot read free VRAM after loading DMTP");
+                free_b = avail_b + (size_t) reserve_b;
+            }
+        }
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         // chain B needs every expert of the card's layers to have a slot; without them it goes off and its reserve goes back
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
