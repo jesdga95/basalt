@@ -4,6 +4,13 @@
 `Hy4.1-flash-Q6_K.basalt`. The pack includes the DFly2.1 drafter. See the
 [precision comparison](../precision/hy4-flash.md#hy41-flash) for the KV cache choices.
 
+## Chat
+
+The released Hy4.1 template supports `high` (the default) and `none`. Requests for
+`low` and `medium` render as `high`. The template rejects `max`, including the
+`xhigh` alias. Read the supported tiers from `/v1/models` when switching between
+Hy4 releases. The original Hy4-flash template also supports `max`.
+
 ## Standard benchmark
 
 Run the [community preset](../community.md) on two cards with the larger card first.

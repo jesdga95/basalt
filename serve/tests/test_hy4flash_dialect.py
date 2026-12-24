@@ -116,6 +116,18 @@ class Controls(unittest.TestCase):
             self.assertEqual(self.prompt(reasoning_effort=level), self.head + "high" + self.tail + self.open, level)
         self.assertEqual(self.prompt(reasoning_effort="max"), self.head + "max" + self.tail + self.open)
 
+    def test_hy41_template_efforts(self):
+        # Hy4.1 differs from the Hy4 fixture in the allowed list and its two error messages.
+        source = (OFFICIAL.replace("['max', 'high', 'no_think']", "['no_think', 'high']")
+                  .replace("should be no_think/high/max", "should be no_think/high"))
+        self.svc.template = self.svc.dialect.template(source)
+        self.assertEqual(self.svc.supported_efforts(), ["high", "none"])
+        self.assertEqual(self.svc.default_effort(), "high")
+        self.assertEqual(self.prompt(), self.head + "high" + self.tail + self.open)
+        self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
+        with self.assertRaises(ValueError):
+            self.prompt(reasoning_effort="max")
+
     def test_off_is_no_think_with_an_empty_think(self):
         self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
 
