@@ -240,6 +240,8 @@ public:
     virtual LookupCounts lookup_counts() { return {}; }
     /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
     virtual bool slot_logit_bias() { return false; }
+    /// ModelSession::adapter_id
+    virtual uint64_t adapter_id(const std::string& name, bool& known) { known = name.empty(); return 0; }
     /// The expert map's sample: the 576 cells over all pairs, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -359,7 +361,7 @@ public:
     size_t check_pool{};
     uint64_t check_bytes{};
     uint64_t check_clock{};
-    bool cvec_cached{};
+    uint64_t adapter_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
@@ -420,7 +422,7 @@ public:
         return "auto";
     }
     basalt::core::ConversationFloor disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -524,7 +526,7 @@ public:
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
-        bool cvec = true;              ///< the control vector setting `ids` were read with
+        uint64_t adapter = 0;          ///< the adapter `ids` were read with
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -655,7 +657,8 @@ public:
     struct SoloBook {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
-        bool live_ok = false, cvec = true;
+        bool live_ok = false;
+        uint64_t adapter = 0;
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
@@ -676,7 +679,7 @@ public:
         }
     }
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
-    bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
+    uint64_t solo_adapter() const { return solo_out != nullptr ? solo_out->adapter : adapter_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted

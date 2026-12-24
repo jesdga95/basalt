@@ -16,6 +16,7 @@
 // holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
 #pragma once
 
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -175,6 +176,15 @@ public:
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
                        int64_t k, const int32_t* kind, std::string& err, float* out);
+    /// What `launch` adds to its rows after the down product: the layer's column of the table on this card, and each token's adapter
+    /// (host; -1: none). Holds until the next call; needs open_adapters. For native formats with the plain SwiGLU.
+    struct RowAdapters {
+        const kernels::adapter::Factors* slots = nullptr;
+        int stride = 0;
+        const int32_t* tokens = nullptr;
+    };
+    void adapt(const RowAdapters& a) { adapters_ = a; }
+    bool open_adapters(std::string& err);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
@@ -268,6 +278,10 @@ private:
     size_t d_scratch_bytes_ = 0;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
+    RowAdapters adapters_;
+    int32_t *h_ad_ = nullptr, *m_ad_ = nullptr;       ///< [kMetaMax] each compact row's expert, then its adapter (mapped)
+    bool add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
+                      std::string& err);
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
