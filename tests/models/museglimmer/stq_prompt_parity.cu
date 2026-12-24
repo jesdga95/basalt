@@ -144,6 +144,7 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
         {"attn_o    6656x4096 n=48", 6656, 4096, 48},
         {"ffn_gate  19968x6656 n=40", 19968, 6656, 40},
         {"ffn_down  6656x19968 n=48", 6656, 19968, 48},
+        {"half tile 2176x4096 n=48", 2176, 4096, 48},   // its last 128 rows fill half a weight tile
     };
     const int Ms[] = {1, 16, 17, 64, 128, 129, 513};
 
