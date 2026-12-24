@@ -41,8 +41,9 @@ class EnergyMeter:
 
     def joules(self, gpus: list[dict]) -> dict[int, float]:
         """What each card drew since the previous call, in joules, by card index. A card that says nothing about its
-        draw (an integrated GPU) is left out; the first sample of a card, and one whose total moved back (its sampler
-        restarted), only learn where the card started."""
+        draw (an integrated GPU) is left out; the first sample of a card only learns where it started - the sampler's
+        own first reading states zero, so nothing the sampler measured is spent on that baseline - and one whose total
+        moved back (its sampler restarted) only relearns where the card stands."""
         drawn = {}
         for g in gpus:
             index, now = g.get("index"), g.get("energy_j")
