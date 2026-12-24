@@ -700,7 +700,7 @@ int main_(int argc, char** argv) {
     }
     // six in-place reads in a row (parts, inject): one at a time against a PDL-chained graph, and route against route
     static const char* const kRouteNames[] = {"", "stream        ", "encoded       ", "encoded, plain"};
-    for (int T = 2; T <= TM; ++T) {
+    for (int T = 1; T <= TM; ++T) {
         Out eager[4];
         for (int route = T <= kStreamKernelColumns ? 1 : 2; route <= 3; ++route) {
             eager[route] = run_chain(d, T, route, 6, false, route % 2 ? 0xff : 0x7f);
