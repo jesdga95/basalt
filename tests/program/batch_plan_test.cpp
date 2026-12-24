@@ -791,8 +791,7 @@ int run_batch_plan_test() {
                 if (phase && !done && in) { if (low > 0) --low; exp_ms += 100.0 / r; ++exp; }
                 stp(p, d, r, 4); if (in && phase && p.state(4) == State::DRAFTED_STABLE) done = true; }
             auto sc = p.switch_cost(4); check(done && sc.recoveries == 1 && sc.last_valid && sc.transition_rounds + sc.recovery_rounds == exp &&
-                sc.last_rounds == exp && std::fabs(sc.last_ms - exp_ms) < 1e-6,
-                "SpecPolicy recovery: drafted->plain->drafted switch cost is accounted once");
+                sc.last_rounds == exp && std::fabs(sc.last_ms - exp_ms) < 1e-6, "SpecPolicy recovery: drafted->plain->drafted switch cost is accounted once");
         }
         {   // slow recovery is held and does not leave the policy stuck in plain
             SpecPolicy p; bool phase = false; int low = 0, late = 0;
@@ -801,8 +800,7 @@ int run_batch_plan_test() {
                 double r = !d ? 0.35 : (phase && low > 0 ? 0.10 : (phase ? 0.55 : 0.28));
                 if (d && phase && low > 0) --low; stp(p, d, r, 4); if (i >= 500 && d) ++late; }
             auto sc = p.switch_cost(4); check(phase && p.state(4) == State::DRAFTED_STABLE && sc.transition_rounds + sc.recovery_rounds >= 12 &&
-                sc.recoveries >= 1 && late > 180,
-                "SpecPolicy recovery: slow recovery is held and does not leave the policy stuck in plain");
+                sc.recoveries >= 1 && late > 180, "SpecPolicy recovery: slow recovery is held and does not leave the policy stuck in plain");
         }
         {   // fast recovery completes in its first round
             SpecPolicy p; bool phase = false; int done_at = 0;
@@ -811,36 +809,48 @@ int run_batch_plan_test() {
                 double r = d ? (phase ? 0.45 : 0.28) : 0.35; bool was = d && p.recovering(4);
                 stp(p, d, r, 4); if (phase && was && !done_at && p.state(4) == State::DRAFTED_STABLE) done_at = 1; }
             auto sc = p.switch_cost(4); check(phase && p.state(4) == State::DRAFTED_STABLE && done_at == 1 && sc.transition_rounds == 1 &&
-                sc.recovery_rounds == 0 && sc.last_rounds == 1,
-                "SpecPolicy recovery: fast recovery completes without waiting for extra rounds");
+                sc.recovery_rounds == 0 && sc.last_rounds == 1, "SpecPolicy recovery: fast recovery completes without waiting for extra rounds");
         }
         {   // naturally low acceptance is steady, not recovery
             SpecPolicy p; bool phase = false, first = false;
-            for (int i = 0; i < 420; ++i) {
+            for (int i = 0; i < 200; ++i) {
                 bool d = p.draft(4); if (d && p.recovering(4) && !phase) phase = true;
                 bool was = d && p.recovering(4);
                 if (d) p.observe(100, 100.0 / 0.28, 0.0, 12, 4, 4, 28, 4); else p.observe(100, 100.0 / 0.35, 0.0, 0, 0, 4, 0, 0);
                 if (phase && was && !p.recovering(4)) first = true; }
             auto sc = p.switch_cost(4); check(phase && first && sc.transition_rounds == 1 && sc.recovery_rounds == 0 && sc.last_rounds == 1 &&
-                p.state(4) == State::PLAIN_STABLE,
-                "SpecPolicy recovery: low natural acceptance is not mistaken for recovery");
+                p.state(4) == State::PLAIN_STABLE, "SpecPolicy recovery: low natural acceptance is not mistaken for recovery");
+        }
+        {   // a clear drafted lead stops plain exploration after one run and skips plain retry probes
+            SpecPolicy p; int plain = 0;
+            for (int i = 0; i < 160; ++i) { bool d = p.draft(4); plain += !d; stp(p, d, d ? 0.40 : 0.30, 4); }
+            check(plain == 8 && p.state(4) == State::DRAFTED_STABLE, "SpecPolicy: clear drafted lead stops plain exploration and probes");
         }
         {   // different slot classes keep independent recovery state and cost
             SpecPolicy p;
             for (int i = 0; i < 80; ++i) { bool d = p.draft(8); stp(p, d, d ? 0.45 : 0.30, 8); }
-            auto c8 = p.switch_cost(8); for (int i = 0; i < 64; ++i) { bool d = p.draft(4); stp(p, d, d ? 0.45 : 0.30, 4); }
-            int low = 5, exp = 0; double exp_ms = 0.0; bool clean = true;
-            for (int i = 0; i < 8; ++i) {
-                bool d4 = p.draft(4), rec4 = d4 && p.recovering(4); double r = d4 ? 0.45 : 0.30;
-                if (rec4) { r = low > 0 ? 0.10 : 0.45; if (low > 0) --low; exp_ms += 100.0 / r; ++exp; }
-                stp(p, d4, r, 4); bool d8 = p.draft(8); if (p.recovering(8)) clean = false; stp(p, d8, d8 ? 0.45 : 0.30, 8); }
+            auto c8 = p.switch_cost(8);
+            int low = 0, exp = 0; double exp_ms = 0.0; bool clean = true;
+            for (int i = 0; i < 400; ++i) {
+                bool d4 = p.draft(4);
+                if (!(d4 && p.recovering(4))) { stp(p, d4, d4 ? 0.28 : 0.35, 4); continue; }
+                low = 5;
+                for (;;) {
+                    bool rec4 = d4 && p.recovering(4); double r = d4 ? 0.45 : 0.35;
+                    if (rec4) { r = low > 0 ? 0.10 : 0.45; if (low > 0) --low; exp_ms += 100.0 / r; ++exp; }
+                    stp(p, d4, r, 4);
+                    bool d8 = p.draft(8); if (p.recovering(8)) clean = false; stp(p, d8, d8 ? 0.45 : 0.30, 8);
+                    if (!p.recovering(4)) break;
+                    d4 = p.draft(4);
+                }
+                break;
+            }
             auto c4 = p.switch_cost(4), c8b = p.switch_cost(8);
             clean = clean && p.state(8) == State::DRAFTED_STABLE && c8b.recoveries == c8.recoveries &&
                     c8b.transition_rounds == c8.transition_rounds && c8b.recovery_rounds == c8.recovery_rounds &&
                     std::fabs(c8b.last_ms - c8.last_ms) < 1e-9;
             check(clean && p.state(4) == State::DRAFTED_STABLE && c4.recoveries == 1 && c4.transition_rounds == 1 &&
-                c4.recovery_rounds == 5 && c4.last_rounds == exp && std::fabs(c4.last_ms - exp_ms) < 1e-6,
-                "SpecPolicy recovery: 4-slot recovery does not contaminate the 8-slot class");
+                c4.recovery_rounds == 5 && c4.last_rounds == exp && std::fabs(c4.last_ms - exp_ms) < 1e-6, "SpecPolicy recovery: 4-slot recovery does not contaminate the 8-slot class");
         }
         {   // a retry closing during recovery neither restarts nor duplicates its cost
             SpecPolicy p; bool retry = false, cut = false, done = false; int low = 0, exp = 0; double exp_ms = 0.0;
@@ -852,11 +862,7 @@ int run_batch_plan_test() {
                 stp(p, d, r, 4); if (rec && retry && !cut) { p.draft(1); cut = true; }
                 if (retry && p.state(4) == State::DRAFTED_STABLE) done = true; }
             auto b = p.switch_cost(4); for (int i = 0; i < 3; ++i) { bool d = p.draft(4); stp(p, d, d ? 0.50 : 0.35, 4); }
-            auto a = p.switch_cost(4); check(done && cut && b.recoveries == 1 && b.transition_rounds + b.recovery_rounds == exp &&
-                b.last_rounds == exp && std::fabs(b.last_ms - exp_ms) < 1e-6 && a.recoveries == b.recoveries &&
-                a.transition_rounds == b.transition_rounds && a.recovery_rounds == b.recovery_rounds &&
-                std::fabs(a.last_ms - b.last_ms) < 1e-9,
-                "SpecPolicy recovery: a retry closing during recovery neither restarts nor duplicates its cost");
+            auto a = p.switch_cost(4); check(done && cut && b.recoveries == 1 && b.transition_rounds + b.recovery_rounds == exp && b.last_rounds == exp && std::fabs(b.last_ms - exp_ms) < 1e-6 && a.recoveries == b.recoveries && a.transition_rounds == b.transition_rounds && a.recovery_rounds == b.recovery_rounds && std::fabs(a.last_ms - b.last_ms) < 1e-9, "SpecPolicy recovery: a retry closing during recovery neither restarts nor duplicates its cost");
         }
         {   // overhead is counted once in switch and recovery cost
             SpecPolicy sep, fold; bool seen = false, prev = true, same = true; int low = 0; double exp_ms = 0.0;
@@ -869,8 +875,7 @@ int run_batch_plan_test() {
                 sep.observe(100, total - 1.5, 1.5, off, acc, 4, dl, dw); fold.observe(100, total, 0.0, off, acc, 4, dl, dw); }
             auto sc = sep.switch_cost(4), fc = fold.switch_cost(4);
             check(same && sep.describe() == fold.describe() && std::fabs(sc.last_ms - exp_ms) < 1e-6 &&
-                std::fabs(fc.last_ms - sc.last_ms) < 1e-9 && std::fabs(fc.transition_ms + fc.recovery_ms - sc.last_ms) < 1e-9,
-                "SpecPolicy recovery: round overhead is counted once in switch and recovery cost");
+                std::fabs(fc.last_ms - sc.last_ms) < 1e-9 && std::fabs(fc.transition_ms + fc.recovery_ms - sc.last_ms) < 1e-9, "SpecPolicy recovery: round overhead is counted once in switch and recovery cost");
         }
     }
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor

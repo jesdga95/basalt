@@ -340,7 +340,7 @@ private:
 class RoundArms {
 public:
     enum class State { DRAFTED_STABLE, PLAIN_STABLE, DRAFT_RECOVERY };
-    static constexpr int kRun = 8, kWarm = 2, kMinSamples = 24, kRefreshRuns = 32, kBackoffMax = 8;
+    static constexpr int kRun = 8, kWarm = 2, kMinSamples = 24, kRefreshRuns = 16, kBackoffMax = 8;
     static constexpr int kHorizonRounds = 256, kRecoveryMaxRounds = 64;
     RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
@@ -584,6 +584,7 @@ private:
     static constexpr double kRate = 0.10, kPlainMargin = 0.04, kRetryMargin = 0.08;
     static constexpr double kRecoveryNear = 0.90;
     static constexpr int kRetryFreshMin = kRun - kWarm;
+    static constexpr double kRetryLeadMargin = 0.15;
     static const char* state_name(State s) {
         switch (s) {
         case State::DRAFTED_STABLE: return "DRAFTED_STABLE";
@@ -717,13 +718,23 @@ private:
     }
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
-        if (n_[key][1] < kMinSamples) return 1;
+        if (n_[key][1] < kMinSamples) {
+            // stop the initial plain run early unless it is clearly ahead with one full run measured
+            if (n_[key][1] >= kRun - kWarm && preferred(value_[key][0], value_[key][1], kRetryMargin) == 0) return 0;
+            return 1;
+        }
         double drafted = value_[key][0];
         if (state_[key] == State::PLAIN_STABLE || state_[key] == State::DRAFT_RECOVERY)
             drafted = switch_rate(key);
         // plain rounds (arm 1) must beat drafted ones by kPlainMargin: a near tie (noise on a small edge) keeps drafting
         const int best = preferred(drafted, value_[key][1], kPlainMargin);
         if (runs_[key] < due_[key]) return best;
+        if (best == 0 && state_[key] == State::DRAFTED_STABLE &&
+            value_[key][0] > value_[key][1] * (1.0 + kRetryLeadMargin)) {
+            wait_[key] = std::min<int64_t>(2 * wait_[key], kRefreshRuns * kBackoffMax);
+            due_[key] = runs_[key] + wait_[key];
+            return best;
+        }
         retry_ = true;
         ++retries_[key];
         retry_tok_ = retry_ms_ = 0.0;
