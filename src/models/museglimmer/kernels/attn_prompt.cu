@@ -119,7 +119,9 @@ __device__ __forceinline__ void stage_kv_to_fp16_body(const uint8_t* __restrict_
     const uint8_t* src = (by ? v_in : k_in) + cell * (by ? v_cs : k_cs);
     __half* dst = (by ? v_out : k_out) + ch * HD + 8 * g8;
     uint4 out;
-    if constexpr (KF == (int) KvType::N4) {
+    if constexpr (KF == (int) KvType::F16) {
+        out = *reinterpret_cast<const uint4*>(src + h * HD * 2 + 16 * g8);
+    } else if constexpr (KF == (int) KvType::N4) {
         constexpr int kRowB = HD / 2;
         const uint32_t codes = *reinterpret_cast<const uint32_t*>(src + h * kRowB + 4 * g8);
         const uint8_t sc = src[n_kv * kRowB + h * (HD / kKvGroup4) + (g8 >> 1)];
@@ -207,7 +209,7 @@ template <int KF, int kKeys, int kStages, int kRawStages, bool kSlabs>
 __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads, 1)
     attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
-    static_assert(!kSlabs || C::kSelf);
+    static_assert(!kSlabs || C::kDirect);
     static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;   // static: read inside lambdas (MSVC)
     extern __shared__ __align__(1024) uint8_t sm[];   // 1024: the swizzle's pattern is of the address
     uint64_t* full = reinterpret_cast<uint64_t*>(sm + C::kBarAt);   // a stage's tile in
@@ -602,7 +604,7 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     const bool slabbed = half_bytes > p.stage_bytes;
     if (!slabbed) stage_cells = cells;
     else {
-        if constexpr (KF != (int) KvType::I8) return false;
+        if constexpr (KF == (int) KvType::F16) return false;
         const size_t need = (size_t) rows * a.sh.n_head * 4 * 2 * sizeof(float);
         stage_cells = stage_cells / kKeys * kKeys;
         if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kKeys || !p.stage_state || p.stage_state_bytes < need)
@@ -621,7 +623,7 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
         // A partial read of a sliding ring still uses its physical capacity.
         a.kv.cs = a.kv.vcs = (int64_t) cell_bytes;
         // Keep the continuation bookkeeping out of calls that fit one plane.
-        if constexpr (KF == (int) KvType::I8) {
+        if constexpr (KF != (int) KvType::F16) {
             if (slabbed) {
                 a.kv.cap = count, a.key_begin = (int) begin, a.key_end = (int) begin + count;
                 launch<(int) KvType::F16, kKeys, kStages, 0, true>(a, rows, G, st);
@@ -630,6 +632,31 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
         }
         launch<(int) KvType::F16, kKeys, kStages>(a, rows, G, st);
     }
+    return true;
+}
+
+template <int KF, int kKeys, int kStages, int kRawStages = 0>
+bool try_launch_raw_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
+    if (!p.stage_k || !p.stage_v) return false;
+    const int64_t cells = std::min<int64_t>(a.kv.cap, a.pos0 + rows);
+    if (cells <= 0) return false;
+    const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD);
+    if ((a.kv.cs && a.kv.cs != cb) || (a.kv.vcs && a.kv.vcs != cb)) return false;
+    const size_t raw_bytes = (size_t) cells * (size_t) cb;
+    if (raw_bytes > p.stage_bytes) return false;
+    StageHostKv sk;
+    sk.k_src = a.kv.k;
+    sk.v_src = a.kv.v;
+    sk.k_dst = p.stage_k;
+    sk.v_dst = p.stage_v;
+    sk.cell_bytes = cb;
+    sk.max_cells = cells;
+    sk.mode = StageHostMode::Full;
+    stage_host_kv(sk, st);
+    a.kv.k = p.stage_k;
+    a.kv.v = p.stage_v;
+    a.kv.cs = a.kv.vcs = cb;
+    launch<KF, kKeys, kStages, kRawStages>(a, rows, G, st);
     return true;
 }
 
@@ -647,13 +674,27 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) {
-        if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
+    const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
+    if (p.kv_type == KvType::F16) {
+        if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
+    } else if (p.kv_type == KvType::I8) {
+        if (expand_fp16) {
+            if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
+        } else if (!p.host_vmm || !try_launch_raw_staged<I8, 32, 4, 3>(p, a, rows, G, st)) {
+            if (!p.host_vmm || !try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
+        }
     } else if (p.kv_type == KvType::N4) {
-        if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        if (expand_fp16) {
+            if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        } else if (!p.host_vmm || !try_launch_raw_staged<N4, 32, 4, 3>(p, a, rows, G, st)) {
+            if (!p.host_vmm || !try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        }
     } else {
-        if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+        if (expand_fp16) {
+            if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+        } else if (!p.host_vmm || !try_launch_raw_staged<F8, 48, 3, 2>(p, a, rows, G, st)) {
+            if (!p.host_vmm || !try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+        }
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));

@@ -953,7 +953,7 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
         err = "tensor-mode prompt sync failed";
         return false;
     }
-    if (done == r.n_tokens) stale_ = false;
+    if (done == r.n_tokens) { stale_ = false; cells_valid_ = r.pos + done; }
     return true;
 }
 

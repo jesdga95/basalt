@@ -80,7 +80,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 throw std::runtime_error("cannot enqueue prompt progress");
             drain.queued = true;
         };
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, progress);
+        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             progress(bi);
@@ -97,7 +97,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
             }
         }
         prompt_->hold(false);
@@ -141,11 +141,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: medium reads stage only routed experts into a single
-// staging bank, so with experts off the card the prompt path starts at kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows: single-card demand staging lowers the cutoff to 128;
+// peer and TP2 sessions keep the 320-row full-staging cutoff.
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 128;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
+    const bool demand_avail = prompt_demand_available(m_.tp2(), m_.tier() != nullptr, m_.tier() && !m_.tier()->peers().empty());
+    return prompt_chunk_from(m_.experts_off(), demand_avail, kRows);
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
@@ -170,6 +170,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (m_.tp2()) {
         if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
         return {};
@@ -208,6 +209,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
+        // A full pass has settled the recurrent state and left the last row for the next MTP input.
+        // Windows still owe rows, and the final boundary already has the caller's own checkpoint.
+        if (r.checkpoint && !windows && n > kRows && t0 < r.n_tokens && win_rows_ == 0 &&
+            win_pos_ == r.pos + t0 && (!m_.mtp() || mtp_next_ == win_pos_ - 1)) {
+            core::RunningState st;
+            running_view(st);
+            if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
+        }
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
@@ -215,7 +224,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
-    if (done == r.n_tokens) stale_ = false;
+    if (done == r.n_tokens) {
+        stale_ = false;
+        cells_valid_ = r.pos + done;
+    }
     return {};
 }
 
@@ -298,6 +310,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
     std::string err;
     stale_ = true;
+    cells_valid_ = std::min(cells_valid_, pos);
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
@@ -318,6 +331,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
     stale_ = false;
+    cells_valid_ = pos + n_rows;
     return {};
 }
 

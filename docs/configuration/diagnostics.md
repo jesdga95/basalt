@@ -98,6 +98,15 @@ match can keep different token cuts of the same rendered text. Markers without b
 A changed reply, an image boundary or insufficient context can rule out a continuation. The prompt read
 line gives actual reuse, which can still include a shorter shared prefix. The check logs counts only.
 
+For a final turn without tool calls, keep sending the same `tools` list and set `tool_choice` to
+`"none"`. Basalt keeps the tool declarations in the prompt and adds a short instruction at the end
+of the history. The reply parser treats tool markup as text. Omitting the list instead can change
+the start of the prompt and leave very little to reuse.
+
+For chat completions, send the same `messages` and `tools` to `POST /apply-template` twice, once with
+`"tool_choice": "auto"` and once with `"tool_choice": "none"`. Compare the returned `prompt` strings
+to find the first difference. The engine's prompt read line reports how many tokens it reused.
+
 ## Dumps and speculation tests
 
 <!-- flag rows: engine -->

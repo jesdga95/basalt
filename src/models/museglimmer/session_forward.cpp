@@ -11,16 +11,22 @@ namespace basalt::models::museglimmer {
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`).
-void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const model::BatchView* v) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
-    int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
+    int32_t* io = io_h_ + (size_t) slot * 3 * kBatchRows;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens[i];
         io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
     }
-    cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
+    adapted_ = adapter_ >= 0;   // (a batch's rows are all the base model's or all adapters')
+    if (adapted_) {
+        std::fill_n(io + 2 * R, rows, adapter_);
+        for (int i = 0; v != nullptr && i < v->n; ++i)
+            std::fill_n(io + 2 * R + v->w.segs[(size_t) i].row0, v->w.segs[(size_t) i].rows, static_cast<const Session*>(v->ss[i])->adapter_);
+    }
+    cudaMemcpyAsync(x_->io, io, (size_t) (adapted_ ? 3 : 2) * R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
 }
@@ -30,17 +36,22 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) head << 8) | (uint64_t) rows;
-    if (m_.cut().split()) return split_window(rows, head, logits_, key, err) && check(err);
+    int64_t min_pos = pos0;
+    if (positions)
+        for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
+    const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
+    const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
+                         ((uint64_t) head << 8) | (uint64_t) rows;
+    if (m_.cut().split()) return split_window(rows, head, logits_, key, err, dma_prefix) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, logits_, tree);
+        body(rows, head, logits_, tree, dma_prefix);
         return check(err);
     }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
-    body(rows, head, logits_, tree);
+    body(rows, head, logits_, tree, dma_prefix);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
@@ -123,17 +134,33 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
     bk::native_mxfp8_mmvq(w.down.w, x.mx_q, x.mlp, F, E, rows, st);
 }
 
+void Session::adapt(const Shared& x, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act, int rows,
+                    cudaStream_t st) {
+    if (!adapted_) return;
+    std::vector<adapter::Step> steps;
+    for (const auto& [at, y] : to) steps.push_back({place_of(l, at), y, ld});
+    adapter::window(*m_.adapters(), m_.device(), steps, act, adapter::Num::BF16, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+}
+
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
-void Session::body(int rows, int head, float* logits, bool tree) {
+void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_prefix) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
-    embed_tokens(m_, tok, rows, x.x, stream_);
+    if (adapted_ && m_.adapters()->touches(embed_place(g_))) {   // the step comes before the rows' norm
+        const adapter::Bank& bank = *m_.adapters();
+        embed_tokens(m_, tok, rows, x.tmp, stream_, false);
+        bk::adapter::embed_window(tok, g_.n_vocab, {bank.slots(embed_place(g_), m_.device()), x.tmp, E, E}, rows,
+                                  {x.io + 2 * x.R, 1, bank.stride()}, stream_);
+        bk::rms_norm_rows(x.tmp, m_.ones(), x.x, rows, E, g_.rms_eps, stream_);
+    } else {
+        embed_tokens(m_, tok, rows, x.x, stream_);
+    }
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    layers(x, 0, g_.n_layers, rows, stream_, tree);
+    layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
@@ -141,19 +168,106 @@ void Session::body(int rows, int head, float* logits, bool tree) {
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
+// Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.
+void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, KvType kv_type, KvSegs& kv, const int32_t* pos,
+                     int rows, const int32_t* tree, const model::BatchView* view, int64_t dma_prefix,
+                     int buf, StageHostMode mode, bool update_kv, cudaStream_t st) {
+    const int64_t cb = (int64_t) kv_cell_bytes(kv_type, s.n_kv, s.hd);
+    void* base_k = x.kv_alias_prompt
+        ? (x.prompt.stage_k() ? static_cast<uint8_t*>(x.prompt.stage_k()) + (buf ? x.kv_alias_stride : 0) : nullptr)
+        : x.kv_k[buf];
+    void* base_v = x.kv_alias_prompt
+        ? (x.prompt.stage_v() ? static_cast<uint8_t*>(x.prompt.stage_v()) + (buf ? x.kv_alias_stride : 0) : nullptr)
+        : x.kv_v[buf];
+    if (cb <= 0 || !base_k || !base_v) return;
+    const int64_t cap_cells = (int64_t) (x.kv_cap_bytes / (uint64_t) cb);
+    if (cap_cells <= 0) return;
+    const auto copy_one = [&](const void* k_src, const void* v_src, void* k_dst, void* v_dst, const int32_t* p_ptr,
+                              int seg_rows, int64_t seg_cap, int64_t seg_prefix) {
+        const int64_t p_cells = std::min(seg_prefix, seg_cap);
+        if (mode == StageHostMode::Prefix) {
+            if (p_cells > 0) {
+                const size_t bytes = (size_t) p_cells * (size_t) cb;
+                cudaMemcpyAsync(k_dst, k_src, bytes, cudaMemcpyDefault, st);
+                cudaMemcpyAsync(v_dst, v_src, bytes, cudaMemcpyDefault, st);
+            }
+            return;
+        }
+        StageHostKv sk;
+        sk.k_src = k_src;
+        sk.v_src = v_src;
+        sk.k_dst = k_dst;
+        sk.v_dst = v_dst;
+        sk.cell_bytes = cb;
+        sk.pos = p_ptr;
+        sk.rows = seg_rows;
+        sk.tree = tree;
+        sk.max_cells = seg_cap;
+        sk.mode = mode;
+        sk.from_cell = mode == StageHostMode::Tail ? p_cells : -1;
+        stage_host_kv(sk, st);
+    };
+    if (kv.at.n == 0) {
+        copy_one(kv.c[0].k, kv.c[0].v, base_k, base_v, pos, rows, std::min(cap_cells, m.context()), dma_prefix);
+        if (update_kv) {
+            kv.c[0].k = base_k;
+            kv.c[0].v = base_v;
+        }
+        return;
+    }
+    int64_t used = 0;
+    for (int k = 0; k < kv.at.n; ++k) {
+        const int seg_rows = kv.at.row0[k + 1] - kv.at.row0[k];
+        const int64_t seg_cells = view
+            ? host_stage_bucket(view->reqs[k].pos + view->reqs[k].n_tokens, m.context())
+            : m.context();
+        if (used + seg_cells > cap_cells) continue;
+        const int64_t seg_prefix = view ? host_dma_prefix(view->reqs[k].pos) : 0;
+        uint8_t* k_dst = static_cast<uint8_t*>(base_k) + (size_t) used * (size_t) cb;
+        uint8_t* v_dst = static_cast<uint8_t*>(base_v) + (size_t) used * (size_t) cb;
+        copy_one(kv.c[k].k, kv.c[k].v, k_dst, v_dst, pos + kv.at.row0[k], seg_rows, seg_cells, seg_prefix);
+        if (update_kv) {
+            kv.c[k].k = k_dst;
+            kv.c[k].v = v_dst;
+        }
+        used += seg_cells;
+    }
+}
+
 // the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    const int32_t* tree_pos = tree ? x.tree : nullptr;
+    const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
+    const auto next_global = [&](int from) {
+        for (int k = from; k < l1; ++k)
+            if (m_.layer_host_vmm(k)) return k;
+        return l1;
+    };
+    int g_idx = 0;
+    if (async_stage) {
+        const int first_g = next_global(l0);
+        if (first_g < l1) {
+            cudaEventRecord(x.kv_copy_ready[0], st);
+            if (next_global(first_g + 1) < l1) cudaEventRecord(x.kv_copy_ready[1], st);
+            cudaStreamWaitEvent(x.kv_copy, x.kv_copy_ready[0], 0);
+            KvSegs gk = kv_segs(first_g);
+            stage_global_kv(x, m_, m_.layer(first_g).sh, m_.layer_kv_type(first_g), gk, pos, rows, tree_pos, view_,
+                            dma_prefix, 0, StageHostMode::Prefix, false, x.kv_copy);
+            cudaEventRecord(x.kv_copy_done[0], x.kv_copy);
+        }
+    }
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -162,9 +276,31 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
         p.kv = kv_segs(l);
-        p.tree = tree ? x.tree : nullptr;
-        p.warm_keys = kWarmKeys;
+        p.tree = tree_pos;
+        p.warm_keys = (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
+        int used_buf = -1;
+        if (m_.layer_host_vmm(l) && s.window == 0) {
+            if (async_stage) {
+                used_buf = g_idx & 1;
+                cudaStreamWaitEvent(st, x.kv_copy_done[used_buf], 0);
+                stage_global_kv(x, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, used_buf,
+                                StageHostMode::Tail, true, st);
+                const int ng = next_global(l + 1);
+                if (ng < l1) {
+                    const int nb = used_buf ^ 1;
+                    cudaStreamWaitEvent(x.kv_copy, x.kv_copy_ready[nb], 0);
+                    KvSegs nk = kv_segs(ng);
+                    stage_global_kv(x, m_, m_.layer(ng).sh, m_.layer_kv_type(ng), nk, pos, rows, tree_pos, view_,
+                                    dma_prefix, nb, StageHostMode::Prefix, false, x.kv_copy);
+                    cudaEventRecord(x.kv_copy_done[nb], x.kv_copy);
+                }
+                ++g_idx;
+            } else {
+                stage_global_kv(x, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, 0,
+                                StageHostMode::Full, true, st);
+            }
+        }
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
@@ -182,8 +318,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             a.stq_T = rows;
         }
         attn_rows(a, qd, rows, st);
+        if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
@@ -195,6 +333,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         } else if (w.stq_gate.blob && w.stq_up.blob) {
             stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
                              nullptr, rows, x.stq, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else if (touched(l, At::MlpGate) || touched(l, At::MlpUp)) {   // the fused call shows neither product
+            float* up = x.gu + (size_t) x.R * g_.n_ff;
+            product(x, w.gate, x.gu, g_.n_ff, rows, x.act, st);
+            product(x, w.up, up, g_.n_ff, rows, x.act, st);
+            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+            bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
             wg::Call c;
@@ -209,6 +354,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -217,6 +363,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, st);
+        if (touched(l, At::Stream)) {   // the residual itself moves, so what ffn_end made of it is made again
+            const adapter::Step on{place_of(l, At::Stream), x.x, E};
+            adapter::window(*m_.adapters(), m_.device(), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+            if (fe.xn) bk::rms_norm_rows(x.x, fe.next_w, x.xn, rows, E, g_.rms_eps, st);
+            else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
+        }
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);

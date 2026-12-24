@@ -159,7 +159,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
                 "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
-    for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 32, 33, 40, 48, 56, 63}) {
+    for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 40, 48, 49, 56, 63}) {
         // Keep the last input at the end of each window, moving it to a different column each time.
         wg::pack(d_x + (R - T) * K, K, K, T, act, nullptr);
         const float* expected = h16.data() + (R - T) * rows;
@@ -229,7 +229,7 @@ void parity_q8(int64_t rows, int64_t K) {
             worst = std::max(worst, std::fabs(y[(size_t) t * rows + r] - sum) / std::max(sa, 1e-30));
         }
     int diff = 0;
-    for (int T : {1, 5, 8, 9, 16, 17, 32}) {
+    for (int T : {1, 5, 8, 9, 16, 17, 24, 25, 32, 48, 49}) {
         cudaMemset(d_y2, 0, (size_t) R * rows * 4);
         c.m[0].y = d_y2;
         wg::gemm(c, act, T, ws, nullptr);
@@ -869,13 +869,13 @@ int main(int argc, char** argv) {
         bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0);
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights, a solo window
+    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights
         const int reps = argc > 2 ? std::atoi(argv[2]) : 1;
         for (int i = 0; i < reps; ++i) {
-            bench_call("FP4 qgkv 8704x6656", wg::Format::Nvfp4, 8704, 6656, false, true, {8, 16});
-            bench_call("FP4 o 6656x4096", wg::Format::Nvfp4, 6656, 4096, false, true, {8, 16});
-            bench_call("FP4 gate+up 19968x6656", wg::Format::Nvfp4, 19968, 6656, true, true, {8, 16});
-            bench_call("FP4 down 6656x19968", wg::Format::Nvfp4, 6656, 19968, false, true, {8, 16});
+            bench_call("FP4 qgkv 8704x6656", wg::Format::Nvfp4, 8704, 6656, false, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 o 6656x4096", wg::Format::Nvfp4, 6656, 4096, false, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 gate+up 19968x6656", wg::Format::Nvfp4, 19968, 6656, true, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 down 6656x19968", wg::Format::Nvfp4, 6656, 19968, false, true, {8, 16, 24, 32, 48, 64});
         }
         return 0;
     }

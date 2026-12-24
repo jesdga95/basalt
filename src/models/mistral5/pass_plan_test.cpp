@@ -7,6 +7,11 @@
 
 namespace {
 using basalt::models::mistral5::pass_chunks;
+using basalt::models::mistral5::plan_prompt_begin;
+using basalt::models::mistral5::prompt_chunk_from;
+using basalt::models::mistral5::prompt_demand_available;
+using basalt::models::mistral5::prompt_use_demand;
+using basalt::models::mistral5::PromptBeginPlan;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::staging_need;
 
@@ -119,6 +124,69 @@ int main() {
                         ++failures;
                     }
                 }
+    // demand-staged medium-prompt dispatch cutoffs (128/129, 320/321, 1024/1025) and unaffected peer/TP2/resident routes
+    const bool solo_demand = prompt_demand_available(false, true, false);
+    const bool peer_demand = prompt_demand_available(false, true, true);
+    const bool tp2_demand = prompt_demand_available(true, false, false);
+    const bool no_tier_demand = prompt_demand_available(false, false, false);
+    expect(solo_demand, 1, "single-card tier enables demand staging");
+    expect(peer_demand, 0, "peer cards disable demand staging");
+    expect(tp2_demand, 0, "TP2 disables demand staging");
+    expect(no_tier_demand, 0, "missing tier disables demand staging");
+    // Session::chunk_from(): rows <= cutoff stay on decode windows
+    expect(prompt_chunk_from(true, solo_demand, W), 128, "single-card experts-off cutoff");
+    expect(prompt_chunk_from(true, peer_demand, W), 320, "peer experts-off keeps 320 cutoff");
+    expect(prompt_chunk_from(true, tp2_demand, W), 320, "TP2 experts-off keeps 320 cutoff");
+    expect(prompt_chunk_from(false, solo_demand, W), 32, "all-on-card keeps 2*kRows cutoff");
+    expect(128 <= prompt_chunk_from(true, solo_demand, W), 1, "solo 128 stays in decode windows");
+    expect(129 <= prompt_chunk_from(true, solo_demand, W), 0, "solo 129 enters demand prompt path");
+    expect(320 <= prompt_chunk_from(true, peer_demand, W), 1, "peer 320 stays in decode windows");
+    expect(321 <= prompt_chunk_from(true, peer_demand, W), 0, "peer 321 enters pipelined prompt path");
+    expect(320 <= prompt_chunk_from(true, tp2_demand, W), 1, "TP2 320 stays in decode windows");
+    expect(321 <= prompt_chunk_from(true, tp2_demand, W), 0, "TP2 321 enters pipelined prompt path");
+    expect(prompt_use_demand(129, solo_demand), 1, "solo 129 uses demand staging");
+    expect(prompt_use_demand(320, solo_demand), 1, "solo 320 uses demand staging");
+    expect(prompt_use_demand(321, solo_demand), 1, "solo 321 uses demand staging");
+    expect(prompt_use_demand(1024, solo_demand), 1, "solo 1024 uses demand staging");
+    expect(prompt_use_demand(1025, solo_demand), 0, "solo 1025 switches to pipelined staging");
+    expect(prompt_use_demand(321, peer_demand), 0, "peer 321 stays pipelined");
+    expect(prompt_use_demand(1024, peer_demand), 0, "peer 1024 stays pipelined");
+    // Reused PromptPath transitions across 128/129, 320/321, and 1024/1025
+    constexpr int kMin = 512;
+    {
+        const PromptBeginPlan p = plan_prompt_begin(false, false, 0, R, 129, kMin, R, solo_demand);
+        expect(p.want, 512, "fresh 129 allocates 512-row demand buffers");
+        expect(p.want_demand, 1, "fresh 129 enables demand");
+        expect(p.reuse, 0, "fresh 129 does not reuse");
+    }
+    {
+        const PromptBeginPlan p320 = plan_prompt_begin(true, true, 512, R, 320, kMin, R, solo_demand);
+        expect(p320.reuse, 1, "open 512 demand reuses for 320");
+        const PromptBeginPlan p321 = plan_prompt_begin(true, true, 512, R, 321, kMin, R, solo_demand);
+        expect(p321.reuse, 1, "open 512 demand reuses for 321");
+    }
+    {
+        const PromptBeginPlan p1024 = plan_prompt_begin(true, true, 512, R, 1024, kMin, R, solo_demand);
+        expect(p1024.reuse, 0, "open 512 demand widens for 1024");
+        expect(p1024.want, 1024, "1024 opens 1024-row demand buffers");
+        expect(p1024.want_demand, 1, "1024 stays demand");
+        expect(p1024.reset_fit, 0, "1024 does not reset fit");
+    }
+    {
+        // Crossing 1024 -> 1025 on a reused demand PromptPath (even if fit had shrunk to 512) must re-open pipelined and reset fit.
+        const PromptBeginPlan p1025 = plan_prompt_begin(true, true, 1024, 512, 1025, kMin, R, solo_demand);
+        expect(p1025.reuse, 0, "1024->1025 re-opens out of demand mode");
+        expect(p1025.want_demand, 0, "1024->1025 switches to pipelined");
+        expect(p1025.reset_fit, 1, "1024->1025 resets fit to kMaxChunk");
+        expect(p1025.want, 1536, "1025 rounds to 1536 pipelined rows");
+    }
+    {
+        // Already-open pipelined buffers stay open for shorter subsequent chunks (<= 1024) without re-allocating.
+        const PromptBeginPlan p_tail = plan_prompt_begin(true, false, R, R, 1024, kMin, R, solo_demand);
+        expect(p_tail.reuse, 1, "open pipelined reuses for 1024 tail");
+        const PromptBeginPlan p_med = plan_prompt_begin(true, false, R, R, 321, kMin, R, solo_demand);
+        expect(p_med.reuse, 1, "open pipelined reuses for 321 tail");
+    }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }
