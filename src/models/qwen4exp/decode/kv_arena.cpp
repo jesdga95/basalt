@@ -190,7 +190,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
             if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
                 (void) cudaGetLastError();
                 recount();
-                if (host_ && a.range->out_of_memory()) {
+                if (host_ && a.range->usable()) {   // nothing was mapped: the request can wait for room
                     err = std::string(kKvNoRam) + " (" + std::to_string((end - at) >> 20) + " MiB wanted)";
                     return false;
                 }
@@ -205,7 +205,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 return false;
             }
             a.extents.push_back({at, end - at});
-            if (host_) continue;   // no reader names a cell its sequence has not written
+            if (host_) continue;   // no contents to load: an arena in RAM holds K/V alone
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if ((flat_ && cudaMemset(base + at, 0, (size_t) (end - at)) != cudaSuccess) ||
                 (have > 0 && basalt::core::device_copy(base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {

@@ -220,8 +220,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         if (host_vmm_) {
             const unsigned long long h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
             if (!h) {
-                undo();
-                if (!unusable_) unusable_ = !out_of_memory_;
+                undo();   // a refused map_host leaves nothing mapped: the array stays usable
                 err = out_of_memory_ ? "out of host memory for the array" : "the array's new backing could not be mapped";
                 return false;
             }

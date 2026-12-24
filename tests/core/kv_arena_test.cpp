@@ -253,6 +253,9 @@ int main() {
             return fail("trim in RAM", err);
         if (std::memcmp(h.array(0), got.data(), (size_t) (2 * kGrid / kPage * page_bytes[0])) != 0) return fail("RAM kept below the cut");
         if (!h.unmap(0, err) || h.mapped_bytes() != 0) return fail("RAM given back", err);
+        if (!h.map(kGrid, err)) return fail("map in RAM again", err);
+        for (size_t i = 0; i < (size_t) (kGrid / kPage * page_bytes[0]); ++i)
+            if (h.array(0)[i] != 0) return fail("RAM taken again is zero");
     }
     // with the card's reservoir the arena takes its pages from it: the same cells, bytes and cuts as an arena without
     // one; the cells backed before the floor is held count toward it; inside the floor no device memory moves and a page

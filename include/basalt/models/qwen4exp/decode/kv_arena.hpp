@@ -31,7 +31,7 @@ inline constexpr const char* kKvNoRam = "the driver pins no more RAM for the KV 
 class KvArena {
 public:
     /// `host`: the arrays are backed by pinned, device-mapped system memory instead of VRAM (a streamed layer's
-    /// authoritative K/V), at addresses the CPU and the GPU share. New bytes are not zeroed there.
+    /// authoritative K/V), at addresses the CPU and the GPU share.
     explicit KvArena(bool host = false) : host_(host) {}
     ~KvArena();
     KvArena(const KvArena&) = delete;

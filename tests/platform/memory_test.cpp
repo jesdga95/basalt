@@ -92,6 +92,13 @@ int ram_claim_cases() {
     check("a claim past the RAM leaves nothing", read(over) && over.available == 0 && over.pinnable == 0);
     set_ram_claim(0);
     check("none changes nothing", read(over) && over.available == plain.available);
+    // an OS with a commit limit: the RAM and the commit charge lose the claim too, and used up is not "no limit"
+    HostMemory commit = commit_limited_memory(gib(40), gib(30));
+    take_ram_claim(commit, gib(20));
+    check("a commit-limited reading loses it once in each figure",
+          commit.available == gib(10) && commit.commit_available == gib(10) && commit.physical().available == gib(20) && commit.commit_short());
+    take_ram_claim(commit, gib(100));
+    check("a commit-limited reading used up stays a limit", commit.physical_available == 1 && commit.commit_available == 0);
     std::filesystem::remove(path);
     return fail;
 }

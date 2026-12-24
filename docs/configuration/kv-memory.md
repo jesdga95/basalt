@@ -22,6 +22,9 @@ Qwen4-35B-A3B and Qwen3.8-Flash-Next can keep a conversation's K/V in three plac
 | Every agent near `max-context` at the same time | RAM per slot | each slot's room is certain: nobody waits or is paused |
 | A slow PCIe link | shared VRAM | streamed cells are read over the bus |
 
+Slots in VRAM that start with the same prompt hold its cells once; in both RAM modes each slot has its own copy. For agents on
+one long system prompt, count that prompt once for each slot when sizing M.
+
 Shared RAM does not create room: when the slots together need more than M, some of them wait. Size M for the conversations
 that are live at once, not for `max-running` times `max-context`. With M below one whole `max-context`, a conversation ends
 where M ends: the start log and `context.elastic_kv_ceiling` in `/v1/status` give the tokens that fit.

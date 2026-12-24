@@ -310,6 +310,7 @@ void Engine::kv_ram_claim_note() {
 Result Engine::slot_ram_back(int b, int64_t positions) {
     basalt::core::SessionState& u = slot_state(b);
     const int64_t need = cells_needed(u, positions), held = basalt::core::session_kv_host_cells(u);
+    kv_short = false;
     if (need <= held) return {};
     const uint64_t room = kv_ram_room();
     int64_t cells = std::min<int64_t>(need + kKvGrowCells, u.max_cells);
@@ -320,6 +321,7 @@ Result Engine::slot_ram_back(int b, int64_t positions) {
         const std::string what = add > left ? "the KV pool in RAM has " + std::to_string(left >> 20) + " MiB of its " +
                                                   std::to_string(o.kv_ram_pool_mib) + " MiB left"
                                             : "the system has " + std::to_string(room >> 20) + " MiB of RAM left for the KV pool";
+        kv_short = true;
         return {Status::Refused, what + " and " + std::to_string(positions) + " positions need " + std::to_string(add >> 20) +
                                      " MiB more"};
     }
@@ -328,7 +330,8 @@ Result Engine::slot_ram_back(int b, int64_t positions) {
         if (std::string ue; !basalt::core::session_kv_host_unmap(u, held, ue))
             basalt::log::warn("basalt serve", "KV pool in RAM: %s", ue.c_str());
         kv_ram_claim_note();
-        return {e.rfind(basalt::core::kKvNoRam, 0) == 0 ? Status::Refused : Status::Error, e};
+        kv_short = e.rfind(basalt::core::kKvNoRam, 0) == 0;
+        return {kv_short ? Status::Refused : Status::Error, e};
     }
     kv_ram_claim_note();
     return {};
