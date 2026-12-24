@@ -56,6 +56,23 @@ _RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
 _IDENT = r"[A-Za-z0-9_\-]+"
 _CONSTRAIN = " constrain="
 _BARE_HEADER_MAX = 512
+_UNSAFE_EMPTY_SCHEMA_KEYS = (
+    "$ref", "$dynamicRef", "allOf", "anyOf", "oneOf", "not",
+    "if", "then", "else", "dependentRequired", "dependentSchemas", "dependencies",
+)
+_SUPPORTED_EMPTY_SCHEMA_URIS = frozenset({
+    "http://json-schema.org/draft-04/schema",
+    "https://json-schema.org/draft-04/schema",
+    "http://json-schema.org/draft-06/schema",
+    "https://json-schema.org/draft-06/schema",
+    "http://json-schema.org/draft-07/schema",
+    "https://json-schema.org/draft-07/schema",
+    "http://json-schema.org/draft/2019-09/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2020-12/schema",
+})
+_EXPLICIT_TO_HEADER = re.compile(rf"(?:{ROLE}\s+)?to=({_IDENT}(?:\.{_IDENT})*)(?:{_CONSTRAIN}{_IDENT})?")
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
 _BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
@@ -120,6 +137,56 @@ def _partial_tag(s: str, tag: str) -> bool:
     return tag.startswith(s) or (s.startswith(tag) and ">" not in s)
 
 
+def _allows_empty_object(schema) -> bool:
+    """Whether `schema` clearly permits `{}` as tool arguments; complex or uncertain schemas return False."""
+    if schema is None:
+        return True
+    if not isinstance(schema, dict):
+        return False
+    if any(k in schema for k in _UNSAFE_EMPTY_SCHEMA_KEYS):
+        return False
+    if "$schema" in schema:
+        uri = schema["$schema"]
+        if not isinstance(uri, str) or uri.rstrip("#") not in _SUPPORTED_EMPTY_SCHEMA_URIS:
+            return False
+    if "properties" in schema:
+        props = schema["properties"]
+        if not isinstance(props, dict):
+            return False
+        if any(isinstance(v, dict) and v.get("required") is True for v in props.values()):
+            return False
+    if "type" in schema:
+        kind = schema["type"]
+        if isinstance(kind, str):
+            if kind != "object":
+                return False
+        elif isinstance(kind, list):
+            if "object" not in kind:
+                return False
+        else:
+            return False
+    if "required" in schema:
+        req = schema["required"]
+        if not isinstance(req, list) or len(req) > 0:
+            return False
+    if "minProperties" in schema:
+        min_props = schema["minProperties"]
+        if isinstance(min_props, bool) or not isinstance(min_props, int) or min_props > 0:
+            return False
+    if "maxProperties" in schema:
+        max_props = schema["maxProperties"]
+        if isinstance(max_props, bool) or not isinstance(max_props, int) or max_props < 0:
+            return False
+    if "const" in schema:
+        if not isinstance(schema["const"], dict) or schema["const"] != {}:
+            return False
+    if "enum" in schema:
+        vals = schema["enum"]
+        if not isinstance(vals, list) or not any(isinstance(v, dict) and v == {} for v in vals):
+            return False
+    return True
+
+
 def _unattr(s: str) -> str:
     """A name as the template's esc_attr wrote it, back to its text."""
     return (s.replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
@@ -155,6 +222,10 @@ class GlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.recipient = ""
+        self.forced_tool: str | None = None
+        self.parallel_tools = True
+        self._calls_emitted = 0
+        self._explicit_to = False
         self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
         self.header_prefix = ""   # the initial prompt already ends in <|start|>assistant
@@ -166,7 +237,8 @@ class GlimmerParser:
             return self.header_prefix
         if ROLE.startswith(self.buf):
             return ROLE[len(self.buf):]
-        # A recipient was already started. Close its empty message and open a fresh one for the call.
+        # A recipient was already started. Abandon the partial header so its synthetic close cannot trigger a call.
+        self.buf = ""
         return MESSAGE + EOM + START + ROLE
 
     def _reset_call(self) -> None:
@@ -182,19 +254,30 @@ class GlimmerParser:
         self.after_calls = False
         self.started = False
 
+    def _can_emit_call(self) -> bool:
+        return self.parallel_tools or self._calls_emitted == 0
+
+    def unmatched_empty_call(self) -> bool:
+        """True when sitting in an empty tool message rejected by a named forced choice."""
+        return (self.state == "call" and self.forced_tool is not None
+                and self.recipient != self.forced_tool and self.call is None
+                and not self.block_called and not self.buf.strip())
+
     def _bare_call(self, out: list) -> bool:
-        """An empty message addressed to a known tool with no required parameters: emit a `{}` call."""
-        tool = self.tools.get(self.recipient)
-        if tool is None:
+        """An empty message with an explicit `to=TOOL` header whose schema clearly permits `{}`: emit a `{}` call."""
+        if not self._explicit_to or not self._can_emit_call():
             return False
-        params = tool.get("parameters") if isinstance(tool.get("parameters"), dict) else {}
-        if params.get("required"):
+        if self.forced_tool is not None and self.recipient != self.forced_tool:
+            return False
+        tool = self.tools.get(self.recipient)
+        if tool is None or not _allows_empty_object(tool.get("parameters")):
             return False
         call = ToolCall(name=self.recipient, arguments={})
         if self.stream_tools:
             out.append(Event("tool_start", call=call))
             out.append(Event("tool_args", "{}", call=call))
         out.append(Event("tool_call", call=call))
+        self._calls_emitted += 1
         return True
 
     def _args(self, out: list, piece: str) -> None:
@@ -209,6 +292,7 @@ class GlimmerParser:
             self._args(out, "{")
         self._args(out, "}")
         out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=self.args, id=self.call.id)))
+        self._calls_emitted += 1
         self.call = None
         self.sub = "between"
         self.raw = ""
@@ -230,6 +314,7 @@ class GlimmerParser:
                 self.args[self.key] = frontend._decode_param(self.raw, self.schema)
                 self._args(out, _json(self.args[self.key]))
         self._args(out, "}")
+        self._calls_emitted += 1
         self.call = None
         self.sub = "between"
         self.raw = ""
@@ -265,12 +350,15 @@ class GlimmerParser:
                 self.state, self.recipient = "content", "user"
                 return True
             return False
-        head = b[:at].strip()
+        raw_head = b[:at].strip()
+        m_explicit = _EXPLICIT_TO_HEADER.fullmatch(raw_head)
+        head = raw_head
         if head.startswith(ROLE):
             head = head[len(ROLE):].strip()
         recipient = head[3:].split(_CONSTRAIN, 1)[0].strip() if head.startswith("to=") else head
         self.buf = b[at + 1:]
         self.recipient = recipient
+        self._explicit_to = bool(m_explicit and m_explicit.group(1) == recipient)
         self._prev_word = False
         if recipient == "self" or recipient == "commentary" and self.json_answer:
             self.state = "reasoning"
@@ -323,13 +411,26 @@ class GlimmerParser:
                 self._bare_call(out)
             return
         for name, args in calls:
+            if not self._can_emit_call():
+                break
             call = ToolCall(name=name, arguments=args)
             if self.stream_tools:
                 out.append(Event("tool_start", call=call))
                 out.append(Event("tool_args", _json(args), call=call))
             out.append(Event("tool_call", call=call))
+            self._calls_emitted += 1
 
     def _call(self, out: list) -> bool:
+        if not self._can_emit_call():
+            i, n = self._end()
+            if i < 0:
+                return False
+            if not self.block_called:
+                self._emit_calls(out, self.buf[:i].replace(M_MESSAGE, MESSAGE))
+            self.buf, self.state = self.buf[i + n:], "header"
+            self._reset_call()
+            self.header_prefix = START + ROLE
+            return True
         if not self.stream_tools:
             i, n = self._end()
             if i < 0:
@@ -460,7 +561,9 @@ class GlimmerParser:
         is dropped, not sent as text."""
         out: list[Event] = []
         if self.state == "call":
-            if not self.stream_tools:
+            if not self._can_emit_call():
+                pass
+            elif not self.stream_tools:
                 body = self.buf.replace(M_MESSAGE, MESSAGE)
                 if parse_calls(body, self.tools) or (not capped and not body.strip()):
                     self._emit_calls(out, body)
@@ -553,6 +656,7 @@ class MuseGlimmer(Dialect):
     vision_layers_key = "museglimmer.vision.block_count"   # the tower is stored with the text tensors (v.*)
     none_effort = True                  # thinking off renders as low, and the model still opens its reasoning message
     capped_finish = True
+    cancel_capped_finish = True
     # chat_template.jinja: tools and several calls per turn, four effort levels, system messages, and every assistant
     # message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
@@ -614,6 +718,14 @@ class MuseGlimmer(Dialect):
         parser = self.parser(thinking, tools, stream_tools=stream_tools)
         parser.json_answer = isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object")
         return parser
+
+    def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
+        """Pass named forced-tool and single-call (`parallel=False`) constraints to `parser`."""
+        parser.parallel_tools = parallel
+        if isinstance(force, str) and force.startswith(" to="):
+            at = force.find(MESSAGE)
+            if at > 4:
+                parser.forced_tool = force[4:at].strip()
 
     def literal_tags(self, controls):
         # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as

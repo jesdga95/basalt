@@ -48,6 +48,7 @@ class Dialect:
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
     capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output
+    cancel_capped_finish = False            # a cancelled generation also passes `capped=True` to finish()
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -93,6 +94,9 @@ class Dialect:
     def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
         """Start a parser for a rendered prompt; some templates may have already opened the reasoning channel."""
         return self.parser(thinking, tools, stream_tools=stream_tools)
+
+    def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
+        """Pass request-level tool-call constraints (`force`, `parallel`) to `parser`."""
 
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
