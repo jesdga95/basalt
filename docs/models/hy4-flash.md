@@ -9,8 +9,9 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 and matching `--hf-dir`. To include DFly2.1, pass `--dfly` the last shard of
 [Tencent's checkpoint](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff),
 `model-00132-of-00132.safetensors`. Omit it for a target-only pack. The converter recognizes a `Hy4.1-flash`
-prefix in the GGUF name or filename. For generic names set `--name` explicitly. Full-model inference and image
-processing with the native NVFP4 pack have yet to be validated.
+prefix in the GGUF name or filename. For generic names set `--name` explicitly. The native NVFP4 pack has run
+text generation and the [WikiText-2 comparison](../precision/hy4-flash.md#hy41-flash-nvfp4). Image processing
+remains unverified.
 
 For a target-only Hy4.1 INT4 pack whose config describes a separate FP8 drafter head, use the BF16
 checkpoint's shared-head drafter instead. Set `HF` to the BF16 checkpoint directory. This changes the
@@ -58,6 +59,12 @@ python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF" --n
     --mmproj mmproj-Hy4.1-flash.gguf --dfly "$HF/model-00132-of-00132.safetensors" --out Hy4.1-flash-NVFP4.basalt
 python3 tools/convert/convert.py --verify Hy4.1-flash-NVFP4.basalt --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF"
 ```
+
+To benchmark DFly2.1 alone, disable prompt lookup. Use the same fixtures and placement for plain decode.
+The drafter takes about 1.59 GiB of GPU memory. Check the expert counts in both logs and set `--expert-cache`
+to the smaller total in both runs. Freezing promotions alone leaves the initial capacities different.
+
+### Original Hy4-flash
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
 projector and the DFly2 drafter:

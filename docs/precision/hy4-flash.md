@@ -3,7 +3,28 @@
 Where Hy4-flash rounds and how its output compares. Guide: [Hy4-flash](../models/hy4-flash.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
+## Hy4.1 Flash NVFP4
+
+Use the [Hy4.1 BF16 reference](https://huggingface.co/datasets/jabbatheduck/basalt-kld/tree/a9683535040db0329dc217f9b307b1bec4125136)
+with the [native pack](../models/hy4-flash.md#pack). The original Hy4-flash results below use a different reference.
+
+```sh
+sha256sum -c hy41flash-bf16-base.kld.sha256
+basalt-bench --model Hy4.1-flash-NVFP4.basalt --gpu 0,1 --gpu-mode peer \
+    --kld 100 --kld-t 1 --kld-base hy41flash-bf16-base.kld --logs hy41-kld \
+    -- --pool-workers 20 --peer-reserve-mib 1536
+```
+
+At `3f3ba3da0`, the RTX 5090 held 5,289 expert copies and the RTX 5060 Ti held 1,107 experts.
+The five-layer BF16 drafter was loaded. Scoring used one teacher-forced token per step, so these numbers
+measure the target. Across 100 chunks of 512 tokens (25,500 predictions), mean KLD was **0.22734**,
+median 0.02861, p99 3.8803 and top-1 agreement **85.97%**. The target PPL was 32.6976.
+The reference PPL from the saved rows is 31.7396. The original BF16 run reported 32.7118 before
+the dump clipped logits more than 16 below each row maximum and encoded them as 16-bit integers.
+
 ## Summary
+
+The rest of this page covers the original Hy4-flash.
 
 - **Against BF16:** the published pack scores mean KLD 0.209 and top-1 86.14% ([below](#against-the-bf16-reference)).
 - **Placement decides rounding.** A GPU expert and a CPU expert round their activations differently, so a different tier size
