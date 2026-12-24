@@ -280,6 +280,33 @@ mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next 
 adapter.flag = {value = "FILE[,...]", type = "string", models = ["qwen4exp", "museglimmer", "mistral5", "deepseek41"], by_hand = false}
 adapter.help = "--serve: a LoRA adapter (a PEFT folder or safetensors file, or a GGUF) or a control\nvector beside the model, whose weights stay as they are. Options after the file:\nname=NAME (requests ask for it with adapter=NAME; without a name every request that\nnames none runs with it), scale=S, layers=A-B, mode=add|project (a vector's),\ndecode-only=1|0 (control vectors only: prompts stay neutral and share base caches,\nsteers decode only). Again for more: files of one name are summed, each name is an\nadapter of its own"
 adapter.doc = {where = "entry only", type = "a file, `{\"file\": FILE, \"scale\": S, \"layers\": [A, B], \"mode\": \"add\", \"decode-only\": true}` or a list", default = "off", text = "Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md))."}
+control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"], by_hand = false}
+control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
+control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
+control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp"], by_hand = false}
+control-vector.help_in = "control-vector-scaled"
+control-vector.doc = {type = "file", default = "off", text = "Flash-Next only. A vector at scale 1."}
+control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp"]}
+control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last)"
+control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Flash-Next only. Layers it applies to, inclusive."}
+cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp"]}
+cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
+cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."}
+cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"], by_hand = false}
+cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
+cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
+loop-adapter.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+loop-adapter.help = "a recurrent-depth loop adapter (ckpt_final.safetensors and its .json): the core layers run --loop-passes times. One card holding every layer; prompts go through the verify windows; not with a control vector"
+loop-adapter.doc = {type = "path", default = "off", text = "Flash-Next only. A recurrent-depth loop adapter: the core layers run --loop-passes times."}
+loop-passes.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"]}
+loop-passes.help = "the core's passes (default: the checkpoint's num_passes; 1 = the base model)"
+loop-passes.doc = {type = "integer", default = "the checkpoint's num_passes", text = "Flash-Next only. The core layer range's passes; 1 = the base model."}
+loop-cd-omega.flag = {value = "X", type = "f64", default = -1.0, models = ["qwen4exp"]}
+loop-cd-omega.help = "LoopCD-Hidden's blend on the last pass's exit (default: the checkpoint's)"
+loop-cd-omega.doc = {type = "float", default = "the checkpoint's", text = "Flash-Next only. LoopCD-Hidden's weight on the last pass's exit."}
+loop-cd-ref.flag = {value = "prev|first", type = "choice", choices = ["prev", "first"], default = "first", error = "--loop-cd-ref: prev or first, got '{value}'", models = ["qwen4exp"]}
+loop-cd-ref.help = "LoopCD's reference: the pass before the last (default) or pass 0's exit"
+loop-cd-ref.doc = {type = "`prev`, `first`", default = "`prev`", text = "Flash-Next only. LoopCD's reference pass."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
