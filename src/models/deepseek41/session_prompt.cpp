@@ -425,7 +425,10 @@ void Session::forget_tier_use() {
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
+        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
+            t->forget_use();
+            if (const char* n = std::getenv("LAB_CHECK_TIER")) t->check_held(std::atoi(n));   // lab
+        }
     }
 }
 

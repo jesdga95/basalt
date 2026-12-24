@@ -4,6 +4,7 @@
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "expert_tier_internal.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,6 +139,31 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+}
+
+void ExpertTier::check_held(int n) {
+    settle();
+    static std::mt19937_64 rng(1);
+    int card = 0, ram = 0, wrong = 0;
+    std::vector<uint8_t> want, got;
+    for (int i = 0, tries = 0; i < n && tries < 4000; ++tries) {
+        const int l = (int) (rng() % (uint64_t) n_layers_), e = (int) (rng() % (uint64_t) n_expert_);
+        const int32_t slot = res_[(size_t) l * n_expert_ + e];
+        if (slot < 0 && !pinned(l, e)) continue;
+        ++i;
+        const uint64_t bytes = blob_bytes_at(l, e);
+        want.resize(bytes), got.resize(bytes);
+        if (!platform::pread_all(s_.fd, want.data(), bytes, blob_off_at(l, e))) { ++wrong; continue; }
+        if (slot >= 0) {
+            ++card;
+            wrong += cudaMemcpy(got.data(), slot_ptr(slot), bytes, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(got.data(), want.data(), bytes) != 0;
+        }
+        if (pinned(l, e)) {
+            ++ram;
+            wrong += std::memcmp(blob_of(l, e), want.data(), bytes) != 0;
+        }
+    }
+    basalt::log::info(s_.area.c_str(), "check: %d experts on the card and %d in RAM compared with the file, %d differ", card, ram, wrong);
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
