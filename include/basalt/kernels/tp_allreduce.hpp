@@ -93,7 +93,7 @@ struct TpSync {
 };
 
 /// Allocates paired TP=2 sync buffers for dev0 (rank 0) and dev1 (rank 1) over `link`: all-reduce inboxes of
-/// `max_f32_elems` a slot and, with `sliced_elems` > 0 (the prompt path's pair), the sliced all-reduce's receive area,
+/// `max_f32_elems` per slot (zero or a multiple of four) and, with `sliced_elems` > 0 (the prompt path's pair), the sliced all-reduce's receive area,
 /// streams and events (with `sliced_f32`, an FP32 all-gather receive area instead of the BF16 one); a decode pair of
 /// 65536 or more a slot also has rank 0's head top-k inbox.
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
@@ -290,8 +290,9 @@ inline constexpr int64_t tp_head_stripe_local(int64_t id) { return ((id >> 8) <<
 void tp_push_logits_f32(const float* local_y, float* peer_logits_dst, int T, int r1, int ld_dst,
                         const TpSync& sync, void* stream, bool striped_128 = false);
 
-/// Rank 0 waits for Rank 1's tp_push_logits_f32 completion signal.
-void tp_wait_logits(const TpSync& sync, void* stream);
+/// Rank 0 waits for rank 1. With host staging, copy the peer rows only on success.
+void tp_wait_logits(const TpSync& sync, void* stream, const float* staged = nullptr, float* logits = nullptr,
+                    int T = 0, int r0 = 0, int r1 = 0, bool striped = false);
 
 /// Rank 1 distributed LM head push: *keep_d == 1 pushes 64-byte/row greedy argmax, 2..64 pushes per-slice top-k,
 /// 0 pushes full [T x r1] logits. Requires T <= TpSync::kHeadMaxT and r0, r1, ld_dst divisible by 4. `striped_128`

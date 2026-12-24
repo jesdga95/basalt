@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -49,6 +50,7 @@ bool Prefill::Run::Chunk::inputs() {
         (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
          (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         can_batch_text = false;
+    const bool adapted_rows = first_stage && owner.adapter_ >= 0 && g.adapters->host(basalt::models::qwen4exp::embed_place(g), owner.adapter_) != nullptr;
     bool batched = can_batch_text;
     for (int64_t t = 0; batched && t < T; ++t) {
         const int64_t tok = tokens[c0 + t];
@@ -73,6 +75,7 @@ bool Prefill::Run::Chunk::inputs() {
                                                   (uint64_t) (wemb->ne0 / (8 / wemb->code_bits)),
                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb + t * N, m.cs);
         }
+        adapt_embedding(t, k);
         return true;
     };
     if (batched) {
@@ -99,7 +102,7 @@ bool Prefill::Run::Chunk::inputs() {
                     ++k;
                 }
             }
-            if (k >= 2) {
+            if (k >= 2 || (adapted_rows && k == 1)) {
                 if (!gather_text_run(t, k)) return false;
                 t += k;
             } else {

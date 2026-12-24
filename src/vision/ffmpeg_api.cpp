@@ -38,6 +38,7 @@ bool bind(const DynLib& u, const DynLib& f, const DynLib& c, const DynLib& s, Ff
     get(u, "av_dict_free", out.av_dict_free);
     get(u, "av_log_set_level", out.av_log_set_level);
     get(u, "av_frame_clone", out.av_frame_clone);
+    get(u, "av_frame_get_side_data", out.av_frame_get_side_data);
     get(u, "av_hwdevice_ctx_create", out.av_hwdevice_ctx_create);
     get(u, "av_buffer_ref", out.av_buffer_ref);
     get(u, "av_buffer_unref", out.av_buffer_unref);
@@ -50,6 +51,7 @@ bool bind(const DynLib& u, const DynLib& f, const DynLib& c, const DynLib& s, Ff
     get(f, "av_find_best_stream", out.av_find_best_stream);
     get(f, "av_read_frame", out.av_read_frame);
     get(f, "avformat_close_input", out.avformat_close_input);
+    out.av_format_inject_global_side_data = f.sym<ff::av_format_inject_global_side_data_fn>("av_format_inject_global_side_data");
     get(c, "avcodec_version", out.avcodec_version);
     get(c, "avcodec_alloc_context3", out.avcodec_alloc_context3);
     get(c, "avcodec_parameters_to_context", out.avcodec_parameters_to_context);

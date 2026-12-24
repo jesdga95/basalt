@@ -4,6 +4,7 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "kv_disk_fp16.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -71,22 +72,20 @@ __host__ __device__ Runs runs_q4(const QsaAttnPools& slots, const KvHostPools& h
     return r;
 }
 
-Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
-    const int rows = (int) (s.n_head_kv * s.page_size);
+// The FP16 pools' runs: the raw K/V planes, no scales (host and device callers).
+__host__ __device__ Runs runs_fp16(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
+    const int bytes = (int) (s.n_head_kv * s.page_size) * (int) s.head_dim * 2;
     Runs r{};
-    if (fmt == kKvK8V5) {
-        r = runs_k8v5(slots, host, s);
-    } else if (fmt == kKvQ4) {
-        r = runs_q4(slots, host, s);
-    } else if (fmt == kKvInt8) {
-        r = runs_int8(slots, host, s);
-    } else {
-        const int bytes = rows * (int) s.head_dim * 2;
-        r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
-        r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
-        r.n = 2;
-    }
+    r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
+    r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
+    r.n = 2;
     return r;
+}
+
+Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
+    if (fmt == kKvK8V5) return runs_k8v5(slots, host, s);
+    if (fmt == kKvQ4) return runs_q4(slots, host, s);
+    return fmt == kKvInt8 ? runs_int8(slots, host, s) : runs_fp16(slots, host, s);
 }
 
 // Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
@@ -133,14 +132,15 @@ __device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
-            const int sl = m.page_table[b];
+            // Different queries can visit the same page. Claim misses and observe hits in one atomic operation.
+            const int sl = atomicCAS(&m.page_table[b], -1, -2);
             if (sl >= 0) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+                atomicExch(&m.slot_stamp[sl], epoch);
+                atomicExch(&m.slot_ref[sl], 1);
+            } else if (sl == -1) {
                 const int idx = atomicAdd(&m.ctl[10], 1);
                 if (idx < (int) m.n_slots) m.miss_block[idx] = b;
-                else m.page_table[b] = -1;
+                else atomicExch(&m.page_table[b], -1);
             }
         }
     }
@@ -203,7 +203,7 @@ __device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
         c[0] += (unsigned long long) placed;
         c[2] += 1ull;
         m.ctl[10] = 0;   // ready for the next call
-        m.ctl[12] = 0;
+        atomicExch(&m.ctl[12], 0);
     }
     return true;
 }
@@ -260,7 +260,8 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     if (sg.slot < 0 || sg.len <= 0) return;
     const QsaSegSlot& sl = t.slots[sg.slot];
     if (sl.map.ctl == nullptr) return;
-    const Runs r = sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s)
+    const Runs r = sl.k_pool != nullptr ? runs_fp16(sl.pools(), sl.host, s)
+                   : sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s)
                    : sl.k_q4 != nullptr ? runs_q4(sl.pools(), sl.host, s)
                                         : runs_int8(sl.pools(), sl.host, s);
     copy_misses(sl.map, r, blockIdx.x, gridDim.x);
@@ -806,6 +807,7 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
             const int64_t blk = (int64_t) d.ring_blocks[idx];
             const int64_t rblk = host.ring_blocks > 0 ? (blk % host.ring_blocks) : blk;
             const int64_t dslot = (int64_t) d.ring_slots[idx];
+            if (d.fmt == kKvF16) { kv_disk_fp16::ring_copy(slots, host, rblk, dslot, d); continue; }
             copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes,
                        host.k_q + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
             copy_vec16(const_cast<int8_t*>(slots.v_q) + dslot * d.half_code_bytes,
@@ -878,7 +880,8 @@ __global__ void disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int idx = (int) blockIdx.x; idx < n_disk; idx += (int) gridDim.x) {
         const int64_t dslot = (int64_t) d.miss_slots[idx];
-        const uint8_t* src_codes = d.stage_codes + (int64_t) idx * kKvDiskPageBytes;
+        const uint8_t* src_codes = d.stage_codes + (int64_t) idx * 2 * (int64_t) d.half_code_bytes;
+        if (d.fmt == kKvF16) { kv_disk_fp16::staging_to_slot(slots, dslot, src_codes, d); continue; }
         const uint16_t* src_scales = d.stage_scales + (int64_t) idx * 2 * half_scale_elems;
         copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes, src_codes, d.half_code_bytes,
                    (int) threadIdx.x, (int) blockDim.x);
@@ -895,7 +898,8 @@ __global__ void disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off, in
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int64_t idx = (int64_t) blockIdx.x; idx < count; idx += (int64_t) gridDim.x) {
         const int64_t sslot = stage_off + idx;
-        uint8_t* dst_codes = d.stage_codes + idx * kKvDiskPageBytes;
+        uint8_t* dst_codes = d.stage_codes + idx * 2 * (int64_t) d.half_code_bytes;
+        if (d.fmt == kKvF16) { kv_disk_fp16::stage_to_packed(stage, sslot, dst_codes, d); continue; }
         uint16_t* dst_scales = d.stage_scales + idx * 2 * half_scale_elems;
         copy_vec16(dst_codes, stage.k_q + sslot * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x,
                    (int) blockDim.x);
@@ -913,7 +917,8 @@ __global__ void disk_unpack_stage_kernel(QsaAttnPools stage, int64_t stage_off, 
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int64_t idx = (int64_t) blockIdx.x; idx < count; idx += (int64_t) gridDim.x) {
         const int64_t sslot = stage_off < 0 ? (int64_t) d.miss_slots[idx] : stage_off + idx;
-        const uint8_t* src_codes = d.stage_codes + idx * kKvDiskPageBytes;
+        const uint8_t* src_codes = d.stage_codes + idx * 2 * (int64_t) d.half_code_bytes;
+        if (d.fmt == kKvF16) { kv_disk_fp16::packed_to_stage(stage, sslot, src_codes, d); continue; }
         const uint16_t* src_scales = d.stage_scales + idx * 2 * half_scale_elems;
         copy_vec16(const_cast<int8_t*>(stage.k_q) + sslot * d.half_code_bytes, src_codes, d.half_code_bytes,
                    (int) threadIdx.x, (int) blockDim.x);
@@ -936,7 +941,7 @@ void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHo
         basalt::log::error("basalt", "kv_stream_resolve_disk: %lld slots < %d resolve block", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
+    if (disk.fmt == kKvInt8 && s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         basalt::log::error("basalt", "kv_stream_resolve_disk: a block's scale run must be a multiple of 16 bytes");
         std::exit(1);
     }
@@ -974,11 +979,11 @@ void kv_disk_unpack_selected(const QsaAttnPools& stage, int64_t count, const KvD
 
 bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s,
                            int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
-                           uint32_t* block_mask, void* stream) {
+                           uint32_t* block_mask, void* stream, int fmt) {
     const auto cs = (cudaStream_t) stream;
     cudaError_t e = mark_selected_pages(ids, steps, rows, cap, n_blocks * s.page_size, (int) s.page_size, block_mask, cs);
     if (e == cudaSuccess && resident.page_table != nullptr) {
-        const Runs planes = runs_of(stage, KvHostPools{}, kKvInt8, s), slots = runs_of(resident, KvHostPools{}, kKvInt8, s);
+        const Runs planes = runs_of(stage, KvHostPools{}, fmt, s), slots = runs_of(resident, KvHostPools{}, fmt, s);
         ResidentRuns res{};
         for (int a = 0; a < slots.n; ++a) res.src[a] = slots.dst[a];
         res.page_table = resident.page_table;

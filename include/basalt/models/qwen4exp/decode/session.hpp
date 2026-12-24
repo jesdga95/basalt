@@ -90,6 +90,7 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is the behaviour without the PLE.
     PleRun ple;
+    int adapter = -1;               ///< the adapter its solo windows run with (an index into the bank), -1: the base model
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because the token path
@@ -139,6 +140,8 @@ uint64_t session_kv_mapped_bytes(const SessionState& s);
 uint64_t session_kv_unique_mapped_bytes(const SessionState& s, std::unordered_set<unsigned long long>& seen);
 uint64_t session_kv_shared_bytes(const SessionState& s);
 int64_t session_kv_shared_cells(const SessionState& s);
+/// False once any elastic KV arena in `s` has uncertain backing.
+bool session_kv_usable(const SessionState& s);
 bool session_kv_has_read_only(const SessionState& s);
 bool session_kv_needs_privatize(const SessionState& s, int64_t cells);
 /// Shares immutable complete physical prefix granules of `src` strictly below `prefix_cells` read-only into `dst`.

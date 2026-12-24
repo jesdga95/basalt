@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
+#include <future>
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -512,9 +513,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
     if (o.pcie_frac < 0.0) {
+        // The probe needs an idle H2D link. Read the block drafter into ordinary host
+        // memory beside it, before any device uploads or free-VRAM measurements.
+        std::future<bool> read;
+        if (!o.dmtp.empty() && o.spec >= 2 && !o.reproducible) {
+            read = std::async([&] {
+                auto data = std::make_shared<std::vector<uint8_t>>();
+                if (!basalt::core::read_range(srcs.dmtp, *data, err)) return false;
+                srcs.dmtp.held = std::move(data);
+                return true;
+            });
+        }
         const double base = 0.55;
         std::string how;
-        const double bw = link_gbps(o.reproducible, &how);
+        // Host reads also consume memory bandwidth. Keep the final sample uncontended.
+        const double bw = read.valid() ? link_gbps(false, &how, [&] { read.wait(); }) : link_gbps(o.reproducible, &how);
+        if (read.valid() && !read.get()) return fatal_start_error(err);
         main_link_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
@@ -542,9 +556,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               (long long) sam, main_link_gbps);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+        basalt::log::warn("basalt generate", "full AVX-512 expert support is unavailable (requires VNNI and VBMI among "
+                          "other extensions). CPU experts default to %s. Some kernels may still use AVX-512",
+                          basalt::kernels::cpu::cpu_avx2_ok() ? "AVX2" : "ggml-cpu vec_dot (no AVX2)");
 
     context.o = &o;
     context.ppl_base = &ppl_base;
