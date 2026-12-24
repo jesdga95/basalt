@@ -369,18 +369,21 @@ class ServerStarts(unittest.TestCase):
 
 
 class ConfigStart(ServerStarts):
-    """A --config file's relative --tls-cert/--tls-key, and --tls off on the command line over the file."""
+    """A --config file's relative --tls-cert/--tls-key, and the command line's --tls off or cert/key pair over the
+    file's settings."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.here = Path(self.dir.name)
-        self.cert_path, self.key_path = write_pair(self.here)
+        tls_dir = self.here / "tls"                           # a subdirectory: the config's relative paths name it
+        tls_dir.mkdir()
+        self.cert_path, self.key_path = write_pair(tls_dir)
         self.port = free_port()
         self.cfg = self.here / "basalt_config.json"
         self.cfg.write_text(json.dumps({"version": 2,
                                         "server": {"port": self.port, "tls": "on",
-                                                   "tls-cert": "cert.pem", "tls-key": "key.pem"},
+                                                   "tls-cert": "tls/cert.pem", "tls-key": "tls/key.pem"},
                                         "models": [{"model": "m.basalt"}]}), encoding="utf-8")
 
     def test_the_file_serves_https_and_the_command_line_turns_it_off(self):
@@ -400,6 +403,20 @@ class ConfigStart(ServerStarts):
         self.assertRegex(ready_line(lines), rf"http://127\.0\.0\.1:{other}/v1")
         self.assertNotIn("sha256=", out)
         status, body = health(other)
+        self.assertEqual((status, body["service"]), (200, "basalt"))
+        self.stopped(p)
+
+    def test_a_command_line_pair_turns_a_config_tls_off_on(self):
+        off_cfg = self.here / "off_config.json"
+        off_cfg.write_text(json.dumps({"version": 2,
+                                       "server": {"port": self.port, "tls": "off",
+                                                  "tls-cert": "old.pem", "tls-key": "old.key"},
+                                       "models": [{"model": "m.basalt"}]}), encoding="utf-8")
+        p = start_process("--config", str(off_cfg), "--tls-cert", str(self.cert_path),
+                          "--tls-key", str(self.key_path))
+        lines = read_until(p, "[server] ready")
+        self.assertRegex(ready_line(lines), rf"https://127\.0\.0\.1:{self.port}/v1")
+        status, body = health(self.port, strict_client(self.cert_path))
         self.assertEqual((status, body["service"]), (200, "basalt"))
         self.stopped(p)
 
