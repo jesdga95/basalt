@@ -91,7 +91,8 @@ Flow Request::read_prompt() {
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
         runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
         // Recompute the end of an edited document so a later question can reuse the revised text.
-        if ((read_from == 0 || (resumed_stride && read_from == resume)) && runtime_.o.reply_role_token < 0)
+        const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
+        if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0)
             document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
                                             [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
         else if (read_from >= 256 && read_from == system_root(turn_at))
