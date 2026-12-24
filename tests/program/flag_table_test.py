@@ -37,6 +37,9 @@ CASES = [
     ("museglimmer", ["--prompt-cache-every", "2049"], 2, "--prompt-cache-every must be a multiple of 2048"),
     ("qwen4exp", ["--prompt-cache-every", "2049"], None, "prompt_cache_every=2049"),
     ("-", ["--prompt-cache-every", "4096"], 2, "unknown argument: --prompt-cache-every"),
+    ("mistral5", ["--serve"], None, "late_edit_checkpoint=false"),
+    ("mistral5", ["--serve", "--late-edit-checkpoint"], None, "late_edit_checkpoint=true"),
+    ("museglimmer", ["--late-edit-checkpoint"], 2, "unknown argument: --late-edit-checkpoint"),
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
