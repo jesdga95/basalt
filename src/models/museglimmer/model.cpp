@@ -353,12 +353,12 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
-                      int rows, bool kv_host_vmm, int kv_stage_slots) {
+                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split) + 256 * kMiB;
 }
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
@@ -490,6 +490,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     model::GpuCards split_cards = req.gpus;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
+        split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
     }
@@ -682,6 +683,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!place_layers(layer_reads)) return fail(err);
             SplitFitMiss miss;
             model::Result fit = split_fit(want, vision_extra, vision_modules, &miss);
+            if (!fit.ok() && split_rows_ > kRows) {
+                // The measured free memory or the requested pool floor can leave less room than the cut predicted.
+                split_rows_ = kRows;
+                fit = split_fit(want, vision_extra, vision_modules, &miss);
+            }
             if (fit.ok()) {
                 reads.append(layer_reads);
                 return fit;

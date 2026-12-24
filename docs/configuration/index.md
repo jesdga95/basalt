@@ -52,15 +52,16 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. On Windows and WSL2, when the copy is page-locked, its whole arena (the experts, the adaptive swaps' free places and the prompt path's lend region) is also capped at 45% of the machine's total RAM: the cap packs the hottest experts first, and keeps the lend region when the cap holds the whole set and the experts run on one card (a peer start pins the experts and places alone) |
 | `pool-affinity` | `auto` |
-| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
+| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), less where an eighth of the logical CPUs (at least two) would not stay free, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
 
 On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
-windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. It keeps the faster of the
-two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that count. The
-measurement compares only those two counts and does not try a count between them. On some hybrid CPUs a count between
-the two is faster than both, so the automatic pick need not land on the fastest count for a given CPU, model and
-quantization;
-there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
+windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. Beside the host thread the
+second count leaves an eighth of the logical CPUs free, at least two, so on a hybrid CPU without SMT it is lower (20 on 8
+P-cores and 16 E-cores), but never below the first; where the two are equal nothing is measured. It keeps the faster of
+the two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that
+count. The measurement compares only those two counts and does not try a count between them. On some hybrid CPUs a count
+between the two is faster than both, so the automatic pick need not land on the fastest count for a given CPU, model and
+quantization; there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
 
 ## Server
 

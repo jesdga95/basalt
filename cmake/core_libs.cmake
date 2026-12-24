@@ -59,6 +59,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_x_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_x_m1.cu
     src/models/qwen4exp/kernels/dec_moe_vram.cu
     src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu
@@ -297,6 +299,7 @@ if(BUILD_TESTING)
     tests/core/draft_cum_test.cpp
     tests/core/conversation_cache_test.cpp
     tests/core/conversation_cache_slots_test.cpp
+    tests/core/host_vmm_limit_test.cpp
     tests/core/resident_pack_room_test.cpp)
   target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)

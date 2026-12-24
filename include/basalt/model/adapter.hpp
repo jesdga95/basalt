@@ -133,6 +133,7 @@ struct LoadRequest {
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
     int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
+    bool reproducible = false;        ///< avoid placement decisions based on transfer completion times
 };
 
 struct DecodeRequest {
@@ -341,6 +342,8 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
+    virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
     struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
     /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
