@@ -99,10 +99,13 @@ __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, flo
 }
 
 // One warp per row: the rope pairs of the last 64 dims.
+template <bool Pdl>
 __global__ void rope_rows_kernel(float* rows, int n_rows, int row_stride, int rows_per_pos, const int32_t* pos,
                                  RopeTable rope, bool inverse) {
-    kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
+    if constexpr (Pdl) {
+        kernels::pdl_wait();
+        kernels::pdl_launch_dependents();
+    }
     const int row = blockIdx.x;
     const int i = threadIdx.x;  // pair
     if (row >= n_rows || i >= kAttnRopeDim / 2) return;
@@ -753,8 +756,12 @@ void launch_partial_batch(const MqaBatchArgs& a, int row0, int tile_rows, int n_
 
 void rope_rows(float* rows, int n_rows, int row_stride, int rows_per_pos, const int32_t* pos, const RopeTable& rope,
                bool inverse, void* stream) {
-    kernels::launch_pdl(rope_rows_kernel, dim3(n_rows), dim3(32), 0, (cudaStream_t) stream, rows, n_rows, row_stride,
-                        rows_per_pos, pos, rope, inverse);
+    if (kernels::pdl_state().on)
+        kernels::launch_pdl(rope_rows_kernel<true>, dim3(n_rows), dim3(32), 0, (cudaStream_t) stream, rows, n_rows,
+                            row_stride, rows_per_pos, pos, rope, inverse);
+    else
+        rope_rows_kernel<false><<<n_rows, 32, 0, (cudaStream_t) stream>>>(rows, n_rows, row_stride, rows_per_pos, pos,
+                                                                          rope, inverse);
     check_launch("rope_rows");
 }
 
