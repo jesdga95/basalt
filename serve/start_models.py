@@ -235,10 +235,10 @@ def co_resident_refusal(max_loaded: int, cards: dict[str, frozenset]) -> str | N
             f"or leave the setting at 1")
 
 
-def co_resident_conflicts(max_loaded: int, cards: dict[str, frozenset]) -> str | None:
+def co_resident_conflicts(max_loaded: int, cards: dict[str, frozenset], allow_shared: bool = False) -> str | None:
     """Startup note naming configured model pairs that share a GPU and can never load together when
     `max-loaded-models` > 1, or None when every pair uses separate cards."""
-    if max_loaded < 2 or len(cards) < 2:
+    if max_loaded < 2 or len(cards) < 2 or allow_shared:
         return None
     names = list(cards)
     pairs = []

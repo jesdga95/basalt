@@ -32,6 +32,7 @@ class CoResident(Base):
     CARDS = {"A": [0], "B": [1], "C": [2]}
     MAX = 2
     CACHE = 0
+    SHARED = False                                   # --co-resident: models may share a card
 
     def wait_for_idle(self):
         # The client can read the reply before the handler releases its turn.
@@ -54,7 +55,7 @@ class CoResident(Base):
         self.printing = mock.patch("builtins.print", lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n"))
         self.printing.start()
         self.router = Router(list(self.svcs.values()), self.CACHE, 1024 if self.CACHE else 0, max_loaded=self.MAX,
-                             pools=self.pools())
+                             pools=self.pools(), allow_shared=self.SHARED)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
 
@@ -166,6 +167,38 @@ class Eviction(CoResident):
         self.assertEqual(self.ends(), ["A"])
         self.assertEqual(self.post("/v1/load", {"model": "A"})[0], 200)
         self.assertEqual(self.ends(), ["A", "B"])
+
+
+class SharedCards(CoResident):
+    """--co-resident on: two models stay loaded beside each other on one card."""
+
+    CARDS = {"A": [0], "B": [0], "C": [0]}
+    SHARED = True
+
+    def test_two_models_stay_loaded_on_the_same_card(self):
+        self.chat("A")
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.ends(), [])
+        self.assertEqual(self.loaded(), ["A", "B"])
+
+    def test_the_least_recently_used_idle_model_makes_room_on_the_shared_card(self):
+        for name in ("A", "B", "A"):
+            self.chat(name)
+        self.assertEqual(self.chat("C")[0], 200)
+        self.assertEqual(self.ends(), ["B"])                  # B was used longest ago
+        self.assertEqual(self.loaded(), ["A", "C"])
+
+
+class SharedCardDefault(CoResident):
+    """The setting off (the default): a card collision still swaps the models, as before."""
+
+    CARDS = {"A": [0], "B": [0], "C": [0]}
+
+    def test_a_shared_card_still_swaps_without_the_setting(self):
+        self.chat("A")
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.ends(), ["A"])
+        self.assertEqual(self.loaded(), ["B"])
 
 
 class IdleUnload(CoResident):
