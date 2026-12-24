@@ -35,6 +35,27 @@ and 1,107 for NVFP4. The conversion changed only routed expert precision.
 The reference PPL from the saved rows is 31.7396. The original BF16 run reported 32.7118 before
 the dump clipped logits more than 16 below each row maximum and encoded them as 16-bit integers.
 
+### Hy4.1 Q6_K cache precision
+
+FP16 remains the default. With `--kv fp8`, the sparse layers use 656 bytes per cached row
+instead of 1,152. The window layers keep their FP16 rings. The smaller cache cost 183 top-1
+matches on the same 25,500 WikiText-2 predictions.
+
+| KV | Engine | Matches | Top-1 | Mean KLD | p99 KLD | PPL / base |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| FP16 | `f1b3a4c4e` | 22,795 | 89.39% | 0.14432 | 2.7655 | 1.02307 |
+| FP8 | `6f03950e3` | 22,612 | 88.67% | 0.16968 | 3.3533 | 1.02347 |
+
+FP8 minus FP16, with one paired standard error from 2,000 bootstrap samples of whole chunks
+(seed 0), was −0.72 ± 0.27 percentage points for top-1, +0.02536 ± 0.00874 for mean KLD and
++0.00040 ± 0.00804 for the PPL ratio. Both top-1 and KLD moved outside the paired error bar.
+
+To repeat, use the Q6_K command above with separate log directories. Pass `--kv fp16` or
+`--kv fp8` and `--expert-cache 3608` after `--`. The FP16 run used auto sizing, which gave
+the same per-layer counts as the explicit FP8 run. Both started with 697 peer experts and
+allowed promotions. Check the chunk, position, target, reference NLL and reference top pick
+in both `rows.tsv` files before pairing. This checks short chunks, not long-context retrieval.
+
 ### Checking DFly2.1 at long context
 
 Compare greedy token IDs first. Use a file of space-separated token IDs for the prompt and choose a cache

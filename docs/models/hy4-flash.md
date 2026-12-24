@@ -10,7 +10,9 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 **Q6_K is the default for all 41 routed expert layers** of Hy4.1-flash. Dense projections stay Q8_0,
 Engram tables use E4M3 and DFly2.1 uses its BF16 projections. The standard pack takes about 183.5 GiB
 on disk and loaded 122.1 GiB of weights in the [WikiText-2 comparison](../precision/hy4-flash.md#hy41-flash).
-Allow additional room for the context and working buffers. Image processing remains unverified.
+Allow additional room for the context and working buffers. The KV cache defaults to FP16.
+Use `--kv fp8` to save memory at long context, with a [measured loss in top-1 agreement](../precision/hy4-flash.md#hy41-q6_k-cache-precision).
+Image processing remains unverified.
 
 From the Basalt checkout, set `LLAMA` to a llama.cpp checkout with Hy4.1 support (tested with
 `3a4d30417`). Install the Python dependencies for both converters. Start with
