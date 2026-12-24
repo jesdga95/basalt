@@ -178,6 +178,9 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     BatchScratch& bs = m_.batch();
     const bk::SamplerParams* own = bs.rows_p;   // as batch_draw_together left them
     uint64_t ids[2 * kBatchCap] = {};
+    // sampler_wide.cuh handles up to kWideRows (8) rows in one parallel pass across w.side[], so keep
+    // batches of at most 8 rows on the baseline sample_wide path with no extra host_sync.
+    constexpr int kCompactBatchMinRows = 8;
     int off[kBatchCap] = {};
     uint8_t slot_of[kBatchCap] = {};
     uint8_t local_row[kBatchCap] = {};
@@ -206,7 +209,7 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     }
     float* const logits = bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab;
     const size_t cs_bytes = (size_t) bs.w.R * g_.n_embd * sizeof(float);
-    const bool compact = !(shared.greedy || shared.temperature <= 0.0f) &&
+    const bool compact = total > kCompactBatchMinRows && !(shared.greedy || shared.temperature <= 0.0f) &&
                          bk::try_sample_compact(logits, total, g_.n_vocab, shared, bs.picks, bs.w.xa, cs_bytes, v.stream);
     if (compact) {
         if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess ||
@@ -218,7 +221,7 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
         for (int t = 0; t < total; ++t)
             if (bs.picks_h[t] < 0) ++bad;
         if (bad > 0) {
-            if (bad <= 4) {
+            if (bad == 1) {
                 for (int t = 0; t < total; ++t) {
                     if (bs.picks_h[t] >= 0) continue;
                     bk::SamplerParams row_sp = own[slot_of[t]];
