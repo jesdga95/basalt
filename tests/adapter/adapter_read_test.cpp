@@ -492,15 +492,59 @@ int main() {
 
     {   // --adapter's values
         std::vector<ad::Named> n;
-        check(ad::parse("/a,b/x.gguf,scale=0.5,layers=4-44,mode=project,name=tone", n, err) && ad::parse("y,name=tone", n, err) &&
-                  ad::parse("C:\\z=1", n, err) && n.size() == 2 && n[0].name == "tone" && n[0].files.size() == 2 &&
+        check(ad::parse("/a,b/x.gguf,scale=0.5,layers=4-44,mode=project,decode-only=1,name=tone", n, err) &&
+                  ad::parse("y,decode-only=true,name=tone", n, err) &&
+                  ad::parse("C:\\z=1,decode-only=0", n, err) &&
+                  ad::parse("w,decode-only=false,name=plain", n, err) && n.size() == 3 &&
+                  n[0].name == "tone" && n[0].decode_only && n[0].files.size() == 2 &&
                   n[0].files[0].path == "/a,b/x.gguf" && n[0].files[0].scale == 0.5f && n[0].files[0].first_layer == 4 &&
-                  n[0].files[0].last_layer == 44 && n[0].files[0].mode == "project" && n[1].name.empty() && n[1].files[0].path == "C:\\z=1",
-              "a file with its options, a comma in a path, two files of one name");
-        for (const char* bad : {"x,scale=", "x,scale=0", "x,scale=nan", "x,scale=1,scale=2", "x,layers=4", "x,layers=5-4", "x,mode=mul", "x,name=", "x,name=a b", ""}) {
+                  n[0].files[0].last_layer == 44 && n[0].files[0].mode == "project" &&
+                  n[1].name.empty() && !n[1].decode_only && n[1].files[0].path == "C:\\z=1" &&
+                  n[2].name == "plain" && !n[2].decode_only,
+              "a file with its options, decode-only, a comma in a path, two files of one name");
+        for (const char* bad : {"x,scale=", "x,scale=0", "x,scale=nan", "x,scale=1,scale=2", "x,layers=4", "x,layers=5-4",
+                                "x,mode=mul", "x,decode-only=", "x,decode-only=yes", "x,decode-only=2",
+                                "x,decode-only=1,decode-only=0", "x,name=", "x,name=a b", ""}) {
             std::vector<ad::Named> m;
             check(!ad::parse(bad, m, err) && m.empty(), std::string("refused: --adapter ") + bad);
         }
+        std::vector<ad::Named> mismatch;
+        check(ad::parse("a.gguf,decode-only=1,name=s", mismatch, err) && !ad::parse("b.gguf,name=s", mismatch, err) &&
+                  err.find("decode-only must match") != std::string::npos,
+              "refused: mismatched decode-only across files of one adapter");
+
+        // decode-only residual-only validation and distinct ID derivation
+        const std::string vpath = (dir() / "v.gguf").string();
+        const std::string gpath = (dir() / "whole.gguf").string();
+        ad::Adapter cv_add, cv_proj, lora, mixed, empty_ad;
+        check(ad::read(files(vpath, 0.5f, -1, -1, "add"), places, 1 << 20, cv_add, err) &&
+                  ad::validate_decode_only(cv_add, places, "cv_add", err),
+              "decode-only accepts residual control vector (add)");
+        check(ad::read(files(vpath, 0.5f, -1, -1, "project"), places, 1 << 20, cv_proj, err) &&
+                  ad::validate_decode_only(cv_proj, places, "cv_proj", err),
+              "decode-only accepts residual control vector (project)");
+        const uint64_t did = ad::decode_only_id(cv_proj.id);
+        check(did != 0 && did != cv_proj.id && ad::decode_only_id(cv_proj.id) == did,
+              "decode-only id is non-zero, deterministic, and distinct from full adapter id");
+        check(ad::read(files(gpath), places, 1 << 20, lora, err) &&
+                  !ad::validate_decode_only(lora, places, "lora", err) &&
+                  err.find("decode-only applies only to control vectors") != std::string::npos,
+              "decode-only refuses weight/embedding LoRA");
+        check(ad::read(joined({files(vpath, 0.5f, -1, -1, "add"), files(gpath)}), places, 1 << 20, mixed, err) &&
+                  !ad::validate_decode_only(mixed, places, "mixed", err) &&
+                  err.find("decode-only applies only to control vectors") != std::string::npos,
+              "decode-only refuses mixed control vector + LoRA");
+        check(!ad::validate_decode_only(empty_ad, places, "", err) &&
+                  err.find("no residual factors") != std::string::npos,
+              "decode-only refuses empty adapter");
+        ad::Cost c_out;
+        const std::vector<ad::Named> cost_ok = {{"cv", files(vpath, 0.5f, -1, -1, "project"), true}};
+        const std::vector<ad::Named> cost_bad = {{"lora", files(gpath), true}};
+        check(ad::cost(places, cost_ok, c_out, err) && c_out.dense > 0,
+              "cost accepts decode-only control vector");
+        check(!ad::cost(places, cost_bad, c_out, err) &&
+                  err.find("decode-only applies only to control vectors") != std::string::npos,
+              "cost refuses decode-only LoRA");
     }
 
     // ---- 4. damaged files; the start's lines for the few that are still sound would fill the log

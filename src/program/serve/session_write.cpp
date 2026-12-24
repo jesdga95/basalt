@@ -534,4 +534,18 @@ bool SessionRuntime::running_state_fits(int64_t pos, size_t saved) {
     return parked_state_sized(saved, result.status, result.ok() ? rs.bytes() : 0);
 }
 
+bool SessionRuntime::restore_slot_checkpoint(int b, const ConvCheckpoint& c) {
+    const int prev = active_;
+    struct RestoreActive {
+        SessionRuntime* rt;
+        int prev;
+        ~RestoreActive() { rt->set_active(prev); }
+    } guard{this, prev};
+    set_active(b);
+    basalt::model::Result r = restore_running_from(c.state_a, (int64_t) c.ids.size());
+    if (r.ok()) r = session().set_history(c.ids.data(), (int64_t) c.ids.size());
+    if (!r.ok()) err = r.message;
+    return r.ok();
+}
+
 }  // namespace basalt::program::serve

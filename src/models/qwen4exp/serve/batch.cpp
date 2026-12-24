@@ -212,6 +212,10 @@ uint64_t Session::adapter_id(const std::string& name, bool& known) const {
     return basalt::adapter::id_of(e_.g.adapters, name, known);
 }
 
+bool Session::adapter_decode_only(uint64_t id) const {
+    return basalt::adapter::decode_only_of(e_.g.adapters, id);
+}
+
 void Session::set_adapter(uint64_t id) {
     if (e_.g.adapters != nullptr) e_.slot_adapter[(size_t) b_] = e_.g.adapters->by_id(id);
 }
