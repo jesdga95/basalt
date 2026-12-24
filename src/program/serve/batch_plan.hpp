@@ -327,23 +327,56 @@ private:
 
 /// Two ways to run a round, chosen by what the rounds measured: for each class of running slots the rounds keep a running
 /// mean of the tokens a millisecond of the whole round gave each way (arm 0 and arm 1). An arm holds for
-/// a run of kRun rounds, whose first kWarm are not counted (the drafter's chain rebuilds its window a row at a time after a
-/// plain run, and the windows also verify the drafts the round before made, or made none); each arm is measured
-/// kMinSamples times, arm 0 first, then the faster one runs and every kRefreshRuns-th run of the class tries the other, so
-/// the means follow the state; as GroupPolicy's retries, a retry that does not make the retried arm the preferred one
-/// doubles the wait before the next, up to kBackoffMax times, so a near tie does not keep flipping arms, and its fresh mean
-/// is only adopted whole when it wins (otherwise it is blended in half so one noisy run does not swing the estimate). The
-/// measured rate includes the per-round overhead (`overhead_ms`, the command-thread gap between rounds), so a plain round's
-/// smaller token yield per round pays for the extra rounds it needs. A lone slot always takes arm 0.
+/// a run of kRun rounds, whose first kWarm are not counted (the windows also verify the drafts the round before made, or
+/// made none); each arm is measured kMinSamples times, arm 0 first, then the better one runs and every kRefreshRuns-th
+/// run of the class tries the other, so the means follow the state; as GroupPolicy's retries, a retry that does not make
+/// the retried arm the preferred one doubles the wait before the next, up to kBackoffMax times, so a near tie does not
+/// keep flipping arms, and its fresh mean is only adopted whole when it wins (otherwise it is blended in half so one
+/// noisy run does not swing the estimate). The measured rate includes the per-round overhead (`overhead_ms`, the
+/// command-thread gap between rounds), so a plain round's smaller token yield per round pays for the extra rounds it
+/// needs. A plain-to-drafted switch enters recovery: the first rounds rebuild the drafter's chain and lose productivity,
+/// their samples stay out of the steady drafted mean but remain accounted as the switch's cost, and the decision compares
+/// expected tokens per ms over a kHorizonRounds horizon with that switch cost included. A lone slot always takes arm 0.
 class RoundArms {
 public:
+    enum class State { DRAFTED_STABLE, PLAIN_STABLE, DRAFT_RECOVERY };
     static constexpr int kRun = 8, kWarm = 2, kMinSamples = 24, kRefreshRuns = 32, kBackoffMax = 8;
+    static constexpr int kHorizonRounds = 256, kRecoveryMaxRounds = 64;
     RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
     }
     /// The class of a round of `slots` running slots: 2..15 each their own, 16 and more share the last class (a lone slot
     /// always drafts), so a round of two, three or four slots is judged on its own rounds, not another width's.
     static int slot_class(int slots) { return slots <= 2 ? 0 : slots >= 16 ? GroupPolicy::kClasses - 1 : slots - 2; }
+    State state(int slots) const { return slots < 2 ? State::DRAFTED_STABLE : state_[slot_class(slots)]; }
+    bool recovering(int slots) const { return slots >= 2 && state_[slot_class(slots)] == State::DRAFT_RECOVERY; }
+    double steady_rate(int slots, int arm) const {
+        return slots < 2 ? 0.0 : value_[slot_class(slots)][arm & 1];
+    }
+    struct SwitchCost {
+        int recoveries = 0;
+        int64_t transition_rounds = 0, recovery_rounds = 0;
+        double transition_ms = 0.0, recovery_ms = 0.0;
+        bool last_valid = false;
+        int64_t last_rounds = 0;
+        double last_ms = 0.0;
+        double last_rate_over_horizon = 0.0;
+    };
+    SwitchCost switch_cost(int slots) const {
+        SwitchCost out;
+        if (slots < 2) return out;
+        const int k = slot_class(slots);
+        out.recoveries = (int) recoveries_[k];
+        out.transition_rounds = transition_rounds_total_[k];
+        out.recovery_rounds = recovery_rounds_total_[k];
+        out.transition_ms = transition_ms_total_[k];
+        out.recovery_ms = recovery_ms_total_[k];
+        out.last_valid = switch_valid_[k];
+        out.last_rounds = switch_rounds_[k];
+        out.last_ms = switch_ms_[k];
+        out.last_rate_over_horizon = switch_rate(k);
+        return out;
+    }
     /// Whether this round of `slots` running slots takes arm 0.
     bool first(int slots) {
         if (slots < 2) {
@@ -352,28 +385,40 @@ public:
             return true;
         }
         const int key = slot_class(slots);
-        if (key != key_ || ++run_ >= kRun) {
+        const bool key_changed = key != key_;
+        bool boundary = false;
+        if (key_changed) {
             finish_retry();
-            if (key != key_) key_ = key;
+            key_ = key;
             run_ = 0;
-            ++runs_[key];
-            arm_ = pick(key);
+            if (state_[key] == State::DRAFT_RECOVERY) {
+                arm_ = 0;
+            } else {
+                ++runs_[key];
+                arm_ = pick(key);
+                apply_pick_state(key);
+            }
+            boundary = true;
+        } else {
+            ++run_;
+            const bool retry_needs_steady = retry_ && retry_obs_ < kRetryFreshMin;
+            if (run_ >= kRun && state_[key] != State::DRAFT_RECOVERY && !retry_needs_steady) {
+                boundary = true;
+                finish_retry();
+                run_ = 0;
+                ++runs_[key];
+                arm_ = pick(key);
+                apply_pick_state(key);
+            }
+        }
+        if (boundary) {
             if (last_arm_[key] < 0) {
                 last_arm_[key] = arm_;
                 since_switch_[key] = 0;
             } else if (last_arm_[key] != arm_) {
-                const int old_arm = last_arm_[key];
                 last_arm_[key] = arm_;
                 ++arm_changes_[key];
                 since_switch_[key] = 0;
-                if (old_arm == 1 && arm_ == 0) {
-                    diag_recovery_[key] = true;
-                    recovery_rounds_now_[key] = recovery_tokens_now_[key] = recovery_offered_now_[key] = 0;
-                    recovery_accepted_now_[key] = recovery_lines_now_[key] = recovery_draft_windows_now_[key] = 0;
-                    recovery_ms_now_[key] = 0.0;
-                } else if (arm_ == 1) {
-                    diag_recovery_[key] = false;
-                }
             }
         }
         ++since_switch_[key_];
@@ -394,7 +439,7 @@ public:
     /// The round also paid `overhead_ms` outside its own time (the command-thread gap before it): its measured rate is
     /// tokens a ms of the round plus that overhead, since the extra rounds plain needs pay it once each.  `slots`,
     /// `draft_lines` (drafts left for the next round's chain) and `draft_windows` (slot windows that launched the drafter)
-    /// feed the per-round diagnostics only; decisions read the same rate as before.
+    /// feed the per-round diagnostics and the recovery state; decisions read the same rate as before.
     void observe(int tokens, double ms, double overhead_ms, int offered, int accepted, int slots, int draft_lines,
                  int draft_windows) {
         if (key_ < 0 || tokens < 1 || ms <= 0.0) return;
@@ -411,29 +456,37 @@ public:
         tokens_all_[dkey][darm] += tokens;
         since_switch_all_[dkey][darm] += since_switch_[dkey];
         since_switch_max_[dkey][darm] = std::max(since_switch_max_[dkey][darm], since_switch_[dkey]);
-        if (diag_recovery_[dkey] && darm == 0) {
-            const int k = dkey;
-            ++recovery_rounds_now_[k];
-            recovery_tokens_now_[k] += tokens;
-            recovery_ms_now_[k] += total_ms;
-            recovery_offered_now_[k] += offered;
-            recovery_accepted_now_[k] += accepted;
-            recovery_lines_now_[k] += std::max(0, draft_lines);
-            recovery_draft_windows_now_[k] += std::max(0, draft_windows);
-            if (n_[dkey][0] > 0 && value_[dkey][0] > 0.0 &&
-                (double) tokens / total_ms >= value_[dkey][0] * kRecoveryNear) {
-                diag_recovery_[k] = false;
-                ++recoveries_[k];
-                recovery_rounds_last_[k] = recovery_rounds_now_[k];
-                recovery_ms_last_[k] = recovery_ms_now_[k];
-                recovery_tokens_total_[k] += recovery_tokens_now_[k];
-                recovery_ms_total_[k] += recovery_ms_now_[k];
-                recovery_rounds_total_[k] += recovery_rounds_now_[k];
-                recovery_offered_total_[k] += recovery_offered_now_[k];
-                recovery_accepted_total_[k] += recovery_accepted_now_[k];
-                recovery_lines_total_[k] += recovery_lines_now_[k];
-                recovery_draft_windows_total_[k] += recovery_draft_windows_now_[k];
+        const bool is_recovery = state_[dkey] == State::DRAFT_RECOVERY && darm == 0;
+        if (is_recovery) {
+            const double v = (double) tokens / total_ms;
+            if (rec_transition_open_[dkey]) {
+                ++cur_tr_rounds_[dkey];
+                cur_tr_tokens_[dkey] += tokens;
+                cur_tr_offered_[dkey] += offered;
+                cur_tr_accepted_[dkey] += accepted;
+                cur_tr_ms_[dkey] += total_ms;
+                const double lines_ps = slots > 0 ? (double) std::max(0, draft_lines) / (double) slots
+                                                 : (double) std::max(0, draft_lines);
+                const double steady_lines = chain_lines_steady_[dkey];
+                bool chain_ready;
+                if (slots <= 0 || (draft_lines <= 0 && draft_windows <= 0 && steady_lines <= 0.0))
+                    chain_ready = true;
+                else if (steady_lines > 0.0)
+                    chain_ready = lines_ps >= steady_lines;
+                else
+                    chain_ready = draft_lines > 0 || draft_windows > 0;
+                if (chain_ready) rec_transition_open_[dkey] = false;
+            } else {
+                ++cur_rec_rounds_[dkey];
+                cur_rec_tokens_[dkey] += tokens;
+                cur_rec_offered_[dkey] += offered;
+                cur_rec_accepted_[dkey] += accepted;
+                cur_rec_ms_[dkey] += total_ms;
             }
+            const bool near_steady = n_[dkey][0] == 0 ||
+                                     (value_[dkey][0] > 0.0 && v >= value_[dkey][0] * kRecoveryNear);
+            const int64_t elapsed = cur_tr_rounds_[dkey] + cur_rec_rounds_[dkey];
+            if ((!rec_transition_open_[dkey] && near_steady) || elapsed >= kRecoveryMaxRounds) complete_recovery(dkey);
         }
         acc_all_[key_][arm_] += accepted;
         off_all_[key_][arm_] += offered;
@@ -444,6 +497,7 @@ public:
                 ++retry_dropped_[key_];
                 return;
             }
+            if (is_recovery) return;
             retry_tok_ += (double) tokens;
             retry_ms_ += total_ms;
             ++retry_obs_;
@@ -453,14 +507,8 @@ public:
             ++warm_rounds_[key_][arm_];
             return;
         }
-        const double v = (double) tokens / total_ms;
-        double& val = value_[key_][arm_];
-        int& n = n_[key_][arm_];
-        // an arm's first rounds weigh 1/(n+1) (one noisy round does not decide it); a settled mean follows at kRate
-        const double a = std::max(kRate, 1.0 / (double) (n + 1));
-        val = n == 0 ? v : val + std::min(1.0, a) * (v - val);
-        if (n < 1 << 20) ++n;
-        ++obs_rounds_[key_][arm_];
+        if (is_recovery) return;
+        update_steady(key_, arm_, tokens, total_ms, slots, draft_lines, draft_windows);
     }
     /// True once any multi-slot round has used the policy.
     bool used() const {
@@ -488,11 +536,11 @@ public:
                           (long long) retry_acc_all_[k], (long long) retry_off_all_[k], retry_ms_total_[k]);
             out += b;
         }
-        out += "; round diagnostics (drafted/plain: slots, draft lines/windows, offered/slot, accepted/offered, "
-               "total ms, rounds since switch max, recoveries/rounds/last ms):";
+        out += "; round diagnostics (drafted/plain: state, slots, draft lines/windows, offered/slot, accepted/offered, "
+               "total ms, rounds since switch max, transition rounds/ms, recoveries/recovery rounds/last switch ms):";
         for (int k = 0; k < GroupPolicy::kClasses; ++k) {
             if (diag_rounds_[k][0] + diag_rounds_[k][1] == 0 && arm_changes_[k] == 0 &&
-                recovery_rounds_total_[k] == 0 && recoveries_[k] == 0) continue;
+                recovery_rounds_total_[k] == 0 && transition_rounds_total_[k] == 0 && recoveries_[k] == 0) continue;
             const double os0 = slots_all_[k][0] > 0 ? (double) off_all_[k][0] / (double) slots_all_[k][0] : 0.0;
             const double os1 = slots_all_[k][1] > 0 ? (double) off_all_[k][1] / (double) slots_all_[k][1] : 0.0;
             const double ar0 = off_all_[k][0] > 0 ? (double) acc_all_[k][0] / (double) off_all_[k][0] : 0.0;
@@ -500,12 +548,13 @@ public:
             const double ms0 = diag_rounds_[k][0] > 0 ? total_ms_all_[k][0] / (double) diag_rounds_[k][0] : 0.0;
             const double ms1 = diag_rounds_[k][1] > 0 ? total_ms_all_[k][1] / (double) diag_rounds_[k][1] : 0.0;
             std::snprintf(b, sizeof b,
-                          " [%d: slots=%lld/%lld dlines=%lld/%lld dwin=%lld/%lld oslot=%.2f/%.2f arate=%.3f/%.3f "
-                          "ms=%.1f/%.1f sw=%lld/%lld rec=%lld/%lld/%.1fms]",
-                          k, (long long) slots_all_[k][0], (long long) slots_all_[k][1],
+                          " [%d: st=%s slots=%lld/%lld dlines=%lld/%lld dwin=%lld/%lld oslot=%.2f/%.2f arate=%.3f/%.3f "
+                          "ms=%.1f/%.1f sw=%lld/%lld tr=%lld/%.1fms rec=%lld/%lld/%.1fms]",
+                          k, state_name(state_[k]), (long long) slots_all_[k][0], (long long) slots_all_[k][1],
                           (long long) lines_all_[k][0], (long long) lines_all_[k][1],
                           (long long) draft_windows_all_[k][0], (long long) draft_windows_all_[k][1], os0, os1, ar0, ar1,
                           ms0, ms1, (long long) since_switch_max_[k][0], (long long) since_switch_max_[k][1],
+                          (long long) transition_rounds_total_[k], transition_ms_total_[k],
                           (long long) recoveries_[k], (long long) recovery_rounds_total_[k], recovery_ms_last_[k]);
             out += b;
         }
@@ -534,26 +583,127 @@ public:
 private:
     static constexpr double kRate = 0.10, kPlainMargin = 0.04, kRetryMargin = 0.08;
     static constexpr double kRecoveryNear = 0.90;
+    static constexpr int kRetryFreshMin = kRun - kWarm;
+    static const char* state_name(State s) {
+        switch (s) {
+        case State::DRAFTED_STABLE: return "DRAFTED_STABLE";
+        case State::PLAIN_STABLE: return "PLAIN_STABLE";
+        case State::DRAFT_RECOVERY: return "DRAFT_RECOVERY";
+        }
+        return "DRAFTED_STABLE";
+    }
     /// Which arm is preferred for `drafted` (arm 0) and `plain` (arm 1) at `margin`: plain only when it clearly beats
     /// drafting, a near tie keeps drafting.
     static int preferred(double drafted, double plain, double margin) { return plain > drafted * (1.0 + margin) ? 1 : 0; }
+    void start_recovery(int key) {
+        state_[key] = State::DRAFT_RECOVERY;
+        rec_transition_open_[key] = true;
+        cur_tr_rounds_[key] = cur_tr_tokens_[key] = cur_tr_offered_[key] = cur_tr_accepted_[key] = 0;
+        cur_rec_rounds_[key] = cur_rec_tokens_[key] = cur_rec_offered_[key] = cur_rec_accepted_[key] = 0;
+        cur_tr_ms_[key] = cur_rec_ms_[key] = 0.0;
+    }
+    void close_recovery(int key, bool completed) {
+        if (state_[key] != State::DRAFT_RECOVERY) return;
+        const int64_t tr_r = cur_tr_rounds_[key], rec_r = cur_rec_rounds_[key];
+        const int64_t sw_r = tr_r + rec_r;
+        const double tr_ms = cur_tr_ms_[key], rec_ms = cur_rec_ms_[key];
+        if (completed && sw_r > 0) {
+            switch_valid_[key] = true;
+            switch_rounds_[key] = sw_r;
+            switch_tokens_[key] = cur_tr_tokens_[key] + cur_rec_tokens_[key];
+            switch_ms_[key] = tr_ms + rec_ms;
+            recovery_ms_last_[key] = tr_ms + rec_ms;
+        }
+        transition_rounds_total_[key] += tr_r;
+        transition_ms_total_[key] += tr_ms;
+        recovery_rounds_total_[key] += rec_r;
+        recovery_ms_total_[key] += rec_ms;
+        if (completed) ++recoveries_[key];
+        state_[key] = State::DRAFTED_STABLE;
+        rec_transition_open_[key] = false;
+        cur_tr_rounds_[key] = cur_tr_tokens_[key] = cur_tr_offered_[key] = cur_tr_accepted_[key] = 0;
+        cur_rec_rounds_[key] = cur_rec_tokens_[key] = cur_rec_offered_[key] = cur_rec_accepted_[key] = 0;
+        cur_tr_ms_[key] = cur_rec_ms_[key] = 0.0;
+    }
+    void complete_recovery(int key) { close_recovery(key, true); }
+    void apply_pick_state(int key) {
+        const State prev = state_[key];
+        if (arm_ == 0) {
+            if (prev == State::DRAFT_RECOVERY) return;
+            if (prev == State::PLAIN_STABLE || last_arm_[key] == 1)
+                start_recovery(key);
+            else
+                state_[key] = State::DRAFTED_STABLE;
+        } else {
+            if (prev == State::DRAFT_RECOVERY) close_recovery(key, false);
+            state_[key] = State::PLAIN_STABLE;
+        }
+    }
+    void update_steady(int key, int arm, int tokens, double total_ms, int slots, int draft_lines, int draft_windows) {
+        const double v = (double) tokens / total_ms;
+        double& val = value_[key][arm];
+        int& n = n_[key][arm];
+        const double a = std::max(kRate, 1.0 / (double) (n + 1));
+        const double aa = std::min(1.0, a);
+        val = n == 0 ? v : val + aa * (v - val);
+        if (n == 0) {
+            tok_avg_[key][arm] = tokens;
+            ms_avg_[key][arm] = total_ms;
+        } else {
+            tok_avg_[key][arm] += aa * ((double) tokens - tok_avg_[key][arm]);
+            ms_avg_[key][arm] += aa * (total_ms - ms_avg_[key][arm]);
+        }
+        if (arm == 0 && slots > 0 && (draft_lines > 0 || draft_windows > 0 || chain_lines_steady_[key] > 0.0)) {
+            const double lines_ps = (double) std::max(0, draft_lines) / (double) slots;
+            chain_lines_steady_[key] =
+                chain_lines_steady_[key] <= 0.0 ? lines_ps : chain_lines_steady_[key] + aa * (lines_ps - chain_lines_steady_[key]);
+        }
+        if (n < 1 << 20) ++n;
+        ++obs_rounds_[key][arm];
+    }
+    /// Expected tokens a ms over kHorizonRounds for switching from plain to drafted, with the last measured transition
+    /// and recovery cost (tokens and total ms, overhead included once) charged before the steady drafted mean.
+    double switch_rate(int key) const {
+        if (!switch_valid_[key]) return value_[key][0];
+        const double ms_d = ms_avg_[key][0] > 0.0 ? ms_avg_[key][0] : 1.0;
+        const double tok_d = tok_avg_[key][0] > 0.0 ? tok_avg_[key][0] : value_[key][0] * ms_d;
+        const int64_t sw_r = switch_rounds_[key];
+        const int avail = std::max(0, kHorizonRounds - (int) std::min<int64_t>(sw_r, kHorizonRounds));
+        const double total_ms = switch_ms_[key] + (double) avail * ms_d;
+        const double total_tok = (double) switch_tokens_[key] + (double) avail * tok_d;
+        if (!(total_ms > 0.0) || !(total_tok > 0.0)) return value_[key][0];
+        return total_tok / total_ms;
+    }
     void finish_retry() {
         if (!retry_) return;
         if (key_ >= 0) {
+            if (state_[key_] == State::DRAFT_RECOVERY) {   // keep the recovery cost and state; close only the retry mark
+                due_[key_] = runs_[key_] + wait_[key_];
+                retry_ = false;
+                retry_tok_ = retry_ms_ = 0.0;
+                retry_obs_ = 0;
+                return;
+            }
             if (retry_obs_ > 0) {
                 const double fresh = retry_tok_ / retry_ms_;
                 const double other = value_[key_][1 - arm_];
                 const double drafted = arm_ == 0 ? fresh : other;
                 const double plain = arm_ == 1 ? fresh : other;
+                const double fresh_tok = retry_tok_ / (double) retry_obs_;
+                const double fresh_ms = retry_ms_ / (double) retry_obs_;
                 retry_obs_total_[key_] += retry_obs_;
                 retry_ms_total_[key_] += retry_ms_;
                 // only a retry that clearly makes the retried arm the preferred one adopts its fresh mean whole and earns
                 // the short wait again; a near tie blends it in half and backs off, so probes do not keep flipping arms
                 if (preferred(drafted, plain, kRetryMargin) == arm_) {
                     value_[key_][arm_] = fresh;
+                    tok_avg_[key_][arm_] = fresh_tok;
+                    ms_avg_[key_][arm_] = fresh_ms;
                     wait_[key_] = kRefreshRuns;
                 } else {
                     value_[key_][arm_] = 0.5 * value_[key_][arm_] + 0.5 * fresh;
+                    tok_avg_[key_][arm_] = 0.5 * tok_avg_[key_][arm_] + 0.5 * fresh_tok;
+                    ms_avg_[key_][arm_] = 0.5 * ms_avg_[key_][arm_] + 0.5 * fresh_ms;
                     wait_[key_] = std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax);
                 }
             } else {   // a retry closed before any fresh observation (a lone slot) still backs off its next try
@@ -568,8 +718,11 @@ private:
     int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
+        double drafted = value_[key][0];
+        if (state_[key] == State::PLAIN_STABLE || state_[key] == State::DRAFT_RECOVERY)
+            drafted = switch_rate(key);
         // plain rounds (arm 1) must beat drafted ones by kPlainMargin: a near tie (noise on a small edge) keeps drafting
-        const int best = preferred(value_[key][0], value_[key][1], kPlainMargin);
+        const int best = preferred(drafted, value_[key][1], kPlainMargin);
         if (runs_[key] < due_[key]) return best;
         retry_ = true;
         ++retries_[key];
@@ -578,6 +731,7 @@ private:
         return 1 - best;
     }
     double value_[GroupPolicy::kClasses][2] = {};
+    double tok_avg_[GroupPolicy::kClasses][2] = {}, ms_avg_[GroupPolicy::kClasses][2] = {};
     int n_[GroupPolicy::kClasses][2] = {};
     int key_ = -1, arm_ = 0, run_ = 0;
     int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
@@ -602,18 +756,24 @@ private:
     int64_t since_switch_all_[GroupPolicy::kClasses][2] = {}, since_switch_max_[GroupPolicy::kClasses][2] = {};
     int64_t since_switch_[GroupPolicy::kClasses] = {}, arm_changes_[GroupPolicy::kClasses] = {};
     int last_arm_[GroupPolicy::kClasses] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-    bool diag_recovery_[GroupPolicy::kClasses] = {};
-    int64_t recovery_rounds_now_[GroupPolicy::kClasses] = {}, recovery_tokens_now_[GroupPolicy::kClasses] = {};
-    int64_t recovery_offered_now_[GroupPolicy::kClasses] = {}, recovery_accepted_now_[GroupPolicy::kClasses] = {};
-    int64_t recovery_lines_now_[GroupPolicy::kClasses] = {}, recovery_draft_windows_now_[GroupPolicy::kClasses] = {};
-    double recovery_ms_now_[GroupPolicy::kClasses] = {};
+    // policy states and switching cost: transition (chain rebuild) and recovery (temporary productivity loss) stay
+    // out of the steady drafted mean but are charged to the strategy over the decision horizon
+    State state_[GroupPolicy::kClasses] = {};
+    bool rec_transition_open_[GroupPolicy::kClasses] = {};
+    int64_t cur_tr_rounds_[GroupPolicy::kClasses] = {}, cur_tr_tokens_[GroupPolicy::kClasses] = {};
+    int64_t cur_tr_offered_[GroupPolicy::kClasses] = {}, cur_tr_accepted_[GroupPolicy::kClasses] = {};
+    double cur_tr_ms_[GroupPolicy::kClasses] = {};
+    int64_t cur_rec_rounds_[GroupPolicy::kClasses] = {}, cur_rec_tokens_[GroupPolicy::kClasses] = {};
+    int64_t cur_rec_offered_[GroupPolicy::kClasses] = {}, cur_rec_accepted_[GroupPolicy::kClasses] = {};
+    double cur_rec_ms_[GroupPolicy::kClasses] = {};
+    bool switch_valid_[GroupPolicy::kClasses] = {};
+    int64_t switch_rounds_[GroupPolicy::kClasses] = {}, switch_tokens_[GroupPolicy::kClasses] = {};
+    double switch_ms_[GroupPolicy::kClasses] = {};
+    double chain_lines_steady_[GroupPolicy::kClasses] = {};
     int64_t recoveries_[GroupPolicy::kClasses] = {};
-    int64_t recovery_rounds_last_[GroupPolicy::kClasses] = {};
+    int64_t transition_rounds_total_[GroupPolicy::kClasses] = {}, recovery_rounds_total_[GroupPolicy::kClasses] = {};
+    double transition_ms_total_[GroupPolicy::kClasses] = {}, recovery_ms_total_[GroupPolicy::kClasses] = {};
     double recovery_ms_last_[GroupPolicy::kClasses] = {};
-    int64_t recovery_rounds_total_[GroupPolicy::kClasses] = {}, recovery_tokens_total_[GroupPolicy::kClasses] = {};
-    double recovery_ms_total_[GroupPolicy::kClasses] = {};
-    int64_t recovery_offered_total_[GroupPolicy::kClasses] = {}, recovery_accepted_total_[GroupPolicy::kClasses] = {};
-    int64_t recovery_lines_total_[GroupPolicy::kClasses] = {}, recovery_draft_windows_total_[GroupPolicy::kClasses] = {};
 };
 
 /// Whether a round's slots draft (arm 0) or run one row a slot (arm 1): a draft row's cost against what it returns depends on

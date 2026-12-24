@@ -182,23 +182,28 @@ change the read's bits. They only advertise the alone grid on one card when the 
 hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
 one-part behavior.
 
-A model that declares `adaptive_drafting()` weighs whole drafted rounds against plain rounds from their measured tokens/ms
-(no built-in model enables it yet: a drafter's chain needs to rebuild after plain rounds before probing it again is fair);
-`SpecPolicy` toggles drafting per slot-count class (2 through 15 each keep
-their own measured rounds; 16 and more share the last class), and a round without drafts keeps one row a slot and launches
-no drafter (the first rounds back are the policy's warm-up). Plain rounds must clearly beat drafted ones (4% margin) before
-drafting is turned off; a retry run after the policy backed off is judged on its own fresh mean, so a recovered arm is not
-locked out by an old estimate; a retry that does not make the retried arm preferred blends its fresh mean in half and backs
-off instead of repeating every 32 runs, so a near tie does not keep flipping arms. The measured rate includes the
-command-thread gap before each round (the per-round overhead plain rounds need more of), each arm run warms up for two
-rounds while a drafter's chain rebuilds, and graph-capture and uncaptured-first-run rounds are left out of the measured
-rates.
+A model that declares `adaptive_drafting()` weighs whole drafted rounds against plain rounds from their measured tokens/ms.
+No built-in model enables it by default while the benchmark evidence is unsettled; a model opts in by declaring it.
+`SpecPolicy` keeps a small state per slot-count class (2 through 15 each their own; 16 and more share the last class):
+`DRAFTED_STABLE`, `PLAIN_STABLE`, and `DRAFT_RECOVERY` on the switch from plain to drafted. A round without drafts keeps
+one row a slot and launches no drafter. The first recovery rounds rebuild the drafter's chain and lose temporary
+productivity; their samples stay out of the steady drafted mean, but their tokens, time and per-round gap remain
+accounted as the switch's transition and recovery cost. Recovery ends when a round's measured tokens/ms, overhead
+included once, reaches the steady drafted mean within a tolerance; acceptance alone is not the signal, so a workload
+with naturally low acceptance is not treated as recovering. A retry in progress holds the drafted arm through recovery
+until it has steady observations to judge, and a retry closing during recovery neither restarts nor duplicates the
+cost. The policy compares expected tokens/ms over a fixed round horizon with the last measured switch cost charged
+before the steady mean, so a slow recovery is amortized rather than read as a permanently low drafted rate. Plain
+rounds must still beat drafted ones by a 4% margin before drafting is turned off; a retry that does not make the
+retried arm preferred blends its fresh mean in half and backs off instead of repeating every 32 runs. Graph-capture
+and uncaptured-first-run rounds stay out of the measured rates.
 `--reproducible` keeps the fixed rules, and an adaptive model outside the `measured_rounds()` bandit path leaves a round
 that reads prompt rows on the fixed rule. The engine logs the policy's measured tokens/ms and diagnostic counters under
 `basalt batch`: per slot class and arm (drafted/plain) the rounds, windows, warm-up rounds and draft tokens
-accepted/offered, plus retry runs, retry rounds, retry windows, fresh retry observations, discarded warm-up observations,
-retry draft tokens and fresh retry milliseconds (every 256 multi-slot rounds, when the round leaves no active slot,
-and at shutdown).
+accepted/offered; per slot class the state, offered per slot, accepted/offered, draft lines and drafter windows,
+round and gap milliseconds, rounds since the last arm switch, and transition/recovery rounds and milliseconds; plus
+retry runs, retry rounds, retry windows, fresh retry observations, discarded warm-up observations, retry draft tokens
+and fresh retry milliseconds (every 256 multi-slot rounds, when the round leaves no active slot, and at shutdown).
 While a round drafts, a `measured_rounds()` model with non-zero `routed_experts()` has `DraftCost` fit
 `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts across `R` rows, and `R` the batch window's rows) plus
 the drafter pass time and pick draft rows across slots in descending order of acceptance probability while expected tokens
