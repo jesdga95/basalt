@@ -205,6 +205,7 @@ private:
     bool hold_calls_ = false;               // the form has a call_start: a call is held from its message's start
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think
+    bool close_string_ = false;  // the last scan() refused a call marker or EOS inside a headerless JSON tool string
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, drafts_pruned_ = 0, drafts_proposed_ = 0, ns_ = 0;
 };
 

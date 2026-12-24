@@ -17,9 +17,9 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         rf.think_close = "[/THINK]";
         rf.reply_opens_think = true;
         set_reply_form(rf);
-        const char* vocab = R"({"[TOOL_CALLS]":0,"[ARGS]":1,"run":2,"{":3,"\"wait\"":4,":":5,"\"":6,"300":7,"}":8,"[END]":9,"[TOOL":10,"_CALLS]":11,"[THINK]":12,"[/THINK]":13})";
+        const char* vocab = R"({"[TOOL_CALLS]":0,"[ARGS]":1,"run":2,"{":3,"\"wait\"":4,":":5,"\"":6,"300":7,"}":8,"[END]":9,"[TOOL":10,"_CALLS]":11,"[THINK]":12,"[/THINK]":13,"\"}":14})";
         PackVocab pv;
-        CHECK(vocab_from_pack(vocab, "[3, 3, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 3, 3]", 14, {9}, pv, err));
+        CHECK(vocab_from_pack(vocab, "[3, 3, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 3, 3, 1]", 15, {9}, pv, err));
         CHECK(pv.framing.size() == 2);
         const char* tools = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"wait":{"type":"string"}},"required":["wait"]}}}],"tool_choice":"auto"})";
         // [TOOL_CALLS]run[ARGS]{"wait":"300} followed by another control ID instead of the closing quote.
@@ -27,7 +27,7 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         Guard g(pv);
         CHECK(g.begin(tools, nullptr, 0, err) && g.on());
         CHECK(g.scan(broken, 16, 0) == 9);   // second call opener before the closing quote
-        for (int32_t id : {0, 1}) {
+        for (int32_t id : {0, 1, 9}) {
             Guard h(pv);
             CHECK(h.begin(tools, nullptr, 0, err));
             CHECK(h.scan(broken, 9, 0) == -1);
@@ -37,8 +37,37 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
             int32_t tok = -1;
             Draws d{{6}, {}, {}};
             CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 6);
-            CHECK(!d.allows(0) && !d.allows(1) && d.allows(6));
+            CHECK(!d.masks.empty() && !d.allows(0) && !d.allows(1) && !d.allows(7) && !d.allows(9));
+            CHECK(!d.masks.empty() && d.allows(6) && d.allows(14));
+            const int32_t finish[] = {8, 9};
+            CHECK(h.scan(finish, 2, 0) == -1);
         }
+        // Keep all usable closing pieces. When bias excludes them all, the string can still grow.
+        for (bool block_both : {false, true}) {
+            Guard h(pv);
+            CHECK(h.begin(tools, nullptr, 0, err));
+            CHECK(h.scan(broken, 10, 0) == 9);
+            std::vector<float> bias(pv.vocab->size(), 0.0f);
+            bias[6] = -INFINITY;
+            if (block_both) bias[14] = NAN;
+            int32_t tok = -1;
+            Draws d{{block_both ? 7 : 14}, {}, {}};
+            CHECK(h.redraw(bias, d.draw(), d.read(), tok) == Redraw::drawn);
+            CHECK(!d.masks.empty() && d.allows(7) == block_both && (block_both || d.allows(14)));
+        }
+        // The schema still needs another character before a quote is legal.
+        const char* min_tools = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"wait":{"type":"string","minLength":5}},"required":["wait"]}}}],"tool_choice":"auto"})";
+        Guard longer(pv);
+        CHECK(longer.begin(min_tools, nullptr, 0, err));
+        CHECK(longer.scan(broken, 10, 0) == 9);
+        int32_t tok = -1;
+        Draws more{{7}, {}, {}};
+        CHECK(longer.redraw({}, more.draw(), more.read(), tok) == Redraw::drawn);
+        CHECK(!more.masks.empty() && more.allows(7) && !more.allows(6) && !more.allows(14));
+        CHECK(longer.scan(broken + 9, 1, 0) == 0);
+        Draws close{{14}, {}, {}};
+        CHECK(longer.redraw({}, close.draw(), close.read(), tok) == Redraw::drawn && tok == 14);
+        CHECK(!close.masks.empty() && !close.allows(7) && close.allows(14));
         for (const std::vector<int32_t>& seq : std::vector<std::vector<int32_t>>{
             {0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 9},
             {0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 9},
