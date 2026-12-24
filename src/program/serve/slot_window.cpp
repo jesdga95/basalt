@@ -119,6 +119,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.tokens = w.win.data();
     w.d.n_tokens = T;
     w.d.pos = sl.p;
+    w.d.output_remaining = sl.max_new - sl.produced;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
