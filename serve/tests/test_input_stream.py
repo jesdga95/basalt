@@ -193,7 +193,21 @@ class StreamingSession(unittest.TestCase):
         stream.close()
         evs = self.events(svc, stream)
         self.assertEqual([e[1]["chunks"] for e in evs if e[0] == "done"], [2])
-        self.assertEqual([list(r[0]) for r in engine.requests], [[1, 2], [1, 2, 3]])
+        self.assertEqual([list(r[0]) for r in engine.requests],
+                         [[1, 2], [1, 2, *list(tok.encode("ok")), 3]])   # the reply's ids continue the session
+
+    def test_an_ids_session_continues_after_its_reply(self):
+        tok = ByteTokenizer()
+        engine = SessionEngine(tok, ["one", "two"], max_context=4096)
+        svc = build(tok, engine)
+        stream = InputStream()
+        stream.push([ord("A")])                    # the text test's chunks "A" and "B" as token ids
+        stream.push([ord("B")])
+        stream.close()
+        evs = self.events(svc, stream, session="s")
+        self.assertEqual("".join(x for kind, x in evs if kind == "piece"), "onetwo")
+        self.assertEqual([list(r[0]) for r in engine.requests],
+                         [[ord("A")], [ord("A"), *list(tok.encode("one")), ord("B")]])   # A, the reply, then B
 
     def test_a_mixed_session_is_refused(self):
         svc, tok, engine = service()
