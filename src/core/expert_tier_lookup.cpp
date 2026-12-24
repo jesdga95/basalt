@@ -469,6 +469,13 @@ void ExpertTier::finish_cpu() {
 }
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    // Shared canonical RAM backing every expert (homes file == 0, so reads_ never opens): a victim picked here
+    // would overwrite another expert's canonical slot in the shared region. Unreachable while that holds; refuse
+    // the eviction refill rather than corrupt the region if the invariant ever breaks.
+    if (shared_held_) {
+        err = s_.name + ": shared RAM expert tier invariant broken (file refill reached with complete RAM backing)";
+        return false;
+    }
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
