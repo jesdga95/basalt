@@ -455,13 +455,17 @@ void InklingModel::fill_prefill_arena() {
     }
 }
 
+uint64_t InklingModel::peer_stride(int l) const {
+    const LayerWeights& w = layers_[(size_t) l];
+    return expert_stride(w.gu_type, w.d_type, w.expert_stride, kPeerSlotAlign);
+}
+
 model::PeerSpec InklingModel::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
     const size_t n_ram = spill_.ram.size();
     for (size_t i = 0; i < n_ram; ++i) {
-        const int l = spill_.ram[peer_ram_index(n_ram, i)].first;
-        s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
+        s.unit.push_back(peer_stride(spill_.ram[peer_ram_index(n_ram, i)].first));
     }
     s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
     return s;

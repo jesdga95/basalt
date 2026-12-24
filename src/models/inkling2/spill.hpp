@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +24,13 @@ namespace basalt::models::inkling2 {
 /// must hold finite values. A resident layer's are its allocation's neighbours; a spilled layer's would be the shared
 /// staging, which holds whatever layer copied there last.
 constexpr uint64_t kSlotGuard = 64 << 10;
+
+/// `blob` rounded up to whole blocks of each of its types (`blocks`: their bytes) and to `align` bytes: the products step from
+/// one expert to the next in whole blocks, so a stride that cuts a block would read every expert but the first out of place.
+inline uint64_t blob_stride(uint64_t blob, uint64_t align, std::initializer_list<uint64_t> blocks) {
+    for (const uint64_t b : blocks) align = std::lcm(align, b);
+    return (blob + align - 1) / align * align;
+}
 
 struct SpillPlan {
     /// [layer][expert] the expert's slot: the kept ones first in expert order, then the ones in RAM in expert order.

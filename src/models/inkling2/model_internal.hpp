@@ -8,9 +8,9 @@
 #include "models/inkling2/caches.hpp"
 #include "models/inkling2/model.hpp"
 #include "models/inkling2/plan_charge.hpp"
+#include "models/inkling2/spill.hpp"
 
 #include <cstdint>
-#include <numeric>
 
 namespace basalt::models::inkling2 {
 
@@ -23,12 +23,12 @@ constexpr uint64_t kCardSpare = (uint64_t) models::kInkling2Reserve.mib * kMiB; 
 // them, instantiated as compositions come, so the plan holds them beside the KV pool
 constexpr uint64_t kBatchGraphBytes = kBatchGraphMiB * kMiB;
 inline uint64_t batch_graphs_bytes(int n_sess) { return n_sess > 1 ? kBatchGraphBytes * model::BatchShared::graph_cap(n_sess) : 0; }
-// A blob's stride on the card: whole blocks of its gate/up type and of its down type, and 16 bytes, so a kernel can read
+// The second card's slots start on this many bytes.
+constexpr uint64_t kPeerSlotAlign = 256;
+// A blob's stride on the card: whole blocks of its gate/up type and of its down type, and `align` bytes, so a kernel can read
 // each expert's blocks in place (a layer's two types may differ: IQ gate/up over Q2_0 or IQ4_NL down).
-inline uint64_t expert_stride(int gu_type, int d_type, uint64_t blob) {
-    uint64_t unit = 16;
-    for (int t : {gu_type, d_type}) unit = std::lcm(unit, (uint64_t) ggml_type_size((ggml_type) t));
-    return (blob + unit - 1) / unit * unit;
+inline uint64_t expert_stride(int gu_type, int d_type, uint64_t blob, uint64_t align = 16) {
+    return blob_stride(blob, align, {(uint64_t) ggml_type_size((ggml_type) gu_type), (uint64_t) ggml_type_size((ggml_type) d_type)});
 }
 // The cached keys and values of one visit of layer `layer` for `context` positions (a sliding-window layer: its ring).
 // Under --kv nvfp4, the fixed-size sliding-window rings stay in FP8 while the context-scaling full visits use NVFP4.

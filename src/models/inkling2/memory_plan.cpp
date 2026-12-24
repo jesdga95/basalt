@@ -295,8 +295,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         s.deal = model::PeerDeal::Experts;
         const size_t n_ram = spill.ram.size();
         for (size_t i = 0; i < n_ram; ++i) {
-            const int l = spill.ram[peer_ram_index(n_ram, i)].first;
-            s.unit.push_back((stride[(size_t) l] + 255) / 256 * 256);
+            const ExpertLayer& el = pack.experts[(size_t) spill.ram[peer_ram_index(n_ram, i)].first];
+            s.unit.push_back(expert_stride(el.gu_type, el.d_type, el.blob_bytes, kPeerSlotAlign));
         }
         s.reserve = prompt_bytes(g) + kPeerSpare;
         std::vector<uint64_t> keep_b(ask.cards.size(), 0);

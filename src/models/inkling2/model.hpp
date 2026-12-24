@@ -241,7 +241,7 @@ public:
     /// peer_map(l) (a device array on that card) giving each expert's j or -1.
     int peer_n(int l) const { return peer_n_.empty() ? 0 : peer_n_[(size_t) l]; }
     uint8_t* peer_base(int l) const { return peer_->slot_ptr(peer_first_[(size_t) l]); }
-    uint64_t peer_stride(int l) const { return (layers_[(size_t) l].expert_stride + 255) / 256 * 256; }
+    uint64_t peer_stride(int l) const;
     const int32_t* peer_map(int l) const { return peer_map_[(size_t) l]; }
     /// The layer's CPU-held experts: the spill slots less the second card's, what a prompt chunk stages and the CPU computes.
     /// Reads `spill_`, not `layers_`: the layer weights are filled by `load_experts`, which runs after the peer prefill arena's verdict.

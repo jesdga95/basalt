@@ -443,6 +443,15 @@ int main() {
         };
         expect(cands == want, "peer dedup: copy_candidates excludes both existing copies and peer-held experts");
     }
+    {   // the second card's slots start on 256 bytes and its products step in whole blocks: the stride keeps both
+        const uint64_t nvfp4 = 144, blob = 4096 * nvfp4 + 16;
+        for (const uint64_t align : {uint64_t{16}, uint64_t{256}}) {
+            const uint64_t s = blob_stride(blob, align, {nvfp4, nvfp4});
+            expect(s >= blob && s % align == 0 && s % nvfp4 == 0, "stride: whole blocks on an aligned start");
+        }
+        const uint64_t mixed = blob_stride(blob, 256, {nvfp4, 34});
+        expect(mixed % 256 == 0 && mixed % nvfp4 == 0 && mixed % 34 == 0, "stride: whole blocks of both types");
+    }
     if (failures) return 1;
     std::printf("spill plan: ok\n");
     return 0;
