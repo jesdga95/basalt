@@ -39,6 +39,7 @@ void Prefill::release() {
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->history_copy) cudaStreamSynchronize(impl_->history_copy);
+    if (impl_->dq_s) cudaStreamSynchronize(impl_->dq_s);
     impl_->history_busy = false;
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
     impl_->peer_stage.release();
@@ -56,6 +57,17 @@ void Prefill::release() {
     }
     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
     if (impl_->history_copy) { cudaStreamDestroy(impl_->history_copy); impl_->history_copy = nullptr; }
+    for (int i = 0; i < DQ; ++i) {
+        if (impl_->dq_done[i]) { cudaEventDestroy(impl_->dq_done[i]); impl_->dq_done[i] = nullptr; }
+        if (impl_->dq_free[i]) { cudaEventDestroy(impl_->dq_free[i]); impl_->dq_free[i] = nullptr; }
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (impl_->dq_mx8_done[b]) { cudaEventDestroy(impl_->dq_mx8_done[b]); impl_->dq_mx8_done[b] = nullptr; }
+        if (impl_->dq_mx8_free[b]) { cudaEventDestroy(impl_->dq_mx8_free[b]); impl_->dq_mx8_free[b] = nullptr; }
+    }
+    if (impl_->dq_s) { cudaStreamDestroy(impl_->dq_s); impl_->dq_s = nullptr; }
+    impl_->dq_live = false;
+    impl_->dq_mx8_live = false;
     for (cudaEvent_t* ep : {&impl_->stage_available, &impl_->stage_append_done, &impl_->history_done})
         if (*ep) { cudaEventDestroy(*ep); *ep = nullptr; }
     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }

@@ -15,9 +15,9 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
-    if (use_mmq || mx8_l) {
+    if (use_mmq || mx8_l || stq_mx8_l) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
-        if (mx8_l) {   // the activations as MXFP8, once per token: the gate/up product reads a row's token
+        if (mx8_l || stq_mx8_l) {   // the activations as MXFP8, once per token: the gate/up product reads a row's token
             const Mx8Ptrs xp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
             mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, xp.xa, m.cs);
         } else if (!fp4_l) {
@@ -54,6 +54,7 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::flush() {
+    if (stq_mx8_l) return stq_mx8_flush();
     if (mx8_l) return mx8_flush();
     if (fp4_l) return fp4_flush();
     if (gg.n <= gg.first) return true;

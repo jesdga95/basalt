@@ -16,6 +16,8 @@ bool Prefill::Run::Chunk::Experts::execute() {
         if (!fp4_fused()) return false;
     } else if (mx8_flat_l) {
         if (!mx8_flat()) return false;
+    } else if (stq_mx8_flat_l) {
+        if (!stq_mx8_flat()) return false;
     } else {
         Group group(*this);
         if (!group.execute()) {
@@ -48,6 +50,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_
         err = "prefill: an expert is neither resident, streamed nor on the peer";
         return false;
     }
+    if (stq_mx8_l) return compute_stq_mx8(j, blob_dev, slot);
     if (mx8_l) return compute_mx8(j, blob_dev, slot);
     if (fp4_l) return compute_fp4(j, blob_dev, slot);
     if (use_mmq) return compute_mmq(j, blob_dev, slot);

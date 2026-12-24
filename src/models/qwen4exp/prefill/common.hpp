@@ -80,6 +80,8 @@ inline int ring_slots(size_t T) {
 // stream while the GEMMs of the one before still read theirs, so a slot is never written while it is being read.
 constexpr int DQ = 8;
 constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one half of the ring)
+// STQ-PAIR1 experts dequantized to MXFP8: experts one dequantizer launch covers, in two ping-pong banks.
+constexpr int kStqMx8Group = 16;
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 /// R: the prompt path's BF16 rows or the drafter pass's FP32 rows

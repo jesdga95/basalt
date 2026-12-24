@@ -144,6 +144,10 @@ struct Prefill::Impl {
     cudaStream_t dq_s = nullptr;
     cudaEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};
     bool dq_live = false;
+    // STQ-PAIR1 experts dequantized to MXFP8: two ping-pong banks of kStqMx8Group expert buffers on dq_s.
+    uint8_t* dq_mx8[2] = {};
+    cudaEvent_t dq_mx8_done[2] = {}, dq_mx8_free[2] = {};
+    bool dq_mx8_live = false;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies

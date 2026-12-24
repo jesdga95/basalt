@@ -35,7 +35,8 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 // the batch before still reading their half of the ring run beside it instead of ahead of it.
                 const auto L = basalt::kernels::exl3_expert_layout(gt, dt, f.n_embd, f.n_ff);
                 if (!m.dq_live) {
-                    if (cudaStreamCreateWithFlags(&m.dq_s, cudaStreamNonBlocking) != cudaSuccess) return false;
+                    if (m.dq_s == nullptr && cudaStreamCreateWithFlags(&m.dq_s, cudaStreamNonBlocking) != cudaSuccess)
+                        return false;
                     for (int i = 0; i < DQ; ++i)
                         if (cudaEventCreateWithFlags(&m.dq_done[i], cudaEventDisableTiming) != cudaSuccess ||
                             cudaEventCreateWithFlags(&m.dq_free[i], cudaEventDisableTiming) != cudaSuccess)

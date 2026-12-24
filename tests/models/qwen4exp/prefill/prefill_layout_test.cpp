@@ -6,18 +6,22 @@
 // expert source, a resident and a streamed KV, the ring depths, and BF16 or 8-bit hyper-connection matrices;
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
 // layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
-// CUDA device for the MMQ plan (exit 77 without).
+// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels), q2 (no
+// native layout, as in the IQ and Q2_0 packs) and stq (v8 mixed PAIR1 rates n = 24, 32, 48, 56 at 2048 x 512, 256
+// experts).  Needs a CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "models/qwen4exp/prefill/layout.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -30,22 +34,52 @@ using basalt::prefill::Prefill;
 
 constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20;
 
-bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
+bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, std::string& err) {
     if (mode == "q2") return true;   // no layout: the IQ and Q2_0 packs'
     std::ostringstream t;
+    if (mode == "stq") {
+        t << "# experts v8: test\n";
+        const int rates[4] = {24, 32, 48, 56};
+        uint64_t off = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const int gt0 = cpu::stq_pair_type_from_n(rates[0]);
+            const int dt0 = cpu::stq_pair_type_from_n(rates[0]);
+            cpu::NativeFmt f0;
+            if (!cpu::native_fmt(gt0, dt0, g.n_embd, g.n_ff, f0, err)) return false;
+            uint64_t maxb = 0;
+            for (int r : rates) {
+                const int gt = cpu::stq_pair_type_from_n(r), dt = cpu::stq_pair_type_from_n(r);
+                cpu::NativeFmt f;
+                if (!cpu::native_fmt(gt, dt, g.n_embd, g.n_ff, f, err)) return false;
+                maxb = std::max<uint64_t>(maxb, f.bytes);
+            }
+            t << l << ' ' << gt0 << ' ' << dt0 << ' ' << off << ' ' << maxb << ' ' << gt0 << '\n';
+            uint64_t layer_sum = 0;
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                const int r = rates[(size_t) (e % 4)];
+                const int gt = cpu::stq_pair_type_from_n(r), dt = cpu::stq_pair_type_from_n(r);
+                cpu::NativeFmt f;
+                if (!cpu::native_fmt(gt, dt, g.n_embd, g.n_ff, f, err)) return false;
+                t << "e " << l << ' ' << e << ' ' << gt << ' ' << dt << ' ' << gt << ' ' << f.bytes << '\n';
+                layer_sum += f.bytes;
+            }
+            off += layer_sum;
+        }
+        return cpu::expert_layout_load_text(t.str(), g.n_layers, g.n_expert, err, g.n_embd, g.n_ff);
+    }
     t << "# experts v6: test\n";
     uint64_t off = 0;
-    for (int64_t l = 0; l < layers; ++l) {
+    for (int64_t l = 0; l < g.n_layers; ++l) {
         int gt = kNvfp4, dt = kNvfp4;
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
         if (mode == "fused") { gt = kQ4K; dt = kIq4Nl; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
         cpu::NativeFmt f;
-        if (!cpu::native_fmt(gt, dt, 2560, 640, f, err)) return false;
+        if (!cpu::native_fmt(gt, dt, g.n_embd, g.n_ff, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';
-        off += f.bytes * 512;
+        off += f.bytes * (uint64_t) g.n_expert;
     }
-    return cpu::expert_layout_load_text(t.str(), layers, 512, err, 2560, 640);
+    return cpu::expert_layout_load_text(t.str(), g.n_layers, g.n_expert, err, g.n_embd, g.n_ff);
 }
 }  // namespace
 
@@ -57,8 +91,14 @@ int main(int argc, char** argv) {
     }
     const std::string mode = argc > 1 ? argv[1] : "nvfp4";
     basalt::core::ModelGeometry g;
+    if (mode == "stq") {
+        basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kMoeShape;
+        g.n_embd = 2048;
+        g.n_ff = 512;
+        g.n_expert = 256;
+    }
     std::string err;
-    if (!load_layout(mode, g.n_layers, err)) {
+    if (!load_layout(mode, g, err)) {
         std::printf("layout %s: %s\n", mode.c_str(), err.c_str());
         return 1;
     }
@@ -134,10 +174,11 @@ int main(int argc, char** argv) {
             (void) Prefill::bytes_needed(g, ss, T);   // (takes the model's sizes)
             using namespace basalt::prefill::detail;
             const uint64_t need = moe_set_bytes((size_t) T, g.n_expert, fused_layout((size_t) T, true), fp4_fused_layout((size_t) T, true));
-            const uint64_t rows = (uint64_t) T * 10 * (3 * 640 + 2560) * 4;
+            const uint64_t rows = (uint64_t) T * 10 * (3 * (uint64_t) g.n_ff + (uint64_t) g.n_embd) * 4;
             uint64_t used = 0, cap = 0;
             ++cases;
-            if ((mode == "fused" || mode == "kquant") && (need < rows || !Prefill::layout_fits(g, ss, T, true, &used, &cap, false))) {
+            if ((mode == "fused" || mode == "kquant" || mode == "stq") &&
+                (need < rows || !Prefill::layout_fits(g, ss, T, true, &used, &cap, false))) {
                 ++fails;
                 std::printf("  FAIL layout=%s T=%lld with adapted experts: the MoE half holds %llu bytes, the rows alone take %llu\n", mode.c_str(), (long long) T,
                             (unsigned long long) need, (unsigned long long) rows);
