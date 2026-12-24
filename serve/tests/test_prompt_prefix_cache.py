@@ -511,6 +511,125 @@ class TestPromptPrefixCache(unittest.TestCase):
         self.assertIsNotNone(uc.get("u1"))
         self.assertIsNotNone(uc.get("u3"))
 
+    def test_concurrent_tokenizer_switch_does_not_publish_stale_entry(self):
+        class _BlockingTok:
+            def __init__(self, token: int, block_text: str | None = None,
+                         entered: threading.Event | None = None,
+                         release: threading.Event | None = None):
+                self._token = token
+                self._block_text = block_text
+                self._entered = entered
+                self._release = release
+
+            def encode(self, text: str, parse_special: bool = True, plain=(), cuts=()) -> list[int]:
+                if self._block_text is not None and text == self._block_text:
+                    assert self._entered is not None and self._release is not None
+                    self._entered.set()
+                    assert self._release.wait(timeout=5.0), "encoder wait timed out"
+                return [self._token]
+
+        entered = threading.Event()
+        release = threading.Event()
+        tok_a = _BlockingTok(17, block_text="alpha", entered=entered, release=release)
+        tok_b = _BlockingTok(33)
+        cache = PromptPrefixCache(max_entries=8)
+        out_a: list[CachedTokenIds] = []
+        err_a: list[BaseException] = []
+
+        def run_a():
+            try:
+                out_a.append(cache.encode(tok_a, "alpha", plain=(), cuts=()))
+            except BaseException as exc:
+                err_a.append(exc)
+
+        t = threading.Thread(target=run_a)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(timeout=5.0))
+            got_beta = cache.encode(tok_b, "beta", plain=(), cuts=())
+            self.assertEqual(list(got_beta), [33])
+            self.assertEqual(got_beta.geni_str, "33")
+        finally:
+            release.set()
+            t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(err_a, [])
+        self.assertEqual(list(out_a[0]), [17])
+        self.assertEqual(out_a[0].geni_str, "17")
+
+        got_alpha_b = cache.encode(tok_b, "alpha", plain=(), cuts=())
+        self.assertEqual(list(got_alpha_b), [33])
+        self.assertEqual(got_alpha_b.geni_str, "33")
+
+    def test_concurrent_clear_does_not_repopulate_cleared_cache(self):
+        class _BlockingTok:
+            def __init__(self, token: int, block: bool = False,
+                         entered: threading.Event | None = None,
+                         release: threading.Event | None = None):
+                self._token = token
+                self._block = block
+                self._entered = entered
+                self._release = release
+
+            def encode(self, text: str, parse_special: bool = True, plain=(), cuts=()) -> list[int]:
+                if self._block:
+                    assert self._entered is not None and self._release is not None
+                    self._entered.set()
+                    assert self._release.wait(timeout=5.0), "encoder wait timed out"
+                return [self._token]
+
+        entered = threading.Event()
+        release = threading.Event()
+        tok_a = _BlockingTok(17, block=True, entered=entered, release=release)
+        cache = PromptPrefixCache(max_entries=8)
+        out_a: list[CachedTokenIds] = []
+        err_a: list[BaseException] = []
+
+        def run_a():
+            try:
+                out_a.append(cache.encode(tok_a, "alpha", plain=(), cuts=()))
+            except BaseException as exc:
+                err_a.append(exc)
+
+        t = threading.Thread(target=run_a)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(timeout=5.0))
+            cache.clear()
+        finally:
+            release.set()
+            t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(err_a, [])
+        self.assertEqual(list(out_a[0]), [17])
+        self.assertEqual(out_a[0].geni_str, "17")
+        self.assertEqual(len(cache._entries), 0)
+
+        tok_a2 = _BlockingTok(44)
+        got_after = cache.encode(tok_a2, "alpha", plain=(), cuts=())
+        self.assertEqual(list(got_after), [44])
+        self.assertEqual(got_after.geni_str, "44")
+
+    def test_data_uri_hash_cache_accounts_for_uri_string_bytes(self):
+        from serve.engine.media_file import DataUriHashCache
+        uc = DataUriHashCache(max_entries=16, max_bytes=120)
+        # Each key is 50 UTF-8 bytes and raw is 20 bytes -> 70 bytes per entry (fits 1, evicts on 2nd).
+        u1 = "data:image/png;base64," + ("A" * 28)
+        u2 = "data:image/png;base64," + ("B" * 28)
+        self.assertEqual(len(u1.encode("utf-8")), 50)
+        uc.put(u1, b"x" * 20, "h1")
+        self.assertEqual(uc._bytes, 70)
+        uc.put(u2, b"y" * 20, "h2")
+        self.assertIsNone(uc.get(u1))
+        self.assertIsNotNone(uc.get(u2))
+        self.assertEqual(uc._bytes, 70)
+        # Entry whose combined UTF-8 URI + raw exceeds max_bytes is skipped without evicting u2.
+        u_big = "data:image/png;base64," + ("C" * 120)
+        uc.put(u_big, b"z", "h3")
+        self.assertIsNone(uc.get(u_big))
+        self.assertIsNotNone(uc.get(u2))
+        self.assertEqual(uc._bytes, 70)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,12 +111,14 @@ class PromptPrefixCache:
         self._entries: OrderedDict[int, _Entry] = OrderedDict()
         self._next_id = 1
         self._tok = None
+        self._gen = 0
         self.hits = 0
         self.misses = 0
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._gen += 1
 
     def _find_best_prefix(self, prompt: str, plain: tuple[tuple[int, int], ...],
                           bounds: tuple[int, ...], clean_cut: list[bool],
@@ -191,6 +193,8 @@ class PromptPrefixCache:
             if self._tok is not tok:
                 self._entries.clear()
                 self._tok = tok
+                self._gen += 1
+            gen = self._gen
             best_entry, best_seg = self._find_best_prefix(prompt, plain_t, bounds, clean_cut, counts_t, img_spec)
             if (best_entry is not None and best_seg == len(bounds) - 1
                     and best_seg == len(best_entry.bounds) - 1
@@ -276,11 +280,12 @@ class PromptPrefixCache:
             geni_str=base_geni,
         )
         with self._lock:
-            eid = self._next_id
-            self._next_id += 1
-            self._entries[eid] = entry
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            if self._tok is tok and self._gen == gen:
+                eid = self._next_id
+                self._next_id += 1
+                self._entries[eid] = entry
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
 
         if tail_ids:
             full_ids = base_ids + list(tail_ids)

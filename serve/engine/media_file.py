@@ -23,31 +23,38 @@ def trim_raw_keys(raw_keys: dict[str, str], max_entries: int = 512) -> None:
 
 
 class DataUriHashCache:
-    """Bounded LRU caching decoded bytes + SHA-256 prefix for exact `data:` URIs."""
+    """Bounded LRU caching decoded bytes + SHA-256 prefix for exact `data:` URIs.
+
+    `max_bytes` counts both the UTF-8 size of each retained URI key and the decoded
+    raw image bytes (`len(source.encode("utf-8")) + len(raw)`). Small fixed per-entry
+    object overhead and the 32-char hash prefix are bounded by `max_entries`.
+    """
 
     def __init__(self, max_entries: int = 64, max_bytes: int = 64 << 20):
         self._max_entries = max_entries
         self._max_bytes = max_bytes
-        self._cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[bytes, str, int]] = OrderedDict()
         self._bytes = 0
 
     def get(self, source: str) -> tuple[bytes, str] | None:
         hit = self._cache.get(source)
         if hit is not None:
             self._cache.move_to_end(source)
-        return hit
+            return hit[0], hit[1]
+        return None
 
     def put(self, source: str, raw: bytes, rkey: str) -> None:
-        if len(raw) > 16 << 20:
+        entry_bytes = len(source.encode("utf-8")) + len(raw)
+        if entry_bytes > (16 << 20) or entry_bytes > self._max_bytes:
             return
         old = self._cache.pop(source, None)
         if old is not None:
-            self._bytes -= len(old[0])
-        self._cache[source] = (raw, rkey)
-        self._bytes += len(raw)
+            self._bytes -= old[2]
+        self._cache[source] = (raw, rkey, entry_bytes)
+        self._bytes += entry_bytes
         while len(self._cache) > self._max_entries or self._bytes > self._max_bytes:
             _, evicted = self._cache.popitem(last=False)
-            self._bytes -= len(evicted[0])
+            self._bytes -= evicted[2]
 
 
 def read_cached_raw(obj, source: str, allowed, load_fn) -> tuple[bytes, str | None]:
