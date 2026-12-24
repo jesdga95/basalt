@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 // then ((h0 + h1) + (h2 + h3)) * row scale.  The chains are independent, so a CTA walks K chain after chain (h, then q,
 // then the chain's chunks): one running chain per output, its h sum, and the finished pair (h0 + h1) and h2.
 //
-// A CTA takes BM rows by BN tokens (blockIdx.y the token tile) in four warps of (BM / 2) x (BN / 2); each step stages a
+// A CTA takes BM rows by BN tokens (blockIdx.x the token tile) in WM x WN warps; each step stages a
 // chain's 128-byte piece of K (four blocks) for the rows and the tokens in shared memory (cp.async, kStages deep), and
 // each block is one m16n8k32 per fragment.  The dot leaves the MMA biased by 1.5 * 2^23 (its accumulator input), so the
 // float it is in is one subtraction away and exact (|dot| <= 32 * 127 * 127 < 2^22).
@@ -366,6 +366,12 @@ DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, cons
     // order so fewer waves launch on smaller SM counts while adjacent token tiles share weights in L2.
     if (rows >= 4096 && by128) return ncols <= 32 ? DenseSkMmaPlan{128, 32, 4} : DenseSkMmaPlan{128, 64, 2};
     if (ncols <= 64 || (rows < 2048 && ncols <= 128)) return DenseSkMmaPlan{32, 32, 4};
+    // For out, keep the wide tile when its grid covers the SMs. Otherwise split short windows into
+    // more CTAs, or use deeper staging and fewer activation reloads for longer windows.
+    if (n_in == 4096 && n_out0 == 2048 && n_out1 == 0) {
+        const auto ctas = (rows / 64) * ((ncols + 63LL) / 64);
+        if (ctas < sm) return ncols <= 128 ? DenseSkMmaPlan{32, 32, 4} : DenseSkMmaPlan{128, 32, 4};
+    }
     return DenseSkMmaPlan{64, 64, 2};
 }
 

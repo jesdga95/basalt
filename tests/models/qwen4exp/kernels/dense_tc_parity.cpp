@@ -697,7 +697,7 @@ bool i8_dispatch_check(int active_sms) {
         return p.bm == bm && p.bn == bn && p.st == st;
     };
     bool ok = true;
-    for (int sms : {36, 48, 170, active_sms}) {
+    for (int sms : {36, 48, 64, 65, 96, 97, 128, 129, 170, active_sms}) {
         // q I8ROW and qkv I8ROW (2048 -> 8192): must keep BM=128 at both T=32 and T=64 (never 1-CTA/SM BM=64).
         for (int n_out : {8192}) {
             ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 16, n_out, 0, x16, sms), 128, 32, 4);
@@ -717,7 +717,16 @@ bool i8_dispatch_check(int active_sms) {
         const int out32_st = sms <= 64 ? 4 : 0;
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 32, 2048, 0, x16, sms), out32_bm, out32_bm, out32_st);
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 64, 2048, 0, x16, sms), 32, 32, 4);
-        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 128, 2048, 0, x16, sms), 64, 64, 2);
+        // A 64x64 grid covers 64, 96 or 128 SMs at these widths. Check both sides of each transition.
+        for (int t : {65, 128}) {
+            const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms);
+            ok = ok && (sms > 64 ? eq(p, 32, 32, 4) : eq(p, 64, 64, 2));
+        }
+        for (int t : {129, 192, 193, 224, 256}) {
+            const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms);
+            ok = ok && (sms > (t <= 192 ? 96 : 128) ? eq(p, 128, 32, 4) : eq(p, 64, 64, 2));
+        }
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 224, 2048, 0, x4, sms), 0, 0, 0);
         // kv (2048 -> 512) and unaligned activations: fallback to dense_sk<1..8> when needed.
         if (sms >= 36) ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 512, 0, x16, sms), 0, 0, 0);
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, 512, 0, x16, sms), 32, 32, 4);
@@ -727,7 +736,7 @@ bool i8_dispatch_check(int active_sms) {
     }
     const auto q32 = basalt::kernels::dense_sk_mma_plan(2048, 32, 8192, 0, x16, active_sms);
     const auto q64 = basalt::kernels::dense_sk_mma_plan(2048, 64, 8192, 0, x16, active_sms);
-    std::printf("I8ROW q/qkv dispatch (sms=%d): T=32 -> %dx%d st%d, T=64 -> %dx%d st%d  %s\n",
+    std::printf("I8ROW dispatch: q/qkv (sms=%d): T=32 -> %dx%d st%d, T=64 -> %dx%d st%d  %s\n",
                 active_sms, q32.bm, q32.bn, q32.st, q64.bm, q64.bn, q64.st, ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -761,7 +770,8 @@ int main(int argc, char** argv) {
     }
     bool ok = true;
     if (!only_bench) {
-        if (!pair_only && (parity_pick == nullptr || match_cases("q I8ROW", parity_pick) || match_cases("qkv I8ROW", parity_pick))) {
+        if (!pair_only && (parity_pick == nullptr || match_cases("q I8ROW", parity_pick) || match_cases("qkv I8ROW", parity_pick) ||
+                           match_cases("out I8ROW", parity_pick))) {
             int sms = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             ok = i8_dispatch_check(sms) && ok;
