@@ -144,13 +144,43 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         const std::vector<core::ConversationKv> head_kv(kv.begin() + (ptrdiff_t) at, kv.end());
         if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
     }
+    cells_restored(positions);
+    return {};
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || !copies_cells() || !ops_ || !src->ops_ ||
+        positions <= 0 || positions > src->kv_valid_)
+        return false;
+    for (int c = 0; c < nc_; ++c)
+        if (!op_[c] || !src->op_[c]) return false;
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Error, "deepseek41: invalid source for slot checkpoint"};
+    const auto& src = static_cast<const Session&>(from);
+    std::string err;
+    if (!ensure_positions(positions, err)) return {model::Status::Error, err};
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[c]->copy_prefix(*src.op_[c], positions, src.stream_on(c), stream_on(c), err)) {
+            kv_valid_ = 0;
+            return {model::Status::Error, err.empty() ? "deepseek41: copying a slot checkpoint failed" : err};
+        }
+    }
+    cells_restored(positions);
+    return {};
+}
+
+void Session::cells_restored(int64_t positions) {
     kv_valid_ = positions;
     feat_n_ = 0;
     staged_ = false;
     last_drawn_.drawn = false;
     has_sampling_ = false;
     if (drafter_) drafter_->reset(dwin_);
-    return {};
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
