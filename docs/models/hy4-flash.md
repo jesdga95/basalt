@@ -12,6 +12,12 @@ and matching `--hf-dir`. To include DFly2.1, pass `--dfly` the last shard of
 prefix in the GGUF name or filename. For generic names set `--name` explicitly. Full-model inference and image
 processing have yet to be validated.
 
+To save intermediate disk space during `--nvfp4` conversion, the BF16 GGUF can omit **all** routed expert
+matrices. Keep the routers and shared experts. Pass the original BF16 checkpoint as `--hf-dir` for both
+conversion and `--verify`. Basalt reads each expert's gate and up halves from the fused `gate_up_proj` and
+the matching `down_proj` from the checkpoint, then applies the same NVFP4 rounding as for a complete GGUF.
+The source files must come from the same checkpoint revision. A partially populated expert set fails conversion.
+
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
 projector and the DFly2 drafter:
 

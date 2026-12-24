@@ -205,7 +205,7 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, hf_dir=None) -> bool:
     """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
     `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
     process working set also gets that hard maximum."""
@@ -217,7 +217,7 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
         if max_ram is not None:
             raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")
         import hy4flash_bf16
-        return hy4flash_bf16.verify(pack, first_gguf, workers)
+        return hy4flash_bf16.verify(pack, first_gguf, workers, hf_dir)
     with _working_set_cap(max_ram):
         return _verify(pack, first_gguf, workers, max_ram, m, meta)
 

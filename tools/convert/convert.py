@@ -827,7 +827,7 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)

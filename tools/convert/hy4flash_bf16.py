@@ -92,15 +92,36 @@ def bf16_values(buf) -> np.ndarray:
     return S._bf16_to_f32(np.frombuffer(buf, dtype="<u2"))
 
 
+def checkpoint_experts(ck, layer):
+    """Views of BF16 [expert, gate then up, input] and [expert, input, intermediate], without a GGUF copy."""
+    count = ck.text["n_routed_experts"]
+    rows, cols = ck.text["moe_intermediate_size"], ck.text["routed_expert_hidden_size"]
+    if min(count, rows, cols) <= 0:
+        raise S.ConvertError("invalid Hy4-flash expert geometry")
+
+    def matrix(role, shape):
+        name = f"model.layers.{layer}.mlp.experts.{role}_proj"
+        if name not in ck.t:
+            raise S.ConvertError(f"missing {name} in --hf-dir")
+        path, off, dtype, actual, size = ck.t[name]
+        if dtype != "BF16" or actual != shape or size != 2 * count * shape[1] * shape[2]:
+            raise S.ConvertError(f"{name} must be BF16 {shape}, got {dtype} {actual} ({size} bytes)")
+        return path, off
+
+    fused, at = matrix("gate_up", [count, 2 * rows, cols])
+    down, start = matrix("down", [count, cols, rows])
+    return [(fused, at, rows, cols, 2), (fused, at + rows * cols * 2, rows, cols, 2), (down, start, cols, rows, 1)]
+
+
 def _expert_job(args):
     """Blobs of experts [e0, e1) of one layer: each [gate | up | down] NVFP4 blocks and the FP32 scale tail."""
-    mats, e0, e1 = args             # mats: three (path, offset, rows, cols) of the whole [expert, rows, cols] tensors
+    mats, e0, e1 = args             # stride is in matrices, two for interleaved gate/up
     out = []
     for e in range(e0, e1):
         tail = []
-        for path, off, rows, cols in mats:
+        for path, off, rows, cols, stride in mats:
             nb = rows * cols * 2
-            u = np.frombuffer(pread(path, off + e * nb, nb), dtype="<u2")
+            u = np.frombuffer(pread(path, off + e * stride * nb, nb), dtype="<u2")
             x = S._bf16_to_f32(u).reshape(rows, cols)
             if not np.isfinite(x).all():
                 return f"expert {e}: a non-finite value"
@@ -181,18 +202,36 @@ def die_on(x):
 class Plan:
     """What the pack holds, from the BF16 GGUF's tensor table alone."""
 
-    def __init__(self, model: S.SourceModel, q6k: bool):
+    def __init__(self, model: S.SourceModel, q6k: bool, hf_dir=None):
         self.model, self.q6k = model, q6k
         T = {n: w[1] for n, w in model.where.items()}
-        self.paths = {n: w[2] for n, w in model.where.items()}
-        exps = sorted(int(m.group(1)) for n in T if (m := re.fullmatch(r"blk\.(\d+)\.ffn_gate_exps\.weight", n)))
+        exps = sorted(int(m.group(1)) for n in T if (m := re.fullmatch(r"blk\.(\d+)\.ffn_gate_inp\.weight", n)))
         if not exps:
-            raise S.ConvertError("the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)")
+            raise S.ConvertError("the model has no expert routers")
+        ck = None
+        if not any(S.is_expert(n) for n in T):
+            if not hf_dir:
+                raise S.ConvertError("the GGUF has no routed experts, supply their BF16 checkpoint with --hf-dir")
+            ck = C.Checkpoint(hf_dir)
+            if ck.config.get("model_type") != "hy_v4_flash" or exps != list(range(1, ck.text["num_hidden_layers"])):
+                raise S.ConvertError("the GGUF routers do not match the Hy4-flash checkpoint")
+        self.mats = {}
+        self.expert_paths = set()
         self.layers = exps
         self.n_expert = int(T[f"blk.{exps[0]}.ffn_gate_inp.weight"].shape[1])
+        if ck and self.n_expert != ck.text["n_routed_experts"]:
+            raise S.ConvertError("router expert count differs from --hf-dir")
         self.dims = None
         for l in exps:
+            if int(T[f"blk.{l}.ffn_gate_inp.weight"].shape[1]) != self.n_expert:
+                raise S.ConvertError(f"layer {l}: inconsistent router width")
+            if ck:
+                self.mats[l] = checkpoint_experts(ck, l)
+                self.expert_paths.update(m[0] for m in self.mats[l])
+                self.dims = [(m[2], m[3]) for m in self.mats[l]]
+                continue
             dims = []
+            self.mats[l] = []
             for r in ROLES:
                 t = T.get(f"blk.{l}.ffn_{r}_exps.weight")
                 if t is None:
@@ -200,6 +239,8 @@ class Plan:
                 if t.type_name != "BF16" or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert:
                     raise S.ConvertError(f"{t.name} is {t.type_name} {list(t.shape)}; expected BF16 [cols, rows, {self.n_expert}]")
                 dims.append((int(t.shape[1]), int(t.shape[0])))
+                path, off, _ = model.abs_range(t.name)
+                self.mats[l].append((path, off, *dims[-1], 1))
             if self.dims not in (None, dims):
                 raise S.ConvertError(f"layer {l}: the expert matrices differ in shape from layer {exps[0]}'s")
             self.dims = dims
@@ -237,9 +278,7 @@ class Plan:
 
     # -- experts
     def expert_jobs(self, l):
-        names = [f"blk.{l}.ffn_{r}_exps.weight" for r in ROLES]
-        mats = [(self.model.abs_range(n)[0], self.model.abs_range(n)[1], rows, cols)
-                for n, (rows, cols) in zip(names, self.dims)]
+        mats = self.mats[l]
         return [(mats, e, min(e + EXPERTS_PER_JOB, self.n_expert)) for e in range(0, self.n_expert, EXPERTS_PER_JOB)]
 
     def expert_chunks(self, pool):
@@ -349,7 +388,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         ARCH.check(kv, own)
         hf_meta = ARCH.hf_meta(hf_dir)
         check_tokenizer(kv, hf_dir)
-        plan = Plan(model, q6k)
+        plan = Plan(model, q6k, hf_dir)
         dense = plan.dense()
     except (S.ConvertError, KeyError) as e:
         raise SystemExit(f"convert: {e}")
@@ -411,6 +450,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
             kv["general.architecture"] = ARCH.name
             kv.pop("general.file_type", None)
             sources = [source_record(p) for p in model.paths + [x for x in (mmproj, dfly) if x is not None]]
+            sources.extend(source_record(p) for p in sorted(plan.expert_paths))
             sources += [{"path": f"hf/{n}", "size": (hf_dir / n).stat().st_size,
                          "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
                         for n in ("config.json", "LICENSE", "tokenizer.json", "chat_template.jinja")]
@@ -425,7 +465,8 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
                 **ARCH.meta_extra(kv, {n: t for n, t in tensors.items() if n != ENGRAM_TENSOR}, own),
                 "vision": vision,
                 "quantized_from": {
-                    "source": "BF16 GGUF", "experts": "NVFP4: per matrix tensor scale amax / (6 x 448), per 16 values the "
+                    "source": "BF16 GGUF + BF16 safetensors experts" if plan.expert_paths else "BF16 GGUF",
+                    "experts": "NVFP4: per matrix tensor scale amax / (6 x 448), per 16 values the "
                     "UE4M3 scale of least squared error among half to four times amax / 6 (as the 27B pack); blobs "
                     "[gate | up | down] and the FP32 tail {s_gate, s_up, s_down, 0}",
                     "dense": "Q6_K (least-squares 16-value group scales) where Q6K_TARGETS names the tensor and rows are whole "
@@ -474,7 +515,7 @@ def compare(section: np.ndarray, at: int, chunks, what: str, bad) -> int:
     return at
 
 
-def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, hf_dir=None) -> bool:
     """Every section's SHA-256, then each section's bytes against the roundings of the source, repeated."""
     t0 = time.time()
     problems: list[str] = []
@@ -492,7 +533,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         ggufs = [Path(p) for p in first_gguf]
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
     model = S.SourceModel(paths, frozenset())
-    plan = Plan(model, q["dense_variant"] == "Q6_K")
+    plan = Plan(model, q["dense_variant"] == "Q6_K", hf_dir)
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(model.where)} tensors")
     for n in m.names():
         off, size = m.section(n)

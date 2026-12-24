@@ -117,6 +117,7 @@ class Hy4FlashBf16Test(unittest.TestCase):
         self.src[H.ENGRAM_TENSOR] = self.table
         g.add_raw(H.ENGRAM_TENSOR, [WIDTH, TABLE_ROWS], "BF16", self.table)
         self.gguf = g.write(self.t / "hy-bf16.gguf")
+        self.writer = g
         self.hf = self.t / "hf"
         self.hf.mkdir()
         (self.hf / "LICENSE").write_text("Tencent Hy License, Version 1.0\n")
@@ -166,6 +167,39 @@ class Hy4FlashBf16Test(unittest.TestCase):
     def tensor(self, m, meta, name):
         e = meta["tensors"][name]
         return m.read("gguf")[e["offset"]:e["offset"] + e["bytes"]], e
+
+    def test_checkpoint_experts_match_separate_gguf_projections(self):
+        cfg = self.hf / "config.json"
+        conf = json.loads(cfg.read_text())
+        conf["text_config"].update(n_routed_experts=N_EXPERT, num_hidden_layers=3,
+                                   moe_intermediate_size=128, routed_expert_hidden_size=64)
+        cfg.write_text(json.dumps(conf))
+        g = self.writer
+        g.tensors = [t for t in g.tensors if not S.is_expert(t.name)]
+        backbone = g.write(self.t / "Hy4.1-flash-BF16.gguf")
+        for layer in (1, 2):
+            mats = []
+            for role in H.ROLES:
+                shape = (N_EXPERT, 64, 128) if role == "down" else (N_EXPERT, 128, 64)
+                data = np.frombuffer(bf16_bytes(self.rng.standard_normal(shape).astype(np.float32)), "<u2").reshape(shape)
+                mats.append(data)
+                g.add_raw(f"blk.{layer}.ffn_{role}_exps.weight", list(reversed(shape)), "BF16", data.tobytes())
+            for i, (role, data) in enumerate((("gate_up", np.concatenate(mats[:2], axis=1)), ("down", mats[2]))):
+                name = f"model.layers.{layer}.mlp.experts.{role}_proj"
+                header = json.dumps({name: dict(dtype="BF16", shape=data.shape, data_offsets=[0, data.nbytes])}).encode()
+                path = self.hf / f"model-{2 * layer - 1 + i:05}-of-00004.safetensors"
+                path.write_bytes(len(header).to_bytes(8, "little") + header + data.tobytes())
+        full = g.write(self.t / "full.gguf")
+        reference = self.build(gguf=[str(full)])
+        out = self.t / "mixed.basalt"
+        convert.convert_bf16(self.args(gguf=[str(backbone)], out=str(out)))
+        pack = ModelFile(str(out))
+        for section in ("experts", "experts.layout", "dense", "gguf", "engram"):
+            self.assertEqual(pack.read(section), reference.read(section), section)
+        self.assertTrue(verify_pack.verify(str(out), str(backbone), 2, hf_dir=self.hf))
+        path.unlink()
+        with self.assertRaisesRegex(SystemExit, "missing .*down_proj"):
+            convert.convert_bf16(self.args(gguf=[str(backbone)], out=str(self.t / "missing.basalt")))
 
     def test_hy41_target_without_drafter(self):
         self.gguf = self.gguf.rename(self.t / "Hy4.1-flash-BF16.gguf")
