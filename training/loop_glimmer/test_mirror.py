@@ -6,6 +6,13 @@ Run from the repo root:
 
 from __future__ import annotations
 
+if __package__ in (None, ""):  # `unittest discover -s training/loop_glimmer`
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "training.loop_glimmer"
+
 import math
 import unittest
 from dataclasses import replace

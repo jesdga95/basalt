@@ -11,6 +11,13 @@ table) and two tiny vectors: its 14.59 GiB of text weights are never loaded here
 
 from __future__ import annotations
 
+if __package__ in (None, ""):  # `unittest discover -s training/loop_glimmer`
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "training.loop_glimmer"
+
 import json
 import math
 import os
