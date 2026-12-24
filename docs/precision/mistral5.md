@@ -84,8 +84,8 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
-card in the same way as the main card's.
+`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and run the same
+kernels on the second card, with the input-rounding difference described above.
 
 ## Tensor mode
 
