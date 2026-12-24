@@ -22,6 +22,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -266,6 +267,45 @@ struct Setup {
         return o;
     }
 };
+
+// native_expert_hidden's rows are the ones the call's down product read: that product again from them, entry by entry
+void check_hidden(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
+    constexpr int kT = 4, kCap = 24, kBlobs = 6;
+    Setup S(gu, dt, H, FF, kT, kCap, kBlobs, rng, s);
+    std::vector<int> blob, sizes;
+    std::vector<int32_t> tk, ds;
+    for (int e = 0; e < kCap; ++e) { tk.push_back((int32_t) (rng() % kT)); ds.push_back(kCap - 1 - e); }
+    for (int b = 0; b < kBlobs; ++b) { blob.push_back(kBlobs - 1 - b); sizes.push_back(kCap / kBlobs); }
+    S.plan_exact(blob, sizes, tk, ds, 0);
+    const size_t row = (size_t) (FF / 32) * 36;
+    uint8_t* hq = dalloc<uint8_t>((size_t) kCap * row);
+    float* y = dalloc<float>((size_t) kCap * H);
+    double worst = 0;
+    for (const bool v1 : {true, false}) {
+        k::native_grouped_set_v1(v1);
+        S.call(0, s);
+        k::native_grouped_set_v1(false);
+        const float* h = k::native_expert_hidden(S.L, S.scr, S.cap, s);
+        if (h == nullptr) { std::printf("hidden rows %s/%s: none  FAIL\n", name_of(gu), name_of(dt)); ++g_fail; break; }
+        k::quantize_q8_1_rows(h, kCap, FF, hq, s);
+        for (int e = 0; e < kCap; ++e)
+            k::native_mmvq(dt, S.blobs + S.slot * (size_t) blob[(size_t) (e / (kCap / kBlobs))] + S.L.down_off, hq + (size_t) e * row,
+                           y + (size_t) ds[(size_t) e] * H, (int) FF, (int) H, 1, s);
+        ck(cudaStreamSynchronize(s), "hidden");
+        std::vector<float> a((size_t) kCap * H), b(a.size());
+        ck(cudaMemcpy(a.data(), S.out, a.size() * 4, cudaMemcpyDeviceToHost), "out");
+        ck(cudaMemcpy(b.data(), y, b.size() * 4, cudaMemcpyDeviceToHost), "again");
+        double d2 = 0, r2 = 0;
+        for (size_t i = 0; i < a.size(); ++i) { d2 += ((double) a[i] - b[i]) * ((double) a[i] - b[i]); r2 += (double) a[i] * a[i]; }
+        worst = std::max(worst, r2 > 0 ? std::sqrt(d2 / r2) : 1.0);
+    }
+    const bool ok = worst < 1e-5;
+    std::printf("hidden rows %s/%s %lldx%lld: the down product from them, rms diff / rms %.1e%s\n", name_of(gu), name_of(dt), (long long) H,
+                (long long) FF, worst, ok ? "" : "  FAIL");
+    g_fail += !ok;
+    cudaFree(hq);
+    cudaFree(y);
+}
 
 // the largest |got - ref| / |ref| over the floats both have finite (ref != 0), to tell rounding from a wrong result
 double max_rel(const std::vector<uint32_t>& ref, const std::vector<uint32_t>& got) {
@@ -824,6 +864,7 @@ int main(int argc, char** argv) {
     check(40, 40, 2560, 640, s, rng);
     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
         for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
+    for (const auto& [gu, dt] : {std::pair{21, 20}, {12, 8}, {22, 42}}) check_hidden(gu, dt, 2560, 640, s, rng);
     check(21, 23, 2560, 768, s, rng);
     check(18, 20, 2560, 640, s, rng);
     check(18, 20, 512, 256, s, rng, 12);                                // groups of more than 8 entries

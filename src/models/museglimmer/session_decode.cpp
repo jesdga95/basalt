@@ -173,7 +173,8 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
-    stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data());
+    stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
+    if (adapted_) key.push_back(1);
     if (m_.kv_host_vmm()) {
         for (int i = 0; i < v.n; ++i) {
             key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
