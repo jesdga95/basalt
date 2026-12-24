@@ -60,7 +60,10 @@ void dequant_row(const uint8_t* row, int bpr, float* out) {
     }
 }
 
-int level(float w, float sh) { return std::min(3, std::max(0, (int) std::floor(w / sh + 2.0f))); }
+int level(float w, float sh) {
+    if (sh == 0.0f) return 2;   // A rounded-zero step reconstructs every level as zero.
+    return std::min(3, std::max(0, (int) std::floor(w / sh + 2.0f)));
+}
 
 // head_proxy.cuh's fit_group<true> on the CPU: the levels and the stored scale
 float fit_group(const float* w, int* q) {
