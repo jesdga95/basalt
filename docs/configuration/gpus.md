@@ -347,7 +347,7 @@ projections need the heads, KV heads and MLP width to be even, and `n_embd`, the
 the local feed-forward width (`(n_ff / 2)`) to be multiples of 256. STQ-Trellis and 8-bit (MXFP8) packs run on one card or with
 `--gpu-mode split` only, not tensor. With CUDA peer access both ways the cards write their partial sums straight into each
 other's VRAM, else through page-locked memory; at the start it copies test data over each pair's direct link first, and a pair
-that returns wrong data is named in a warning and uses host memory. The partial sums cross as int8 rows with a BF16 scale per
+that returns wrong data is named in a warning and uses host memory. The partial sums cross as 10-bit codes with a BF16 scale per
 32 values, a prompt's attention as NVFP4 rows. The two cards' partial sums meet with a different rounding, so the output is not
 bitwise against one card.
 

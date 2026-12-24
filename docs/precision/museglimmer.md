@@ -78,16 +78,15 @@ whole product. With CUDA peer access both ways the cards write their rows straig
 page-locked memory otherwise; at the start it copies test data over each pair's direct link first, and a pair that returns
 wrong data is named in a warning and uses host memory. The tensor path is opt-in, not the default.
 
-On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 0`, decode), measured while decode's sums still
-crossed as BF16:
+On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 0`, decode):
 
 | | mean KLD | top-1 | PPL ratio |
 | --- | ---: | ---: | ---: |
 | split | 0.049224 +- 0.001199 | 93.0982% +- 0.1626% | 1.070625 +- 0.001895 |
-| tensor | 0.049284 +- 0.001203 | 93.0954% +- 0.1624% | 1.070774 +- 0.001910 |
+| tensor | 0.049240 +- 0.001202 | 93.0852% +- 0.1635% | 1.070621 +- 0.001900 |
 
-Paired tensor minus split: KLD +0.000060 +- 0.000079, about 0.1% of the split KLD; top-1 -0.0028% +- 0.0226%
-(-0.000028 +- 0.000226 as fractions). That is the measured cost of the opt-in tensor path; it is not lossless against split.
+Paired tensor minus split: KLD +0.000016 +- 0.000090, top-1 -0.0130% +- 0.0213% (-0.000130 +- 0.000213 as fractions). Both
+are zero within their error bars. The two modes still round differently, so their outputs are not bitwise the same.
 
 ## Quality suite
 
