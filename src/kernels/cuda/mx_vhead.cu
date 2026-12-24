@@ -64,7 +64,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint
 // Cooperative 16-warp (WPB=16) exact 16-row x up-to-8-column MXFP8 product, matching native_mxfp8_mmvq's 8-logical-warp
 // 4-chain reduction tree bit-for-bit.  Only entries whose 8-bit column mask enables `col` are written back to `y`
 // (column c at y + c ld_y).
-template <int N_IN>
+template <int N_IN, int Unroll = 4>
 __device__ __forceinline__ void mx_rescore_group16(const uint8_t* __restrict__ w_base,
                                                    const uint32_t* __restrict__ x_u32, float* __restrict__ y,
                                                    int64_t ld_y, int c0, int sc, const uint32_t* __restrict__ list,
@@ -87,7 +87,7 @@ __device__ __forceinline__ void mx_rescore_group16(const uint8_t* __restrict__ w
     const uint32_t* x1 = 2 * t + 1 < sc ? x_u32 + (int64_t) (c0 + 2 * t + 1) * XWORDS : nullptr;
     float acc[2][4] = {};
     constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 4
+#pragma unroll Unroll
     for (int m = 0; m < (NB + 15) / 16; ++m) {
         const int u = wp + 16 * m;
         if (u >= NB) break;
@@ -552,6 +552,86 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
 #endif
 }
 
+// Append up to four rows per lane. Each entry carries its column mask in the high byte.
+// Return whether another full step could overflow the general scan's list.
+__device__ __forceinline__ bool mx_vrescore_list(const float* y, int64_t ld_y, int r4, int n4, int sc_from, int sc,
+                                                  int c0, const float* thr, int lane, uint32_t* list, unsigned& count) {
+    uint32_t cm0 = 0u, cm1 = 0u, cm2 = 0u, cm3 = 0u;
+    if (r4 < n4) {
+        for (int col = sc_from; col < sc; ++col) {
+            const float th = thr[col];
+            const float4 v = __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * (size_t) ld_y) + r4);
+            const uint32_t bit = 1u << col;
+            if (v.x >= th) cm0 |= bit;
+            if (v.y >= th) cm1 |= bit;
+            if (v.z >= th) cm2 |= bit;
+            if (v.w >= th) cm3 |= bit;
+        }
+    }
+    const int cnt = (cm0 != 0u) + (cm1 != 0u) + (cm2 != 0u) + (cm3 != 0u);
+    int pre = cnt;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int u = __shfl_up_sync(0xffffffffu, pre, o);
+        if (lane >= o) pre += u;
+    }
+    const int wtot = __shfl_sync(0xffffffffu, pre, 31);
+    bool full = false;
+    if (wtot > 0) {
+        unsigned base = 0;
+        if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
+        base = __shfl_sync(0xffffffffu, base, 31);
+        full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * VRESCORE);
+        base += (unsigned) (pre - cnt);
+        if (cm0 != 0u) list[base++] = (cm0 << 24) | (uint32_t) (4 * r4 + 0);
+        if (cm1 != 0u) list[base++] = (cm1 << 24) | (uint32_t) (4 * r4 + 1);
+        if (cm2 != 0u) list[base++] = (cm2 << 24) | (uint32_t) (4 * r4 + 2);
+        if (cm3 != 0u) list[base++] = (cm3 << 24) | (uint32_t) (4 * r4 + 3);
+    }
+    return full;
+}
+
+// Distribute correlated runs of exact work across blocks. Each band rotates its runs by one
+// block so a fixed stride through the vocabulary does not keep landing in the same list.
+constexpr int kStripedRows = 262144;
+constexpr int kStripedBlocks = 256;
+
+template <int N_IN>
+__device__ __forceinline__ void mx_vrescore_striped(int block, const uint8_t* __restrict__ w,
+                                                     const uint32_t* __restrict__ x_u32, float* __restrict__ y,
+                                                     int ncols, const VScratch* __restrict__ vs) {
+    constexpr int run = 8;  // adjacent float4 loads
+    constexpr int scans = kStripedRows / (4 * kStripedBlocks);
+    static_assert(scans <= VRESCORE && scans % run == 0 && scans * 4 * kStripedBlocks == kStripedRows);
+    __shared__ uint32_t list[4 * scans];
+    __shared__ float s_part[8 * 16 * 17];
+    __shared__ float thr[8];
+    __shared__ unsigned count;
+    const int tid = threadIdx.x;
+    pdl_wait();
+    if (tid < ncols) thr[tid] = __ldcg(&vs->thr[tid]);
+    if (tid == 0) count = 0u;
+    __syncthreads();
+    // Within each band the rotation is a permutation. Threads past scans map beyond the last band.
+    const int band = tid / run;
+    const int stripe = (block + band) % kStripedBlocks;
+    const int r4 = (band * kStripedBlocks + stripe) * run + tid % run;
+    mx_vrescore_list(y, kStripedRows, r4, kStripedRows / 4, 0, ncols, 0, thr, tid & 31, list, count);
+    __syncthreads();
+    const unsigned n = count;
+    const unsigned ng = (n + 15u) >> 4;
+    for (unsigned grp = 0u; grp < ng; ++grp)
+        mx_rescore_group16<N_IN, 6>(w, x_u32, y, kStripedRows, 0, ncols, list, grp, n, tid, s_part);
+}
+
+template <int N_IN>
+__global__ void __launch_bounds__(VRESCORE) mx_vrescore_striped_kernel(const uint8_t* __restrict__ w,
+                                                                       const uint32_t* __restrict__ x_u32,
+                                                                       float* __restrict__ y, int ncols,
+                                                                       const VScratch* __restrict__ vs) {
+    mx_vrescore_striped<N_IN>(blockIdx.x, w, x_u32, y, ncols, vs);
+}
+
 // Rescore every row at or above its column's threshold exactly (native_mxfp8_mmvq's bits), in 8-column slabs with
 // 16 warps cooperating per 16-row group on FP16 tensor cores.  Each listed row carries an 8-bit column mask in its top
 // byte so unioned candidates share weight loads while untouched columns keep their exact single-column approximate bits.
@@ -579,39 +659,7 @@ __global__ void __launch_bounds__(VRESCORE) mx_vrescore_kernel(const uint8_t* __
         __syncthreads();
         for (int i0 = blockIdx.x * step; i0 < n4; i0 += gridDim.x * step) {
             const int r4 = i0 + tid;
-            uint32_t cm0 = 0u, cm1 = 0u, cm2 = 0u, cm3 = 0u;
-            if (r4 < n4) {
-                for (int col = sc_from; col < sc; ++col) {
-                    const float th = thr[col];
-                    const float4 v =
-                        __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * (size_t) ld_y) + r4);
-                    const uint32_t bit = 1u << col;
-                    if (v.x >= th) cm0 |= bit;
-                    if (v.y >= th) cm1 |= bit;
-                    if (v.z >= th) cm2 |= bit;
-                    if (v.w >= th) cm3 |= bit;
-                }
-            }
-            const int cnt = (cm0 != 0u) + (cm1 != 0u) + (cm2 != 0u) + (cm3 != 0u);
-            int pre = cnt;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const int u = __shfl_up_sync(0xffffffffu, pre, o);
-                if (lane >= o) pre += u;
-            }
-            const int wtot = __shfl_sync(0xffffffffu, pre, 31);
-            bool full = false;
-            if (wtot > 0) {
-                unsigned base = 0;
-                if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
-                base = __shfl_sync(0xffffffffu, base, 31);
-                full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * step);
-                base += (unsigned) (pre - cnt);
-                if (cm0 != 0u) list[base++] = (cm0 << 24) | (uint32_t) (4 * r4 + 0);
-                if (cm1 != 0u) list[base++] = (cm1 << 24) | (uint32_t) (4 * r4 + 1);
-                if (cm2 != 0u) list[base++] = (cm2 << 24) | (uint32_t) (4 * r4 + 2);
-                if (cm3 != 0u) list[base++] = (cm3 << 24) | (uint32_t) (4 * r4 + 3);
-            }
+            const bool full = mx_vrescore_list(y, ld_y, r4, n4, sc_from, sc, c0, thr, lane, list, count);
             if (__syncthreads_or(full) || i0 + gridDim.x * step >= n4) {
                 const unsigned n = count;
                 const unsigned ng = (n + 15u) >> 4;
@@ -730,6 +778,14 @@ void vscore_dispatch(const void* proxy, const void* x_q8_1, float* y, int n_out,
 template <int N_IN>
 void vrescore_launch(const void* weights, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols,
                      const VScratch* vs, const int* col_from, cudaStream_t s) {
+    if constexpr (N_IN == 3072) {
+        // Shards and windows with a discarded prefix keep the general scan.
+        if (n_out == kStripedRows && ld_y == n_out && !col_from && ncols >= 2 && ncols <= 4 && sm_count() == 170) {
+            launch_pdl(mx_vrescore_striped_kernel<N_IN>, dim3(kStripedBlocks), dim3(VRESCORE), 0, s,
+                       (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, ncols, vs);
+            return;
+        }
+    }
     launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sm_count())), dim3(VRESCORE), 0, s,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, vs, col_from, ld_y);
 }

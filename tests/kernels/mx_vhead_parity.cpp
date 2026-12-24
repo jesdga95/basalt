@@ -16,10 +16,11 @@
 //     cutoffs raised to the shards' maximum, a row is rescored exactly iff its approximate logit reaches the raised
 //     cutoff, every row the whole head's top 64 can come from is exact, the argmax holds, the scratch is left zeroed
 //     but for the cutoffs and a repeat gives the same bits;
+//   - at full vocabulary size, adversarial masks against the dense product and sampled CPU dots;
 //   - on two cards, tp_allmax_f32 gives both ranks fmaxf(rank 0's, rank 1's) bitwise, over P2P and host memory;
 // for two sets of columns: all at a head's spread, and with flat columns (a small spread puts most rows within the
 // margin, as a prompt row folded into a window can); then a cold microbench of both kernels per set.
-//   mx_vhead_parity [rows] [iters] [n_in] [spread|flat]     (iters 0: no microbench, e.g. under compute-sanitizer)
+//   mx_vhead_parity [rows] [iters] [n_in] [spread|flat|masks]     (iters 0: no microbench, e.g. under compute-sanitizer)
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
@@ -96,6 +97,95 @@ void dequant_row(const uint8_t* row, int qpr, float* out) {
             for (int l = 0; l < 32; ++l) y[l] = sc * e4m3_cpu(qs[l]);
         }
     }
+}
+
+// Compare both rescore schedules to a dense product, masking it on the host. A device zero for
+// col_from starts at the same column through the general path. Check the padding on both sides.
+int rescore_cases(const void* w, const void* xq, float* y0, float* y1, float* ys, int* from, void* scratch,
+                  cudaStream_t s, int rows, int n_in, const std::vector<uint8_t>& weights,
+                  const std::vector<int8_t>& q, const std::vector<float>& scales) {
+    constexpr int pad = 16;
+    const int n = 4 * rows;
+    std::vector<float> exact(n), data(n + 2 * pad), ref(data.size()), got(data.size()), dq(n_in);
+    ck(cudaMemsetAsync(from, 0, sizeof(int), s), "column zero");
+    k::native_mxfp8_mmvq(w, xq, y0, n_in, rows, 4, s);
+    ck(cudaMemcpy(exact.data(), y0, n * sizeof(float), cudaMemcpyDeviceToHost), "dense product");
+
+    double max_abs = 0, max_rel = 0;
+    int bad = 0;
+    for (int r = 0; r < rows; r += std::max(1, rows / 512)) {
+        dequant_row(weights.data() + static_cast<size_t>(r) * (n_in / 128) * kMxBlk, n_in / 128, dq.data());
+        for (int c = 0; c < 4; ++c) {
+            double cpu = 0;
+            for (int i = 0; i < n_in; ++i) {
+                const int j = c * n_in + i;
+                cpu += static_cast<double>(dq[i]) * q[j] * scales[j / 32];
+            }
+            const double err = std::fabs(exact[c * rows + r] - cpu);
+            max_abs = std::max(max_abs, err);
+            max_rel = std::max(max_rel, err / std::max(1e-12, std::fabs(cpu)));
+            bad += !(err <= 1e-4 * (1 + std::fabs(cpu)));
+        }
+    }
+
+    std::mt19937 rng(29);
+    const float cut[4] = {0.0f, -0.0f, 0.5f, -0.5f};
+    ck(cudaMemcpy(k::mx_vhead_cutoffs(scratch), cut, sizeof(cut), cudaMemcpyHostToDevice), "mask cutoffs");
+    for (int nc : {2, 3, 4}) {
+        auto run = [&] {
+            k::mx_vhead_rescore(w, xq, y1 + pad, n_in, rows, nc, scratch, s, from);
+            k::mx_vhead_rescore(w, xq, ys + pad, n_in, rows, nc, scratch, s);
+        };
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "start rescore");
+        run();
+        ck(cudaStreamEndCapture(s, &graph), "end rescore");
+        ck(cudaGraphInstantiateWithFlags(&exec, graph, 0), "instantiate rescore");
+        ck(cudaGraphDestroy(graph), "destroy rescore");
+        const size_t bytes = (nc * rows + 2 * pad) * sizeof(float);
+        for (int mode = 0; mode < 10; ++mode) {
+            std::fill(data.begin(), data.end(), -17.0f);
+            for (int c = 0; c < nc; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    bool hit = false;
+                    switch (mode) {
+                        case 0: break;  // no rows
+                        case 1: hit = true; break;  // every score tied at its cutoff
+                        case 2: hit = r % nc == c; break;  // disjoint columns with a full union
+                        case 3: hit = r == 0 || r == rows - 1; break;
+                        case 4: hit = r >= 1024 && r < 4096; break;
+                        case 5:
+                        case 6:
+                        case 7: hit = r < 256 * 32 && r % 32 < mode + 10; break;  // 15, 16 or 17 per list
+                        case 8: hit = (rng() & 31u) == 0; break;
+                        case 9: hit = (r / 32) % 256 == r / (256 * 32); break;  // fill one rotated list
+                    }
+                    if (hit) data[pad + c * rows + r] = mode == 1 ? cut[c] : 1.0f;
+                }
+            }
+            for (bool replay : {false, true}) {
+                const int prior = bad;
+                ck(cudaMemcpyAsync(y1, data.data(), bytes, cudaMemcpyHostToDevice, s), "general seed");
+                ck(cudaMemcpyAsync(ys, data.data(), bytes, cudaMemcpyHostToDevice, s), "rescore seed");
+                if (replay) ck(cudaGraphLaunch(exec, s), "replay rescore");
+                else run();
+                ck(cudaMemcpy(ref.data(), y1, bytes, cudaMemcpyDeviceToHost), "general output");
+                ck(cudaMemcpy(got.data(), ys, bytes, cudaMemcpyDeviceToHost), "rescore output");
+                bad += std::memcmp(ref.data(), got.data(), bytes) != 0;
+                for (int i = -pad; i < nc * rows + pad; ++i) {
+                    const float v = data[pad + i];
+                    const float want = i >= 0 && i < nc * rows && v >= cut[i / rows] ? exact[i] : v;
+                    bad += std::memcmp(&got[pad + i], &want, sizeof(float)) != 0;
+                }
+                if (bad != prior)
+                    std::fprintf(stderr, "rescore mask %d width %d replay %d: %d differences\n", mode, nc, replay, bad - prior);
+            }
+        }
+        ck(cudaGraphExecDestroy(exec), "free rescore");
+    }
+    std::printf("rescore masks: %d bad, dense vs CPU max abs %.7g rel %.7g\n", bad, max_abs, max_rel);
+    return bad != 0;
 }
 
 int level(float w, float sh) {
@@ -247,10 +337,10 @@ int main(int argc, char** argv) {
     std::string only;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
-        if (arg == "spread" || arg == "flat") only = arg;
+        if (arg == "spread" || arg == "flat" || arg == "masks") only = arg;
         else n_in = std::atoi(argv[a]);
     }
-    if (!k::mx_vhead_supported(n_in, rows, 1)) {
+    if (!k::mx_vhead_supported(n_in, rows, 1) || (only == "masks" && (n_in != 3072 || rows != 262144))) {
         std::fprintf(stderr, "unsupported shape n_in=%d rows=%d\n", n_in, rows);
         return 2;
     }
@@ -400,6 +490,10 @@ int main(int argc, char** argv) {
                 hd[static_cast<size_t>(b)] = __half2float(dh);
                 std::memcpy(&hq[static_cast<size_t>(b) * 32], &raw[static_cast<size_t>(b) * 36 + 4], 32);
             }
+        }
+        if (only == "masks" || (only.empty() && rows == 262144 && n_in == 3072 && std::strcmp(set, "spread") == 0)) {
+            fail |= rescore_cases(w, xq, y0, y1, ys, d_cf, scratch, s, rows, n_in, hw, hq, hd);
+            if (only == "masks") return;
         }
         std::vector<float> approx(static_cast<size_t>(MT) * static_cast<size_t>(rows));
         {
@@ -701,7 +795,7 @@ int main(int argc, char** argv) {
 
     const float spread_scale[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     const float flat_scale[8] = {1.0f, 0.05f, 1.0f, 0.02f, 1.0f, 0.1f, 0.05f, 1.0f};
-    if (only.empty() || only == "spread") run_set("spread", spread_scale);
+    if (only.empty() || only == "spread" || only == "masks") run_set("spread", spread_scale);
     if (only.empty() || only == "flat") run_set("flat", flat_scale);
 
     // Repack one tile with a zero group, an underflowing group and one where only some trials round to zero.
