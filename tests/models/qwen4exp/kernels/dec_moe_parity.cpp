@@ -28,6 +28,12 @@ using namespace dec_moe_parity_test;
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 2 && std::strcmp(argv[1], "--a3b-exl3") == 0) {   // the peer's EXL3/STQ product (one or two cards)
+        bool exl_bench = false;
+        for (int i = 2; i < argc; ++i) exl_bench = exl_bench || std::strcmp(argv[i], "--bench") == 0;
+        dec_moe_parity_test::exl3_peer_checks(exl_bench);
+        return dec_moe_parity_test::g_fail ? 1 : 0;
+    }
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"

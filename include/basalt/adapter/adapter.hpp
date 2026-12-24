@@ -74,6 +74,7 @@ struct Adapter {
     /// states apart by it and take two that match for the same adapter. The model is not part of it: a cache in RAM serves
     /// one engine, a store on disk has the pack in its identity.
     uint64_t id = 0;
+    bool decode_only = false;      ///< prompts stay on the base model (shared caches); applies only during decode
     std::vector<Factors> at;       ///< by place, each place once
     uint64_t bytes() const;
 };
@@ -95,11 +96,19 @@ bool read(const std::vector<File>& files, const Places& places, uint64_t max_byt
 struct Named {
     std::string name;
     std::vector<File> files;
+    bool decode_only = false;      ///< control vectors only: prompts stay neutral on base, adapter steers decode only
 };
 
-/// One `--adapter` value, `FILE[,scale=S][,layers=A-B][,mode=add|project][,name=NAME]`, added to `out`: files of one name are
-/// summed. A comma in a path is part of it as long as no known key follows.
+/// One `--adapter` value, `FILE[,scale=S][,layers=A-B][,mode=add|project][,decode-only=1|0][,name=NAME]`, added to `out`:
+/// files of one name are summed. A comma in a path is part of it as long as no known key follows.
 bool parse(const std::string& value, std::vector<Named>& out, std::string& err);
+
+/// Checks that a `decode_only` adapter touches only residual-stream places (`Place::Kind::Residual`, i.e. control vectors).
+bool validate_decode_only(const Adapter& adapter, const Places& places, const std::string& name, std::string& err);
+
+/// Distinct non-zero cache/bank id for a `decode_only` adapter so the same control vector loaded both normally and
+/// decode-only gets distinct identities in `Bank::by_id()`.
+uint64_t decode_only_id(uint64_t base_id);
 
 bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err);
 

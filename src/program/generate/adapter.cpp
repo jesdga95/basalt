@@ -445,7 +445,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
+    lreq.reproducible = o.reproducible;
     lreq.kv_host_vmm = o.kv_host_vmm;
+    lreq.mmap_experts = o.mmap_experts;
     lreq.kv = o.kv;
     lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;
@@ -470,6 +472,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
     ask.context = o.max_context;
     ask.host_available = basalt::platform::available_memory();
+    ask.host_pinnable = basalt::platform::known_pinnable_memory();
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
         r.device = c.device;

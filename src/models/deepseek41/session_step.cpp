@@ -240,9 +240,10 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         feat_n_ = T;
     }
     if (!ok) {
-        // Early reads and their deferred projection may have started before the failing operation.
+        // Early reads and their deferred projection or deferred peer share may still be in flight.
         for (int c = 0; c < nc_; ++c) {
             ToCard there(*this, c);
+            if (op_[(size_t) c]) op_[(size_t) c]->end_window();
             (void) cudaStreamSynchronize(stream_);
             (void) cudaStreamSynchronize(mix_st_);
             (void) cudaStreamSynchronize(eng_st_);

@@ -194,6 +194,12 @@ int main(int argc, char** argv) {
                   text.find("\"decode_tps\": 99.9") != std::string::npos && text.find("\"submitter\": \"TESTER\"") != std::string::npos &&
                   text == e3.row_text + "\n" && community_parse_row(text, back, err) && back.notes == r.notes,
               "the same setup again overwrites the file with the new figures and keeps the notes", err + text);
+        again.notes = "new CLI notes";
+        CommunityEdit e4;
+        text.clear();
+        check(community_write_run(dir, again, err, &e4) && e4.replaced && e4.notes == r.notes && read_all(e4.path.c_str(), text) &&
+                  community_parse_row(text, back, err) && back.notes == "new CLI notes",
+              "new notes replace earlier notes", err + text);
         std::remove(e3.path.c_str());
     }
     {

@@ -362,9 +362,9 @@ class HealthWhileLoading(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
 
-    def health(self):
+    def health(self, path="/health"):
         try:
-            with urllib.request.urlopen(self.base + "/health", timeout=5) as r:
+            with urllib.request.urlopen(self.base + path, timeout=5) as r:
                 return r.status, dict(r.headers), json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), json.loads(e.read().decode())
@@ -383,6 +383,10 @@ class HealthWhileLoading(unittest.TestCase):
         self.assertEqual(body["service"], "basalt")
         self.assertTrue(headers.get(self.HEADER))
         self.assertIn("api_key", body)                        # the page's first fetch reads this field; the body keeps it
+        api_code, api_headers, api_body = self.health("/api/health")
+        self.assertEqual(api_code, code)
+        self.assertEqual(api_headers.get(self.HEADER), headers[self.HEADER])
+        self.assertEqual(api_body, body)
         self.engine.go.set()
         deadline = time.time() + 5
         while not self.svc.loaded() and time.time() < deadline:

@@ -178,10 +178,12 @@ uint64_t gdn_split_bound(const core::ModelGeometry& g, int nk0) {
 
 // The verify head's and the GDN mixer's rows the first peer loads after its tier fills (cache_fill's peer_split_bytes
 // at the start): the head's share from the pack's planned head form - the pack's int8 head has none, as at the start -
-// and the mixer's as an upper bound; 0 when the geometry takes no mixer split.
+// and the mixer's as an upper bound; 0 when the geometry takes no mixer split, or the pack's formats keep the
+// device-planned MoE tail off (EXL3/STQ beside a peer), which loads them.
 uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const core::NativeHead::Form& head,
                           int64_t n_vocab, int dev0, int dev1) {
     if (dev1 < 0 || dev1 == dev0 || !core::verify_detail::gdn_peer_supported(dev1)) return 0;
+    if (!generate::peer_moe_tail_ok()) return 0;
     const double bw0 = core::verify_detail::card_bandwidth(dev0), bw1 = core::verify_detail::card_bandwidth(dev1);
     const int nk0 = core::verify_detail::gdn_keep_heads(g, bw0, bw1);
     const int max_t = kernels::solo_window_rows(o.batch, o.spec);   // one window's rows, as the start's splits hold them
@@ -585,7 +587,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
         // The kv-disk tier's shared backing store is one allocation per start when streaming is active
         // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
-        if (!o.kv_disk.empty() && ask.kv == "int8" && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+        if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "fp16") && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
             const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
             const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
             const int64_t slots =
@@ -595,7 +597,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 const int n_qsa = (int) std::max<int64_t>(g.n_layers / I, g.n_qsa_layers() > 0 ? 1 : 0);
                 const basalt::kernels::KvDiskBytes b = basalt::kernels::kv_disk_bytes(
                     sh, n_qsa, pages,
-                    basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()));
+                    basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()),
+                    ask.kv == "fp16" ? basalt::kernels::kKvF16 : basalt::kernels::kKvInt8);
                 p.host.pinned += b.pinned;
                 p.host.pageable += b.pageable;
                 c.workspace += b.vram;

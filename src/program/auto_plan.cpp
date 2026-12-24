@@ -24,7 +24,8 @@ int auto_pool_workers(const AutoInputs& in, AutoAffinity affinity) {
     return basalt::kernels::cpu::auto_pool_workers(in.worker_cores, in.p_cores, in.e_cores, in.hybrid, in.cpu_quota,
                                                    affinity == AutoAffinity::All ? basalt::kernels::cpu::PoolAffinity::All
                                                    : affinity == AutoAffinity::PCores ? basalt::kernels::cpu::PoolAffinity::PCores
-                                                                                      : basalt::kernels::cpu::PoolAffinity::Auto);
+                                                                                      : basalt::kernels::cpu::PoolAffinity::Auto,
+                                                   in.cpus);
 }
 
 AutoPlan choose_auto(const AutoInputs& in) {
@@ -70,7 +71,7 @@ AutoPlan choose_auto(const AutoInputs& in) {
         p.pool_workers = auto_pool_workers(in, p.pool_affinity);
         if (!g.pool_affinity)
             p.pool_workers_low =
-                basalt::kernels::cpu::auto_pool_low_workers(in.worker_cores, in.p_cores, in.e_cores, in.hybrid, in.cpu_quota);
+                basalt::kernels::cpu::auto_pool_low_workers(in.worker_cores, in.p_cores, in.e_cores, in.hybrid, in.cpu_quota, in.cpus);
     }
     return p;
 }

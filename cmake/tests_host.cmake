@@ -465,6 +465,13 @@ target_link_libraries(respell_bound_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(respell_bound_test)
 basalt_cpu_test(NAME respell_bound_test COMMAND respell_bound_test)
 set_tests_properties(respell_bound_test PROPERTIES TIMEOUT 60)
+
+add_executable(decode_only_adapter_test tests/program/decode_only_adapter_test.cpp)
+target_include_directories(decode_only_adapter_test PRIVATE src/program/serve include)
+target_link_libraries(decode_only_adapter_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(decode_only_adapter_test)
+basalt_cpu_test(NAME decode_only_adapter_test COMMAND decode_only_adapter_test)
+set_tests_properties(decode_only_adapter_test PROPERTIES TIMEOUT 60)
 # SessionRequest::prepare_image over contiguous image pads and mismatch checks (CPU only)
 add_executable(prepare_image_test tests/program/prepare_image_test.cpp)
 target_include_directories(prepare_image_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
@@ -608,6 +615,14 @@ basalt_embed_manifest(park_prompt_drain_order_test)
 basalt_cpu_test(NAME park_prompt_drain_order_test COMMAND park_prompt_drain_order_test)
 set_tests_properties(park_prompt_drain_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
+# Thread-safe SM count cache: concurrent first use, retry after failed query, and ordinal bounds. No GPU.
+add_executable(sm_count_cache_test tests/kernels/sm_count_cache_test.cpp)
+target_include_directories(sm_count_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
+target_link_libraries(sm_count_cache_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(sm_count_cache_test)
+basalt_cpu_test(NAME sm_count_cache_test COMMAND sm_count_cache_test)
+set_tests_properties(sm_count_cache_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
@@ -619,6 +634,14 @@ basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 add_executable(kv_arena_cow_test tests/models/qwen4exp/kv_arena_cow_test.cpp src/models/qwen4exp/decode/kv_arena.cpp)
 target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+   (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+    target_compile_definitions(kv_arena_cow_test PRIVATE BASALT_TEST_VMM_FAULTS=1)
+    target_link_options(kv_arena_cow_test PRIVATE
+        "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmy"
+        "-Wl,--wrap=_ZN6basalt4core3vmm10set_accessEPhmb"
+        "-Wl,--wrap=_ZN6basalt4core3vmm8map_hostEPhmPb")
+endif()
 basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
 set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
