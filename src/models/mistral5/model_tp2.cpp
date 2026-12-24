@@ -717,8 +717,10 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
 
     // every slot a session of its own; its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
     slots_ = std::max(1, req.sessions);
-    batch_rows_ = 0;   // the slots' windows run in turn
     verify_rows_ = verify_window_rows(req, drafts_);
+    // several slots: one batch window of a session window's rows less one (a 32-row product can take another kernel)
+    // over P2P with the head striped (head_batch_tp2), else the slots' windows in turn
+    batch_rows_ = slots_ > 1 && tp_link_ == bk::TpLink::P2P && bk::tp_head_striped(g.n_vocab) ? verify_rows_ - 1 : 0;
     // the main head's 2-bit verify proxy, split as the head is
     const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
                             bk::mx_vhead_supported((int) E, (int) head_[1].rows, verify_rows_);

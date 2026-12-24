@@ -83,7 +83,9 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
-    if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
+    // a tensor pair's sessions draft in turn (draft_begin_tp2), each on its own chain
+    if (count <= 1 || !m_.mtp() || m_.tp2() || m_.batch_rows() < count)
+        return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
     BatchScratch& b = m_.batch();
     const int S = m_.batch_rows();
     std::vector<Session*> on;

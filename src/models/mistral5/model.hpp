@@ -167,7 +167,7 @@ public:
     /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
-    int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
+    int window_rows() const { return std::max(batch_rows_, verify_rows_); }
     /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
     int verify_rows() const { return verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the

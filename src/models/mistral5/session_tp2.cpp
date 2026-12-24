@@ -66,8 +66,7 @@ void lay_tp_own(TpOwn& o, const Geometry& g, int rows, A&& a) {
     o.pick = (int32_t*) a((size_t) (2 * rows + 8) * 4);
 }
 
-// The drafter's own rows: its picks' log probabilities, its io, and the state its first step reads (a window's
-// draft-in-verify leaves it there for the session's next draft, so it is the session's, not the shared chain scratch's).
+// The drafter's own rows: its picks' log probabilities, its io, the state its first step reads (draft-in-verify's too).
 template <class A>
 void lay_tp_draft_own(Drafts& d, const Geometry& g, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
@@ -86,15 +85,6 @@ uint64_t tp_fixed_bytes(const Geometry& g, bool mtp, int rows) {
     return b.at;
 }
 
-void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st) {
-    if (rows == 32 && bk::native_mxfp8_full32(m.w, xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
-                                              (size_t) w.score_cap * sizeof(float), st))
-        return;
-    if (m.paired && rows > 32) throw std::runtime_error("mistral5: paired mx8_tp2 exceeds 32 rows");
-    if (m.paired) bk::native_mxfp8_paired_mmvq(m.w, xq, y, (int) m.K, rows, st);
-    else bk::native_mxfp8_mmvq(m.w, xq, y, (int) m.K, (int) m.rows, rows, st);
-}
-
 // The up projection and its clamped ReLU^2 as q8_1 (the next product's input): one fused launch into w.ffh (up to 16
 // rows, whole q8_1 blocks), else mx8_tp2 into w.ffh and relu2_q8_1 into w.xq. Returns the codes.
 const void* up_relu2_q8(const Mx8& m, const Work& w, int rows, float cap, cudaStream_t st) {
@@ -110,6 +100,15 @@ const void* up_relu2_q8(const Mx8& m, const Work& w, int rows, float cap, cudaSt
 }  // namespace
 
 uint64_t tp_slot_bytes(const Geometry& local, bool mtp, int rows) { return tp_fixed_bytes(local, mtp, rows); }
+
+void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st) {
+    if (rows == 32 && bk::native_mxfp8_full32(m.w, xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
+                                              (size_t) w.score_cap * sizeof(float), st))
+        return;
+    if (m.paired && rows > 32) throw std::runtime_error("mistral5: paired mx8_tp2 exceeds 32 rows");
+    if (m.paired) bk::native_mxfp8_paired_mmvq(m.w, xq, y, (int) m.K, rows, st);
+    else bk::native_mxfp8_mmvq(m.w, xq, y, (int) m.K, (int) m.rows, rows, st);
+}
 
 bool Session::init_tp2(std::string& err) {
     stream_ = m_.stream(0), side_ = m_.side(0), fork_ev_ = m_.fork_ev(0), join_ev_ = m_.join_ev(0);
@@ -526,6 +525,7 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     if (!xq) bk::native_quantize_q8_1(w.xa, w.xq, (int) b.gdp.in.K, rows, st);
     mx8_tp2(b.gdp.in, w, w.xq, rows, w.proj, st);
+    if (window && !segs_.empty()) return gdp_segs_tp2(rank, w, b, rows);
     float* rrec_ab = rank == 0 ? rec_ab_ : r1_.rec_ab;
     float* ab = window ? rrec_ab + (size_t) b.state * w.R * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();
@@ -565,6 +565,7 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
         mx8_tp2(s.idx_q, w, w.xq, rows, w.iq, st);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    if (!segs_.empty()) return sdsa_keys_segs_tp2(rank, w, s, c, pos, H, head_scale);
     kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st);
     idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, st);
 }
@@ -577,6 +578,7 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
+    if (!segs_.empty()) return sdsa_attend_segs_tp2(rank, w, s, c, pos, rows, out);
     const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(keys, 1)));
     for (int r0 = 0; r0 < rows; r0 += pass) {
         const int n = std::min(pass, rows - r0);
@@ -735,6 +737,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
     }
 
     if (only_block >= 0) return;
+    if (!segs_.empty()) return head_batch_tp2(rank, w, rows, use_vhead);
     float* rtap = rank == 0 ? tap_ : r1_.tap;
     if (window) cudaMemcpyAsync(rtap, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, st);
     if (head > 0) {
@@ -947,48 +950,5 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     return !ex->failed(err);
 }
 
-// Lazily recompute exact full-vocab logits (if mx_vhead ran) or re-gather Rank 1's half (if keep_d=1).
-bool Session::ensure_full_logits_tp2(std::string& err) {
-    if ((head_full_ && head_exact_) || head_rows_ <= 0) return true;
-    const int E = g_.n_embd, r0 = (int) m_.head(0).rows, r1 = (int) m_.head(1).rows, V = g_.n_vocab, T = head_rows_;
-    const bool recompute = !head_exact_, hs = r0_logits_ != nullptr;
-    if (win_rows_ < T) { err = "tensor-mode logit re-gather after settle"; return false; }
-    const int row_off = win_rows_ - T;
-    bool ok0 = false, ok1 = false;
-    m_.tp_worker().run_pair(
-        [&] {
-            if (!m_.tp_gate().arrive(0)) return;
-            if (recompute) {
-                bk::native_quantize_q8_1(tap_ + (size_t) row_off * E, w_.xq, E, T, stream_);
-                if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
-                else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
-            }
-            bk::tp_wait_logits(m_.tp_dec(0), stream_, m_.tp_link() == bk::TpLink::Host ? r1_logits_dev0_ : nullptr,
-                               logits_, T, r0, r1, hs);
-            const size_t sb = 128 * 4;
-            if (hs)
-                cudaMemcpy2DAsync(logits_, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
-                                  stream_);
-            ok0 = cudaStreamSynchronize(stream_) == cudaSuccess;
-        },
-        [&] {
-            if (!m_.tp_gate().arrive(1)) return;
-            if (recompute) {
-                bk::native_quantize_q8_1(r1_.tap + (size_t) row_off * E, r1_.w.xq, E, T, r1_.stream);
-                bk::native_mxfp8_mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, T, r1_.stream);
-            }
-            const bool p2p = m_.tp_link() == bk::TpLink::P2P;
-            float* peer_dst = p2p ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;
-            bk::tp_push_logits_f32(r1_.logits, peer_dst, T, r1, p2p ? V : r1, m_.tp_dec(1), r1_.stream, hs && p2p);
-            ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess;
-        });
-    if (!ok0 || !ok1 || m_.tp_timed_out_any()) {
-        m_.tp_recover_or_exit(2000);
-        err = "tensor-mode lazy logit re-gather failed";
-        return false;
-    }
-    head_full_ = head_exact_ = true;
-    return true;
-}
 
 }  // namespace basalt::models::mistral5

@@ -487,10 +487,11 @@ bm::LoadRequest make_req(const std::string& model_path, const std::string& profi
 
 
 // ---- Pass 4: several sessions on one tensor pair (frozen tier) ----
-// Each session's greedy tokens and first logits alone (the reference), then the same conversations interleaved window by
-// window (each session's own decode_window), then as batch windows of one row a session (decode_batch), then as batch
-// windows of verify rows (the reference's tokens as drafts, some rejected): every pick and the batch's logits bitwise
-// those of the session alone. A non-leader session's lazy logits after a greedy batch window are checked too.
+// The conversations first as one-row batch windows on a fresh start (each session's own greedy picks), then each session
+// alone (the reference: its picks and every step's logits), then interleaved window by window (each session's own
+// decode_window), then as verify batch windows packed to the batch's rows (the reference's tokens as drafts, some
+// rejected, some windows headless, the leader rotating): every pick, every logit the batch returns and every row a
+// non-leader reads back lazily bitwise those of the session alone.
 bool run_multi(bm::ModelAdapter& adapter, const std::string& model_path, const std::string& profile_path, int tier_vram,
                int nslots, const std::vector<std::vector<int32_t>>& prompts, int n_gen, bool& all_ok) {
     std::printf("=== mistral5_tp2_parity: Pass 4 (tensor mode, %d sessions, frozen tier) ===\n", nslots);
@@ -510,6 +511,9 @@ bool run_multi(bm::ModelAdapter& adapter, const std::string& model_path, const s
     const int n = nslots;
     std::vector<bm::ModelSession*> ss;
     for (auto& x : st.sessions) ss.push_back(x.get());
+    const int cap = ss[0]->batch_rows();
+    const bool batches = cap >= n;
+    std::printf("  multi  batch windows of %d rows%s\n", cap, batches ? "" : " (none: the slots run in turn)");
     const auto prompt = [&](int i) -> const std::vector<int32_t>& { return prompts[(size_t) i % prompts.size()]; };
     bk::SamplerParams sp;
     sp.greedy = true;
@@ -526,47 +530,16 @@ bool run_multi(bm::ModelAdapter& adapter, const std::string& model_path, const s
         if (!e.ok()) std::printf("  [s%d] prefill failed: %s\n", i, e.message.c_str());
         return e.ok();
     };
-    // the reference: each session alone, one row a window
-    std::vector<std::vector<int32_t>> ref((size_t) n);
-    std::vector<std::vector<float>> ref_logits((size_t) n, std::vector<float>((size_t) V));
-    for (int i = 0; i < n; ++i) {
-        if (!prefill(i)) return false;
-        int32_t cur = prompt(i).back();
-        int64_t pos = (int64_t) prompt(i).size() - 1;
-        for (int k = 0; k < n_gen + 4; ++k) {
-            int32_t next = -1;
-            bm::DecodeRequest dr;
-            dr.tokens = &cur, dr.n_tokens = 1, dr.pos = pos, dr.next_token = &next, dr.sampling = &sp;
-            if (k == 0) dr.logits = ref_logits[(size_t) i].data();
-            if (const bm::Result e = ss[(size_t) i]->decode_window(dr); !e.ok()) {
-                std::printf("  [s%d] solo step %d failed: %s\n", i, k, e.message.c_str());
-                return false;
-            }
-            ref[(size_t) i].push_back(next);
-            cur = next, ++pos;
-        }
-        ss[(size_t) i]->kv_trim(0);
-    }
-    const auto report = [&](const char* what, const std::vector<int>& match, bool logits_ok) {
-        bool ok = logits_ok;
-        std::string line;
-        for (int i = 0; i < n; ++i) {
-            ok = ok && match[(size_t) i] == n_gen;
-            line += " s" + std::to_string(i) + "=" + std::to_string(match[(size_t) i]) + "/" + std::to_string(n_gen);
-        }
-        std::printf("  multi  %-9s:%s logits %s -> %s\n", what, line.c_str(), logits_ok ? "bitwise" : "DIFFER", ok ? "PASS" : "FAIL");
-        all_ok = all_ok && ok;
-    };
-    // interleaved: each session's own windows in turn, and as one-row batch windows (a start whose slots batch)
-    const bool batches = ss[0]->batch_rows() >= n;
-    if (!batches) std::printf("  multi  batch windows: none at this start (its slots run in turn)\n");
-    for (int mode = 0; mode < (batches ? 2 : 1); ++mode) {
+    const auto same = [&](const float* a, const float* b) { return std::memcmp(a, b, (size_t) V * 4) == 0; };
+    using Rows = std::vector<std::vector<float>>;
+    // free-running one-row windows: batch (mode 1) or each session's own in turn (mode 0); every step's picks and logits
+    const auto run_rows = [&](int mode, std::vector<std::vector<int32_t>>& toks, std::vector<Rows>& logs) -> bool {
+        toks.assign((size_t) n, {});
+        logs.assign((size_t) n, Rows((size_t) n_gen, std::vector<float>((size_t) V)));
         for (int i = 0; i < n; ++i)
             if (!prefill(i)) return false;
         std::vector<int32_t> cur((size_t) n), next((size_t) n);
         std::vector<int64_t> pos((size_t) n);
-        std::vector<int> match((size_t) n, 0);
-        std::vector<std::vector<float>> logits((size_t) n, std::vector<float>((size_t) V));
         for (int i = 0; i < n; ++i) cur[(size_t) i] = prompt(i).back(), pos[(size_t) i] = (int64_t) prompt(i).size() - 1;
         for (int k = 0; k < n_gen; ++k) {
             std::vector<bm::DecodeRequest> rq((size_t) n);
@@ -574,7 +547,7 @@ bool run_multi(bm::ModelAdapter& adapter, const std::string& model_path, const s
                 bm::DecodeRequest& dr = rq[(size_t) i];
                 dr.tokens = &cur[(size_t) i], dr.n_tokens = 1, dr.pos = pos[(size_t) i], dr.next_token = &next[(size_t) i];
                 dr.sampling = &sp;
-                if (k == 0) dr.logits = logits[(size_t) i].data();
+                dr.logits = logs[(size_t) i][(size_t) k].data();
             }
             if (mode == 0) {
                 for (int i = 0; i < n; ++i)
@@ -587,54 +560,97 @@ bool run_multi(bm::ModelAdapter& adapter, const std::string& model_path, const s
                 return false;
             }
             for (int i = 0; i < n; ++i) {
-                match[(size_t) i] += next[(size_t) i] == ref[(size_t) i][(size_t) k];
-                cur[(size_t) i] = ref[(size_t) i][(size_t) k], ++pos[(size_t) i];   // teacher-forced: a miss does not cascade
-            }
-            if (mode == 1 && k == 1 && n > 1) {   // a non-leader's lazy logits after a greedy batch window
-                std::vector<float> lazy((size_t) V);
-                if (!ss[1]->copy_logits(0, lazy.data()).ok() ||
-                    (int32_t) (std::max_element(lazy.begin(), lazy.end()) - lazy.begin()) != next[1]) {
-                    std::printf("  multi  lazy logits of session 1 after a batch window -> FAIL\n");
-                    all_ok = false;
-                }
+                toks[(size_t) i].push_back(next[(size_t) i]);
+                cur[(size_t) i] = next[(size_t) i], ++pos[(size_t) i];
             }
         }
-        bool lok = true;
-        for (int i = 0; i < n; ++i)
-            lok = lok && std::memcmp(logits[(size_t) i].data(), ref_logits[(size_t) i].data(), (size_t) V * 4) == 0;
-        report(mode == 0 ? "turns" : "batch1", match, lok);
+        return true;
+    };
+    std::vector<std::vector<int32_t>> b1_tok, turn_tok;
+    std::vector<Rows> b1_log, turn_log;
+    if (batches && !run_rows(1, b1_tok, b1_log)) return false;   // first, on a fresh start: a cold batch must not stall
+    // the reference: each session alone, one row a window (n_gen + 4 picks, every step's logits)
+    std::vector<std::vector<int32_t>> ref((size_t) n);
+    std::vector<Rows> ref_logits((size_t) n, Rows((size_t) n_gen, std::vector<float>((size_t) V)));
+    for (int i = 0; i < n; ++i) {
+        if (!prefill(i)) return false;
+        int32_t cur = prompt(i).back();
+        int64_t pos = (int64_t) prompt(i).size() - 1;
+        for (int k = 0; k < n_gen + 4; ++k) {
+            int32_t next = -1;
+            bm::DecodeRequest dr;
+            dr.tokens = &cur, dr.n_tokens = 1, dr.pos = pos, dr.next_token = &next, dr.sampling = &sp;
+            if (k < n_gen) dr.logits = ref_logits[(size_t) i][(size_t) k].data();
+            if (const bm::Result e = ss[(size_t) i]->decode_window(dr); !e.ok()) {
+                std::printf("  [s%d] solo step %d failed: %s\n", i, k, e.message.c_str());
+                return false;
+            }
+            ref[(size_t) i].push_back(next);
+            cur = next, ++pos;
+        }
+        ss[(size_t) i]->kv_trim(0);
     }
-    // verify windows in one batch: each session's window its reference continuation (2..4 rows, the composition changing
-    // every step), session 0's third row a wrong draft every third step (two rows kept)
-    if (batches && ss[0]->batch_rows() >= 4 * n) {
+    const auto report = [&](const char* what, const std::vector<int>& match, const std::vector<int>& lmatch, int lwant) {
+        bool ok = true;
+        std::string line;
+        for (int i = 0; i < n; ++i) {
+            ok = ok && match[(size_t) i] == n_gen && lmatch[(size_t) i] == lwant;
+            line += " s" + std::to_string(i) + "=" + std::to_string(match[(size_t) i]) + "/" + std::to_string(n_gen) +
+                    " (" + std::to_string(lmatch[(size_t) i]) + "/" + std::to_string(lwant) + ")";
+        }
+        std::printf("  multi  %-7s: picks (logits bitwise)%s -> %s\n", what, line.c_str(), ok ? "PASS" : "FAIL");
+        all_ok = all_ok && ok;
+    };
+    const auto check_rows = [&](const char* what, const std::vector<std::vector<int32_t>>& toks, const std::vector<Rows>& logs) {
+        std::vector<int> match((size_t) n, 0), lmatch((size_t) n, 0);
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < n_gen; ++k) {
+                match[(size_t) i] += toks[(size_t) i][(size_t) k] == ref[(size_t) i][(size_t) k];
+                lmatch[(size_t) i] += same(logs[(size_t) i][(size_t) k].data(), ref_logits[(size_t) i][(size_t) k].data());
+            }
+        report(what, match, lmatch, n_gen);
+    };
+    if (batches) check_rows("batch1", b1_tok, b1_log);
+    if (!run_rows(0, turn_tok, turn_log)) return false;
+    check_rows("turns", turn_tok, turn_log);
+    if (!batches) return true;
+    // verify windows in one batch: each session's window its reference continuation (1..4 rows, packed to the batch's
+    // rows), session 0's third row a wrong draft every third step (two rows kept), the last session headless every
+    // fourth step (its rows forced), the leader rotating; every kept head row of a non-leader read back lazily
+    {
         for (int i = 0; i < n; ++i)
             if (!prefill(i)) return false;
-        std::vector<int> at((size_t) n, 0), match((size_t) n, 0);
+        const int most = std::max(1, std::min(4, cap / n));
+        std::vector<int> at((size_t) n, 0), match((size_t) n, 0), lmatch((size_t) n, 0), lwant((size_t) n, 0);
         std::vector<int64_t> pos((size_t) n);
         for (int i = 0; i < n; ++i) pos[(size_t) i] = (int64_t) prompt(i).size() - 1;
         int bad = 0;
-        for (int step = 0; step < 64; ++step) {
+        std::vector<float> row((size_t) V);
+        for (int step = 0; step < 8 * n_gen; ++step) {
             bool done = true;
             for (int i = 0; i < n; ++i) done = done && at[(size_t) i] >= n_gen;
             if (done) break;
             std::vector<std::vector<int32_t>> win((size_t) n), out((size_t) n);
             std::vector<bm::DecodeRequest> rq;
             std::vector<bm::ModelSession*> grp;
-            std::vector<int> who, wrong;
-            for (int i = 0; i < n; ++i) {
+            std::vector<int> who, keepn;
+            std::vector<bool> headless;
+            for (int o = 0; o < n; ++o) {
+                const int i = (o + step) % n;   // the leader rotates
                 const int a = at[(size_t) i];
                 if (a >= n_gen) continue;
-                const int rows = 2 + (i + step) % 3;
+                const int rows = 1 + (i + step) % most;
                 std::vector<int32_t>& w = win[(size_t) i];
                 w.push_back(a == 0 ? prompt(i).back() : ref[(size_t) i][(size_t) a - 1]);
                 for (int j = 0; j + 1 < rows; ++j) w.push_back(ref[(size_t) i][(size_t) (a + j)]);
-                int wr = rows;
-                if (i == 0 && step % 3 == 2 && rows >= 3) w[2] = (w[2] + 1) % (int32_t) V, wr = 2;
+                int keep = rows;
+                if (i == 0 && step % 3 == 2 && rows >= 3) w[2] = (w[2] + 1) % (int32_t) V, keep = 2;
+                const bool hl = i == n - 1 && n > 1 && step % 4 == 3;
                 out[(size_t) i].assign((size_t) rows, -1);
                 bm::DecodeRequest dr;
-                dr.tokens = w.data(), dr.n_tokens = rows, dr.pos = pos[(size_t) i], dr.row_tokens = out[(size_t) i].data();
-                dr.sampling = &sp;
-                rq.push_back(dr), grp.push_back(ss[(size_t) i]), who.push_back(i), wrong.push_back(wr);
+                dr.tokens = w.data(), dr.n_tokens = rows, dr.pos = pos[(size_t) i], dr.sampling = &sp;
+                if (!hl) dr.row_tokens = out[(size_t) i].data();
+                rq.push_back(dr), grp.push_back(ss[(size_t) i]), who.push_back(i), keepn.push_back(keep), headless.push_back(hl);
             }
             if (const bm::Result e = grp[0]->decode_batch(grp.data(), rq.data(), (int) grp.size()); !e.ok()) {
                 std::printf("  verify batch step %d failed: %s\n", step, e.message.c_str());
@@ -642,19 +658,35 @@ bool run_multi(bm::ModelAdapter& adapter, const std::string& model_path, const s
             }
             std::vector<int> kept;
             for (size_t g = 0; g < who.size(); ++g) {
-                const int i = who[g], a = at[(size_t) i], keep = std::min(wrong[g], n_gen - a);
-                for (int j = 0; j < keep; ++j) {
+                const int i = who[g], a = at[(size_t) i];
+                // a headless window's rows are forced (its tokens the continuation): every one is kept
+                const int keep = std::min(headless[g] ? rq[g].n_tokens : keepn[g], n_gen - a);
+                for (int j = 0; j < keep && !headless[g]; ++j) {
                     if (out[(size_t) i][(size_t) j] == ref[(size_t) i][(size_t) (a + j)]) ++match[(size_t) i];
                     else if (bad++ < 4)
                         std::printf("    s%d step %d row %d: %d != ref %d\n", i, step, j, out[(size_t) i][(size_t) j],
                                     ref[(size_t) i][(size_t) (a + j)]);
+                    if (g > 0) {   // a non-leader's row read back lazily, before its next window settles it
+                        ++lwant[(size_t) i];
+                        if (grp[g]->copy_logits(j, row.data()).ok() && same(row.data(), ref_logits[(size_t) i][(size_t) (a + j)].data()))
+                            ++lmatch[(size_t) i];
+                    }
                 }
+                if (headless[g]) match[(size_t) i] += keep;   // forced rows: nothing to compare
                 at[(size_t) i] += keep, pos[(size_t) i] += keep;
                 kept.push_back(keep);
             }
             (void) grp[0]->decode_kept(grp.data(), kept.data(), (int) grp.size());
         }
-        report("verify", match, true);
+        bool ok = true;
+        std::string line;
+        for (int i = 0; i < n; ++i) {
+            ok = ok && match[(size_t) i] == n_gen && lmatch[(size_t) i] == lwant[(size_t) i];
+            line += " s" + std::to_string(i) + "=" + std::to_string(match[(size_t) i]) + "/" + std::to_string(n_gen) + " (" +
+                    std::to_string(lmatch[(size_t) i]) + "/" + std::to_string(lwant[(size_t) i]) + ")";
+        }
+        std::printf("  multi  verify : picks (lazy rows bitwise)%s -> %s\n", line.c_str(), ok ? "PASS" : "FAIL");
+        all_ok = all_ok && ok;
     }
     return true;
 }

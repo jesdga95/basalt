@@ -74,6 +74,9 @@ struct Work {
     float *ad_z = nullptr, *ad_zr = nullptr;                    // with adapters: their steps' scratch, the routed branch's apart
 };
 
+/// --gpu-mode tensor: an MXFP8 product of `rows` rows of the q8_1 codes `xq` on stream `st` (session_tp2.cpp).
+void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st);
+
 struct PromptBuffers;
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
@@ -126,6 +129,8 @@ struct BatchScratch {
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
+    /// Tensor mode: the batch window shapes (Session::batch_warm_key) whose kernels a throwaway capture already loaded.
+    std::set<std::vector<int64_t>> tp_warmed;
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
@@ -208,6 +213,8 @@ public:
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
+    /// Tensor mode: the kept rows into each window's choice log at once (the next window's begin learns it).
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
@@ -241,6 +248,8 @@ public:
                                   core::ConversationSegmentPool* pool) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
+    /// A tensor pair's lone slot runs its own window (decode_window): its verification rows, not a batch window's.
+    int round_rows(int slots) const override { return m_.tp2() && slots <= 1 ? w_.R : batch_rows(); }
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -289,6 +298,7 @@ private:
         Session* s;
         int row0, rows;
         int64_t pos, keys;
+        int head = 0, keep = 0;   // tensor mode: its head rows and the window's keep mode (1 greedy picks, 0 all logits)
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
@@ -404,6 +414,18 @@ private:
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
+    // session_tp2_batch.cpp: the pair's batch windows (the batch driver's hooks in tensor mode)
+    void head_batch_tp2(int rank, Work& w, int rows, bool use_vhead);
+    void gdp_segs_tp2(int rank, Work& w, const BlockWeights& b, int rows);
+    void sdsa_keys_segs_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const int32_t* pos, int H, float head_scale);
+    void sdsa_attend_segs_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const int32_t* pos, int rows, float* out);
+    bool batch_reserve_tp2(const model::DecodeRequest& r, std::string& err);
+    bool batch_stage_tp2(const model::BatchView& v, std::string& err);
+    bool batch_forward_tp2(const model::BatchView& v, std::string& err);
+    void batch_take_tp2(const model::BatchView& v, int i);
+    const int32_t* batch_draw_tp2(const model::BatchView& v, int i, std::string& err);
+    bool batch_end_tp2(std::optional<cudaError_t> synced);
+    std::vector<int64_t> batch_warm_key(int rows) const;
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
     Mistral5Model& m_;
@@ -498,6 +520,8 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    bool batch_vhead_ = false;               // tensor mode: the batch window's head in two stages (every segment's rows allow it)
+    int batch_slot_ = 0;                     // tensor mode: the batch window's staging slot (the leader's io_h_)
 };
 
 }  // namespace basalt::models::mistral5
