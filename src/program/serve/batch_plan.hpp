@@ -325,8 +325,8 @@ private:
     bool last_retry_ = false;
 };
 
-/// Two ways to run a round, chosen by what the rounds measured: for each class of running slots (as GroupPolicy's classes) the
-/// rounds keep a running mean of the tokens a millisecond of the whole round gave each way (arm 0 and arm 1). An arm holds for
+/// Two ways to run a round, chosen by what the rounds measured: for each class of running slots the rounds keep a running
+/// mean of the tokens a millisecond of the whole round gave each way (arm 0 and arm 1). An arm holds for
 /// a run of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each
 /// arm is measured kMinSamples times, arm 0 first, then the faster one runs and every kRefreshRuns-th run of the class tries the
 /// other, so the means follow the state; as GroupPolicy's retries, one that leaves the other arm clearly behind doubles the
@@ -337,8 +337,8 @@ public:
     RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
     }
-    /// The class of a round of `slots` running slots: 2..15 each their own (a lone slot always drafts; alike slot counts across
-    /// the range share the last class), so a round of two, three or four slots is judged on its own rounds, not another width's.
+    /// The class of a round of `slots` running slots: 2..15 each their own, 16 and more share the last class (a lone slot
+    /// always drafts), so a round of two, three or four slots is judged on its own rounds, not another width's.
     static int slot_class(int slots) { return slots <= 2 ? 0 : slots >= 16 ? GroupPolicy::kClasses - 1 : slots - 2; }
     /// Whether this round of `slots` running slots takes arm 0.
     bool first(int slots) {

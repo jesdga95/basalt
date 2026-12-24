@@ -184,18 +184,20 @@ one-part behavior.
 
 Models that declare `adaptive_drafting()` (Qwen4 / Flash-Next, DeepSeek-V4.1-Flash) weigh whole drafted rounds against
 plain rounds from their measured tokens/ms: `SpecPolicy` toggles drafting per slot-count class (2 through 15 each keep
-their own measured rounds), and a round without drafts keeps one row a slot and launches no drafter (the first round back
-is the policy's warm-up). Plain rounds must clearly beat drafted ones (4% margin) before drafting is turned off; a retry
-run after the policy backed off is judged on its own fresh mean, so a recovered arm is not locked out by an old estimate.
-Graph-capture and uncaptured-first-run rounds are left out of the measured rates.
-While a round drafts, a `measured_rounds()` model with non-zero `routed_experts()` also has `DraftCost` fit
+their own measured rounds; 16 and more share the last class), and a round without drafts keeps one row a slot and launches
+no drafter (the first round back is the policy's warm-up). Plain rounds must clearly beat drafted ones (4% margin) before
+drafting is turned off; a retry run after the policy backed off is judged on its own fresh mean, so a recovered arm is not
+locked out by an old estimate. Graph-capture and uncaptured-first-run rounds are left out of the measured rates.
+`--reproducible` keeps the fixed rules, and an adaptive model outside the `measured_rounds()` bandit path leaves a round
+that reads prompt rows on the fixed rule.
+While a round drafts, a `measured_rounds()` model with non-zero `routed_experts()` has `DraftCost` fit
 `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts across `R` rows, and `R` the batch window's rows) plus
 the drafter pass time and pick draft rows across slots in descending order of acceptance probability while expected tokens
-per millisecond rise, running one unsplit batch window; it also uses `GroupPolicy` to cut a round's windows into one to
-four near-equal groups by measured rows/ms per row-count class. Models without `DraftCost` keep their own draft split while
-a round drafts (`full_draft_windows`, stated chances, or a window's own rule). `--reproducible` keeps the fixed rules, and
-a round that reads prompt rows does not switch drafts. A pool admits a slot only with the VRAM for its state above the
-reserve and a few window graphs' room, so the requests past what memory admits wait (BWAIT) instead of failing.
+per millisecond rise, running one unsplit batch window. A measured round that does not use `DraftCost` runs `GroupPolicy`
+to cut its windows into one to four near-equal groups by measured rows/ms per row-count class. Models without `DraftCost`
+keep their own draft split while a round drafts (`full_draft_windows`, stated chances, or a window's own rule). A pool
+admits a slot only with the VRAM for its state above the reserve and a few window graphs' room, so the requests past what
+memory admits wait (BWAIT) instead of failing.
 
 Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no
 slot waits for another's turn.
@@ -211,7 +213,7 @@ slot waits for another's turn.
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the grid with no slot running and its shortest part, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
-| `measured_rounds()`, `routed_experts()`, `adaptive_drafting()` | `adaptive_drafting()` follows `SpecPolicy`'s whole-round draft switch from measured tokens/ms; a `measured_rounds()` model with non-zero `routed_experts()` also prices draft rows with `DraftCost` in one unsplit batch window from measured window timings and shapes groups with `GroupPolicy` |
+| `measured_rounds()`, `routed_experts()`, `adaptive_drafting()` | `adaptive_drafting()` follows `SpecPolicy`'s whole-round draft switch from measured tokens/ms; a `measured_rounds()` model with non-zero `routed_experts()` also prices draft rows with `DraftCost` in one unsplit batch window from measured window timings; measured rounds without `DraftCost` shape groups with `GroupPolicy` |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
 | `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Qwen4, Flash-Next and Gemma 4, including shared batch windows) |
