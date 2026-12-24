@@ -12,6 +12,7 @@ from serve.models.museglimmer import (CALLS, CALLS_END, EOM, EOT, END_TEXT, FRAM
 from serve.tests.support import merged
 
 TEMPLATE = (Path(__file__).resolve().parent / "fixtures" / "museglimmer_chat_template.jinja").read_text(encoding="utf-8")
+REPLIES = Path(__file__).resolve().parents[2] / "tests" / "data" / "museglimmer" / "replies.json"
 WEATHER = [{"name": "get_weather", "description": "w", "parameters": {"type": "object", "properties": {
     "city": {"type": "string"}, "n": {"type": "integer"}, "opts": {"type": "object"}}, "required": ["city"]}}]
 
@@ -361,6 +362,25 @@ class Parse(unittest.TestCase):
         # in the middle of a text a blank after the name makes it text there too
         text = "plan to=get_weather " + MESSAGE + "plan"
         self.assertEqual(merged(parse(" to=user" + MESSAGE + text + EOT, None, WEATHER)), [("content", text)])
+
+    def test_replies_the_grammar_guard_reads_as_well(self):
+        """Split headers, quoted tags and calls that are cut: the file says how each ends here and at the guard."""
+        file = json.loads(REPLIES.read_text(encoding="utf-8"))
+        tools = [{"name": "fact", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+                 {"name": "ping", "parameters": {"type": "object", "properties": {}}}]
+        for case in file["replies"]:
+            reply = case["reply"]
+            for part in ("call", "nosuch", "opened"):
+                reply = reply.replace("{" + part + "}", file[part])
+            tokens = [written(t) for t in reply.split("\u00b7")]
+            text = "".join(tokens)
+            for chunk in (0, 1, 3, 7, len(text)):   # 0: token by token
+                parser = GlimmerParser(True, tools)
+                events = []
+                for piece in tokens if chunk == 0 else (text[i:i + chunk] for i in range(0, len(text), chunk)):
+                    events += parser.feed(piece)
+                ends = [list(e) for e in merged(events + parser.finish()) if e[0] != "args"]
+                self.assertEqual(ends, case["parser"], (case["name"], chunk))
 
     def test_quoted_bare_header_stays_in_reasoning(self):
         quoted = "Literal to=user" + MESSAGE + " secret"
