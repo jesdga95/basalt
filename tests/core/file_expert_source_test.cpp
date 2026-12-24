@@ -307,8 +307,7 @@ void test_resident_lend_region() {
         require(fit2 && shrunk == 100 - 43, "a lend region past the roof must shrink to what the roof holds");
         require(budget_lend_room(500, cx + sp) == 0, "a complement past the roof keeps no lend region");
         require(complement_lend_room(true, false, roof, cx + sp) == roof, "a single card under the roof must keep the lend region");
-        require(complement_lend_room(true, true, roof, cx + sp) == roof, "a peer start under the roof must keep the lend region");
-        require(complement_lend_room(true, true, 500, cx + sp) == 0, "a peer start past the roof keeps no lend region");
+        for (const uint64_t r : {roof, uint64_t{500}}) require(complement_lend_room(true, true, r, cx + sp) == complement_lend_room(true, false, r, cx + sp), "a peer start follows one card");
         require(complement_lend_room(false, true, roof, cx + sp) == roof, "an explicit budget must not change on a peer start");
         require(complement_lend_room(true, false, 500, cx + sp) == 0, "a single card past the roof keeps no lend region");
     }
