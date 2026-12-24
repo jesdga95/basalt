@@ -279,8 +279,10 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
+/// A text-only split can use a prompt projection plane for the wide head between prompts.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1);
+                      bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
+                      bool text_split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -299,7 +301,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
-                      bool kv_host_vmm = false, int kv_stage_slots = -1);
+                      bool kv_host_vmm = false, int kv_stage_slots = -1,
+                      bool text_split = false);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
@@ -313,8 +316,9 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false,
                           int rows = kRows, int64_t stage_cells = 0, size_t kv_stage_bytes = 0, int kv_stage_slots = 2);
-/// Allow wider verification only if both cards have room without changing the cut.
-int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, const model::GpuCards& cards);
+/// Allow wider verification only if both cards have room at the original cut. For explicit shares,
+/// keep that cut in the caller's local copy of the placement request.
+int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4

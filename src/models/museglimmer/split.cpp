@@ -71,7 +71,7 @@ uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision
     if (draft) n += drafter_card_bytes(pack);
     n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
     const size_t kv_stage = kv_host_vmm ? (size_t) stage_cells * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
-    const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, rows, kv_host_vmm, kv_stage_slots);
+    const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, rows, kv_host_vmm, kv_stage_slots, !vision);
     const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq, pack.mx8, rows, stage_cells, kv_stage, kv_stage_slots);
     n += all > later ? all - later : 0;
     n += (uint64_t) std::max(sessions, 1) * core::kv_pages(pool_fixed_bytes(g, draft, rows), gran);
@@ -108,13 +108,19 @@ uint64_t split_main_reserve(const model::LoadRequest& req) {
     return (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0).mib * kMiB;
 }
 
-int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, const model::GpuCards& cards) {
+int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards) {
     const int rows = verify_rows(pack, req, true);
     if (rows == kRows) return kRows;
     const auto base = model::split_cut(cards, split_space(pack, req, want, kv, cards, kRows));
     if (!base.error.empty()) return kRows;
-    const auto wide = model::split_cut(cards, split_space(pack, req, want, kv, cards, rows));
-    return wide.error.empty() && wide.first == base.first ? rows : kRows;
+    // More fixed scratch on the main card can round the same gpu-share to a different layer.
+    // Size the wider buffers at the original boundary. An automatic cut stays free to retry.
+    auto at = cards;
+    if (!cards.given.empty()) at.diag_cut = base.first[1];
+    const auto wide = model::split_cut(at, split_space(pack, req, want, kv, cards, rows));
+    if (!wide.error.empty() || wide.first != base.first) return kRows;
+    cards.diag_cut = at.diag_cut;
+    return rows;
 }
 
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
@@ -175,13 +181,13 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c))
                 taken += floor_shapes_[(size_t) k].plan.conv(want) +
-                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows, kv_host_vmm_, stage_slots)
+                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows, kv_host_vmm_, stage_slots, !flags_.vision)
                                  : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows, stage_cells, kv_stage, stage_slots));
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), rows, gran, cut_.begin(c),
                                                   cut_.end(c), c == 0, kv_host_vmm_);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows, kv_host_vmm_, stage_slots)
+            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows, kv_host_vmm_, stage_slots, !flags_.vision)
                    : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows, stage_cells, kv_stage, stage_slots) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
@@ -241,7 +247,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells) : kSplitMargin;
-        const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.has_stq, pack.mx8, rows, kv_host_vmm, stage_slots)
+        const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.has_stq, pack.mx8, rows, kv_host_vmm, stage_slots, !ask.req.vision)
                                    : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8, rows, stage_cells, kv_stage, stage_slots);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;

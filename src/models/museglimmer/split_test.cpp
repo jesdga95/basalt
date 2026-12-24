@@ -555,9 +555,43 @@ int main() {
                 return p;
             };
             const auto wide = plan();
-            check(wide.cards.size() == 2 && wide.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64) &&
+            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64);
+            const uint64_t text = full - basalt::core::cuda_malloc_bytes(64 * g.vocab_rows() * sizeof(float));
+            check(wide.cards.size() == 2 && wide.cards[0].workspace == text &&
                       wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
                   "a roomy cut counts the wide scratch on both cards");
+            ask.req.vision = true;
+            const auto vision = plan();
+            check(vision.cards.size() == 2 && vision.cards[0].workspace == full,
+                  "the image encoder can borrow the prompt plane, so the head stays separate");
+            ask.req.vision = false;
+            const auto scratch = [](const Geometry& geo, int sessions, int rows, bool split) {
+                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, rows, false, -1, split);
+            };
+            Geometry big = g;
+            big.n_vocab = kChunk * g.n_embd / 64 + 1;
+            check(scratch(big, 1, 64, true) == scratch(big, 1, 64, false) &&
+                      scratch(g, 2, 64, true) == scratch(g, 2, 64, false) &&
+                      scratch(g, 1, 16, true) == scratch(g, 1, 16, false),
+                  "an oversized, batched or ordinary head keeps its own scratch");
+            // Choose the share that places exactly 24 layers with ordinary scratch. Widening
+            // the verification must leave the same layers (and hence the same later card KV).
+            ask.req.spec = 8;
+            const auto base = plan();
+            ask.req.spec = 16;
+            check(base.cards.size() == 2, "the ordinary split fits at the reference cut");
+            if (base.cards.size() == 2 && wide.cards.size() == 2) {
+                const auto bytes = [](const auto& card) { return card.weights + card.workspace + card.kv; };
+                const double share = (double) bytes(base.cards[0]) / (double) (bytes(base.cards[0]) + bytes(base.cards[1]));
+                ask.req.gpus.diag_cut = 0;
+                ask.req.gpus.given = {share, 1.0 - share};
+                const auto by_share = plan();
+                check(by_share.cards.size() == 2 && by_share.cards[0].workspace == wide.cards[0].workspace &&
+                          by_share.cards[1].kv == wide.cards[1].kv,
+                      "wider scratch keeps the original share's cut when both cards have room");
+                ask.req.gpus.given.clear();
+                ask.req.gpus.diag_cut = 24;
+            }
             for (size_t i = 0; i < wide.cards.size(); ++i) {
                 const auto& w = wide.cards[i];
                 ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
