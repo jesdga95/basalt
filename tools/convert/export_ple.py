@@ -96,9 +96,10 @@ def export(directory, dest):
     try:
         with output:
             digest = write_table(output, header, extents)
-        publish_pack(tmp, dest, False)
-    finally:
+    except BaseException:
         tmp.unlink(missing_ok=True)
+        raise
+    publish_pack(tmp, dest, False)
     return digest
 
 

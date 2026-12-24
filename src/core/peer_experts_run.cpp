@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -141,7 +142,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
         d_t_of[g] = dt;
         up_off_of[g] = lb.up_off;
     }
-    constexpr int kMaxRateBuckets = 32;
+    constexpr int kMaxRateBuckets = basalt::kernels::cpu::kExl3MaxRateBuckets;
     basalt::kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
     int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
     uint8_t gdone[kMetaMax], ddone[kMetaMax];
@@ -335,8 +336,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     } else {
         basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s, lead_fm_);
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
+        const int64_t eff_groups = std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_));
         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_q8_, d_scratch_,
-                                               d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
+                                               d_out_, s, std::min(cap, std::max<int64_t>(1, eff_groups)));
         basalt::kernels::native_grouped_set_dependents(dep_prev);
     }
     basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm.out_row, cap, n_embd_, s, dm.count + 1);
@@ -502,6 +504,37 @@ bool PeerExperts::run_fetched(std::string& err) {
     return true;
 }
 
+bool PeerExperts::open_adapters(std::string& err) {
+    if (h_ad_ != nullptr) return true;
+    On on(device_);
+    return ck(cudaHostAlloc((void**) &h_ad_, (size_t) (2 * kMetaMax) * sizeof(int32_t), cudaHostAllocPortable | cudaHostAllocMapped), "adapter rows", err) &&
+           ck(cudaHostGetDevicePointer((void**) &m_ad_, h_ad_, 0), "mapped adapter rows", err);
+}
+
+// `finish` ends every share before the next is launched, so the mapped rows below are free to write
+bool PeerExperts::add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
+                               std::string& err) {
+    if (adapters_.tokens == nullptr) return true;
+    if (m_ad_ == nullptr || rows > kMetaMax) { err = "peer experts: no room for the rows' adapters"; return false; }
+    for (int r = 0; r < rows; ++r) {
+        const int32_t i = row_of_[(size_t) r];
+        h_ad_[r] = ids[i];
+        h_ad_[kMetaMax + r] = adapters_.tokens[i / k];
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    basalt::kernels::PdlScope plain(false);
+    using kernels::adapter::Num;
+    const void* h = tile ? d_scratch_ : kernels::native_expert_hidden(L, d_scratch_, rows, stream_);
+    if (h == nullptr) { err = "peer experts: an adapter on experts of this format"; return false; }
+    const Meta dm(plan, cap);
+    kernels::adapter::WindowExperts p;
+    p.start = dm.start; p.groups = dm.count; p.dst = dm.dst; p.ids = m_ad_;
+    p.pairs = rows; p.used = 1; p.experts = (int) n_expert_;
+    kernels::adapter::window_experts(adapters_.slots, {m_ad_ + kMetaMax, 1, adapters_.stride}, p, h,
+                                     !tile ? Num::F32 : L.gu_type == 46 ? Num::BF16 : Num::F16, tile, (int) L.n_ff, d_out_, (int) L.n_embd, stream_);
+    return true;
+}
+
 bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
                                 int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out) {
     const bool direct = out != nullptr;
@@ -537,6 +570,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         basalt::kernels::PdlScope peer_plain(false);
         basalt::kernels::moe::rows_xh(L, d_x_, (int) n_tok, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
         tile_experts(L, (int) n_expert_, dm, rows, d_q8_, d_scratch_, d_out_, s);
+        if (!add_adapters(L, true, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     } else {
         basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s, lead_fm_);
         basalt::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
@@ -545,6 +579,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
                                                d_scratch_, d_out_, s);
         basalt::kernels::native_grouped_set_dependents(dep_prev);
         basalt::kernels::native_grouped_set_mma_hint(false);
+        if (!add_adapters(L, false, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
         try {

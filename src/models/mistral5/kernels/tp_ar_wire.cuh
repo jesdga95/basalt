@@ -164,8 +164,7 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         if (tid == 0) {   // the last block to have read the epoch advances it, whether or not the words came
             if constexpr (!kMulti) {
                 *sa.my_epoch = ep;
-            } else if (atomicAdd(sa.arrive_cnt, 1u) + 1u == (uint32_t) gridDim.x) {
-                atomicExch(sa.arrive_cnt, 0u);
+            } else if (last_arrival(sa.arrive_cnt, (uint32_t) gridDim.x)) {
                 *sa.my_epoch = ep;
             }
         }

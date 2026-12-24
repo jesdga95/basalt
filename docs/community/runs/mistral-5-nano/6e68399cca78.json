@@ -1,0 +1,38 @@
+{
+  "submitter": "goodbadwolf",
+  "date": "2026-12-23",
+  "commit": "f5c69f9bdd",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 26.6,
+      "sm_mhz": 2842,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 188,
+  "cpu": "Intel Core i9-14900KF, 24 cores",
+  "ram_gbps": 78.7,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 21162.4,
+  "prefill_64k_tps": 21372.8,
+  "decode_tps": 923.3,
+  "decode_conv_tps": 362.9,
+  "decode_struct_tps": 1893.5,
+  "decode_prose_tps": 350.3,
+  "accept_conv_pct": 45.2,
+  "accept_struct_pct": 97.0,
+  "accept_prose_pct": 44.2,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 17.3,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

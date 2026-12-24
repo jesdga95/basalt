@@ -18,7 +18,9 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <filesystem>
 
 namespace cpu = basalt::kernels::cpu;
 
@@ -176,8 +178,8 @@ static bool topology_core_classes() {
         std::printf("core classes: one class (%zu cores, capacity %ld..%ld)\n", caps.size(), lo, hi);
         return true;
     }
-    // Capacities that name one class leave the classes to the kernel's hybrid CPU lists, which platform_cpu_test checks.
-    if ((long long) hi * 10 <= (long long) lo * 11) {
+    // Where the kernel lists a hybrid processor's CPUs, those lists are the classes, and platform_cpu_test checks them.
+    if (access("/sys/devices/cpu_core/cpus", R_OK) == 0 && access("/sys/devices/cpu_atom/cpus", R_OK) == 0) {
         std::printf("core classes: %d fast / %d slow from the kernel's hybrid CPU lists (capacity %ld..%ld)\n",
                     topology.p_cores, topology.e_cores, lo, hi);
         return true;
@@ -219,6 +221,69 @@ static bool topology_under_masks(const std::vector<int>& allowed, bool require_h
     return set_affinity(allowed) && expect_affinity(allowed, "restore full mask after high-only");
 }
 
+static bool get_tid_affinity(pid_t tid, std::vector<int>& ids) {
+    size_t count = initial_cpu_count();
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        DynamicCpuSet set(count);
+        if (!set) return false;
+        if (sched_getaffinity(tid, set.bytes(), set.get()) == 0) {
+            ids.clear();
+            for (size_t i = 0; i < set.count(); ++i)
+                if (CPU_ISSET_S(i, set.bytes(), set.get())) ids.push_back((int) i);
+            return true;
+        }
+        if (errno != EINVAL) return false;
+        count *= 2;
+    }
+    return false;
+}
+
+static bool check_worker_masks(const std::vector<int>& expected, int expected_workers, const char* label) {
+    const pid_t self = (pid_t) syscall(SYS_gettid);
+    std::vector<int> want = expected;
+    std::sort(want.begin(), want.end());
+    int seen = 0;
+    for (const auto& ent : std::filesystem::directory_iterator("/proc/self/task")) {
+        const pid_t tid = (pid_t) std::strtol(ent.path().filename().c_str(), nullptr, 10);
+        if (tid <= 0 || tid == self) continue;
+        std::vector<int> got;
+        if (!get_tid_affinity(tid, got)) {
+            std::fprintf(stderr, "affinity test (%s): cannot read affinity of worker tid %d\n", label, (int) tid);
+            return false;
+        }
+        if (got != want) {
+            std::fprintf(stderr, "affinity test (%s): worker tid %d mask size %zu != expected %zu\n", label, (int) tid,
+                         got.size(), want.size());
+            return false;
+        }
+        ++seen;
+    }
+    if (seen != expected_workers) {
+        std::fprintf(stderr, "affinity test (%s): saw %d workers, expected %d\n", label, seen, expected_workers);
+        return false;
+    }
+    return true;
+}
+
+static bool pcores_pinning_on_hybrid(const std::vector<int>& allowed) {
+    const auto p_topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::PCores);
+    if (!p_topo.is_hybrid || p_topo.worker_cores.empty()) {
+        std::puts("p-cores pinning: non-hybrid host, skipped");
+        return true;
+    }
+    {
+        cpu::ExpertPool pcores(2, cpu::PoolAffinity::PCores);
+        if (!check_worker_masks(p_topo.worker_cores, 2, "p-cores")) return false;
+    }
+    {
+        cpu::ExpertPool auto_pool(2, cpu::PoolAffinity::Auto);
+        if (!check_worker_masks(allowed, 2, "auto-unpinned")) return false;
+    }
+    std::printf("p-cores pinning: hybrid workers restricted to %zu P-cores; auto stays unpinned (%zu CPUs)\n",
+                p_topo.worker_cores.size(), allowed.size());
+    return true;
+}
+
 int main(int argc, char** argv) {
     bool require_high = false;
     for (int i = 1; i < argc; ++i) {
@@ -246,7 +311,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool ok = topology_under_masks(allowed, require_high) && topology_core_classes();
+    const bool ok = pcores_pinning_on_hybrid(allowed) && topology_under_masks(allowed, require_high) && topology_core_classes();
     const bool restored = original.restore() && expect_affinity(allowed, "final original affinity cleanup");
     if (!ok || !restored) return 1;
 

@@ -18,7 +18,7 @@ TREE = {
     "CMakeLists.txt": "include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)\n"
                       "include(${CMAKE_CURRENT_LIST_DIR}/cmake/core.cmake)\n"
                       "include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)\n",
-    "cmake/models.cmake": "set(BASALT_BUILTIN_MODELS alpha beta gamma gammamoe delta eps zeta)\n",
+    "cmake/models.cmake": "set(BASALT_BUILTIN_MODELS alpha beta gamma gammamoe delta eps zeta)\nset(BASALT_DEPRECATED_MODELS)\n",
     "cmake/core.cmake": "add_library(core STATIC src/core/a.cpp src/models/alpha/kernels/shared.cu)\n"
                         "add_executable(tool src/core/main.cpp)  # src/core/commented.cpp\n"
                         "target_include_directories(core PRIVATE src/models/zeta/serve)\n",
@@ -446,6 +446,18 @@ def test_repo_models_are_read_from_cmake_models():
     assert "qwen4exp" in models and len(models) == len(set(models))
 
 
+def test_deprecated_model_is_explicit_only(repo_own):
+    models = cp.builtin_models(REPO)
+    deprecated = cp.model_list(REPO, "BASALT_DEPRECATED_MODELS")
+    assert "qwen35moe" in deprecated
+    jobs = cp.matrix(cp.Plan(), models, True, False, deprecated)
+    assert {j["models"] for j in jobs} == {"all", *models} - set(deprecated)
+    plan = cp.classify(["tests/models/qwen35/moe_parity_test.cpp"], repo_own)
+    assert_jobs(cp.matrix(plan, models, False, False, deprecated), X64, ["qwen35moe"])
+    plan.shared = True
+    assert_jobs(cp.matrix(plan, models, False, False, deprecated), X64, ["all", "qwen35moe"])
+
+
 def test_repo_a_model_without_a_folder_shares_the_folder_of_the_model_it_is_built_from(repo_own):
     assert repo_own.owner("src/models/qwen35/adapter.cpp") == {"qwen35", "qwen35moe"}
     assert repo_own.owner("src/dense/model.cpp") == {"qwen35", "qwen35moe"}
@@ -494,6 +506,8 @@ def test_repo_the_lockup_image_belongs_to_the_models_whose_tests_read_it(repo_ow
 
 @pytest.mark.parametrize("path", [
     "tools/check_isa_isolation.py",         # the build job runs it
+    "tools/check_spills.py",                # the build job runs it
+    "tools/spill_baseline.txt",             # the data that gate checks against
     "tools/tokenizer.py", "tools/check_benchmarks.py", "tools/iq_fixture.py",
 ])
 def test_repo_tools_the_cpu_tests_or_the_build_run_are_shared(repo_own, path):

@@ -1,6 +1,7 @@
 // include/basalt/kernels/tp_sync.cuh - device-side flag, store and load helpers the two-GPU TP=2 kernels share
 // (src/kernels/cuda/tp_allreduce.cu, tp_allreduce_fp8.cu, tp_head.cu, and model-specific TP kernels).
 #pragma once
+#include "basalt/kernels/doorbell.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -42,9 +43,18 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
 // and resets the pair, tp_sync_recover) and the abort word ends every other wait of the pair on both cards at once.  The
 // wait returns false: what it waited for is not there, and nothing made of it may be stored.
 __device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    *reinterpret_cast<volatile uint32_t*>(timeout_flag) = 1u;
+    doorbell_store_relaxed(timeout_flag, 1u);
     atomicExch_system(const_cast<uint32_t*>(abort_flag), 1u);
     __threadfence_system();
+}
+
+// The arrival publishes this block's stores and acquires prior arrivals. Wrap
+// in the same operation. Only the winner needs a system release to the peer.
+__device__ __forceinline__ bool last_arrival(uint32_t* count, uint32_t blocks) {
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
+                 : "=r"(old) : "l"(count), "r"(blocks - 1) : "memory");
+    return old == blocks - 1;
 }
 
 __device__ __forceinline__ bool spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
@@ -53,7 +63,7 @@ __device__ __forceinline__ bool spin_wait_gpu_sig(const uint64_t* sig, uint64_t 
     uint32_t spins = 0;
     while (ld_acquire_gpu_u64(sig) < target) {
         if ((++spins & 4095u) == 0u) {
-            if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
+            if (doorbell_load_relaxed(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
                 return false;
@@ -171,7 +181,7 @@ __device__ __forceinline__ bool spin_wait_sig(const uint64_t* sig, uint64_t targ
     uint32_t spins = 0;
     while (ld_acquire_sys_u64(sig) < target) {
         if ((++spins & 4095u) == 0u) {
-            if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
+            if (doorbell_load_relaxed(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
                 return false;

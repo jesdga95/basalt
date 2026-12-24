@@ -959,15 +959,9 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
                 if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
                 else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
             }
-            bk::tp_wait_logits(m_.tp_dec(0), stream_);
-            // striped (r0 == r1, V == 2 r0): row t's stripe b of rank k is at 256 (t r0 / 128 + b) + 128 k in logits_
+            bk::tp_wait_logits(m_.tp_dec(0), stream_, m_.tp_link() == bk::TpLink::Host ? r1_logits_dev0_ : nullptr,
+                               logits_, T, r0, r1, hs);
             const size_t sb = 128 * 4;
-            if (m_.tp_link() == bk::TpLink::Host && hs)
-                cudaMemcpy2DAsync(logits_ + 128, 2 * sb, r1_logits_dev0_, sb, sb, (size_t) T * r1 / 128,
-                                  cudaMemcpyDeviceToDevice, stream_);
-            else if (m_.tp_link() == bk::TpLink::Host)
-                cudaMemcpy2DAsync(logits_ + r0, (size_t) V * 4, r1_logits_dev0_, (size_t) r1 * 4,
-                                  (size_t) r1 * 4, (size_t) T, cudaMemcpyDeviceToDevice, stream_);
             if (hs)
                 cudaMemcpy2DAsync(logits_, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
                                   stream_);

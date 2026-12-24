@@ -62,6 +62,14 @@ layer (top-8) plus one shared expert. Partial rotary (a quarter of each head) wi
 The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's own
 encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template: tool
 schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
+The serve frontend already accepts the client effort spellings `none` and `disabled` (off), `medium` (high), and `max`,
+`maximum` and `extreme` (xhigh), and lets `enable_thinking: false` win over an effort; Qwen4 maps those onto the
+encoder's `off`, `low`, `high` and `xhigh` levels (`minimal` is thinking off, the model has no such level).
+The encoder can append the [Qwen Sharp](https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates) terse block
+to the last leading client system message (trimmed content, two newlines, the block), or as its own system turn after
+the effort/tools turn when none leads: `chat_template_kwargs.terse: true` asks for it, off by default; the server's
+`--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. The Sharp card reports
+answers about 37 % shorter and thinking 21 % shorter with the block, and lists MMLU-Pro 86.3 -> 81.7 with it on.
 If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
 that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
 With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
@@ -86,9 +94,9 @@ Images need `--vision dynamic` (`basalt serve` starts with vision off). Each ima
 (the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
 
 - In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
-  free VRAM on the second card for each image. If the largest image would not fit at startup, a warning estimates the
-  limit in merged tokens and square pixels. Free memory can change. Use a smaller image or lower `--max-running` or
-  `--max-context` to leave more room.
+  free VRAM on the second card for each image. If the largest image would not fit at startup, larger images are scaled
+  down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
+  `--max-context` to read them at full size. The limit is set once per start and does not apply to video.
 - Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
   resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
   picture's rows go across both cards.
@@ -216,8 +224,12 @@ Decode windows run the experts on the card with 16-bit activations on the tensor
 and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
 a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
 suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
-FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
-wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
+FP4 products.
+
+Even for one greedy request, changing which experts fit in VRAM can change the text. The CPU and GPU round differently,
+so moving a selected expert can change which token wins. For [quality comparisons](../precision/quality.md), keep the
+same expert profile and `--expert-cache` size and use `--adapt-swaps 0` on a single card. With experts spilled, a wide
+batch can also run an expert on the card that would run on the CPU alone ([continuous batching](../architecture/continuous.md)).
 
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:
