@@ -467,6 +467,9 @@ class DeepSeek41Test(unittest.TestCase):
         with patch.object(convert_splice, "split_in_place", concurrent_writer):
             result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", SPLIT_GB, "--force")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{other}", result.stderr)
+        self.assertIn("fresh --out", result.stderr)
+        self.assertNotIn("use --force", result.stderr)
         self.assertEqual(other.read_bytes(), b"another writer")
         self.assertEqual(out.read_bytes(), b"previous output")
         self.assertEqual(set(self.t.iterdir()), before | {other})
