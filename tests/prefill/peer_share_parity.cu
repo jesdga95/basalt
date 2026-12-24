@@ -632,8 +632,11 @@ int main() {
                     dr.reduce_primary = true;
                     const size_t open_b = (size_t) basalt::prefill::PeerShare::peer_bytes(dr);
                     const size_t acc_lo_b = (size_t) T_lo * (size_t) N * 4;
-                    const size_t one_sb = dr.group_bytes + (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*) + 4096;
-                    const size_t hog_b = 2 * one_sb + (32ull << 20);
+                    const size_t wp_b = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
+                    const size_t one_sb =
+                        (size_t) basalt::core::cuda_malloc_bytes(dr.group_bytes) +
+                        (size_t) basalt::core::cuda_malloc_bytes(wp_b);
+                    const size_t hog_b = 2 * one_sb + (48ull << 20);
                     size_t free1 = 0, total1 = 0;
                     {
                         const basalt::core::OnDevice op(1);
@@ -646,14 +649,17 @@ int main() {
                             ck(cudaMalloc(&hog, hog_b), "peer hog");
                             ck(cudaMemGetInfo(&free1, &total1), "meminfo after hog");
                         }
-                        dr.peer_reserve_bytes = free1 - open_b - acc_lo_b - (one_sb / 2);
+                        // Leave 48 MiB above peer_reserve_bytes after open+d_acc so warm-up reduces cleanly and keeps
+                        // free >= peer_reserve_bytes across lazy MMQ fixup pool allocations, while extra staging waits
+                        // for the hog to be freed (needs 48 MiB headroom + one_sb).
+                        dr.peer_reserve_bytes = free1 - open_b - acc_lo_b - (48ull << 20);
                         basalt::prefill::PeerShare dyn_race;
                         if (!dyn_race.open(0, 1, dr, err)) {
                             const basalt::core::OnDevice op(1);
                             cudaFree(hog);
                             throw std::runtime_error(err);
                         }
-                        // Warm-up run allocates d_acc while hog holds free VRAM below peer_reserve_bytes + one_sb.
+                        // Warm-up run allocates d_acc while hog holds free VRAM below peer_reserve + headroom + one_sb.
                         cudaMemsetAsync(dacc, 0, acc_lo_b, st);
                         basalt::prefill::PeerShare::Reduce red_w{dw, (int64_t) T * K, dacc, false};
                         if (!dyn_race.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_w)) throw std::runtime_error(err);
@@ -661,6 +667,11 @@ int main() {
                         ck(cudaStreamSynchronize(st), "race warmup");
                         const int cap_before = dyn_race.stage_capacity();
                         const int cap_est_before = dyn_race.stage_capacity(T_lo);
+                        size_t free_warm = 0;
+                        {
+                            const basalt::core::OnDevice op(1);
+                            ck(cudaMemGetInfo(&free_warm, &total1), "meminfo after warmup");
+                        }
 
                         std::atomic<bool> worker_entered{false};
                         std::atomic<int> stage_calls{0};
@@ -713,12 +724,12 @@ int main() {
                                 r_rel = std::max(r_rel, df / std::max(nrm, 1e-30));
                             }
                         }
-                        const bool reserve_kept = free_after >= dr.peer_reserve_bytes;
+                        const bool reserve_kept = free_warm >= dr.peer_reserve_bytes && free_after >= dr.peer_reserve_bytes;
                         std::printf("peer share delayed-worker growth + reserve (worker=%d, cap %d->%d [est0=%d], "
-                                    "free_after=%.0f MiB >= res=%.0f MiB [%d]): max rel %.3g\n",
+                                    "free_warm=%.0f free_after=%.0f MiB >= res=%.0f MiB [%d]): max rel %.3g\n",
                                     (int) saw_worker, cap_before, cap_after, cap_est_before,
-                                    (double) free_after / 1048576.0, (double) dr.peer_reserve_bytes / 1048576.0,
-                                    (int) reserve_kept, r_rel);
+                                    (double) free_warm / 1048576.0, (double) free_after / 1048576.0,
+                                    (double) dr.peer_reserve_bytes / 1048576.0, (int) reserve_kept, r_rel);
                         if (!saw_worker || !red_w.active || !red_r.active || cap_before != 8 || cap_est_before != 8 ||
                             cap_after <= 8 || cap_after >= 36 || !reserve_kept || r_rel > 2e-3)
                             ++fail;
@@ -751,10 +762,11 @@ int main() {
                         const basalt::core::OnDevice op(1);
                         ck(cudaMemGetInfo(&free1, &total1), "meminfo prepared regrow");
                     }
-                    if (free1 <= open_b + acc_hi_b + (208ull << 20)) return;
-                    // Keep 80 MiB above peer_bytes + acc_hi so launch_rows=2048 fits at T across varying per-card
-                    // granule/driver open overhead while T_lo frees ~85 MiB more and grows extra staging above cap_hi.
-                    dg.peer_reserve_bytes = free1 - open_b - acc_hi_b - (80ull << 20);
+                    if (free1 <= open_b + acc_hi_b + (224ull << 20)) return;
+                    // Leave 96 MiB above peer_bytes + acc_hi (48 MiB extra-stage headroom + 48 MiB slack) so both
+                    // small and regrown chunks stay strictly above peer_reserve_bytes even across lazy MMQ fixup
+                    // pool allocations while T_lo still expands optional staging above cap_hi.
+                    dg.peer_reserve_bytes = free1 - open_b - acc_hi_b - (96ull << 20);
                     basalt::prefill::PeerShare dyn_rg;
                     if (!dyn_rg.open(0, 1, dg, err)) throw std::runtime_error(err);
                     size_t free_open = 0;
@@ -762,13 +774,15 @@ int main() {
                         const basalt::core::OnDevice op(1);
                         ck(cudaMemGetInfo(&free_open, &total1), "meminfo after open");
                     }
-                    // Derive the exact upper bound on extra stage buffers that can fit at full T under peer_reserve.
-                    const size_t lb_2048 = mmq::q8_bytes(2048, N) + (size_t) 2048 * N * 4 +
-                                           (size_t) 2048 * FF * 2 * 4 + mmq::q8_bytes(2048, FF);
-                    const size_t lb_1024 = mmq::q8_bytes(1024, N) + (size_t) 1024 * N * 4 +
-                                           (size_t) 1024 * FF * 2 * 4 + mmq::q8_bytes(1024, FF);
-                    const size_t extra_keep = std::max<size_t>(48ull << 20, dg.peer_reserve_bytes);
-                    const size_t step_save = free_open < acc_hi_b + dg.peer_reserve_bytes ? (lb_2048 - lb_1024) : 0;
+                    // Derive the exact upper bound on extra stage buffers that can fit at full T above reserve + 48 MiB.
+                    auto gran = [](size_t b) { return (size_t) basalt::core::cuda_malloc_bytes(b); };
+                    const size_t lb_2048 = gran(mmq::q8_bytes(2048, N)) + gran((size_t) 2048 * N * 4) +
+                                           gran((size_t) 2048 * FF * 2 * 4) + gran(mmq::q8_bytes(2048, FF));
+                    const size_t lb_1024 = gran(mmq::q8_bytes(1024, N)) + gran((size_t) 1024 * N * 4) +
+                                           gran((size_t) 1024 * FF * 2 * 4) + gran(mmq::q8_bytes(1024, FF));
+                    const size_t extra_keep = dg.peer_reserve_bytes + (48ull << 20);
+                    const size_t reduce_keep = dg.peer_reserve_bytes + (32ull << 20);
+                    const size_t step_save = free_open < acc_hi_b + reduce_keep ? (lb_2048 - lb_1024) : 0;
                     const size_t pool_hi = free_open + step_save + (4ull << 20);
                     const size_t avail_hi = pool_hi > acc_hi_b + extra_keep ? (pool_hi - acc_hi_b - extra_keep) : 0;
                     const int max_extra = basalt::prefill::PeerShare::kMaxStageBufs - dg.stage_bufs;
@@ -816,9 +830,10 @@ int main() {
                     }
                     const bool lo_ok = free_lo_rg >= dg.peer_reserve_bytes;
                     const bool hi_ok = free_hi_rg >= dg.peer_reserve_bytes;
-                    std::printf("peer share prepared regrowth [%s] (p2p=%d, cap %d->%d <= max=%d, free_lo=%.0f MiB [%d], "
-                                "free_hi=%.0f MiB >= res=%.0f MiB [%d], active=%d/%d): max rel %.3g\n",
+                    std::printf("peer share prepared regrowth [%s] (p2p=%d, cap %d->%d <= max=%d, free0=%.0f open=%.0f "
+                                "lo=%.0f [%d] hi=%.0f >= res=%.0f MiB [%d], active=%d/%d): max rel %.3g\n",
                                 tag, (int) dyn_rg.p2p_active(), cap_lo_rg, cap_hi_rg, cap_hi_max,
+                                (double) free1 / 1048576.0, (double) free_open / 1048576.0,
                                 (double) free_lo_rg / 1048576.0, (int) lo_ok, (double) free_hi_rg / 1048576.0,
                                 (double) dg.peer_reserve_bytes / 1048576.0, (int) hi_ok, (int) red_s.active,
                                 (int) red_b.active, rg_rel);

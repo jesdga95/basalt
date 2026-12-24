@@ -21,7 +21,8 @@ bool PeerShare::Impl::ensure_act() {
 int PeerShare::Impl::ensure_nonreduce_out() {
     const core::OnDevice od(peer);
     const size_t bytes = (size_t) active_launch_rows * (size_t) d.n_embd * 4;
-    const size_t keep = std::max<size_t>(kExtraStageHeadroom, d.peer_reserve_bytes);
+    const size_t need = malloc_bytes_or_zero(bytes);
+    const size_t keep = extra_stage_keep_bytes(d);
     int avail = 1;
     for (int b = 1; b < d.bufs; ++b) {
         if (out[b]) {
@@ -29,10 +30,16 @@ int PeerShare::Impl::ensure_nonreduce_out() {
             continue;
         }
         size_t free_b = 0, total_b = 0;
-        if (d.peer_reserve_bytes > 0 && (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + keep))
+        if (d.peer_reserve_bytes > 0 && (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + keep))
             break;
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        size_t after_b = 0;
+        if (d.peer_reserve_bytes > 0 && (cudaMemGetInfo(&after_b, &total_b) != cudaSuccess || after_b < keep)) {
+            cudaFree(p);
             (void) cudaGetLastError();
             break;
         }
@@ -73,13 +80,15 @@ void PeerShare::Impl::free_extra_stage() {
 int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
     const int64_t want = target_launch_rows(d, n_tokens);
     if (!d.reduce_primary || !want_reduce || n_tokens <= 0) return want;
-    const size_t acc_need = (size_t) n_tokens * (size_t) d.n_embd * 4;
-    const size_t act_need = (size_t) n_tokens * (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd));
+    const size_t acc_need = malloc_bytes_or_zero((size_t) n_tokens * (size_t) d.n_embd * 4);
+    const size_t act_need =
+        malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)));
     const core::OnDevice od(peer);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return want;
     const size_t cur_lb = launch_scratch_bytes(d, active_launch_rows);
-    const size_t pool = free_b + d_acc_bytes + d_act_bytes + cur_lb + extra_stage_bytes();
+    const size_t pool =
+        free_b + malloc_bytes_or_zero(d_acc_bytes) + malloc_bytes_or_zero(d_act_bytes) + cur_lb + extra_stage_bytes();
     auto pick = [&](size_t keep) -> int64_t {
         const size_t base_need = acc_need + act_need + keep;
         auto fits = [&](int64_t rows) { return pool >= base_need + launch_scratch_bytes(d, rows); };
@@ -89,8 +98,8 @@ int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
             if (r < want && fits(r)) return r;
         return 0;
     };
-    if (d.peer_reserve_bytes > kReduceHeadroom) {
-        if (const int64_t r = pick(d.peer_reserve_bytes); r > 0) return r;
+    if (d.peer_reserve_bytes > 0) {
+        if (const int64_t r = pick(reduce_keep_bytes(d)); r > 0) return r;
     }
     if (const int64_t r = pick(kReduceHeadroom); r > 0) return r;
     return want;
@@ -176,9 +185,17 @@ bool PeerShare::Impl::ensure_reduce(size_t need) {
         d_acc_bytes = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + kReduceHeadroom) return false;
+    const size_t need_gran = malloc_bytes_or_zero(need);
+    const size_t keep = reduce_keep_bytes(d);
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_gran + keep) return false;
     void* p = nullptr;
     if (cudaMalloc(&p, need) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    size_t after_b = 0;
+    if (cudaMemGetInfo(&after_b, &total_b) != cudaSuccess || after_b < keep) {
+        cudaFree(p);
         (void) cudaGetLastError();
         return false;
     }
@@ -193,8 +210,9 @@ void PeerShare::Impl::ensure_extra_stage(int prepared_n) {
     const int want_max = std::min(kMaxStageBufs, std::max(d.stage_bufs, (kMaxDynamicStageExperts + rpb - 1) / rpb));
     if (stage_count >= want_max) return;
     const size_t wp_bytes = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
-    const size_t one_need = core::cuda_malloc_bytes(d.group_bytes) + core::cuda_malloc_bytes(wp_bytes);
-    const size_t extra_keep = std::max<size_t>(kExtraStageHeadroom, d.peer_reserve_bytes);
+    const size_t one_need =
+        (size_t) core::cuda_malloc_bytes(d.group_bytes) + (size_t) core::cuda_malloc_bytes(wp_bytes);
+    const size_t extra_keep = extra_stage_keep_bytes(d);
     const core::OnDevice od(peer);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < one_need + extra_keep) return;
@@ -207,7 +225,8 @@ void PeerShare::Impl::ensure_extra_stage(int prepared_n) {
         const bool ok = cudaMalloc(&sp, d.group_bytes) == cudaSuccess && cudaMalloc(&wp, wp_bytes) == cudaSuccess &&
                         cudaEventCreateWithFlags(&es, cudaEventDisableTiming) == cudaSuccess &&
                         cudaEventCreateWithFlags(&ef, cudaEventDisableTiming) == cudaSuccess;
-        if (!ok) {
+        size_t after_b = 0;
+        if (!ok || cudaMemGetInfo(&after_b, &total_b) != cudaSuccess || after_b < extra_keep) {
             if (es) cudaEventDestroy(es);
             if (ef) cudaEventDestroy(ef);
             if (wp) cudaFree(wp);
@@ -320,7 +339,7 @@ PeerShare::Impl::~Impl() {
 
 uint64_t PeerShare::peer_bytes(const Dims& d) {
     uint64_t sum = 0;
-    layout(d, [&](size_t b) { sum += (b + 255) / 256 * 256; }, [](size_t) {});
+    layout(d, [&](size_t b) { sum += core::cuda_malloc_bytes(b); }, [](size_t) {});
     return sum;
 }
 
@@ -341,17 +360,18 @@ bool PeerShare::can_reduce(int n_tokens) const {
     const core::OnDevice od(m_->peer);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
-    size_t pool = free_b + m_->d_acc_bytes + m_->extra_stage_bytes();
+    size_t pool = free_b + malloc_bytes_or_zero(m_->d_acc_bytes) + m_->extra_stage_bytes();
     if (m_->d.reduce_primary) {
-        const size_t act_need = (size_t) n_tokens * (mmq::q8_bytes(1, m_->d.n_embd) - mmq::q8_bytes(0, m_->d.n_embd));
+        const size_t act_need =
+            malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, m_->d.n_embd) - mmq::q8_bytes(0, m_->d.n_embd)));
         const size_t cur_lb = launch_scratch_bytes(m_->d, m_->active_launch_rows);
         const int64_t min_rows = std::min<int64_t>(target_launch_rows(m_->d, n_tokens), 1024);
         const size_t want_lb = launch_scratch_bytes(m_->d, min_rows);
-        const size_t add = m_->d_act_bytes + cur_lb;
+        const size_t add = malloc_bytes_or_zero(m_->d_act_bytes) + cur_lb;
         const size_t sub = act_need + want_lb;
         pool = pool + add > sub ? pool + add - sub : 0;
     }
-    return pool >= need + kReduceHeadroom;
+    return pool >= malloc_bytes_or_zero(need) + reduce_keep_bytes(m_->d);
 }
 
 int PeerShare::stage_capacity(int n_tokens) const {
@@ -362,16 +382,18 @@ int PeerShare::stage_capacity(int n_tokens) const {
     const core::OnDevice od(m_->peer);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return m_->d.stage_bufs * rpb;
-    const size_t pool = free_b + m_->d_acc_bytes + m_->d_act_bytes + m_->extra_stage_bytes();
-    const size_t acc_need = (size_t) n_tokens * (size_t) m_->d.n_embd * 4;
-    const size_t act_need = (size_t) n_tokens * (mmq::q8_bytes(1, m_->d.n_embd) - mmq::q8_bytes(0, m_->d.n_embd));
+    const size_t pool =
+        free_b + malloc_bytes_or_zero(m_->d_acc_bytes) + malloc_bytes_or_zero(m_->d_act_bytes) + m_->extra_stage_bytes();
+    const size_t acc_need = malloc_bytes_or_zero((size_t) n_tokens * (size_t) m_->d.n_embd * 4);
+    const size_t act_need =
+        malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, m_->d.n_embd) - mmq::q8_bytes(0, m_->d.n_embd)));
     const size_t cur_lb = launch_scratch_bytes(m_->d, m_->active_launch_rows);
     const size_t want_lb = launch_scratch_bytes(m_->d, target_launch_rows(m_->d, n_tokens));
     const size_t eff_pool = pool + cur_lb > want_lb ? pool + cur_lb - want_lb : 0;
-    const size_t extra_keep = std::max<size_t>(kExtraStageHeadroom, m_->d.peer_reserve_bytes);
-    const size_t keep = acc_need + act_need + extra_keep;
+    const size_t keep = acc_need + act_need + extra_stage_keep_bytes(m_->d);
     const size_t wp_bytes = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
-    const size_t one_need = core::cuda_malloc_bytes(m_->d.group_bytes) + core::cuda_malloc_bytes(wp_bytes);
+    const size_t one_need =
+        (size_t) core::cuda_malloc_bytes(m_->d.group_bytes) + (size_t) core::cuda_malloc_bytes(wp_bytes);
     const int extra = eff_pool > keep ? (int) std::min<size_t>((eff_pool - keep) / one_need, (size_t) (want_max - m_->d.stage_bufs)) : 0;
     return (m_->d.stage_bufs + extra) * rpb;
 }
