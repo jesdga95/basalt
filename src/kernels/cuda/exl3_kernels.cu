@@ -339,4 +339,64 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
 }
 
+size_t exl3_mxfp8_down_off(int64_t n_embd, int64_t n_ff) noexcept {
+    const size_t gu_bytes = (size_t) (2 * n_ff) * (size_t) (n_embd / kHad) * 132u;
+    return (gu_bytes + 255u) & ~(size_t) 255u;
+}
+
+size_t exl3_mxfp8_expert_bytes(int64_t n_embd, int64_t n_ff) noexcept {
+    const size_t dn_bytes = (size_t) n_embd * (size_t) (n_ff / kHad) * 132u;
+    return exl3_mxfp8_down_off(n_embd, n_ff) + ((dn_bytes + 255u) & ~(size_t) 255u);
+}
+
+void exl3_dequant_pair1_mxfp8_multi(int64_t n_embd, int64_t n_ff, const int* gu_types, const int* d_types,
+                                    const void* const* blobs, uint8_t* const* dst, int n, void* stream) {
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || n < 0 || n > kExl3DqMx8Max) {
+        basalt::log::error("basalt", "exl3_dequant_pair1_mxfp8_multi: bad geometry %lld x %lld, n %d",
+                           (long long) n_embd, (long long) n_ff, n);
+        std::exit(1);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!cpu::stq_pair_supported(gu_types[i]) || !cpu::stq_pair_supported(d_types[i])) {
+            basalt::log::error("basalt", "exl3_dequant_pair1_mxfp8_multi: unsupported types %d / %d", gu_types[i],
+                               d_types[i]);
+            std::exit(1);
+        }
+    }
+    if (n == 0) return;
+    DqMx8Args a{};
+    a.n = n;
+    a.n_embd = (int) n_embd;
+    a.n_ff = (int) n_ff;
+    const size_t vec_bytes = cpu::exl3_vec_bytes(n_embd, n_ff);
+    for (int i = 0; i < n; ++i) {
+        const int gn = cpu::stq_pair_n(gu_types[i]);
+        const int dn = cpu::stq_pair_n(d_types[i]);
+        const PairRow gpr = kPairRows[(gn - cpu::kStqPairMinN) / 2];
+        const PairRow dpr = kPairRows[(dn - cpu::kStqPairMinN) / 2];
+        const NativeExpertLayout L = exl3_expert_layout(gu_types[i], d_types[i], n_embd, n_ff);
+        DqMx8Expert& e = a.ex[i];
+        e.blob = blobs[i];
+        e.dst = dst[i];
+        e.up_off = (uint32_t) L.up_off;
+        e.down_off = (uint32_t) L.down_off;
+        e.vec_off = (uint32_t) (L.bytes - vec_bytes);
+        e.gu_n = (uint16_t) gn;
+        e.d_n = (uint16_t) dn;
+        e.gu_window = (uint8_t) cpu::stq_pair_window(gu_types[i]);
+        e.d_window = (uint8_t) cpu::stq_pair_window(d_types[i]);
+        e.gu_mult = gpr.mult;
+        e.gu_mask0 = gpr.mask0;
+        e.gu_mask1_rot3 = pair_mask1_rot3(gpr);
+        e.d_mult = dpr.mult;
+        e.d_mask0 = dpr.mask0;
+        e.d_mask1_rot3 = pair_mask1_rot3(dpr);
+    }
+    const int nkb = (int) (n_embd / kHad);
+    const int noutb = (int) (n_ff / kHad);
+    const unsigned grid = (unsigned) (3 * nkb * noutb * n);
+    exl3_dequant_pair1_mxfp8_kernel<<<grid, kDqT, 0, (cudaStream_t) stream>>>(a);
+    check("exl3_dequant_pair1_mxfp8_multi");
+}
+
 }  // namespace basalt::kernels
