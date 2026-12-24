@@ -1,4 +1,4 @@
-// src/models/museglimmer/kernels/stq_dense_ws.cu - weight-stationary dense STQ-Trellis (PAIR1) decode kernels for
+// src/kernels/cuda/stq_dense_ws.cu - weight-stationary dense STQ-Trellis (PAIR1) decode kernels for
 // T = 9..64: unified 4-warp 32-row band-pair all-register kernels (ws16 for T = 9..16 at 6 blk/SM, ws32 for
 // T = 17..32 with grid.y = 1 and T = 33..64 with grid.y = 2 at 4 blk/SM). Every variant executes the exact same 4
 // K-block partition, mma.m16n8k16 order, FP16 block accumulation, FP32 fold order, and warp reduction order as
@@ -12,13 +12,13 @@
 
 #include <cstdint>
 
-namespace basalt::models::museglimmer::stq_detail {
+namespace basalt::kernels::stq_detail {
 namespace {
 
 namespace bk = basalt::kernels;
 
-// The decode policies of stq_dense.cu's twin kernels here: the dynamic policy resolves the rate and decode
-// parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch, the static one ignores m.
+// The decode policies of stq_dense.cu's twin kernels here: both take a dual launch's per-matrix (m = 0: w0,
+// m = 1: w1) parameters; the dynamic policy resolves the rate at run time, the static one has it at compile time.
 template<int N>
 struct StaticWsPolicy {
     using LW = StaticPairWin<N>;
@@ -26,9 +26,9 @@ struct StaticWsPolicy {
     static constexpr int kN = N;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, af);
+        lw.frag(w, pp.cw_mask, af);
     }
 };
 
@@ -41,7 +41,7 @@ struct DynWsPolicy {
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, pp.cw_mask, af);
     }
 };
 
@@ -64,7 +64,8 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const int n = Policy::rate_n(a, m);
     const int W = n >> 1;
     const LW lw = Policy::make(lane, n);
-    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1};
+    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1,
+                        (m == 0) ? a.cw_mask : a.cw_mask1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
@@ -184,7 +185,7 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(De
 
 template<class Kernel>
 void launch_ws_grid(Kernel kernel, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
-    // Same Blackwell sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
+    // Same sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
     // wave (sm_count * blk_per_sm) launch plain so all SMs receive an even share of blocks.
     const unsigned wave = (unsigned) current_device_sm_count() * (unsigned) blk_per_sm;
     if (grd.x * grd.y < wave) {
@@ -249,4 +250,4 @@ void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
     }
 }
 
-}  // namespace basalt::models::museglimmer::stq_detail
+}  // namespace basalt::kernels::stq_detail

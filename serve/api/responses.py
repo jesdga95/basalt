@@ -210,7 +210,7 @@ def _search_arguments(raw) -> dict:
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
-        if out.get("type") in IMAGE_PARTS or out.get("type") == "input_file":
+        if out.get("type") in IMAGE_PARTS + VIDEO_PARTS or out.get("type") == "input_file":
             return _content([out], param + ".output")
         return json.dumps(out, ensure_ascii=False)   # some clients send a JSON result as an object
     return out if isinstance(out, str) else _content(out, param + ".output")
@@ -538,9 +538,6 @@ def request_tools(req: dict):
                 if isinstance(found, list):
                     for entry in found:
                         redeclare(entry)
-    choice = req.get("tool_choice")
-    if choice == "none":
-        return None, names, skipped
     return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
 
 

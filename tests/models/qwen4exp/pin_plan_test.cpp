@@ -108,6 +108,12 @@ int main() {
     const auto rounded = cache.fit(1024, 767);
     check(rounded.slots == 3 && rounded.full == 1 && rounded.bytes == 1024, "round each ranked pair to its slot stride");
     check(cache.fit(1024, 0).full == 0, "the KV tail exhausts the available room");
+    const auto exact = cache.fit(1536, 767, 2);
+    check(exact.slots == 2 && exact.full == 1 && exact.bytes == 768, "an explicit count caps both bytes and slots");
+    check(cache.fit(1536, 1536, 2).full == 2, "unused room leaves the requested slots in place");
+    check(cache.fit(767, 767, 2).slots == 1, "an explicit request one byte short cannot hold both slots");
+    check(cache.fit(4096, 4096, 10).slots == 4, "a request beyond the profile ends at its last pair");
+    check(cache.fit(1536, 1536, -1).slots == 4, "automatic sizing still uses every ranked slot that fits");
     for (uint64_t budget : {0, 255, 256, 257, 767, 768, 769, 1023, 1024, 1025, 1535, 1536, 1537})
         check(cache.fit(budget, budget).slots == basalt::core::blobs_within({1, 257, 1, 512}, budget),
               "the plan matches the loader at padded slot boundaries");

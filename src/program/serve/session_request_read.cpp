@@ -3,6 +3,8 @@
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
+#include <optional>
+
 namespace basalt::program::serve {
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
@@ -417,6 +419,29 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            // No extra stop or KV copy. Hold the running state locally until the read succeeds.
+            std::optional<ConvCheckpoint> pass;
+            if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
+                root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
+                document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                                   runtime_.conversations->enabled(), runtime_.disk.enabled())) {
+                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
+                    if (pass || !document_pass(pos, end)) return true;
+                    const size_t bytes = st.bytes();
+                    if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
+                    runtime_.ckd_finish();
+                    try {
+                        pass.emplace().ids.assign(ids32.begin(), ids32.begin() + pos);
+                        pass->state_a.resize(bytes);
+                    } catch (const std::bad_alloc&) {
+                        pass.reset();
+                        return true;   // the extra checkpoint is optional
+                    }
+                    pass->source = ConvCheckpoint::kPeriodic;
+                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
+                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+                };
+            }
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -425,6 +450,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
+            if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
@@ -483,9 +509,29 @@ Flow SessionRequest::read_to(int64_t to) {
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     mark_first_phase(FirstTokenTiming::Other);
+    // A model with a retained prompt window can save the preceding grid boundary without
+    // interrupting the read. An explicit interval owns all periodic checkpoints when set.
+    if (runtime_.o.late_edit_checkpoint && runtime_.o.kv_host_vmm && !runtime_.o.kv_host_vmm_auto &&
+        !runtime_.o.prompt_cache_every &&
+        ck_to > 0 && ck_to == turn_at && ck_to != root_at && at == to && at == n - 1 &&
+        runtime_.o.batch == 1 && runtime_.o.prompt_cache > 0 && !runtime_.o.reproducible &&
+        !geni && !ppl && req_score < 0 && !reply_drawn() && !req_decode_only && !req_bias_present &&
+        runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && !resumed_partial && !resumed_from0 &&
+        document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                           runtime_.conversations->enabled(), runtime_.disk.enabled())) {
+        const int64_t pos = late_edit_boundary(part_from, at, ck_to, rt_.session().prefill_window_rows(),
+                                                rt_.session().checkpoint_lag_rows());
+        if (pos > 0 && pos > root_at && !runtime_.halted() &&
+            runtime_.capture_admit(runtime_.check_bytes + 2 * pos * sizeof(int32_t), runtime_.untiered_park_floor()) &&
+            !rt_.checkpoint_at(pos, ConvCheckpoint::kPeriodic, ids)) {
+            std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+    }
     if (ck_to >= 0 &&
         !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : stride_checkpoint(ck_to) ? ConvCheckpoint::kPeriodic : ConvCheckpoint::kTurnEnd, ids)) {
+                                  : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
+                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -531,19 +577,20 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
+    credit.store(share());
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+                credit.load(std::memory_order_acquire) > share() / 4) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
+            credit.fetch_add(share());
             basalt::core::progress_beat();
         } else {
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced

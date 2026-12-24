@@ -286,7 +286,7 @@ class Mistral5Parser:
             if embedded:
                 # The server may ask for a fresh call at a normal stop. Neither fragment is a tool result.
                 self.call_retry_prompt = (EOS + INST + "Your last tool call contained another call inside its arguments. "
-                                          "Nothing ran. Write the call again with one JSON object per call, "
+                                          "Nothing ran. Close every JSON string and write one object per call, "
                                           "or answer directly if no tool is needed." + INST_END)
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []

@@ -11,8 +11,8 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -34,13 +34,41 @@ constexpr int kChunk = 2048;
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
+    if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
+        return kRows;
     const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 && !split
-               ? kLookupRows : kRows;
+    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
 }
+
+/// The next neural block already needs its pages. Before reserving them, take the widest proposal within
+/// that same budget on every card. Zero leaves the full lookup available.
+template <class Pools>
+int lookup_limit(const Pools& pools, int64_t pos) {
+    int limit = 0;
+    for (const auto& kv : pools) {
+        const uint64_t wide = kv.growth(pos + kLookupRows);
+        if (!wide) continue;
+        const uint64_t budget = kv.growth(pos + kRows);
+        if (wide <= budget) continue;
+        if (kv.growth(pos + 2 * kRows) > budget) return kRows;
+        limit = 2 * kRows;
+    }
+    return limit;
+}
+
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
+
+// Copying a full prefix does not pay for a short reply. Scale the minimum reply budget
+// by the fraction still missing. A warm mirror can catch up a narrow window even at the tail.
+inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t remaining) {
+    if (rows < 2 || rows > kRows || pos < (rows <= 4 ? 262144 : 65536)) return false;
+    const int64_t missing = pos - mirrored;   // mirrored was clipped to the first write
+    constexpr int64_t cold = 512;
+    if (missing <= kRows || remaining >= cold) return true;
+    return remaining > 0 && missing * cold <= pos * remaining;
+}
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
@@ -74,7 +102,27 @@ struct LayerWeights {
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
 
-inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+// The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
+// call sites unqualified.
+using basalt::kernels::StqDenseMat;
+using basalt::kernels::StqDecodeScratch;
+using basalt::kernels::StqPromptScratch;
+using basalt::kernels::stq_decode_scratch_bytes;
+using basalt::kernels::stq_decode_scratch_init;
+using basalt::kernels::stq_dense_gemm;
+using basalt::kernels::stq_dense_gemm_prepped;
+using basalt::kernels::stq_dense_mlp;
+using basalt::kernels::stq_dense_prepare_device;
+using basalt::kernels::stq_dense_swiglu;
+using basalt::kernels::stq_prompt_gemm;
+using basalt::kernels::stq_prompt_norm_mlp;
+using basalt::kernels::stq_prompt_scratch_bytes;
+using basalt::kernels::stq_prompt_scratch_init;
+using basalt::kernels::stq_rms_norm_f32;
+
+inline StqDenseMat dense_of(const StqMat& m) {
+    return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
+}
 
 /// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
 struct LayerSlab {
@@ -111,6 +159,14 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
+/// Selects how many global layers stay in VRAM under `--kv-resident auto` using the exact `kv_floor_shape` helper,
+/// then recomputes `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout.
+int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
+                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
+                           bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
+                           core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
+                           uint64_t& floor_extra, std::string& err);
+
 class PromptPath;
 struct DraftWeights;
 
@@ -136,6 +192,10 @@ public:
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
+    bool layer_host_vmm(int l) const {
+        return kv_host_vmm_ && l >= 0 && (size_t) l < host_vmm_layer_.size() && host_vmm_layer_[(size_t) l];
+    }
+    int host_vmm_layers() const;
     int kv_stage_slots() const { return kv_stage_slots_; }
     bool kv_alias_prompt() const { return kv_alias_prompt_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
@@ -152,7 +212,7 @@ public:
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }             ///< the card's weight bytes (the load log's figure)
     uint64_t host_embedding_bytes() const { return host_embedding_bytes_; } ///< mapped pinned host bytes for token_embd (0 on card)
-    int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
+    int verify_rows() const { return cut_.split() ? split_rows_ : museglimmer::verify_rows(pack_, flags_, false); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -199,6 +259,7 @@ private:
     model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules, SplitFitMiss* miss = nullptr);
     model::Result split_pools();
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
+    int split_rows_ = kRows;
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
 
@@ -221,6 +282,7 @@ private:
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     bool kv_host_vmm_ = false;
+    std::vector<uint8_t> host_vmm_layer_;                      // per layer: 1 if global layer is backed in host NUMA VMM
     int kv_stage_slots_ = 0;                 ///< dedicated Shared kv_k/v staging slots (0 when aliased to PromptPath)
     bool kv_alias_prompt_ = false;           ///< alone(): decode staging reuses PromptPath::tmp_/mlp_ (0 extra VRAM)
     int device_ = 0, fd_ = -1;
@@ -260,8 +322,10 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
+/// A text-only split can use a prompt projection plane for the wide head between prompts.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1);
+                      bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
+                      bool text_split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -280,7 +344,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
-                      bool kv_host_vmm = false, int kv_stage_slots = -1);
+                      bool kv_host_vmm = false, int kv_stage_slots = -1,
+                      bool text_split = false);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
@@ -289,11 +354,15 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true, bool kv_host_vmm = false);
+                                  int l0 = 0, int l1 = -1, bool main = true, bool kv_host_vmm = false,
+                                  int resident_globals = -1);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false,
-                          int64_t stage_cells = 0, size_t kv_stage_bytes = 0, int kv_stage_slots = 2);
+                          int rows = kRows, int64_t stage_cells = 0, size_t kv_stage_bytes = 0, int kv_stage_slots = 2);
+/// Allow wider verification only if both cards have room at the original cut. For explicit shares,
+/// keep that cut in the caller's local copy of the placement request.
+int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, model::GpuCards& cards);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4

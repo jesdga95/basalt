@@ -127,6 +127,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.tokens = window.data();
     d.n_tokens = T;
     d.pos = p;
+    d.output_remaining = max_new - produced_n;
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
@@ -299,9 +300,12 @@ Flow SessionRequest::restore_image() {
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
-        // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
-        // back to the cache for a later turn instead of being lost.
-        if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
+        if (sized && incoming_lent) {
+            return_incoming();
+            drop_incoming();
+        } else if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
+            // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
+            // back to the cache for a later turn instead of being lost.
             repark_refused(*rt_.conversations, incoming, rt_.bs.size());
         } else {
             drop_incoming();

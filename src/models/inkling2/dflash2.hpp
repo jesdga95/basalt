@@ -135,6 +135,7 @@ public:
     bool running_restored(int64_t pos, const uint8_t* head);
     bool save_cells(int64_t positions, void* stream) const;
     bool restore_cells(size_t kv_size, size_t at, int64_t positions, void* stream);
+    bool cells_plan(const Dflash2Hook& from, int64_t positions, core::CellCopyPlan& plan, int device) const;
     /// The positions the rings back: all of them once the rings are whole, else the cells backed (from cell 0).
     int64_t backed_cells() const { return cells_ >= ring_ ? context_ + kDf2Block : cells_; }
     /// The rings back the cells of `positions` positions and a block past them from the KV pool, a granule at a time;
@@ -178,6 +179,7 @@ private:
 
     int64_t lo_ = 0, hi_ = 0;
     int pending_ = 0;
+    void* draft_stream_ = nullptr;
     Dflash2Batch* batch_owner_ = nullptr;
     int batch_slot_ = -1;
 };
@@ -192,6 +194,7 @@ public:
     model::Result draft(Dflash2Hook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    void* pending_stream() const { return sync_stream_; }
 
 private:
     void* dev(size_t bytes, bool& ok);

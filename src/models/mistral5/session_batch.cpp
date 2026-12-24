@@ -33,6 +33,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     if (!ensure(r.pos + r.n_tokens, refused, err)) return false;   // a refusal leaves the state as it was
     if (!prompt_end(err)) return false;
     stale_ = true;   // until the window is in (batch_end)
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!settle(r.pos, err)) return false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     return true;
@@ -202,7 +203,10 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
     std::string err;
     if (ok && m_.experts()->failed(err)) ok = false;
     if (ok)
-        for (const Seg& sg : segs_) sg.s->stale_ = false;
+        for (const Seg& sg : segs_) {
+            sg.s->stale_ = false;
+            sg.s->cells_valid_ = sg.pos + sg.rows;
+        }
     segs_.clear();
     any_head_ = false;
     return ok;

@@ -234,7 +234,9 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
 
 bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
     err_.clear();
+    kv_valid_ = std::min(kv_valid_, pos);
     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
+    if (ok) kv_valid_ = (int64_t) hist_.size();
     if (ok && drafter_) {
         feat_pos0_ = pos;
         feat_n_ = T;
@@ -331,7 +333,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (need_x0()) broadcast_streams(cur_, x_, T, (int) n, stream_);
     hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
     hist_.insert(hist_.end(), tokens, tokens + T);
-    kv_valid_ = (int64_t) hist_.size();
     dump("hc_init", -1, pos, x_, 4 * n * sizeof(float));
 
     const auto engram_ask = [&](bool first) {

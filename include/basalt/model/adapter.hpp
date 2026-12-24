@@ -12,6 +12,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
@@ -121,7 +122,8 @@ struct LoadRequest {
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name (none: nothing of them is allocated, launched or logged)
-    bool kv_host_vmm = false;         ///< --kv-resident host: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool kv_host_vmm = false;         ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool kv_host_vmm_auto = false;    ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
     bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
@@ -133,6 +135,7 @@ struct LoadRequest {
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
     int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
+    bool reproducible = false;        ///< avoid placement decisions based on transfer completion times
 };
 
 struct DecodeRequest {
@@ -153,6 +156,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
+    int64_t output_remaining = 0;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -196,6 +201,9 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
+    /// call only. A model may skip it and must keep its normal partition of the read.
+    std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -218,12 +226,18 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The prompt tokens such a read may take between two rounds of the running slots (beside.hpp). A model whose chunk holds the
+    /// card long for its tokens returns fewer than the default, so that the slots do not wait for it.
+    virtual int64_t beside_step_tokens() const { return kStepTokens; }
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// Whether the server may insert mid-prompt checkpoints at boundaries shared by concurrent prompts. Models whose
+    /// partial-residency prompt path changes expert dispatch or kernel precision on short tails return false.
+    virtual bool shares_prompt_prefixes() const { return true; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
@@ -341,6 +355,8 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
+    virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
     struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
     /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
@@ -687,6 +703,7 @@ public:
     virtual KvFormats kv_formats() const { return {}; }
     /// Whether this model supports `--kv-resident host` (elastic host NUMA VMM KV backing).
     virtual bool kv_resident_host() const { return false; }
+    virtual bool kv_resident_auto() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
