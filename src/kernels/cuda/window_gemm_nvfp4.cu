@@ -20,14 +20,17 @@ const Kernel& nvfp4_swiglu() {
 }
 
 // Each warp loads activations for two row tiles and uses the same weight fragments across up to
-// 32 columns. Wider windows use two warps per row tile. Each sum keeps its original K order.
+// 32 columns. Wider windows use two warps per row tile. Each sum keeps its original K order. The tensor cores run
+// a tile's columns whether rows fill them or not, so there is a kernel for every 8 columns up to 32, then every 16.
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
 const Kernel& nvfp4_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
                         k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
+                        k3 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 1, true>(),
                         k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
+                        k6 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 2, true>(),
                         k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
-    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+    return nt > 6 ? k8 : nt > 4 ? k6 : nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : k1;
 }
 
 const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K) {
@@ -43,9 +46,11 @@ const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K) {
     constexpr int pair_tiles = 4, pair_stages = 2;
     static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
                         k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, true>(),
+                        k3 = make_kernel<F, RS_W, 2, CH, pair_stages, 3, 2, 1, true>(),
                         k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, true>(),
+                        k6 = make_kernel<F, RS_W, 2, CH, pair_stages, 3, pair_tiles, 2, true>(),
                         k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, true>();
-    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+    return nt > 6 ? k8 : nt > 4 ? k6 : nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : k1;
 }
 
 }  // namespace basalt::kernels::wgemm::detail

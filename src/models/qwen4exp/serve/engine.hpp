@@ -221,6 +221,7 @@ private:
         cudaStream_t stream = nullptr;
         cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
         bool residency_pending = false;   // reload from the host table before the next consumer
+        std::string failed;   // a copy failure, kept observable: multi-slot barriers keep failing on it
         std::thread worker;
 
         bool reserves(size_t expert) const { return state.reserves(expert); }

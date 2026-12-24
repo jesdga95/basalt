@@ -2,6 +2,8 @@
 
 A block-diffusion mixture-of-experts model on the Qwen3.5/3.6 hybrid stack, fine-tuned from Qwen3.6-35B-A3B. It runs as `qwen35moe` on one Blackwell GPU, text only, and drafts with its own weights. Rounding: [precision](../precision/clover-35b-a3b.md).
 
+Default builds leave `qwen35moe` out: [build from source](../building.md#building-only-some-models) with `-DBASALT_MODELS=qwen35moe`.
+
 ## Pack
 
 One `.basalt` file (19.8 GiB) built from the BF16 checkpoint ([Diffuspace/Clover-35B-A3B-Preview](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview), Apache-2.0): [model file](../model-file/clover-35b-a3b.md). It has no vision tower and no MTP layer.
