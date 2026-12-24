@@ -76,13 +76,17 @@ class ServiceStream:
                     own = {k: v for k, v in own.items() if k != "max_new"}
             if mode == "ids":
                 ids_so_far = list(prompt) if not index else [*ids_so_far, *prompt]
-                if cap <= 0:
-                    ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
-                    cap = max(0, ctx - CTX_SLACK) if ctx else 4096
-                prompt_obj = ids_so_far
+                prompt_obj, _, cap = self._fit(ids_so_far, {}, cap)
             else:
                 context = prompt if not index else context + prompt
-                prompt_obj = PromptText(self.tok, context, (), clip=cap <= 0 or self.fit_max_tokens)
+                # Only the engine knows the length of the accumulated text after tokenization.
+                unset = cap <= 0
+                if unset:
+                    ctx = self.engine.max_context
+                    if ctx <= 0:
+                        ctx = getattr(self.engine, "known_ctx", 0)
+                    cap = max(1, ctx - CTX_SLACK) if ctx > 0 else 4096
+                prompt_obj = PromptText(self.tok, context, (), clip=unset or self.fit_max_tokens)
             chunk_sampling = {**(sampling or {}), **own} if own else sampling
             reply: list[str] = []
             gen_ids: list[int] = []
