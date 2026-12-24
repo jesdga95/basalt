@@ -178,6 +178,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    if (float* to = ops_->logits_out()) copy_words(rlogits_, to, T * g_.n_expert, st);   // lab: ahead of the ids
     if (lossy_ && lossy_->learning())   // lab
         kernels::route_wants(rlogits_, wf(il, "exp_probs_b.bias"), ra.held, T, g_.n_expert, g_.n_used, ops_->wants_out(), st);
     if (lossy_ && lossy_->route_tail_skip() > 0)

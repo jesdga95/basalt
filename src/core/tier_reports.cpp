@@ -86,6 +86,8 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (heated_ + heated_card_ > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab heat: %lld experts of prompts kept on the card, %lld in RAM", tag, (long long) heated_card_, (long long) heated_);
     if (!later_.empty())
         basalt::log::info(s_.area.c_str(), "TIER %s: lab learn: %lld experts read behind the decode, %lld wishes found every reader busy", tag,
                           (long long) learned_, (long long) unlearned_);

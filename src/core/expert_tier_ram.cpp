@@ -343,6 +343,7 @@ bool ExpertTier::attach(std::string& err) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
     }
+    if (std::getenv("LAB_SPREAD") != nullptr && !spread(err)) return false;   // lab
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
@@ -542,6 +543,72 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     t.wait_ram = wait_ram;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];
     return t;
+}
+
+bool ExpertTier::spread(std::string& err) {
+    if (homes_.file == 0 || !reads_.is_open() || direct_vram_ssd_ || !peers_.empty() || homes_.main > 0 || !base_cap_.empty()) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    int64_t n_read = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * n_expert_;
+        if (!cuda_pinned(l)) continue;
+        const int on_card = (int) std::min<int64_t>(live_n(l), n_expert_);
+        const auto rank_e = [&](int k) { return (size_t) ranked(l, k); };
+        // reads `want` into the places of experts the card holds as well (or, failing that, of the last ones of the order), as many as there are
+        const auto fetch = [&](std::vector<int32_t>& want) {
+            std::vector<int32_t> free_e;
+            for (int k = n_expert_ - 1; k >= 0; --k)
+                if (const size_t e = rank_e(k); ram_idx_[base + e] >= 0 && res_[base + e] >= 0) free_e.push_back((int32_t) e);
+            const size_t n = std::min({want.size(), free_e.size(), (size_t) 48});
+            std::vector<FileReads::Blob> b;
+            for (size_t i = 0; i < n; ++i) {
+                const int32_t e = want[i], v = free_e[i], place = ram_idx_[base + v];
+                ram_idx_[base + v] = -1;
+                ram_idx_[base + e] = place;
+                b.push_back({blob_off_at(l, e), blob_bytes_at(l, e), ram_[(size_t) l] + (size_t) place * s_.layers[(size_t) l].blob_bytes, nullptr});
+            }
+            if (b.empty()) return false;
+            reads_.start(b);
+            if (!reads_.wait(err)) {
+                for (size_t i = 0; i < n; ++i) ram_idx_[base + want[i]] = -1;
+                return false;
+            }
+            n_read += (int64_t) n;
+            want.erase(want.begin(), want.begin() + (ptrdiff_t) n);
+            return true;
+        };
+        std::vector<int32_t> card, ram;
+        for (int k = 0; k < on_card; ++k)
+            if (res_[base + rank_e(k)] < 0) card.push_back((int32_t) rank_e(k));
+        while (!card.empty()) {
+            std::vector<int32_t> now;
+            for (int32_t e : card)
+                if (pinned(l, e)) now.push_back(e);
+            if (now.empty()) {
+                const std::vector<int32_t> before = card;
+                if (!fetch(card)) break;
+                now.assign(before.begin(), before.begin() + (ptrdiff_t) (before.size() - card.size()));
+            } else {
+                std::erase_if(card, [&](int32_t e) { return pinned(l, e); });
+            }
+            bool room = true;
+            for (int32_t e : now) room = room && bulk_place(l, e, 0);
+            if (!finish_bulk()) { err = s_.name + ": failed to spread the experts"; return false; }
+            if (!room) break;
+        }
+        for (int k = on_card; k < n_expert_ && (int) ram.size() < cover_; ++k)
+            if (const size_t e = rank_e(k); res_[base + e] < 0) ram.push_back((int32_t) e);
+        std::erase_if(ram, [&](int32_t e) { return pinned(l, e); });
+        while (!ram.empty() && fetch(ram)) {}
+        if (!err.empty()) return false;
+        for (int k = std::min(n_expert_, on_card + cover_) - 1; k >= 0; --k) stamp_[base + rank_e(k)] = ++tick_;
+    }
+    int64_t held = 0;
+    for (size_t i = 0; i < res_.size(); ++i) held += res_[i] >= 0 || ram_idx_[i] >= 0;
+    basalt::log::info(s_.area.c_str(), "lab spread: %lld experts read in %.1f s; %.1f of %d a layer at hand, %d%% of them twice", (long long) n_read,
+                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (double) held / n_layers_, n_expert_,
+                      (int) (100 * (slots() + (int64_t) cover_ * n_layers_ - held) / std::max<int64_t>(held, 1)));
+    return true;
 }
 
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.

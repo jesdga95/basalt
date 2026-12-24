@@ -713,11 +713,10 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
         if (const char* v = std::getenv("LAB_LEARN"); v != nullptr && !direct_vram_ssd_ && (s_.route_tail_skip > 0 || s_.route_prior > 0.0f)) {
-            const char* d = std::getenv("LAB_LEARN_DEPTH");   // lab: pieces of 1 MB each of them keeps in flight
-            for (int i = 0; i < std::atoi(v) && i < 8; ++i) {
-                later_.push_back(std::make_unique<Later>());
-                if (!later_.back()->reads.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache, d ? std::atoi(d) : 4)) return false;
-            }
+            const char* d = std::getenv("LAB_LEARN_DEPTH");   // lab: pieces of 1 MB in flight
+            for (int i = 0; i < std::atoi(v) && i < 64; ++i) later_.push_back(std::make_unique<Later>());
+            later_reads_ = std::make_unique<core::LabQueueReads>();
+            if (!later_.empty() && !later_reads_->open(s_.path, s_.fd, d ? std::atoi(d) : 4, err)) return false;
         }
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

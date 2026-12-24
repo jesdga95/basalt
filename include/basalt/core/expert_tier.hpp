@@ -26,6 +26,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/lab_queue_reads.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -332,6 +333,20 @@ public:
     /// weightiest first; `ids` [k]: the experts of the layer's lookup, whose places stay.
     bool learning() const { return !later_.empty(); }
     void learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
+    /// lab: LAB_PROMPT_HEAT=H: a prompt's own choices of experts count (half forgotten after H of its tokens), and the RAM tier takes
+    /// the experts that have the most of it while the prompt reads them from the file anyway, so that the reply finds them. 0: off.
+    static double prompt_heat();
+    void heat_add(int layer, const int32_t* ids, int n_tokens, int k);
+    /// The exchange that is worth it: `in` are file experts, `out` as many RAM experts with less heat that make room (one a card
+    /// holds as well first), the hottest and the coldest first.
+    void heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
+    /// `in` takes the place of `out`: the caller fills the returned bytes before anything reads them.
+    uint8_t* heat_take(int layer, int in, int out);
+    /// The same for the card's slots: `in` are experts that are not on the card, in RAM or not; heat_take_card gives the slot's device address.
+    void heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
+    uint8_t* heat_take_card(int layer, int in, int out);
+    /// The held experts' recency follows the heat, so the coldest leave first when the reply starts.
+    void heat_stamp(int layer);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
@@ -570,6 +585,9 @@ private:
     bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
+    /// lab: LAB_SPREAD=1: at the start the card holds the first experts of the routing order and RAM the next ones, instead of the
+    /// same ones twice (the file is the last tier, no fixed places on the card).
+    bool spread(std::string& err);
     bool open_share(size_t card, std::string& err);
     void fill_share_rates();
     // model::PeerHooks: each second card's plain slots and prompt share, the blocks dealt by the rooms they leave
@@ -795,13 +813,15 @@ private:
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     struct Later {                          ///< lab: one read behind the decode; the expert gets its place when it landed
-        core::FileReads reads;
-        FileReads::ReadState state{FileReads::State::Ready};
+        core::LabQueueReads::Job job;
         int layer = -1, expert = -1;
         int32_t slot = -1;
     };
     std::vector<std::unique_ptr<Later>> later_;
+    std::unique_ptr<core::LabQueueReads> later_reads_;   // after later_: it ends first
     int64_t learned_ = 0, unlearned_ = 0;
+    std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
+    int64_t heated_ = 0, heated_card_ = 0;
     void later_land(bool wait);
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers

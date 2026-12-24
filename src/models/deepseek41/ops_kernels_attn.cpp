@@ -249,6 +249,11 @@ bool KernelOps::ensure_staging(std::string& err) {
             return false;
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = c.h_wants[k] = kIdPending;
+        if (std::getenv("LAB_TRACE_L") != nullptr && (!c.host((void**) &c.h_logits, (size_t) rows * g_.n_expert * 4, kMapped) ||
+                                                      cudaHostGetDevicePointer((void**) &c.d_logits_host, c.h_logits, 0) != cudaSuccess)) {
+            err = "deepseek41: cannot allocate the lab's logit buffer";
+            return false;
+        }
         *c.h_join = 0;
         c.experts = true;
     }

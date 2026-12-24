@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -492,10 +493,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     const size_t base = (size_t) layer * n_expert_;
     read_layer_ = layer;
     for (const auto& b : later_)   // needed now and already on its way: that read is waited for, not a second one
-        if (b->layer == layer && std::find(ids, ids + k, b->expert) != ids + k) {
-            std::string e;
-            (void) b->reads.wait_one(b->state, e);
-        }
+        if (b->layer == layer && std::find(ids, ids + k, b->expert) != ids + k) (void) later_reads_->wait(&b->job);
     later_land(false);
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
@@ -533,15 +531,103 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     }
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
+    if (!later_.empty()) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
     reads_.start(blobs_);
     return true;
 }
 
+double ExpertTier::prompt_heat() {
+    static const double h = [] { const char* v = std::getenv("LAB_PROMPT_HEAT"); return v != nullptr ? std::atof(v) : 0.0; }();
+    return h;
+}
+
+void ExpertTier::heat_add(int layer, const int32_t* ids, int n_tokens, int k) {
+    if (heat_.empty()) heat_.assign((size_t) n_layers_ * n_expert_, 0.0f);
+    float* const h = &heat_[(size_t) layer * n_expert_];
+    const double g = std::exp2(-1.0 / prompt_heat());
+    const float old = (float) std::pow(g, n_tokens);
+    for (int e = 0; e < n_expert_; ++e) h[e] *= old;
+    double w = std::pow(g, n_tokens - 1);
+    for (int t = 0; t < n_tokens; ++t, w /= g)
+        for (int j = 0; j < k; ++j)
+            if (const int e = ids[(size_t) t * k + j]; e >= 0 && e < n_expert_) h[e] += (float) w;
+}
+
+void ExpertTier::heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const {
+    in.clear(), out.clear();
+    if (heat_.empty() || !cuda_pinned(layer) || !peers_.empty()) return;
+    const size_t base = (size_t) layer * n_expert_;
+    const float* const h = &heat_[base];
+    const auto worth = [&](int e) { return res_[base + e] >= 0 ? -1.0f : h[e]; };   // held twice: it costs nothing to leave
+    for (int e = 0; e < n_expert_; ++e) {
+        if (pinned(layer, e)) {
+            out.push_back(e);
+        } else if (res_[base + e] < 0 && h[e] > 0.0f) {
+            in.push_back(e);
+        }
+    }
+    std::sort(in.begin(), in.end(), [&](int32_t a, int32_t b) { return h[a] != h[b] ? h[a] > h[b] : a < b; });
+    std::sort(out.begin(), out.end(), [&](int32_t a, int32_t b) { return worth(a) != worth(b) ? worth(a) < worth(b) : a < b; });
+    size_t n = 0;
+    while (n < in.size() && n < out.size() && h[in[n]] > worth(out[n]) + 0.5f) ++n;
+    in.resize(n), out.resize(n);
+}
+
+uint8_t* ExpertTier::heat_take(int layer, int in, int out) {
+    const size_t base = (size_t) layer * n_expert_;
+    const int32_t slot = ram_idx_[base + out];
+    ram_idx_[base + out] = -1;
+    ram_idx_[base + in] = slot;
+    ++heated_;
+    return ram_[(size_t) layer] + (size_t) slot * s_.layers[(size_t) layer].blob_bytes;
+}
+
+void ExpertTier::heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const {
+    in.clear(), out.clear();
+    if (heat_.empty() || !base_cap_.empty() || !ext_cap_.empty() || homes_.main > 0 || !peers_.empty()) return;
+    const size_t base = (size_t) layer * n_expert_;
+    const float* const h = &heat_[base];
+    for (int e = 0; e < n_expert_; ++e) {
+        if (const int32_t s = res_[base + e]; s >= 0) {
+            if (!busy_[(size_t) s]) out.push_back(e);
+        } else if (h[e] > 0.0f) {
+            in.push_back(e);
+        }
+    }
+    std::sort(in.begin(), in.end(), [&](int32_t a, int32_t b) { return h[a] != h[b] ? h[a] > h[b] : a < b; });
+    std::sort(out.begin(), out.end(), [&](int32_t a, int32_t b) { return h[a] != h[b] ? h[a] < h[b] : a < b; });
+    size_t n = 0;
+    while (n < in.size() && n < out.size() && h[in[n]] > h[out[n]] + 0.5f) ++n;
+    in.resize(n), out.resize(n);
+}
+
+uint8_t* ExpertTier::heat_take_card(int layer, int in, int out) {
+    const size_t base = (size_t) layer * n_expert_;
+    const int32_t slot = res_[base + out];
+    res_[base + out] = -1;
+    res_[base + in] = slot;
+    owner_[(size_t) slot] = in;
+    ++heated_card_;
+    return const_cast<uint8_t*>(slot_ptr(slot));
+}
+
+void ExpertTier::heat_stamp(int layer) {
+    if (heat_.empty()) return;
+    const size_t base = (size_t) layer * n_expert_;
+    std::vector<int32_t> held;
+    for (int e = 0; e < n_expert_; ++e)
+        if (pinned(layer, e) || res_[base + e] >= 0) held.push_back(e);
+    std::sort(held.begin(), held.end(), [&](int32_t a, int32_t b) {
+        const float x = heat_[base + a], y = heat_[base + b];
+        return x != y ? x < y : a < b;
+    });
+    for (int32_t e : held) stamp_[base + e] = ++tick_;
+}
+
 void ExpertTier::later_land(bool wait) {
     for (const auto& b : later_) {
-        if (b->layer < 0 || (!wait && b->state.load(std::memory_order_acquire) == FileReads::State::Pending)) continue;
-        std::string e;
-        if (b->reads.wait(e)) {
+        if (b->layer < 0 || (!wait && b->job.state.load(std::memory_order_acquire) == 0)) continue;
+        if (later_reads_->wait(&b->job)) {
             ram_idx_[(size_t) b->layer * n_expert_ + b->expert] = b->slot;
             ++learned_;
         } else {
@@ -591,12 +677,16 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
             ram_idx_[base + v] = -1;
         }
         to->layer = layer, to->expert = e, to->slot = slot;
-        to->reads.start({{blob_off_at(layer, e), blob_bytes_at(layer, e), ram_[(size_t) layer] + (size_t) slot * s_.layers[(size_t) layer].blob_bytes, &to->state}});
+        to->job.off = blob_off_at(layer, e), to->job.bytes = blob_bytes_at(layer, e);
+        to->job.dst = ram_[(size_t) layer] + (size_t) slot * s_.layers[(size_t) layer].blob_bytes;
+        later_reads_->push(&to->job);
     }
 }
 
 bool ExpertTier::await_reads(std::string& err) {
-    if (reads_.wait(err)) return true;
+    const bool all = reads_.wait(err);
+    if (!later_.empty()) core::LabQueueReads::blocking().store(0, std::memory_order_relaxed);
+    if (all) return true;
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
     if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);

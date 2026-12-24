@@ -121,6 +121,7 @@ struct CardScratch {
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     int32_t *h_wants = nullptr, *d_wants_host = nullptr;   // lab: route_wants
+    float *h_logits = nullptr, *d_logits_host = nullptr;   // lab: LAB_TRACE_L, the router's logits of a window
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
@@ -285,6 +286,7 @@ public:
     }
     void await_ids(cudaStream_t st, int n_ids);
     int32_t* wants_out() override { return sc_->d_wants_host; }
+    float* logits_out() override { return sc_->d_logits_host; }
     void learn_wants(int tl, int T, const int32_t* ids, int k);   // lab
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);

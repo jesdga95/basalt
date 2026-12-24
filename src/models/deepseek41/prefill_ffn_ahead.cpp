@@ -518,6 +518,15 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         }
         by[(size_t) h_ids_[e]].push_back(e);
     }
+    // lab: LAB_PROMPT_HEAT: the prompt's hottest file experts go from the card's stage back into RAM, into places of RAM experts
+    // whose own copy to the card is queued already (the same stream keeps the order)
+    const int tl = il - tier_lo_;
+    const bool heat = core::ExpertTier::prompt_heat() > 0.0;
+    std::vector<int32_t> heat_in, heat_out, card_in, card_out;
+    if (heat) {
+        tier_->heat_add(tl, h_ids_, T, K);
+        tier_->heat_plan_card(tl, card_in, card_out);
+    }
     // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
     // after them
     const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
@@ -632,6 +641,28 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             d.ld_dst = g_.n_embd;
             ctx_.run(d, st);
         }
+        if (heat) {   // as in routed(): first the card's slots, then places in RAM
+            const int here_end = e0 + kStageExperts;   // products queued up to here
+            const int gone = (int) std::min<int64_t>(issued_ - (int64_t) tl * G, G) * kStageExperts;   // copies to the card queued up to here
+            const auto staged = [&](int e) { return e >= e0 && e < here_end; };
+            for (const int32_t e : card_in) {
+                if (!staged(e)) continue;
+                const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && v < here_end; });
+                if (o == card_out.end()) break;
+                uint8_t* const to = tier_->heat_take_card(tl, e, *o);
+                *o = -1;
+                cudaMemcpyAsync(to, D.blobs + staged_stride(el) * (size_t) (e - e0), el.blob_bytes, cudaMemcpyDeviceToDevice, st);
+            }
+            tier_->heat_plan(tl, heat_in, heat_out);
+            for (const int32_t e : heat_in) {
+                if (!staged(e)) continue;
+                const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && v < gone && !away[(size_t) v]; });   // (the other card reads its own from RAM)
+                if (o == heat_out.end()) break;
+                uint8_t* const to = tier_->heat_take(tl, e, *o);
+                *o = -1;
+                cudaMemcpyAsync(to, D.blobs + staged_stride(el) * (size_t) (e - e0), el.blob_bytes, cudaMemcpyDeviceToHost, copy_);
+            }
+        }
         cudaEventRecord(D.done, st);
         ++consumed_;
         while (issued_ < std::min<int64_t>(consumed_ + prefillp::ahead_slots(), (int64_t) run_layers_ * G))
@@ -639,6 +670,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     }
     if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
+    if (heat) tier_->heat_stamp(tl);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
         stop_prefetch();                                       // read of it queued for the other card's turn
         cudaStreamSynchronize(copy_);

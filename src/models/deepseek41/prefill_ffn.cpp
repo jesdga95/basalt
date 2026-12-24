@@ -375,6 +375,14 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
+    // lab: LAB_PROMPT_HEAT: the prompt's hottest file experts go from the card's stage back into RAM, into places of RAM experts that
+    // the chunk does not use or whose own copy to the card is queued already (the same stream keeps the order)
+    const bool heat = tier_ && core::ExpertTier::prompt_heat() > 0.0;
+    std::vector<int32_t> heat_in, heat_out, card_in, card_out;
+    if (heat) {
+        tier_->heat_add(il - tier_lo_, h_ids_, T, K);
+        tier_->heat_plan_card(il - tier_lo_, card_in, card_out);
+    }
     // lab: LAB_PROMPT_SKIP=P: of the experts that would have to be read from the file, those that carry the least routed
     // weight are left out (their entries add nothing), up to the part P of the layer's weight. Changes the output.
     if (prompt_skip() > 0.0 && tier_) {
@@ -405,6 +413,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
+    // lab: the CPU and the other card read the places of the experts they compute until the layer's end: those stay
+    std::vector<uint8_t> stays(heat ? (size_t) g_.n_expert : 0, 0);
+    if (heat) {
+        for (int e = 0; e < g_.n_expert; ++e) stays[(size_t) e] = !by[(size_t) e].empty();
+        for (int e : used) stays[(size_t) e] = 0;
+    }
 
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
@@ -543,6 +557,30 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         d.dst = rows_;
         d.ld_dst = g_.n_embd;
         ctx_.run(d, st);
+        // the hottest go from the stage into slots of the card's coldest whose products are queued (this stream keeps the order);
+        // then RAM takes the next ones from the file, planned anew because the experts gone to the card count as held twice
+        const int last = used[b0 + (size_t) nb - 1];
+        if (!card_in.empty())
+            for (int q = 0; q < nb; ++q) {
+                const int e = used[b0 + (size_t) q];
+                if (std::find(card_in.begin(), card_in.end(), e) == card_in.end()) continue;
+                const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && (v <= last || by[(size_t) v].empty()); });
+                if (o == card_out.end()) break;
+                uint8_t* const to = tier_->heat_take_card(tl, e, *o);
+                *o = -1;
+                if (!stage_ok(cudaMemcpyAsync(to, destination(q), L.bytes, cudaMemcpyDeviceToDevice, st), err)) return false;
+            }
+        if (heat && !from_file.empty()) tier_->heat_plan(tl, heat_in, heat_out);
+        if (heat && !from_file.empty() && !heat_in.empty())
+            for (int q : from_file) {
+                const int e = used[b0 + (size_t) q];
+                if (std::find(heat_in.begin(), heat_in.end(), e) == heat_in.end()) continue;
+                const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && !stays[(size_t) v] && (v <= last || by[(size_t) v].empty()); });
+                if (o == heat_out.end()) break;
+                uint8_t* const to = tier_->heat_take(tl, e, *o);
+                *o = -1;
+                if (!stage_ok(cudaMemcpyAsync(to, destination(q), L.bytes, cudaMemcpyDeviceToHost, copy_), err)) return false;
+            }
         if (!stage_ok(cudaEventRecord(B.done, st), err)) return false;
         b0 += (size_t) nb;
         pos += rows;
@@ -553,6 +591,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
         !stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
+    if (heat) tier_->heat_stamp(il - tier_lo_);
     return stage_next(il, err);
 }
 
