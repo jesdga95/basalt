@@ -1,6 +1,6 @@
 // tests/models/museglimmer/stq_pack_test.cpp - CPU-only loader checks for dense STQ_PAIR1 packs:
-// open_pack accepts the stq section + stq.layout + meta.stq, validates type ids 192..212, rate_n,
-// geometry and blob bytes, and rejects malformed STQ entries. Needs a pack (argument or
+// open_pack accepts the stq section + stq.layout + meta.stq, validates type ids 192..212 (W16) and 217..227
+// (W18), rate_n, geometry and blob bytes, and rejects malformed STQ entries. Needs a pack (argument or
 // BASALT_MUSEGLIMMER_STQ_PACK); exits 77 without one.
 #include "models/museglimmer/pack.hpp"
 
@@ -43,7 +43,11 @@ int main(int argc, char** argv) {
     check(mg::stq_pair_type(192, n) && n == 24, "type 192 is rate 24");
     check(mg::stq_pair_type(200, n) && n == 40, "type 200 is rate 40");
     check(mg::stq_pair_type(212, n) && n == 64, "type 212 is rate 64");
-    check(!mg::stq_pair_type(191, n) && !mg::stq_pair_type(213, n), "types outside 192..212 are not PAIR1");
+    check(mg::stq_pair_type(217, n) && n == 44, "type 217 is W18 rate 44");
+    check(mg::stq_pair_type(227, n) && n == 64, "type 227 is W18 rate 64");
+    check(!mg::stq_pair_type(191, n) && !mg::stq_pair_type(213, n) && !mg::stq_pair_type(216, n) &&
+              !mg::stq_pair_type(228, n),
+          "types outside the dense W16/W18 ranges are not PAIR1");
     check(mg::stq_pair_blob_bytes(6656, 4096, 24) == (uint64_t) (6656ull * 4096ull * 24 / 128 + 2 * (4096 + 6656)),
           "blob bytes formula");
     const struct {
@@ -65,7 +69,7 @@ int main(int argc, char** argv) {
         if (mg::stq_pair_type(t->type, rate)) {
             ++stq_found;
             check(t->section == "stq", "STQ tensor lives in section stq");
-            check(t->rate_n == rate && rate >= 24 && rate <= 64 && rate % 2 == 0, "STQ tensor type_id/rate_n valid (192..212)");
+            check(t->rate_n == rate && rate >= 24 && rate <= 64 && rate % 2 == 0, "STQ tensor type_id/rate_n valid");
             check(t->shape.size() == 2 && (int64_t) t->shape[0] == pr.K && (int64_t) t->shape[1] == pr.rows,
                   "STQ tensor shape [K, rows]");
             check(t->bytes == mg::stq_pair_blob_bytes(pr.rows, pr.K, rate), "STQ tensor blob bytes");
