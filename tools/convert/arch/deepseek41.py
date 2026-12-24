@@ -12,8 +12,6 @@ import re
 import struct
 from pathlib import Path
 
-from gguf_reader import BLOCK_GEOMETRY, GGUFFile, TensorInfo
-
 from . import Arch, gguf_stem, register
 
 ENGRAM_TENSOR = "per_layer_token_embd.weight"
@@ -209,14 +207,8 @@ class _UniqueMetadata(dict):
         super().__setitem__(key, value)
 
 
-class _DSparkGGUF(GGUFFile):
-    def _parse(self, fh):
-        # A duplicate key would otherwise select a different value in the runtime reader.
-        self.metadata = _UniqueMetadata()
-        super()._parse(fh)
-
-
-def _dspark_geometry(t: TensorInfo) -> tuple[int, int] | None:
+def _dspark_geometry(t) -> tuple[int, int] | None:
+    from gguf_reader import BLOCK_GEOMETRY
     # The C++ GGUF reader also applies its storage checks to unused tensors.
     if t.type_id == 24:
         return (1, 1)
@@ -230,16 +222,24 @@ def _dspark_geometry(t: TensorInfo) -> tuple[int, int] | None:
 
 def check_dspark(path: Path, target_kv: dict | None = None) -> None:
     """Check a standalone drafter and its payload bounds without reading weights."""
+    from gguf_reader import GGUFFile
     from model_sections import ConvertError
+
+    class DSparkGGUF(GGUFFile):
+        def _parse(self, fh):
+            # A duplicate key would otherwise select a different value in the runtime reader.
+            self.metadata = _UniqueMetadata()
+            super()._parse(fh)
+
     try:
-        g = _DSparkGGUF(path)
+        g = DSparkGGUF(path)
         available = path.stat().st_size - g.data_start
     except (ValueError, KeyError, OSError, struct.error, OverflowError) as e:
         raise ConvertError(f"{path}: {e}") from e
     check_dspark_tensors(g, target_kv, available=available)
 
 
-def check_dspark_tensors(g: GGUFFile, target_kv: dict | None = None, *, available: int | None = None) -> None:
+def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | None = None) -> None:
     """Check a drafter header against the runtime, the target and the available payload bytes."""
     from model_sections import ConvertError
     from tiktoken_tokenizer import same_tokens
