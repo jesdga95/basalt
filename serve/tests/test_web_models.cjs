@@ -118,6 +118,8 @@ async function main() {
     assert.equal(els.foot.textContent, "The server loads the packs its config names");
     assert.equal((html.match(/<details class="mcard"/g) || []).length, 4, "each card is a details that folds");
     assert.ok(!html.includes(' open>'), "cards start folded");
+    assert.ok(html.includes('class="msub"'), "the header carries the compact facts line");
+    assert.equal((html.match(/class="mcell"/g) || []).length, 4 * 4 + 2, "each spec field is its own cell");
 
     // an opened card stays open across the redraws the poll makes, and folds again
     const toggle = (els.grid.listeners.toggle || [])[0];
@@ -134,6 +136,8 @@ async function main() {
     view.start(); await tick();
     view.state({ models: [{ id: "Alpha-NVFP4", status: { value: "loaded" } }, { id: "Beta", status: { value: "loading" } }] });
     assert.ok(els.grid.innerHTML.includes(">Loaded<"));
+    assert.ok(els.grid.innerHTML.includes('data-live="1"'), "the loaded card is marked");
+    assert.equal((els.grid.innerHTML.match(/data-live="1"/g) || []).length, 1, "only the loaded card is marked");
     view.stop();
     console.log("models view: cards, packs, tags and the loaded mark pass");
   }
