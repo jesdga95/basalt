@@ -233,8 +233,24 @@ bool SessionRequest::release_room() {
     return true;
 }
 
+bool SessionRequest::capture_neutral_snap(int64_t to, ConvCheckpoint& out) {
+    if (to < 1) return false;
+    runtime_.ckd_finish();
+    out = {};
+    out.ids.assign(ids32.begin(), ids32.begin() + to);
+    out.imgs = runtime_.imgs_below(runtime_.req_imgs, to);
+    const basalt::model::Result r = rt_.save_running_now(out.state_a, to);
+    if (!r.ok()) {
+        runtime_.note_state_refused("a decode-only prompt snapshot", r.message);
+        out = {};
+        return false;
+    }
+    return true;
+}
+
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    if (r.ok()) r = rt_.session().set_history(c.ids.data(), (int64_t) c.ids.size());
     if (!r.ok()) runtime_.err = r.message;
     return r.ok();
 }

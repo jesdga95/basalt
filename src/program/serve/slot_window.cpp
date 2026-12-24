@@ -529,7 +529,8 @@ void Runtime::end_slot(int b, const char* fin) {
     const bool was_swapped = sl.swapped;
     // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
     // (or cancelled while preempted) continues on the next turn instead of reading its prompt again.
-    if (was_swapped && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
+    // A decode-only slot's swapped cells hold steered live state, never parked under adapter 0.
+    if (was_swapped && !sl.decode_only && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
         basalt::core::SavedConversation image;
         image.live.ids = std::move(sl.ids);
         image.live.imgs = std::move(sl.imgs);
@@ -550,8 +551,39 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap_state.clear();
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
-    sl.cached = !was_swapped && o.prompt_cache > 0;
-    if (!sl.cached) drop_slot(b);
+    if (sl.decode_only) {
+        slot_session(b).set_adapter(0);
+        if (!was_swapped && o.prompt_cache > 0 && sl.neutral_snap.has_value()) {
+            ckd_finish();
+            if (restore_slot_checkpoint(b, *sl.neutral_snap)) {
+                sl.ids = std::move(sl.neutral_snap->ids);
+                sl.imgs = std::move(sl.neutral_snap->imgs);
+                sl.p = (int64_t) sl.ids.size();
+                sl.x = -1;
+                sl.adapter = 0;
+                sl.cached = true;
+                sl.checks.erase(std::remove_if(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& c) {
+                                    return c.ids.size() > sl.ids.size();
+                                }),
+                                sl.checks.end());
+            } else {
+                basalt::log::warn("basalt serve", "slot %d: restoring decode-only prompt snapshot failed (%s); slot dropped",
+                                  b, err.c_str());
+                err.clear();
+                sl.cached = false;
+                drop_slot(b);
+            }
+        } else {
+            sl.cached = false;
+            drop_slot(b);
+        }
+        sl.decode_adapter = 0;
+        sl.decode_only = false;
+        sl.neutral_snap.reset();
+    } else {
+        sl.cached = !was_swapped && o.prompt_cache > 0;
+        if (!sl.cached) drop_slot(b);
+    }
     sl.idle_busy = busy_now();
     sl.idle_wall = Clock::now();
     if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
@@ -566,6 +598,10 @@ void Runtime::drop_slot(int b) {
     sl.ids.clear();
     sl.imgs.clear();
     sl.checks.clear();
+    sl.decode_adapter = 0;
+    sl.decode_only = false;
+    sl.neutral_snap.reset();
+    slot_session(b).set_adapter(0);
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }
