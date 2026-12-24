@@ -195,7 +195,7 @@ sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-import tiktoken_tokenizer as TT  # noqa: E402
+from tiktoken_tokenizer import same_tokens  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
@@ -259,14 +259,6 @@ def source_paths(given) -> list[Path]:
         return S.expand_shards(paths[0]) if len(paths) == 1 else paths
     except S.ConvertError as e:
         die(str(e))
-
-
-def same_tokens(a, b) -> bool:
-    """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
-    `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
-    if a is None or b is None or len(a) != len(b):
-        return a == b
-    return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
 
 
 def convert(a) -> None:

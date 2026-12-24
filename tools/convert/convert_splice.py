@@ -628,6 +628,8 @@ def dspark_record(size: int) -> dict:
 def _check_pack_drafter(path: Path, meta: dict) -> None:
     # The engine takes the layer count and embedding width from geometry, and the vocabulary from gguf_kv.
     target = dict(meta.get("gguf_kv") or {})
+    if "tokenizer.ggml.tokens" not in target:
+        die(f"{path}: DSpark target vocabulary is missing")
     for key in ("block_count", "embedding_length"):
         if key in meta.get("geometry", {}):
             target["deepseek41." + key] = meta["geometry"][key]
