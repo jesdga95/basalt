@@ -384,17 +384,20 @@ class Telemetry:
 
     def _energy(self, g: dict) -> None:
         """Add the joules this card drew since its previous reading to its running total, and carry the total on the
-        reading. Trapezoid over the real sample gap, so a slow or skipped sample scales instead of lying; a card whose
-        draw NVML will not say (an integrated GPU) has no total at all, rather than a zero one."""
+        reading. Trapezoid over the real sample gap, so a slow or skipped sample scales instead of lying. The first
+        reading of a card measures nothing yet (there is no earlier draw to integrate against) but states its total as
+        zero, so the meter never mistakes it for a baseline and drops the seconds that follow it; a card whose draw
+        NVML will not say (an integrated GPU) has no total at all, rather than a zero one."""
         i, watts = g["index"], g.get("power")
         if watts is None:
             return
         prev = self._power_at.get(i)
-        if prev is not None and 0.0 < self._sample_at - prev[0] <= ENERGY_MAX_GAP_S:
-            self.energy[i] = self.energy.get(i, 0.0) + (prev[1] + watts) / 2.0 * (self._sample_at - prev[0])
+        if prev is None:
+            self.energy[i] = 0.0
+        elif 0.0 < self._sample_at - prev[0] <= ENERGY_MAX_GAP_S:
+            self.energy[i] = self.energy[i] + (prev[1] + watts) / 2.0 * (self._sample_at - prev[0])
         self._power_at[i] = (self._sample_at, watts)
-        if i in self.energy:
-            g["energy_j"] = round(self.energy[i], 1)
+        g["energy_j"] = round(self.energy[i], 1)
 
     def record(self, s: dict) -> None:
         """Make sample `s` the current reading and add it to the history."""

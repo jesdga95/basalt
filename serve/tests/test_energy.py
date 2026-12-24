@@ -52,10 +52,10 @@ class CardEnergy(unittest.TestCase):
             tel._energy(g)
         return g.get("energy_j")
 
-    def test_first_reading_measures_nothing_and_says_nothing(self):
+    def test_the_first_reading_says_a_total_of_zero_and_measures_nothing_yet(self):
         tel = self.sampler()
-        self.assertIsNone(self.joules(tel, 100.0, 1000.0))
-        self.assertEqual(tel.energy, {})
+        self.assertEqual(self.joules(tel, 100.0, 1000.0), 0.0)
+        self.assertEqual(tel.energy, {0: 0.0})
 
     def test_a_steady_card_adds_watts_times_seconds(self):
         tel = self.sampler()
@@ -70,8 +70,8 @@ class CardEnergy(unittest.TestCase):
 
     def test_a_stalled_sampler_loses_the_gap_rather_than_inventing_it(self):
         tel = self.sampler()
-        self.joules(tel, 100.0, 1000.0)
-        self.assertIsNone(self.joules(tel, 100.0, 1000.0 + ENERGY_MAX_GAP_S + 1))         # the lost seconds are lost
+        self.assertEqual(self.joules(tel, 100.0, 1000.0), 0.0)
+        self.assertEqual(self.joules(tel, 100.0, 1000.0 + ENERGY_MAX_GAP_S + 1), 0.0)     # the lost seconds are lost
         self.assertEqual(self.joules(tel, 100.0, 1001.0 + ENERGY_MAX_GAP_S + 1), 100.0)   # the next second is its own
 
     def test_a_card_that_reports_no_draw_has_no_total(self):
@@ -127,6 +127,30 @@ class Split(unittest.TestCase):
         st = self.start(svc)
         m.tick()                                        # nothing to compare the card's total with yet
         self.assertEqual(st["energy_j"], 0.0)
+
+    def test_the_first_measured_second_of_a_card_is_charged(self):
+        """The end to end a fake sampler starting at zero hides: the sampler's first reading of a card states zero,
+        its second carries the joules of the second that followed, and the request running through both pays for
+        them, rather than the meter spending its baseline on the first reading and wasting that second."""
+        svc = self.service()
+        tel = bare_sampler()                                # a real sampler; the test feeds it the readings
+        self.addCleanup(tel.stop)
+        m = EnergyMeter(FakeRouter(svc, tel))
+        st = self.start(svc)
+
+        def read(watts, at):                                # one hardware sample of one card
+            g = {"index": 0, "power": watts}
+            with tel.lock:
+                tel._sample_at = at
+                tel._energy(g)
+                tel.now = {"gpus": [g]}
+
+        read(100.0, 1000.0)
+        m.tick()                                            # the card's first reading: nothing drawn to charge
+        self.assertEqual(st["energy_j"], 0.0)
+        read(100.0, 1001.0)
+        m.tick()
+        self.assertEqual(st["energy_j"], 100.0)             # the first second drawn is the request's, not a baseline
 
     def test_running_requests_share_one_card_evenly(self):
         svc = self.service()
