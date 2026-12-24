@@ -284,21 +284,21 @@ int main(int argc, char** argv) {
             const auto need = [stop](const float*, int j) { return j < stop; };
             const auto start = std::chrono::steady_clock::now();
             if (!run->begin(anchor, T, n, *tap, 0, caches.data(), st, err)) {
-                std::fprintf(stderr, "draft block failed at stop %d: %s\n", stop, err.c_str());
+                basalt::log::error("hy4flash_dfly_real", "draft block failed at stop %d: %s", stop, err.c_str());
                 return 1;
             }
             if (const auto rc = cudaStreamSynchronize(st); rc != cudaSuccess) {
-                std::fprintf(stderr, "draft block wait at stop %d: %s\n", stop, cudaGetErrorString(rc));
+                basalt::log::error("hy4flash_dfly_real", "draft block wait at stop %d: %s", stop, cudaGetErrorString(rc));
                 return 1;
             }
             const auto ready = std::chrono::steady_clock::now();
             if (!run->finish(picks, chances, count, st, err, {}, need) || count != stop) {
-                std::fprintf(stderr, "draft stop %d made %d: %s\n", stop, count, err.c_str());
+                basalt::log::error("hy4flash_dfly_real", "draft stop %d made %d: %s", stop, count, err.c_str());
                 return 1;
             }
             const auto done = std::chrono::steady_clock::now();
             if (!std::equal(picks, picks + count, tok) || !std::equal(chances, chances + std::min(stop + 1, n), conf)) {
-                std::fprintf(stderr, "draft stop %d changed the prefix or its stopping confidence\n", stop);
+                basalt::log::error("hy4flash_dfly_real", "draft stop %d changed the prefix or its stopping confidence", stop);
                 return 1;
             }
             std::printf("policy stop %d/%d: block %.3f ms, heads %.3f ms\n", stop, n,
