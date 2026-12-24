@@ -229,14 +229,13 @@ public:
     bool peer_runs(int l) const { return peer_n(l) > 0 && !all_copied(l); }
     const SpillPlan& spill() const { return spill_; }
     /// gpu-mode peer (docs/architecture/multi-gpu.md): the experts that spilled from the main card and the second card holds in
-    /// its VRAM, the hottest first as far as its room goes. The main card runs every layer; a decode window's pairs on
+    /// its VRAM, the coldest first as far as its room goes. The main card runs every layer; a decode window's pairs on
     /// these experts go to the card from the CPU experts' doorbell thread (cpu_experts.hpp), a prompt chunk's rows go to
     /// it layer by layer (prompt.cpp) and its partial sums come back. Decode never reads a host copy of them: the peer prefill arena holds host copies of peer-held experts only for the layers it filled, and only for prefill.
     core::PeerExperts* peer_experts() const { return peer_.get(); }
     int peer_device() const { return peer_ ? peer_->device() : -1; }
     bool peer_held(int l, int e) const { return !peer_slot_.empty() && peer_slot_[(size_t) l * geo().n_expert + e] >= 0; }
-    /// The second card is the one to compute expert e of layer l now: it holds it and the main card has no copy (the elastic
-    /// spill copies the second card's experts to the main card too, while it has room).
+    /// The second card is the one to compute expert e of layer l now: it holds it and the main card has no copy.
     bool peer_serves(int l, int e) const { return peer_held(l, e) && !copy_[(size_t) l * geo().n_expert + e]; }
     /// Experts of layer l on the second card; their blobs are at peer_base(l) + j * peer_stride(l), j in expert order,
     /// peer_map(l) (a device array on that card) giving each expert's j or -1.

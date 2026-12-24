@@ -200,7 +200,8 @@ main card that holds every expert a peer holds copies only.
 
 - **Experts (Flash-Next, DeepSeek, Hy4-flash, Inkling, ERNIE-5.5, GLM-5.3-Flash).** Each peer holds experts the main card does not and computes their rows in
   every decode window, following the conversation like the main card's cache. The rows are the main card's kernels' rows, so where an
-  expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
+  expert sits does not change them. Flash-Next deals the experts one by one, hottest first, and Inkling coldest first (the main
+  card's copies take the hottest); DeepSeek, Hy4-flash, ERNIE-5.5 and
   GLM-5.3-Flash give each peer a contiguous block of layers, sized to its room - for one GLM peer that is the whole model, holding as
   many experts of every layer as its VRAM pays for (`expert homes of 288 per layer: main card 0, second card 49, RAM 239`).
 - **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card,
@@ -354,12 +355,13 @@ What such a peer does:
   slower-card rule (chunks up to 2,559 rows); a model that states no prompt chunk gives its peer no staging buffers.
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
   on the Blackwell card. Flash-Next's and Hy4-flash's NVFP4 experts run on the peer through the integer NVFP4 rows (the per-16-scale
-  dot of `mmq_nvfp4`); another model's NVFP4 experts are main-card only. From 1,024 rows Flash-Next's main card reads its NVFP4
+  dot of `mmq_nvfp4`), and so do Inkling's; another model's NVFP4 experts are main-card only. From 1,024 rows Flash-Next's main card reads its NVFP4
   experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
   767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
 - Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
 - Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
-  activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
+  activation there too). Inkling takes an sm_89 or sm_86 peer: its MXFP8 layers' prompt rows stay on the main card, read from
+  the peer prefill arena. The 27B refuses the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
