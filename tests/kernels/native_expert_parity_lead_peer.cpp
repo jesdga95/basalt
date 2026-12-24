@@ -7,7 +7,9 @@
 //   (2) an expert's rows on lead_fm's blocks are the rows on the main card's blocks, on random rows and on the rows the plain
 //       quantizer differs on (where the plain quantizer's rows differ too: counted),
 //   (3) one expert's rows do not depend on the plan around it (group and entry capacities), or on dependent against plain
-//       launches.
+//       launches,
+//   (4) a deterministic boundary row where plain and lead_fm differ by one code (same scale/sum word): the expert's row
+//       on lead_fm's blocks matches the main card's, and on the plain blocks differs.
 // The hashes printed are for comparing cards: the same seeds give the same floats.
 #include "native_expert_parity.hpp"
 
@@ -210,6 +212,74 @@ int check_lead_peer(cudaStream_t s) {
     std::printf("    %d plans of 1 to 512 entries, dependents on and off: %d of %d rows differ\n", (int) (2 * std::size(plans)),
                 plan_bad, plan_rows);
     expect(plan_bad == 0, "an expert's rows depend on the plan around it");
+
+    // (4) deterministic boundary row: plain and lead_fm differ in exactly one code of one block (same scale/sum word),
+    // and that one-code difference changes the expert's row while lead_fm keeps the main card's row
+    {
+        const size_t row_bytes = (size_t) GH / 32 * kBlock;
+        void *bxl, *bxp, *bxm;
+        cudaMalloc(&bxl, row_bytes);
+        cudaMalloc(&bxp, row_bytes);
+        cudaMalloc(&bxm, row_bytes);
+        std::mt19937 rb(9001);
+        std::normal_distribution<float> nb(0.f, 1.f);
+        std::vector<float> xb(n), boundary;
+        bool found = false;
+        int found_seed = 0, found_row = 0, found_block = 0, found_code = 0, plain_code = 0, fm_code = 0;
+        for (int attempt = 0; attempt < 32 && !found; ++attempt) {
+            for (auto& v : xb) v = nb(rb);
+            cudaMemcpy(dx, xb.data(), n * 4, cudaMemcpyHostToDevice);
+            K::quantize_q8_1_rows(dx, NQ, GH, dp, s);
+            K::quantize_q8_1_rows(dx, NQ, GH, dm, s, true);
+            cudaStreamSynchronize(s);
+            cudaMemcpy(hp.data(), dp, qbytes, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hm.data(), dm, qbytes, cudaMemcpyDeviceToHost);
+            for (size_t ib = 0; ib < qbytes / kBlock && !found; ++ib) {
+                const uint8_t* pa = hp.data() + ib * kBlock;
+                const uint8_t* pb = hm.data() + ib * kBlock;
+                if (std::memcmp(pa, pb, 4) != 0) continue;
+                int codes = 0, step = 0, ci = 0, cv = 0, fv = 0;
+                for (size_t j = 4; j < kBlock; ++j) {
+                    if (pa[j] == pb[j]) continue;
+                    ++codes;
+                    const int a = (int) (int8_t) pa[j], b = (int) (int8_t) pb[j];
+                    step = std::max(step, std::abs(a - b));
+                    ci = (int) (j - 4);
+                    cv = a;
+                    fv = b;
+                }
+                if (codes != 1 || step != 1) continue;
+                found = true;
+                found_seed = 9001, found_row = attempt * NQ + (int) (ib / (size_t) (GH / 32));
+                found_block = (int) (ib % (size_t) (GH / 32));
+                found_code = ci, plain_code = cv, fm_code = fv;
+                boundary.assign(xb.begin() + (int64_t) (ib / (size_t) (GH / 32)) * GH,
+                                xb.begin() + ((int64_t) (ib / (size_t) (GH / 32)) + 1) * GH);
+            }
+        }
+        expect(found, "no deterministic boundary row where plain and lead_fm differ by one code");
+        if (found) {
+            cudaMemcpy(dxe, boundary.data(), (size_t) GH * 4, cudaMemcpyHostToDevice);
+            lead_quantize((const float*) dxe, bxl, 1, GH, s);
+            K::quantize_q8_1_rows((const float*) dxe, 1, GH, bxp, s);
+            K::quantize_q8_1_rows((const float*) dxe, 1, GH, bxm, s, true);
+            std::vector<float> bl, bp, bf;
+            run(bxl, 1, 1, 0, bl);
+            run(bxp, 1, 1, 0, bp);
+            run(bxm, 1, 1, 0, bf);
+            std::printf("  boundary row (seed %d, row %d, block %d, code %d): plain %d, lead_fm %d (one code apart); "
+                        "expert row plain vs lead %d, lead_fm vs lead %d; hash lead %016llx plain %016llx lead_fm %016llx\n",
+                        found_seed, found_row, found_block, found_code, plain_code, fm_code, rows_differ(bp, bl, 0),
+                        rows_differ(bf, bl, 0), (unsigned long long) fnv(bl.data(), bl.size() * 4),
+                        (unsigned long long) fnv(bp.data(), bp.size() * 4), (unsigned long long) fnv(bf.data(), bf.size() * 4));
+            expect(rows_differ(bf, bl, 0) == 0, "an expert's row on lead_fm's boundary blocks differs from the main card's");
+            expect(rows_differ(bp, bl, 0) == 1, "the plain quantizer's one-code boundary does not change the expert's row");
+            expect(rows_differ(bp, bf, 0) == 1, "the plain and lead_fm expert rows do not differ on the boundary row");
+        }
+        cudaFree(bxl);
+        cudaFree(bxp);
+        cudaFree(bxm);
+    }
 
     // more blocks, and the rows the plain quantizer differs on
     {
