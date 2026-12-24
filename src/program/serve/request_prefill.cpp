@@ -72,7 +72,10 @@ Flow Request::read_prompt() {
     // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
     // end, and a stride where a boundary lies now stands for it.
     const auto& held = runtime_.checks;
-    if (resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) { return is_stride(c) && (int64_t) c.ids.size() == resume; })) {
+    const bool resumed_stride = resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
+        return is_stride(c) && (int64_t) c.ids.size() == resume;
+    });
+    if (resumed_stride) {
         const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
         if (root > resume) root_at = root;
         if (root == resume) runtime_.touch_check(resume, ConvCheckpoint::kRoot);
@@ -87,9 +90,11 @@ Flow Request::read_prompt() {
         runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
         runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
-        if (read_from == 0 && runtime_.o.reply_role_token < 0)
+        // Recompute the end of an edited document so a later question can reuse the revised text.
+        const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
+        if ((read_from == 0 || edited) && runtime_.o.reply_role_token < 0)
             document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
-                                            [this](int32_t id) { return runtime_.token_bytes(id); });
+                                            [this](int32_t id) { return runtime_.token_bytes(id); }, read_from);
         else if (read_from >= 256 && read_from == system_root(turn_at))
             document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
     }
@@ -111,6 +116,18 @@ Flow Request::read_prompt() {
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
     limit_parts();
+    shared_at = runtime_.shared_prompt_cuts(ids32);
+    // A checkpoint cannot split projected rows. Keep its boundary before that block.
+    for (int64_t& cut : shared_at) {
+        for (const auto& image : runtime_.req_imgs) {
+            int64_t end = image.start;
+            while (end < n && (ids[(size_t) end] == runtime_.o.image_pad_id ||
+                   (runtime_.o.video_pad_id >= 0 && ids[(size_t) end] == runtime_.o.video_pad_id))) ++end;
+            if (cut > image.start && cut < end) cut = image.start;
+        }
+    }
+    std::sort(shared_at.begin(), shared_at.end());
+    shared_at.erase(std::unique(shared_at.begin(), shared_at.end()), shared_at.end());
     at = read_from;
     // A long message also stops inside its text (stride_stops), so the same message with another ending resumes at the
     // stop before the change instead of at the turn boundary before all of it. Only past the last picture, and never in
@@ -124,7 +141,9 @@ Flow Request::read_prompt() {
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
+    stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
+    stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;

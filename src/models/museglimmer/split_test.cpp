@@ -508,11 +508,19 @@ int main() {
         check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
               "the existing projection buffers cover 106496 INT8 cells");
         check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
-              "only the excess of both FP16 planes is reserved at 256K");
-        // Split inference never expands prompt KV, even when the global layers have a long context.
+              "host staging reserves the excess of both FP16 planes at 256K");
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            for (const auto kv : {KvType::I8, KvType::N4, KvType::F8}) {
+                const auto workspace = [&](int64_t context) { return attach_bytes(ps, context, kv, 4, false); };
+                const auto base = workspace(106496);
+                check(workspace(262144) == base && workspace(1048576) == base,
+                      "single-card device KV stages inside the projection buffers at every context");
+            }
+            check(attach_bytes(ps, 262144, KvType::I8, 1, false, kRows, true, 0) ==
+                      attach_bytes(ps, 262144, KvType::I8, 1, false) + (168ull << 20),
+                  "host INT8 still fits both decode slots in the prompt planes");
             const auto staging = [&](int sessions, int buffers) {
                 return attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, buffers) -
                        attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, 0);
@@ -533,7 +541,7 @@ int main() {
                 plan_split_memory(ask, ps, 262144, kv, plan);
                 const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
-                      "split workspace excludes the single-device prompt planes at 256K");
+                      "split workspace also stays bounded at 256K");
             }
 
             // Hold the layer cut fixed. Losing even one byte of the wider fit on either side

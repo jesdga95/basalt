@@ -97,7 +97,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+  otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
+  the borrowed arena when free memory above the tier floor allows it, falling back to the borrowed arena when memory is tight.
+  The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
@@ -121,6 +123,13 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
   1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
+- **Edits near the end of a document** can reuse an earlier pass with `--late-edit-checkpoint` (off by default).
+  This requires the repeated-document settings above, a spare checkpoint block, no separate system checkpoint
+  and no RAM or disk conversation tier. On a first read from the start, the server can save one completed pass
+  covering at least 32,768 tokens with 8,192 to 49,152 tokens left before the question. This adds a synchronous
+  copy of the running state to host memory even if the document is never edited. The server also keeps the
+  prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
+  reused for another question. With the option off, ordinary document checkpoints work as before.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
