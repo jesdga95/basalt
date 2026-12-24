@@ -526,6 +526,7 @@ _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
 
 def _archive(data: bytes) -> zipfile.ZipFile:
@@ -638,27 +639,51 @@ def _paragraphs(root, p_tag: str, t_tag: str) -> str:
 
 
 def _docx(root) -> str:
-    def para(p) -> str:
-        out = []
-        for node in p.iter():
-            if node.tag == f"{_W}t":
-                out.append(node.text or "")
-            elif node.tag == f"{_W}tab":
+    """The body's paragraphs and tables in order, a content control's in its place."""
+    around = (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml")          # what may stand around blocks, rows and cells
+    unread = (f"{_MC}Fallback", f"{_W}del", f"{_W}moveFrom")            # a text box again for old readers, and what a change took away
+
+    def inside(node, tag: str):
+        """The children of `node` named `tag`, those in content controls included."""
+        for child in node:
+            if child.tag == tag:
+                yield child
+            elif child.tag in around:
+                yield from inside(child, tag)
+
+    def words(node, out: list[str]) -> None:
+        for child in node:
+            if child.tag == f"{_W}t":
+                out.append(child.text or "")
+            elif child.tag == f"{_W}tab":
                 out.append("\t")
-            elif node.tag in (f"{_W}br", f"{_W}cr"):
+            elif child.tag in (f"{_W}br", f"{_W}cr"):
                 out.append("\n")
-        return "".join(out)
+            elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
+                if out and not out[-1].endswith("\n"):
+                    out.append("\n")
+                words(child, out)
+                out.append("\n")
+            elif child.tag not in unread:
+                words(child, out)
+
+    def lines(node, in_cell: bool = False) -> list[str]:
+        """A line for each paragraph and table row. A table in a cell is one line without ` | `: its cells are not the row's."""
+        found = []
+        for child in node:
+            if child.tag == f"{_W}p":
+                out = []
+                words(child, out)
+                found.append("".join(out))
+            elif child.tag == f"{_W}tbl":
+                rows = [[" ".join(lines(cell, True)).strip() for cell in inside(row, f"{_W}tc")] for row in inside(child, f"{_W}tr")]
+                found += ["; ".join(" ".join(row) for row in rows)] if in_cell else [" | ".join(row) for row in rows]
+            elif child.tag in around:
+                found += lines(child, in_cell)
+        return found
 
     body = root.find(f"{_W}body")
-    lines = []
-    for block in (body if body is not None else []):
-        if block.tag == f"{_W}p":
-            lines.append(para(block))
-        elif block.tag == f"{_W}tbl":
-            for row in block.iter(f"{_W}tr"):
-                lines.append(" | ".join(" ".join(para(p) for p in cell.iter(f"{_W}p")).strip()
-                                        for cell in row.iter(f"{_W}tc")))
-    return _clean("\n".join(lines))
+    return _clean("\n".join(lines(body) if body is not None else []))
 
 
 def _column(ref: str | None) -> int:

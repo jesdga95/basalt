@@ -162,6 +162,7 @@ void Runtime::stats_tick(bool force) {
 }
 
 Flow Runtime::dispatch() {
+    drain_partial_releases();
     enc_poll();   // an encoder worker's finished reply goes out before the next round or command
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
@@ -342,7 +343,7 @@ Flow Runtime::dispatch() {
         if (!batch_on()) stats_peer_slots();
         return Flow::next;
     }
-    if (line.rfind("PMATCH ", 0) == 0 || line.rfind("PFREE ", 0) == 0) {   // a prompt held by handle, between requests and windows
+    if (line.rfind("PMATCH ", 0) == 0) {   // match a held prompt against slots between requests and windows
         prompt_command(line);
         return Flow::next;
     }

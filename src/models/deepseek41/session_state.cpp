@@ -21,7 +21,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (!ops_) return {model::Status::Error, "no state yet"};
-    if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    if (pos < 0 || pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    kv_valid_ = pos;
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -135,6 +136,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+    kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {
         size_t n0 = 0;
@@ -151,7 +153,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
     const auto* src = dynamic_cast<const Session*>(&from);
     if (!src || src == this || &src->m_ != &m_ || !copies_cells() || !ops_ || !src->ops_ ||
-        positions <= 0 || positions > src->kv_valid_)
+        positions <= 0 || positions > src->kv_valid_ || !prefillp::may_save(positions, src->whole_from_))
         return false;
     for (int c = 0; c < nc_; ++c)
         if (!op_[c] || !src->op_[c]) return false;
@@ -162,8 +164,9 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
     if (!can_copy_cells_from(from, positions))
         return {model::Status::Error, "deepseek41: invalid source for slot checkpoint"};
     const auto& src = static_cast<const Session&>(from);
+    if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
     std::string err;
-    if (!ensure_positions(positions, err)) return {model::Status::Error, err};
+    kv_valid_ = 0;
     for (int c = 0; c < nc_; ++c) {
         if (!op_[c]->copy_prefix(*src.op_[c], positions, src.stream_on(c), stream_on(c), err)) {
             kv_valid_ = 0;
@@ -176,10 +179,15 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
 
 void Session::cells_restored(int64_t positions) {
     kv_valid_ = positions;
+    whole_from_ = 0;
     feat_n_ = 0;
     staged_ = false;
-    last_drawn_.drawn = false;
+    holding_ = false;
+    held_ = {};
+    last_drawn_ = {};
     has_sampling_ = false;
+    drop_row0();
+    if (prefill_) prefill_->cancel_ahead();
     if (drafter_) drafter_->reset(dwin_);
 }
 

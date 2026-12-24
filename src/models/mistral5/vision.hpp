@@ -8,10 +8,12 @@
 // block's rows back (the break and end rows from the token embedding), so the prompt holds one [IMG] per row.
 #pragma once
 
+#include "basalt/platform/memory.hpp"
 #include "basalt/vision/preprocess.hpp"
 
 #include "models/mistral5/pack.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -45,16 +47,51 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`) into page-locked RAM, or with `resident` into VRAM on `device` and
-    /// releases the host copy; an offloaded (resident) encoder keeps its weights, streams, cuBLAS handle and region there.
-    bool stage(const Pack& pack, int fd, std::string& err, int device = -1, bool resident = false);
+    /// Stages the pack's v.* tensors (read from `fd`) into page-locked RAM (all layers when host memory allows, else a
+    /// 2-layer streaming ring), or with `resident` into VRAM on `device` and releases the host copy; an offloaded
+    /// (resident) encoder keeps its weights, streams, cuBLAS handle and region there.
+    bool stage(const Pack& pack, int fd, std::string& err, int device = -1, bool resident = false, uint64_t ram_reserve = 0,
+               const platform::HostMemory* hm_override = nullptr);
     bool staged() const { return impl_ != nullptr; }
     /// True: the encoder runs on another card with its weights and persistent region in that card's VRAM.
     bool offloaded() const;
     int device() const;
     uint64_t weights_bytes() const;
-    /// The page-locked bytes `stage` takes for this geometry.
+    /// Full pinned size (all layers) and minimum 2-layer streaming ring size.
+    static uint64_t staged_bytes_full(const Geometry& g) {
+        auto align256 = [](uint64_t n) { return (n + 255) & ~uint64_t{255}; };
+        const uint64_t W = (uint64_t) g.v_width, F = (uint64_t) g.v_ff, E = (uint64_t) g.n_embd,
+                       pp = 3ull * g.v_patch * g.v_patch;
+        const uint64_t globals = align256(W * pp * 2 * 2) + align256(W * 4) + align256(W * 4) +
+                                 align256(W * W * 4 * 2) + align256(E * W * 2) + align256(E * E * 2);
+        const uint64_t layer = align256(3 * W * W * 2) + align256(W * W * 2) + align256(2 * F * W * 2) +
+                               align256(W * F * 2) + align256(W * 4) + align256(W * 4);
+        return globals + (uint64_t) g.v_layers * layer;
+    }
+    static uint64_t staged_bytes_ring(const Geometry& g) {
+        auto align256 = [](uint64_t n) { return (n + 255) & ~uint64_t{255}; };
+        const uint64_t W = (uint64_t) g.v_width, F = (uint64_t) g.v_ff, E = (uint64_t) g.n_embd,
+                       pp = 3ull * g.v_patch * g.v_patch;
+        const uint64_t globals = align256(W * pp * 2 * 2) + align256(W * 4) + align256(W * 4) +
+                                 align256(W * W * 4 * 2) + align256(E * W * 2) + align256(E * E * 2);
+        const uint64_t layer = align256(3 * W * W * 2) + align256(W * W * 2) + align256(2 * F * W * 2) +
+                               align256(W * F * 2) + align256(W * 4) + align256(W * 4);
+        const uint64_t buffers = g.v_layers > 0 ? std::min<uint64_t>(2, (uint64_t) g.v_layers) * layer : 0;
+        return globals + buffers;
+    }
+    /// Whether host memory (including leaf/cgroup cap and `ram_reserve` via `platform::ram_usable`) allows pinning all layers.
+    static bool can_pin_all(const Geometry& g, const platform::HostMemory& hm, uint64_t ram_reserve) {
+        if (g.v_layers <= 2) return false;
+        const uint64_t full = staged_bytes_full(g);
+        constexpr uint64_t kPinHeadroom = 4ull << 30;
+        const uint64_t usable = platform::ram_usable(hm, ram_reserve, /*page_locked=*/true);
+        return usable >= full + kPinHeadroom;
+    }
+    /// The page-locked bytes `stage` plans for this geometry and host memory state.
     static uint64_t staged_bytes(const Geometry& g);
+    static uint64_t staged_bytes(const Geometry& g, const platform::HostMemory& hm, uint64_t ram_reserve) {
+        return can_pin_all(g, hm, ram_reserve) ? staged_bytes_full(g) : staged_bytes_ring(g);
+    }
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;
 

@@ -91,9 +91,15 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
+  For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can
+  temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
+  Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.
+  Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+  otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
+  the borrowed arena when free memory above the tier floor allows it, falling back to the borrowed arena when memory is tight.
+  The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
@@ -111,11 +117,19 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
   (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
-  server saves the prefix through the newline before a final line of 4 to 64 tokens containing `?`. The prefix must
+  server saves the prefix through the newline before a final line of 4 to 64 tokens that contains `?` or starts
+  with `Task:`, `Query:` or `Request:` followed by one space and text, as in `Task: Return the invoice total.` The prefix must
   span at least 384 tokens from the user marker and the newline must end a token. After restoring a system prompt of
   at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
   1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
+- **Edits near the end of a document** can reuse an earlier pass with `--late-edit-checkpoint` (off by default).
+  This requires the repeated-document settings above, a spare checkpoint block, no separate system checkpoint
+  and no RAM or disk conversation tier. On a first read from the start, the server can save one completed pass
+  covering at least 32,768 tokens with 8,192 to 49,152 tokens left before the question. This adds a synchronous
+  copy of the running state to host memory even if the document is never edited. The server also keeps the
+  prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
+  reused for another question. With the option off, ordinary document checkpoints work as before.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
@@ -156,9 +170,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   thinking or answer as text. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
   to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
-  header, the server keeps any preceding prose and asks the model to try again once in place of the rejected
-  calls. Neither fragment runs. A valid call anywhere in the reply prevents the retry. The retry needs room
-  for the note and at least 64 more tokens, with no forced call or stop strings.
+  header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
+  and asks the model to try again once. Neither fragment runs. A valid call anywhere in the reply prevents the retry.
+  The retry needs room for the note and at least 64 more tokens, with no forced call or stop strings.
   If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
@@ -234,7 +248,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
-  three identify a unique next numeric token. The model verifies every token and keeps only the matching
+  three identify a unique next numeric token. For a table with several changing fields, three completed
+  rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
+  agree with the start of any unfinished row. The model verifies every token and keeps only the matching
   prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
