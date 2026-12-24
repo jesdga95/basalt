@@ -144,10 +144,10 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards, boo
     req.kv_host_vmm = kv_host_vmm;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
     if (cards != Cards::One) {
         req.gpus.mode = cards == Cards::Split ? program::GpuMode::Split : program::GpuMode::Tensor;
         if (cards == Cards::Split) req.gpus.given = {0.5, 0.5};
-    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
         for (int i = 0; i < 2; ++i) {
             model::GpuCards::Card c;
             c.device = c.index = i;
