@@ -25,6 +25,22 @@ index listing only the linked shards. Keep the original checkpoint intact. Run l
 `convert_hf_to_gguf.py` on the separate directory with `--outtype bf16 --no-ple`. This leaves the Engram
 metadata in the GGUF. Basalt reads the four BF16 tables from the original checkpoint in layer order.
 
+For a [WikiText KLD reference](../precision/quality.md), convert the **full** pinned checkpoint instead.
+The smaller GGUF above needs Basalt's checkpoint reader and cannot run by itself in llama.cpp. With
+llama.cpp `3a4d30417`, check the dry run for 1,380 tensors (about 438.8 GB), including 41 sets of
+gate, up and down expert weights and the combined Engram table. Use a separate output from Hy4-flash.
+Keep automatic BOS insertion off so each chunk uses the same first token that Basalt reads from the base.
+
+```sh
+python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --outfile Hy4.1-flash-full-BF16.gguf
+llama-perplexity -m Hy4.1-flash-full-BF16.gguf -f wikitext-2-raw/wiki.test.raw --no-escape \
+    --kl-divergence-base hy41flash-bf16-base.kld -c 512 -b 2048 -ub 2048 --chunks 100 \
+    --override-kv tokenizer.ggml.add_bos_token=bool:false --cpu-moe -ot per_layer_token_embd=CPU \
+    --load-mode mmap --no-repack
+```
+
+The native conversion takes either GGUF with the matching checkpoint and projector.
+
 ```sh
 python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF" --nvfp4 \
     --mmproj mmproj-Hy4.1-flash.gguf --dfly "$HF/model-00132-of-00132.safetensors" --out Hy4.1-flash-NVFP4.basalt
