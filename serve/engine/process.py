@@ -314,6 +314,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.waiting = 0                            # requests waiting for ctl
         self.admitting = 0
         self.wait_lens: list[list[int]] = []        # their prompt lengths
+        self.slot_text: dict[int, str] = {}         # the prompt each slot read last, where it came as text
         self.ctl_epoch = 0                          # times ctl was taken
         self.ctl = threading.Lock()                 # one admission or solo request at a time
         self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -489,6 +490,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         # tokens each slot holds (the engine's count, kept up to date as requests end), when it was last used, and a
         # count of its changes: what a prompt's held prefix said of the slot is stale once the slot changed
         self.slot_held: list[int] = [0] * self.batch
+        self.slot_text = {}
         self.slot_used = [0.0] * self.batch
         self.slot_epoch = [0] * self.batch
         self.slot_cancelled = [False] * self.batch

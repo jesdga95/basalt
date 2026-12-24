@@ -198,6 +198,30 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    CONTINUES_SLACK = 8192   # a turn sent back without its thinking is shorter than what its slot holds, by at most this
+
+    PROMPT_TAIL = 64         # characters at a prompt's end the next turn may write differently (the reply's header)
+
+    def _to_read(self, size: int, ids=None) -> int:
+        """About how many tokens a waiting prompt of `size` still has to read: what an idle slot's conversation does not
+        cover, when the prompt's text goes on from the one that slot read; else all of it. For the order of the line only
+        (PMATCH, the exact answer, needs the control lines this request waits for)."""
+        text = getattr(ids, "text", None)
+        with self.slot_cv:
+            held = max((self.slot_held[b] for b, old in getattr(self, "slot_text", {}).items()
+                        if not self.slot_busy[b] and self.slot_held[b] <= size + self.CONTINUES_SLACK and text and
+                        text.startswith(old[:len(old) - min(self.PROMPT_TAIL, len(old) // 4)])), default=0)
+        return max(1, size - held)
+
+    def _overwrite(self, slot: int, ids, covered: int) -> None:
+        """A run of this prompt overwrites what `slot` held; `covered`: the prompt's tokens it held. A second pass of a
+        reply comes as ids: it goes on from the slot's conversation, whose text still opens it."""
+        texts, goes_on = getattr(self, "slot_text", {}), 0 < self.slot_held[slot] <= covered
+        self._hold(slot, 0)
+        if text := getattr(ids, "text", None):
+            texts[slot] = text
+        elif not goes_on:
+            texts.pop(slot, None)
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
