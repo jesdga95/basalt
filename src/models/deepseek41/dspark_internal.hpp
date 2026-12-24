@@ -167,10 +167,9 @@ struct DsparkDrafter::Impl {
     bool buf(T*& p, size_t count) {
         return alloc((void**) &p, count * sizeof(T));
     }
-    bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0);
-    bool load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err);
-    std::vector<std::vector<int>> kept_experts(const std::string& ranking, int asked);
-    bool read(const core::FileRange& section, const std::string& ranking, int keep_asked, std::string& err);
+    bool upload(const void* src, size_t bytes, void** dst);
+    bool load(const core::FileRange& section, std::string& err);
+    bool read(const core::FileRange& section, std::string& err);
     uint16_t* ring_of(int w, int l);
     void bind(int w);
     void project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s);

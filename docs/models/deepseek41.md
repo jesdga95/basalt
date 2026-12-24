@@ -201,8 +201,10 @@ window takes the drafts that pay: of the windows of 1 to 6 rows, the one with th
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
-`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+`--spec 0` turns it off. Each
+drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
+`data/profiles/deepseek41-dspark-3x128.prof`. If this ranking is missing or invalid, the memory planner and loader both
+use all 128 experts per stage. That can take several GiB more VRAM. Check the count on the startup line.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
@@ -210,7 +212,9 @@ basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, wind
 
 A standalone `dflash` GGUF can pair MXFP8 projections with IQ2_XXS routed experts, or use Q6_K and Q8_0 projections as
 in the [1214 MRE drafter](https://huggingface.co/MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE). Match the drafter to the
-target release. The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
+target release. Where the target specifies a mask token or ordered target layers, the drafter must match them. A drafter
+that includes a token table must use the same token IDs as the target.
+The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
 all use IQ2_XXS within that stage. [Replace the drafter](../model-file/deepseek.md#deepseek-pack) to change formats.
 
 ### What it costs

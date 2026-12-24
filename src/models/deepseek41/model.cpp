@@ -88,18 +88,18 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     return widen ? t.bytes * 2 : t.bytes;
 }
 
-bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
+bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_t& bytes, std::string& err) {
     bytes = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
-    const std::string ranking = dspark_ranking_path(profile_dir);
-    uint64_t rbytes = 0;
-    const int keep = draft_experts > 0 && !ranking.empty() && platform::file_size(ranking, rbytes) && rbytes > 0 ? draft_experts : 0;
+    const size_t keep = experts.stages.front().size();
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         for (const TensorInfo& t : g.tensors()) {
             uint64_t b = tensor_payload_bytes(t);
-            if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
-                b = b / t.shape.back() * (uint64_t) keep;
+            if (!t.shape.empty() && t.shape.back() == kDsparkExperts &&
+                (t.name.find("_exps.") != std::string::npos || t.name.ends_with(".ffn_gate_inp.weight") ||
+                 t.name.ends_with(".exp_probs_b.bias")))
+                b = b / kDsparkExperts * keep;
             bytes += b + (t.type == GGML_TYPE_MXFP4 ? (uint64_t) kMxfp4Pad : 0);
         }
     } catch (const std::exception& e) {
@@ -534,7 +534,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     if (req_ && req_->draft && !pack_.dspark.empty()) {
         uint64_t dsp = 0;
         std::string derr;
-        if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
+        if (dspark_weight_bytes(pack_, draft_expert_selection_, dsp, derr)) {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
@@ -790,6 +790,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
+    if (req.draft && !pack_.dspark.empty())
+        draft_expert_selection_ = dspark_resolve_experts(dspark_ranking_path(req.profile_dir), req.draft_experts);
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
     const bool split_ok = split_open(req.gpus, err);

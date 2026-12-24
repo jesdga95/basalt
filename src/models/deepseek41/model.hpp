@@ -17,6 +17,7 @@
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "basalt/adapter/bank.hpp"
+#include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
 #include "models/deepseek41/prompt_host.hpp"
@@ -54,8 +55,6 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
     kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-class DsparkDrafter;
-
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
 
@@ -64,10 +63,9 @@ constexpr int kMaxSecondCards = 4;
 constexpr uint64_t kDrafterScratch = 1ull << 30;
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
-/// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
-/// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
-/// it and padded as dspark_load.cpp allocates it.
-bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err);
+/// Estimate the drafter's weight bytes from the DSpark section, scaling the routed matrices and router rows to the
+/// kept expert count. The drafter needs kDrafterScratch beside its weights.
+bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_t& bytes, std::string& err);
 /// The device bytes of a session's drafter feature rows (DsparkDrafter::feature_floats over its window), 0 for a pack with
 /// no drafter.
 uint64_t dspark_feature_bytes(const Pack& pack);
@@ -83,6 +81,7 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     /// The start's reads while it plans (null after): what the sessions' shared parts (the tier, the drafter) queue into.
     core::LoadPlan* planning() const { return planning_; }
+    const DsparkExperts& draft_expert_selection() const { return draft_expert_selection_; }
 
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_ ? ctx_ : ctxp_default(); }
@@ -243,6 +242,7 @@ private:
     std::vector<uint64_t> split_need_;        ///< the split's bytes on each card, as the cut counted them
     mutable std::vector<uint64_t> split_room_;   ///< what each card had for the model at the cut
     mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
+    DsparkExperts draft_expert_selection_;
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
     std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
