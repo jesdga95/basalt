@@ -201,7 +201,8 @@ and uncaptured-first-run rounds stay out of the measured rates.
 that reads prompt rows on the fixed rule. The engine logs the policy's measured tokens/ms and diagnostic counters under
 `basalt batch`: per slot class and arm (drafted/plain) the rounds, windows, warm-up rounds and draft tokens
 accepted/offered; per slot class the state, offered per slot, accepted/offered, draft lines and drafter windows,
-round and gap milliseconds, rounds since the last arm switch, and transition/recovery rounds and milliseconds; plus
+round and gap milliseconds, rounds since the last arm switch, transition rounds/milliseconds, recovery counts/rounds
+and the last switch milliseconds; plus
 retry runs, retry rounds, retry windows, fresh retry observations, discarded warm-up observations, retry draft tokens
 and fresh retry milliseconds (every 256 multi-slot rounds, when the round leaves no active slot, and at shutdown).
 While a round drafts, a `measured_rounds()` model with non-zero `routed_experts()` has `DraftCost` fit
