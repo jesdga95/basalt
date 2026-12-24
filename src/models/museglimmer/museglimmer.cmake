@@ -11,7 +11,7 @@ set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
-  src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
+  src/models/museglimmer/placement.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
   src/models/museglimmer/batch_draft.cpp src/models/museglimmer/places.cpp)
@@ -74,6 +74,11 @@ if(BUILD_TESTING)
   add_executable(museglimmer_attn_parity tests/models/museglimmer/attn_parity.cpp)
   target_link_libraries(museglimmer_attn_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
+  # the decode attention against rows=1 and a double reference: chain, tree, and batched across F16/F8/I8/N4
+  add_executable(museglimmer_attn_decode_parity tests/models/museglimmer/attn_decode_parity.cpp)
+  target_link_libraries(museglimmer_attn_decode_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
+  basalt_gpu_test(NAME museglimmer_attn_decode_parity COMMAND museglimmer_attn_decode_parity)
+  set_tests_properties(museglimmer_attn_decode_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the glue kernels and the decode attention's merge against plain references: the same bits (GPU, synthetic)
   add_executable(museglimmer_glue_parity tests/models/museglimmer/glue_parity.cu)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})

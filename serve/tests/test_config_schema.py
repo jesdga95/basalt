@@ -128,13 +128,16 @@ class ConfigSchema(unittest.TestCase):
             config = {"version": 2, "models": [first, entry]}
             return server_takes(config), errors(SCHEMA, config) == []
         one = {"alias": "a", "base": "m", "adapter": "v.gguf"}
-        for entry in (one, {**one, "adapter": {"file": "v.gguf", "scale": 0.8, "layers": [4, 44], "mode": "project"}},
+        for entry in (one, {**one, "adapter": {"file": "v.gguf", "scale": 0.8, "layers": [4, 44], "mode": "project", "decode-only": True}},
+                      {**one, "adapter": {"file": "v.gguf", "decode-only": False}},
                       {**one, "adapter": ["a", {"file": "b", "scale": -1}]}, {**one, "temperature": 0.3, "reasoning-effort": "low"}):
             self.assertEqual(both(entry), (True, True), entry)
         self.assertEqual(both(one, {**base, "adapter": {"file": "x"}}), (True, True))
         for entry in ({"base": "m", "adapter": "v"}, {"alias": "a", "base": "m"}, {**one, "model": "m.basalt"}, {**one, "kv": "int8"},
                       {**one, "gpu": 1}, {**one, "adapter": []}, {**one, "adapter": {"scale": 1}}, {**one, "adapter": {"file": "v", "size": 1}},
-                      {**one, "adapter": {"file": "v", "layers": [4]}}, {**one, "adapter": {"file": "v", "mode": "mul"}}, {**one, "adapter": 3},
+                      {**one, "adapter": {"file": "v", "layers": [4]}}, {**one, "adapter": {"file": "v", "mode": "mul"}},
+                      {**one, "adapter": {"file": "v", "decode-only": 1}}, {**one, "adapter": {"file": "v", "decode-only": "yes"}},
+                      {**one, "adapter": 3},
                       {"alias": "a", "adapter": "v"}):
             self.assertEqual(both(entry), (False, False), entry)
 

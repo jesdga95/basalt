@@ -446,6 +446,8 @@ Flow Request::restore() {
     }
     mark_first_phase(FirstTokenTiming::Park);
     if (slot_source >= 0) {
+        // Drain deferred checkpoint saves before resolving raw pointers into the source slot's chain.
+        runtime_.ckd_finish();
         const auto t0 = Clock::now();
         bool held = true;
         if (slot_ck != nullptr) {   // a window beside the park may have moved or dropped its chain's checkpoints
@@ -468,9 +470,12 @@ Flow Request::restore() {
             runtime_.slot_held = SlotHeld{};
             runtime_.live.clear();
             runtime_.live_imgs.clear();
+            runtime_.live_ok = false;
             runtime_.checks.clear();
             resume = 0;
             from_live = false;
+            // Re-verify admitted KV backing (and fail closed if the failed copy left an arena unusable).
+            room_admitted_ = false;
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
             runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
@@ -526,6 +531,7 @@ Flow Request::restore() {
                 runtime_.slot_session(slot_b).kv_trim(0);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
+                runtime_.live_ok = false;
                 runtime_.checks.clear();
                 resume = 0;
                 from_live = false;
@@ -585,7 +591,7 @@ Flow Request::restore() {
         runtime_.checks.clear();
         runtime_.adapter_cached = want_adapter;
     }
-    set_adapter();
+    set_adapter(want_adapter);
     // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
     // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
     runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
@@ -609,8 +615,12 @@ Flow Request::restore() {
             runtime_.err.clear();
             runtime_.live.clear();
             runtime_.live_imgs.clear();
+            runtime_.live_ok = false;
+            runtime_.checks.clear();
             resume = 0;
-            from_live = false;   // the reset below clears the checkpoints with it
+            from_live = false;
+            // Re-verify admitted KV backing (and fail closed if a failed mount trimmed or poisoned an arena).
+            if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         }
     }
     if (resume == 0) {

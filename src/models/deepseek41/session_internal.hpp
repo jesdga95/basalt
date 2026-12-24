@@ -134,6 +134,7 @@ public:
     }
 
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override {
         adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_adapter(adapter_);

@@ -322,6 +322,8 @@ public:
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// The id of the adapter a request names (`name` empty: names none), 0 the base model; `known` false: there is no such one.
     virtual uint64_t adapter_id(const std::string& name, bool& known) const { known = name.empty(); return 0; }
+    /// Whether adapter `id` applies only during decode (prompts run neutrally on the base model and caches key to base).
+    virtual bool adapter_decode_only(uint64_t id) const { (void) id; return false; }
     /// The session's tokens from here run with this adapter.
     virtual void set_adapter(uint64_t id) { (void) id; }
     /// Extra model-owned identity words for the disk conversation store (e.g. how the running state
