@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 // then ((h0 + h1) + (h2 + h3)) * row scale.  The chains are independent, so a CTA walks K chain after chain (h, then q,
 // then the chain's chunks): one running chain per output, its h sum, and the finished pair (h0 + h1) and h2.
 //
-// A CTA takes BM rows by BN tokens (blockIdx.x the token tile) in WM x WN warps; each step stages a
+// A CTA takes BM rows by BN tokens in WM x WN warps; each step stages a
 // chain's 128-byte piece of K (four blocks) for the rows and the tokens in shared memory (cp.async, kStages deep), and
 // each block is one m16n8k32 per fragment.  The dot leaves the MMA biased by 1.5 * 2^23 (its accumulator input), so the
 // float it is in is one subtraction away and exact (|dot| <= 32 * 127 * 127 < 2^22).
@@ -195,7 +195,7 @@ struct Steps {
     }
 };
 
-template <int CH, int BM, int BN, int WM, int WN, int ST>
+template <int CH, int BM, int BN, int WM, int WN, int ST, bool RowsOnX>
 __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                            const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                                                            const uint8_t* __restrict__ x, int ncols) {
@@ -209,11 +209,11 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
     uint8_t* const sb = smem + ST * BM * 128;       // [ST][BN][SPAN], the q8_1 blocks as they are
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
     const int wr = warp / WN, wc = warp % WN;
-    const int r0 = (int) blockIdx.y * BM;   // blockIdx.x = token tile, blockIdx.y = row block: tiles sharing weight rows hit L2
+    const int r0 = (int) (RowsOnX ? blockIdx.x : blockIdx.y) * BM;
     const bool second = r0 >= n0;
     const int row0 = second ? r0 - n0 : r0, n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
-    const int tok0 = (int) blockIdx.x * BN;
+    const int tok0 = (int) (RowsOnX ? blockIdx.y : blockIdx.x) * BN;
     const uint8_t* wrow = wm + (size_t) row0 * K;
     const int nvalid = min(BN, ncols - tok0);
 
@@ -338,10 +338,27 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
     }
 }
 
-int dense_sk_sm_count() {
+// Cache only successful queries. Keep the token-first grid on unknown devices.
+bool discrete_device(int dev) {
+    static thread_local int last_dev = -1;
+    static thread_local bool discrete = false;
+    if (dev < 0) return false;
+    if (dev != last_dev) {
+        int integrated = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        last_dev = dev;
+        discrete = !integrated;
+    }
+    return discrete;
+}
+
+int dense_sk_sm_count(int& dev) {
     static SmCountCache<> cache;
-    int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
+        dev = -1;
         (void) cudaGetLastError();
         return 1;
     }
@@ -354,7 +371,7 @@ int dense_sk_sm_count() {
     });
 }
 
-DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms) noexcept {
+DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms, bool discrete) noexcept {
     if ((n_in != 2048 && n_in != 4096) || ncols <= kMmaWideFrom || ((uintptr_t) x & 15) != 0 || n_out0 <= 0 ||
         n_out1 < 0 || n_out0 % 64 != 0 || n_out1 % 64 != 0)
         return {};
@@ -365,17 +382,20 @@ DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, cons
     // Large 128-aligned shapes keep BM=128 (128x32 st4 up to 32 cols, 128x64 st2 above) with weight-stationary grid
     // order so fewer waves launch on smaller SM counts while adjacent token tiles share weights in L2.
     if (rows >= 4096 && by128) return ncols <= 32 ? DenseSkMmaPlan{128, 32, 4} : DenseSkMmaPlan{128, 64, 2};
+    const bool out = n_in == 4096 && n_out0 == 2048 && n_out1 == 0;
+    // On discrete devices group rows sharing the same activation tile for two full token tiles.
+    if (out && ncols == 64 && discrete) return DenseSkMmaPlan{32, 32, 4, true};
     if (ncols <= 64 || (rows < 2048 && ncols <= 128)) return DenseSkMmaPlan{32, 32, 4};
     // For out, keep the wide tile when its grid covers the SMs. Otherwise split short windows into
     // more CTAs, or use deeper staging and fewer activation reloads for longer windows.
-    if (n_in == 4096 && n_out0 == 2048 && n_out1 == 0) {
+    if (out) {
         const auto ctas = (rows / 64) * ((ncols + 63LL) / 64);
         if (ctas < sm) return ncols <= 128 ? DenseSkMmaPlan{32, 32, 4} : DenseSkMmaPlan{128, 32, 4};
     }
     return DenseSkMmaPlan{64, 64, 2};
 }
 
-template <int CH, int BM, int BN, int WM, int WN, int ST>
+template <int CH, int BM, int BN, int WM, int WN, int ST, bool RowsOnX = false>
 void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int bytes = ST * (BM * 128 + BN * 4 * kQ81B);
     static_assert(bytes <= 99 * 1024, "the stages fit a CTA's shared memory");
@@ -384,10 +404,12 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
     int dev = 0;
     (void) cudaGetDevice(&dev);
     if (bytes > 48 * 1024 && (dev < 0 || dev >= kMaxDevices || !done[dev].load(std::memory_order_acquire))) {
-        (void) cudaFuncSetAttribute(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        (void) cudaFuncSetAttribute(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST, RowsOnX>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
     }
-    launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, dim3((unsigned) ((ncols + BN - 1) / BN), (unsigned) ((n0 + n1) / BM)),
+    const unsigned rblocks = (n0 + n1) / BM, ntiles = (ncols + BN - 1) / BN;
+    const dim3 grid = RowsOnX ? dim3(rblocks, ntiles) : dim3(ntiles, rblocks);
+    launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST, RowsOnX>, grid,
                dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
 }
 
@@ -401,7 +423,10 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
-    const DenseSkMmaPlan plan = select_mma_plan(Chain<CH>::K, ncols, n0, n1, x, dense_sk_sm_count());
+    int dev = -1;
+    const int sms = dense_sk_sm_count(dev);
+    const bool discrete = Chain<CH>::K == 4096 && ncols == 64 && discrete_device(dev);
+    const DenseSkMmaPlan plan = select_mma_plan(Chain<CH>::K, ncols, n0, n1, x, sms, discrete);
     if (plan.bm == 128 && plan.bn == 32) {
         launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         return;
@@ -411,6 +436,12 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
         return;
     }
     if (plan.bm == 32 && plan.bn == 32) {
+        if constexpr (Chain<CH>::K == 4096) {
+            if (plan.rows_on_x) {
+                launch_mma<CH, 32, 32, 2, 2, 4, true>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+                return;
+            }
+        }
         launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         return;
     }
@@ -455,8 +486,8 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
     }
 }
 
-DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms) noexcept {
-    return select_mma_plan(n_in, ncols, n_out0, n_out1, x, sms);
+DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms, bool discrete) noexcept {
+    return select_mma_plan(n_in, ncols, n_out0, n_out1, x, sms, discrete);
 }
 
 }  // namespace basalt::kernels
