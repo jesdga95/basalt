@@ -23,6 +23,7 @@ struct CpuTopology {
     int p_threads = 0;              ///< Total logical threads on performance cores
     int e_cores = 0;                ///< Efficient cores
     int low_power_cores = 0;        ///< Low-power efficient cores, where the kernel tells them from the efficient ones
+    int cpus = 0;                   ///< Logical CPUs of all its cores, SMT siblings included (0: no topology to read)
     std::vector<int> worker_cores;  ///< Ordered CPU IDs, one per physical core unless the affinity adds siblings
     int host_core = -1;             ///< Logical core reserved for host thread
 };
