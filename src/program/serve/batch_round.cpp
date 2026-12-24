@@ -582,7 +582,7 @@ bool Runtime::batch_round() {
     // SpecPolicy still chooses whole drafted vs plain rounds (superseding GroupPolicy splitting on adaptive models).
     const bool bandits = measured && !dcost_on;
     // Whole-round drafting is weighed from measured tokens a ms (SpecPolicy) for adaptive models and measured bandits: a
-    // round without drafts keeps one row a slot and launches no drafter; its first round back is the policy's warm-up.
+    // round without drafts keeps one row a slot and launches no drafter; its first rounds back are the policy's warm-up.
     const bool adaptive_spec =
         adaptive_draft_round(bandits, slot_session(act[0]).adaptive_drafting(), o.reproducible, any_reading);
     const bool spec = !adaptive_spec || spolicy.draft(n_act);
