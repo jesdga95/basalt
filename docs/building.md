@@ -135,7 +135,7 @@ an existing pack. Both Qwen3.6-27B and Qwen3.8-27B still use `qwen35` in the def
 | --- | --- |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
-| Qwen3.8-27B | `qwen35` |
+| Qwen3.8-27B, Qwen3.5-9B | `qwen35` |
 | Qwen3.6-35B-A3B (deprecated) | `qwen35moe` |
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
@@ -146,7 +146,7 @@ an existing pack. Both Qwen3.6-27B and Qwen3.8-27B still use `qwen35` in the def
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only
 cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
-cmake -S . -B build -DBASALT_MODELS=qwen35                    # dense 27B models
+cmake -S . -B build -DBASALT_MODELS=qwen35                    # dense 9B and 27B models
 cmake -S . -B build -DBASALT_MODELS=qwen35moe                 # Qwen3.6-35B-A3B only
 cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
 cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini only
