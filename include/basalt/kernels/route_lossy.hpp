@@ -20,11 +20,18 @@ struct ResidentTabs {
     static constexpr int kMax = 4;
     const int32_t* t[kMax] = {};
     int n = 0;
+    float ram = 1.f;   ///< lab: the part of --route-prior an expert held in RAM (table value 1) gains; one on a card (0) gains all of it
     void add(const int32_t* tab) { if (tab != nullptr && n < kMax) t[n++] = tab; }
     ROUTE_LOSSY_HD bool held(int32_t e) const {
         bool in = false;
         for (int q = 0; q < n; ++q) in |= t[q][e] >= 0;
         return in;
+    }
+    ROUTE_LOSSY_HD float share(int32_t e) const {
+        if (ram == 1.f) return 1.f;
+        bool card = false;
+        for (int q = 0; q < n; ++q) card |= t[q][e] == 0;
+        return card ? 1.f : ram;
     }
 };
 

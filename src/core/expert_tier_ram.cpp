@@ -11,6 +11,7 @@
 #include "basalt/platform/file.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -500,7 +501,10 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : -1;
+                // lab: LAB_HELD_RAM=1: with the file as the last tier an expert in RAM counts as held too, so the lossy flags only
+                // steer around experts that would have to be read from the drive
+                static const bool ram_too = std::getenv("LAB_HELD_RAM") != nullptr;
+                const int32_t v = held(layer, e) ? 0 : ram_too && reads_.is_open() && ram_idx_[(size_t) layer * ne + e] >= 0 ? 1 : -1;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }
@@ -521,6 +525,8 @@ void ExpertTier::publish_held(cudaStream_t stream) {
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     kernels::ResidentTabs t;
     if (held_dev_ != nullptr) t.add(held_dev_ + (size_t) layer * n_expert_);
+    static const float ram = std::getenv("LAB_RAM_SHARE") != nullptr ? (float) std::atof(std::getenv("LAB_RAM_SHARE")) : 1.f;   // lab
+    t.ram = ram;
     return t;
 }
 

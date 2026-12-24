@@ -289,7 +289,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
+    s.admit_margin = std::getenv("LAB_MARGIN") != nullptr ? std::atoi(std::getenv("LAB_MARGIN")) : kAdmitMargin;   // lab
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);

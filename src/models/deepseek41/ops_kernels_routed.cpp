@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/core/lab_clock.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -55,7 +56,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
         armed.peer = peer;
     }
+    auto& lab = lab::Clock::get();
+    if (il == 0) lab.window(T);
+    auto lap = lab::Clock::C::now();
     await_ids(st, T * K);
+    lab.lap(lab::kIds, lap);
     lab_trace(il, T, K, n, h_ids_, h_x_);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
@@ -323,10 +328,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in their rows
+    lab.lap(lab::kLaunch, lap);
     if (cpu) join.now();
+    lab.lap(lab::kCpu, lap);
+    if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
+    lap = lab::Clock::C::now();   // the reads count their own time
     if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
@@ -334,6 +343,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
+    lab.lap(lab::kRest, lap);
     return overlap_ok;
 }
 
@@ -394,8 +404,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
         armed.peer = peer;
     }
+    auto& lab = lab::Clock::get();
+    if (il == 0) lab.window(1);
+    auto lap = lab::Clock::C::now();
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
+    lab.lap(lab::kIds, lap);
     lab_trace(il, 1, K, g_.n_embd, h_ids_, h_x_);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
@@ -615,10 +629,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in the router index's row
+    lab.lap(lab::kLaunch, lap);
     if (cpu) join.now();
+    lab.lap(lab::kCpu, lap);
+    if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
+    lap = lab::Clock::C::now();   // the reads count their own time
     if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
@@ -626,6 +644,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
+    lab.lap(lab::kRest, lap);
     return overlap_ok;
 }
 

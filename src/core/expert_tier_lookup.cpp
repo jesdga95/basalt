@@ -1,5 +1,6 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
+#include "basalt/core/lab_clock.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -547,6 +548,8 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
                                  const int* row, float* rows, std::string& err) {
     bool dispatched[kMaxK] = {};
     Lookup sub = lk;
+    auto& lab = lab::Clock::get();
+    auto lap = lab::Clock::C::now();
     for (;;) {
         const FileReads::ReadState* first_pending = nullptr;
         bool any_ready = false;
@@ -573,6 +576,7 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
                 (void) await_reads(err);
                 return false;
             }
+            lab.lap(lab::kReadWait, lap);
             continue;
         }
         for (int i = 0; i < lk.k; ++i)
@@ -580,8 +584,11 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
         if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
         else start_cpu(layer, x, sub, rows, /*reading=*/true);
         finish_cpu();
+        lab.lap(lab::kReadCpu, lap);
     }
-    return await_reads(err);
+    const bool all = await_reads(err);
+    lab.lap(lab::kReadWait, lap);
+    return all;
 }
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
@@ -978,7 +985,9 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
+        // lab: LAB_USES=N, uses by the processor that earn a slot (12)
+        static const int uses = [] { const char* v = std::getenv("LAB_USES"); return v ? std::atoi(v) : core::policy::kPromoteUses; }();
+        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]], uses) : !lk.again[i]) continue;
         if (move_to_peer(layer, lk.experts[i], lk.host[i])) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
             uint64_t best = 0;

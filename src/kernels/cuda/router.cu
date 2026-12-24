@@ -315,7 +315,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (kSigmoid10 || e < n_expert) {
         s = score(logits[e], gate);
         b = bias ? s + bias[e] : s;
-        if (kPrior && held.held(e)) b += prior;
+        if (kPrior && held.held(e)) b += prior * held.share(e);
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
     }
     float m = b;
