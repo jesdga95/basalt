@@ -129,8 +129,20 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// Selects how many global layers stay in VRAM under `--kv-resident auto` using the exact `kv_floor_shape` helper,
-/// then recomputes `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout.
+/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
+/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
+/// auto leaves this free.
+inline constexpr uint64_t kAutoUncounted = 192ull << 20;
+
+/// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
+/// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
+/// pool: one conversation of the whole context must fit (its window graphs counted), and the KV floor asked for.
+/// `dev`: the floor shape with every cell in VRAM; `workspace`, `reserve`, `conv`: SingleCardPlacement's for that layout.
+bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
+                    uint64_t free_b);
+
+/// Selects how many global layers stay in VRAM once `--kv-resident auto` spills (device_kv_fits is false), using the exact
+/// `kv_floor_shape` helper, then recomputes `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout.
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
                            uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,

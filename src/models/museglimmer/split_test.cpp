@@ -749,6 +749,47 @@ int main() {
               "hybrid auto 16-slot --kv-pool full never double-credits first slot pages");
         std::printf("   16-slot auto: kept=%d/%d, full_need=%llu <= room=%llu\n", kept, globals,
                     (unsigned long long) full_need, (unsigned long long) actual_room);
+
+        // auto keeps every global layer in VRAM exactly when the all-VRAM start fits: plan()'s sum and attach()'s pool budget.
+        const uint64_t dev_c = s_dev.plan.conv(ctx);
+        const uint64_t scratch = 1 * kGiB, keep_free = 128 * kMiB;
+        const uint64_t conv_raw = kSessionOwn + kv_floor_shape(mp, kv, ctx, 1, true, rows, 0).plan.conv(ctx);
+        const auto s_lone = kv_floor_shape(mp, kv, ctx, 1, true, rows, gran);
+        const auto fits = [&](const basalt::core::KvFloorShape& shape, int64_t kv_floor, uint64_t free_bytes) {
+            return device_kv_fits(shape, kv_floor, scratch, keep_free, conv_raw, free_bytes);
+        };
+        const uint64_t lone_edge = scratch + keep_free + kSessionOwn + dev_c + kSessionGraphs;
+        check(fits(s_lone, 0, lone_edge) && !fits(s_lone, 0, lone_edge - 1) && !fits(s_lone, 0, 0),
+              "auto stays all-VRAM down to the last byte of one conversation and its window graphs");
+        check(!fits(s_lone, 0, scratch + keep_free + conv_raw), "auto counts the window graphs that attach asks for");
+        check(fits(s_dev, 0, lone_edge), "auto's slots share the pool: one whole conversation is enough");
+        const uint64_t full_edge = scratch + keep_free + kSessionOwn + (uint64_t) sessions * (dev_c + kSessionGraphs);
+        check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
+
+        // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.
+        const auto lone_kept = [&](uint64_t free_bytes) {
+            basalt::core::KvFloorShape lone = kv_floor_shape(mp, kv, ctx, 1, true, rows, gran, 0, -1, true, true);
+            std::vector<basalt::core::KvFloorShape> lones = {lone};
+            const int n = assign_host_vmm_layers(mp, ctx, kv, true, rows, gran, 1, free_bytes, one_conv, 0, true, true, map, lone,
+                                                 lones, extra, err);
+            int in_host = 0;
+            for (const uint8_t h : map) in_host += h;
+            return err.empty() && in_host == globals - n ? n : -1;
+        };
+        const uint64_t edge8 = one_conv + 256 * kMiB + delta8;
+        check(lone_kept(edge8) == 8 && lone_kept(edge8 - 1) == 7, "a spilling auto keeps 256 MiB beside the layers in VRAM");
+        // --kv-pool full on two slots: whatever auto keeps, attach's budget (every slot's cells and window graphs) takes it.
+        bool floors_ok = true;
+        const uint64_t host2 = kv_floor_shape(mp, kv, ctx, 2, true, rows, gran, 0, -1, true, true).plan.conv(ctx);
+        for (uint64_t x = 0; x <= 2048 * kMiB; x += 16 * kMiB) {
+            basalt::core::KvFloorShape two = kv_floor_shape(mp, kv, ctx, 2, true, rows, gran, 0, -1, true, true);
+            std::vector<basalt::core::KvFloorShape> twos = {two};
+            const int n = assign_host_vmm_layers(mp, ctx, kv, true, rows, gran, 2, one_conv + x, one_conv, -1, true, true, map, two,
+                                                 twos, extra, err);
+            if (n > 0 && 2 * (two.plan.conv(ctx) + kSessionGraphs) > x + host2) floors_ok = false;
+        }
+        check(floors_ok, "auto --kv-pool full never keeps a layout attach refuses");
+        check(lone_kept(one_conv) == 0, "with no room past the host layout every global layer goes to host memory");
     }
     return fail ? 1 : 0;
 }
