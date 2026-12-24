@@ -81,6 +81,8 @@
 "                       for the encoder and give them back refilled\n"
 "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
 "                       (GENI requests)\n"
+"  --media-cache-mib N  --serve --vision: RAM budget for the image embeddings the engine keeps by handle for\n"
+"                       media-cache requests (default 256 MiB; 0 keeps none)\n"
 "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
 "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
 "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"

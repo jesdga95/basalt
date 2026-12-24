@@ -695,6 +695,22 @@ class DebugGapWords(unittest.TestCase):
         self.assertEqual(debug_gap_words(True, None, []), [])                 # an engine we could not ask
 
 
+class MediaCacheWords(unittest.TestCase):
+    """--media-cache-mib reaches the engine words sized from vision-cache-mib, only for dynamic with media-cache."""
+
+    def test_the_flag_reaches_the_engine_words_once(self):
+        from serve.server import media_cache_words
+
+        self.assertEqual(media_cache_words("dynamic", True, 12288, ["--media-cache-mib"], []),
+                         ["--media-cache-mib", "12288"])
+        self.assertEqual(media_cache_words("dynamic", False, 12288, ["--media-cache-mib"], []), [])
+        self.assertEqual(media_cache_words("cpu", True, 12288, ["--media-cache-mib"], []), [])
+        self.assertEqual(media_cache_words("dynamic", True, 12288, ["--grammar"], []), [])  # engine does not know it
+        self.assertEqual(media_cache_words("dynamic", True, 12288, None, []), [])           # engine not asked
+        self.assertEqual(media_cache_words("dynamic", True, 12288, ["--media-cache-mib"],
+                                           ["--media-cache-mib", "512"]), [])               # already set
+
+
 class DebugTraceWords(unittest.TestCase):
     """--debug adds --trace-ring to the engine words, once, and only when the engine knows the flag."""
 
