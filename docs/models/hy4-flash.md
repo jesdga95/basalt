@@ -92,6 +92,25 @@ for t in 0 8 8 0; do
 done
 ```
 
+For two GPUs in peer mode, count only the main card's copies in `COPIES`. Sum the entries in
+`VRAM expert tier copies by layer` and check that the vector matches across runs. Check the peer
+count separately. In particular, leaving the main cache on auto gives plain decode room for more
+experts when the drafter is absent. Keep the peer reserve and CPU worker count fixed too.
+
+```sh
+for run in a1 b1 b2 a2; do
+    case "$run" in a*) t=0 ;; b*) t=8 ;; esac
+    bin/basalt-bench --model Hy4.1-flash-Q6_K.basalt --gpu 0,1 --gpu-mode peer \
+        -t conv,prose --spec "$t" --seed 1 --logs "$run" -o json -- \
+        --suffix-draft 0 --pool-workers "$WORKERS" --peer-reserve-mib "$PEER_MIB" \
+        --expert-cache "$COPIES" --diag-tier-frozen > "$run.json" || exit 1
+done
+```
+
+Compare `ms_per_window` with `mix_verify_ms` and check `window_share_by_t` in the JSON. The
+difference includes host work as well as drafting. A high window cap does not imply that the
+target verified that many rows. For serving throughput, measure again with promotions enabled.
+
 ### Original Hy4-flash
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
