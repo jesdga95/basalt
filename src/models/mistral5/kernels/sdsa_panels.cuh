@@ -71,9 +71,11 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     const uint4* __restrict__ query, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
     const uint32_t* __restrict__ panel, float* __restrict__ scores, int64_t ld, PanelScreen screen) {
     bk::pdl_wait();
-    const unsigned tile = blockIdx.x;
-    const int r0 = (int) blockIdx.y * 32;
-    const int k0 = (int) blockIdx.x * kKeyPanel;
+    // Consecutive filter blocks read the same key tile for neighboring query panels.
+    const unsigned tile = Mode == PanelMode::Filter ? blockIdx.y : blockIdx.x;
+    const unsigned query_tile = Mode == PanelMode::Filter ? blockIdx.x : blockIdx.y;
+    const int r0 = (int) query_tile * 32;
+    const int k0 = (int) tile * kKeyPanel;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     // Max live key across all 32 rows (handles both monotonic and non-monotonic pos arrays).
     const int last = __reduce_max_sync(0xffffffffu, pos[r0 + lane]) + 1;
@@ -82,12 +84,12 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     unsigned source = tile;
     unsigned column = threadIdx.x % kKeyPanel;
     if constexpr (Mode == PanelMode::Sample) {
-        // Here ld is the live bound. Take eight adjacent keys per stratum
+        // Here ld + r0 is this panel's live bound. Take eight adjacent keys per stratum
         // from the prefix visible to all 32 queries. Neighboring positions
         // can be strongly correlated within one 128-key panel.
         const unsigned group = tile * 16 + column / 8;
         const unsigned tick = group * 64 + ((group * 2654435761u + 980026789u) >> 26);
-        const unsigned band = unsigned((uint64_t(tick) * (unsigned(ld - 31) >> 3)) >> 16);
+        const unsigned band = unsigned((uint64_t(tick) * (unsigned(ld + r0 - 31) >> 3)) >> 16);
         source = band / 16;
         column = (band % 16) * 8 + column % 8;
     }
@@ -104,7 +106,7 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     uint4 packed[4];
 #pragma unroll
     for (int step = 0; step < 4; ++step)
-        packed[step] = query[(((size_t) blockIdx.y * 8 + warp) * 4 + step) * 32 + lane];
+        packed[step] = query[(((size_t) query_tile * 8 + warp) * 4 + step) * 32 + lane];
     __syncthreads();
     float acc[16][4] = {};
 #pragma unroll
@@ -308,30 +310,37 @@ __global__ void __launch_bounds__(kTopThreads) idx_finish_screen(const uint64_t*
 
 }  // namespace
 
-// The temporary lists fit in the score buffer. Use the first 128 bytes of the
-// selector's 512-byte alignment margin for the positions of rows to retry.
-bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
-                      float* scores, int ld, int32_t* sel, void* scratch, void* stream) {
+// Keep every panel's lists in the score buffer until selection finishes. The selector's
+// 512-byte margin holds one retry position per query across the whole group.
+bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int rows,
+                      int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream) {
     const auto st = (cudaStream_t) stream;
-    constexpr int rows = 32, K = kPanelTop;
-    if (ld != (1 << 20) || live <= ld / 2 || live > ld || !scratch ||
-        (((uintptr_t) scores | (uintptr_t) scratch) & 15u)) return false;
+    constexpr int K = kPanelTop;
+    constexpr size_t per_row = kSampleKeys * sizeof(float) + sizeof(TopCut) +
+                               kStripes * (sizeof(uint32_t) + kTopThreads * sizeof(uint64_t));
+    static_assert(128 * per_row <= 32ull * 524288 * sizeof(float) && 128 * sizeof(int32_t) <= 512);
+    if ((rows != 32 && rows != 128) || (ld != (1 << 20) && !(ld == (1 << 19) && rows == 128)) ||
+        live <= ld / 2 + rows - 32 || live > ld || !queries || !qw || !pos || !keys || !scores || !sel || !scratch ||
+        (((uintptr_t) queries | (uintptr_t) keys | (uintptr_t) scores | (uintptr_t) scratch) & 15u)) return false;
     const auto* q = reinterpret_cast<const uint4*>(queries);
     auto* cuts = reinterpret_cast<TopCut*>(scores + rows * kSampleKeys);
     auto* counts = reinterpret_cast<uint32_t*>(cuts + rows);
     auto* kept = reinterpret_cast<uint64_t*>(counts + rows * kStripes);
     auto* retry = static_cast<int32_t*>(scratch);
     const PanelScreen buffers{cuts, counts, kept};
-    const dim3 grid((live + kKeyPanel - 1) / kKeyPanel);
-    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Sample>, dim3(kSampleKeys / kKeyPanel), dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(live), buffers);
-    bk::launch_pdl(idx_screen_cut, dim3(rows), dim3(kTopThreads), 0, st, scores, live, cuts, counts);
-    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Filter>, grid, dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(live), buffers);
+    const int groups = rows / 32, first = live - rows + 32;
+    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Sample>, dim3(kSampleKeys / kKeyPanel, groups), dim3(256), 0, st,
+                   q, qw, pos, K, keys, scores, int64_t(first), buffers);
+    bk::launch_pdl(idx_screen_cut, dim3(rows), dim3(kTopThreads), 0, st, scores, first, cuts, counts);
+    bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Filter>, dim3(groups, (live + kKeyPanel - 1) / kKeyPanel),
+                   dim3(256), 0, st, q, qw, pos, K, keys, scores, int64_t(live), buffers);
     bk::launch_pdl(idx_finish_screen, dim3(rows), dim3(kTopThreads), 0, st, kept, counts, pos, retry, sel);
     check("idx_panel_select");
-    // Both stages skip a row at position -1, preserving its completed selection.
-    idx_panel_scores(queries, qw, retry, rows, K, keys, live, scores, ld, stream);
-    idx_topk(scores, ld, retry, rows, K, live, sel, retry + rows, stream);
+    // Recover one panel at a time in the same 32 score rows. Both stages skip
+    // a position of -1, preserving completed selections even within a retry panel.
+    for (int r = 0; r < rows; r += 32) {
+        idx_panel_scores(queries + r * kIdxDim, qw + r * kIdxHeads, retry + r, 32, K, keys, first + r, scores, ld, stream);
+        idx_topk(scores, ld, retry + r, 32, K, first + r, sel + r * K, retry + rows, stream);
+    }
     return true;
 }
