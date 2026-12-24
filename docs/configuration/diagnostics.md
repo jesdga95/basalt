@@ -98,6 +98,14 @@ match can keep different token cuts of the same rendered text. Markers without b
 A changed reply, an image boundary or insufficient context can rule out a continuation. The prompt read
 line gives actual reuse, which can still include a shorter shared prefix. The check logs counts only.
 
+If reuse drops on a final turn, check `tool_choice`. Switching from `"auto"` to `"none"` removes the
+tool declarations from the prompt even when the client sends the same `tools` list. A template that
+puts them near the start can leave very little of the previous prompt to reuse.
+
+For chat completions, send the same `messages` and `tools` to `POST /apply-template` twice, once with
+`"tool_choice": "auto"` and once with `"tool_choice": "none"`. Compare the returned `prompt` strings
+to find the first difference. Keep `"none"` when the turn must forbid tool calls.
+
 ## Dumps and speculation tests
 
 <!-- flag rows: engine -->

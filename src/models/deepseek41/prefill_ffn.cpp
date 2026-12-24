@@ -542,8 +542,16 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         dense(gt, nf, n, xq1_, nc, sg, stream);
         if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
         dense(up, nf, n, xq1_, nc, su, stream);
+        ops_.adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
+        ops_.adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
         mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
         dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        if (ops_.adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+            float* h = su + (size_t) kSharedRows * nf;
+            kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
+            ops_.adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
+        }
+        ops_.adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
     }
     return true;
 }

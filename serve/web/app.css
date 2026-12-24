@@ -31,7 +31,7 @@
   --warn: var(--sulfur);
   --err: var(--garnet);
   --ok: var(--olivine);
-  --t-vram: #C2CAD0; --t-peer: #9A86E0; --t-cpu: #5E6A75;   /* expert tiers */
+  --t-vram: #C2CAD0; --t-peer: #9A86E0; --t-bus: #6FA8B8; --t-cpu: #5E6A75;   /* expert tiers */
   --gut: 40px; --head: 64px; --foot: 36px;
   color-scheme: dark;
 }

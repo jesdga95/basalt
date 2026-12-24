@@ -31,6 +31,12 @@ std::vector<std::string> shipped_profiles(const std::string& key) {
 }
 
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
+    if (o.diag_tier_frozen || o.diag_tier_vram >= 0 || o.diag_tier_ram >= 0) {
+        const char* flag = o.diag_tier_frozen ? "--diag-tier-frozen" : o.diag_tier_vram >= 0 ? "--diag-tier-vram" : "--diag-tier-ram";
+        basalt::log::error("basalt generate", "%s does not apply to this expert cache; --expert-cache sets a total slot count, "
+                          "not a per-layer limit", flag);
+        return 2;
+    }
     // Built-in defaults for what is given nowhere: the fastest settings that need no knowledge of the machine.
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
@@ -148,7 +154,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv != "int8" && o.kv != "fp16")
+        return "--kv-disk requires --kv int8 or fp16";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
     const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));

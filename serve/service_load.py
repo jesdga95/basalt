@@ -14,6 +14,18 @@ from serve.service_core import Outcome, RamShort
 from serve.util.lazy import Lazy
 
 
+def wake_replicas(replicas, gpu: int | None = None):
+    """Wake loaded replicas in order, stopping when one cannot resume."""
+    if gpu is not None and len(replicas) != 1:
+        raise ValueError("GPU migration requires exactly one loaded engine")
+    result = "not loaded"
+    for replica in replicas:
+        result = replica.wake(**({"gpu": gpu} if gpu is not None else {}))
+        if result != "awake":
+            break
+    return result
+
+
 class ServiceLoad:
     """Service's model lifecycle: load, unload, the VRAM reserve, park, sleep, wake and the idle timers."""
 

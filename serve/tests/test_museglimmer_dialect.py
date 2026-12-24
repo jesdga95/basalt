@@ -69,6 +69,24 @@ class Template(unittest.TestCase):
         self.assertIn('<|start|>tool get_weather<|message|><tool_output name="get_weather">\nsunny\n</tool_output><|eot|>'
                       "<|start|>assistant", text)
 
+    def test_invoke_in_a_string_argument_round_trips_as_text(self):
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}},
+                 {"name": "list_files", "parameters": {"type": "object", "properties": {}}}]
+        args = {"content": 'Example: <atem:invoke name="list_files"></atem:invoke>\nEnd.'}
+        call = {"id": "c1", "function": {"name": "write_file", "arguments": args}}
+        msgs = [{"role": "user", "content": "Write the example."},
+                {"role": "assistant", "content": "", "tool_calls": [call]}]
+        text = MuseGlimmer().template(TEMPLATE).render(msgs, tools=tools, add_generation_prompt=False)
+        reply = text.rsplit(START + "assistant", 1)[1]
+        for stream in (True, False):
+            for chunk in (None, 1):
+                for body in (reply, reply.removesuffix(EOT)):
+                    events = parse(body, chunk, tools, stream_tools=stream)
+                    self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                     [("write_file", args)])
+                cut = reply.split("</atem:parameter>")[0]
+                self.assertFalse(any(e.kind == "tool_call" for e in parse(cut, chunk, tools, stream_tools=stream)))
+
     def test_openai_messages_render_the_tool_round(self):
         body = {"messages": [{"role": "user", "content": "hi"},
                              {"role": "assistant", "content": "",
@@ -125,6 +143,16 @@ class Parse(unittest.TestCase):
         for chunk in (None, 1, 3, 7, 13):
             events = parse(reply, chunk, WEATHER)
             self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "Paris", "n": 3, "opts": {"a": 1}}), chunk)
+
+    def test_an_unfinished_invoke_cannot_take_the_next_calls_arguments(self):
+        reply = (" to=get_weather" + MESSAGE + '<atem:function_calls><atem:invoke name="other">'
+                 '<atem:invoke name="get_weather"><atem:parameter name="city">Paris</atem:parameter>'
+                 '</atem:invoke></atem:function_calls>' + EOT)
+        for stream in (True, False):
+            for chunk in (None, 1):
+                events = parse(reply, chunk, WEATHER, stream_tools=stream)
+                calls = [e for e in merged(events) if e[0] == "call"]
+                self.assertEqual(calls, [("call", "get_weather", {"city": "Paris"})])
 
     def test_tool_call_flushed_without_the_turn_end(self):
         reply = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
@@ -191,11 +219,13 @@ class Parse(unittest.TestCase):
                  "<atem:invoke name=\"get_weather\">\n"
                  "<atem:parameter name=\"n\">3</atem:parameter>\n"
                  "</atem:invoke>\n</atem:function_calls>" + EOT)
+        expected = [{"city": "A \"quoted\" \\ path\nnext", "maybe": None}, {"n": 3}]
+        buffered = parse(reply, tools=tools, stream_tools=False)
+        self.assertEqual([e.call.arguments for e in buffered if e.kind == "tool_call"], expected)
         for chunk in (None, *range(1, len(reply) + 1)):
             events = parse(reply, chunk, tools)
             calls = [e.call for e in events if e.kind == "tool_call"]
-            self.assertEqual([c.arguments for c in calls],
-                             [{"city": "A \"quoted\" \\ path\nnext", "maybe": None}, {"n": 3}], chunk)
+            self.assertEqual([c.arguments for c in calls], expected, chunk)
             streamed = {}
             for e in events:
                 if e.kind == "tool_start":

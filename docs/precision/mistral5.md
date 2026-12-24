@@ -26,6 +26,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
+  This also applies when automatic placement moves work to temporary GPU copies during a reply.
+  Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
   Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
   scored exactly, with the whole head's bits; the other rows keep their approximate logits. The margin is measured, not
@@ -42,7 +44,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
-  itself reads the FP8 key and value rows.
+  itself reads the FP8 key and value rows. Above 524,288 visible keys, eligible prompt panels estimate a
+  cutoff from a sample, score every key and keep a prefix of the score order, breaking ties by position.
+  A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
 - **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
   `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
   If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries

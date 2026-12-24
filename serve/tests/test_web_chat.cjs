@@ -549,6 +549,25 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(seenUrls.some(u => u === "http://127.0.0.1:9080/v1/chat/completions"), seenUrls.join(","));
   }
 
+  // an error sent inside the stream (its headers were already out) ends the reply with the failure line, after the text that came
+  for (const text of ["Paris is the", ""]) {
+    const frames = [...(text ? [{ choices: [{ delta: { content: text } }] }] : []), { error: { type: "server_error", message: "not enough <VRAM>" } }];
+    const chunks = [": keep-alive\n\n", ...frames.map(f => `data: ${JSON.stringify(f)}\n\n`), "data: [DONE]\n\n"].map(s => new TextEncoder().encode(s));
+    const h = bootChat({
+      onFetch: async url => url.startsWith("api/docs/search") ? { ok: true, status: 200, json: async () => ({ results: [] }) }
+        : { ok: true, status: 200, body: { getReader: () => ({ read: async () => chunks.length ? { value: chunks.shift(), done: false } : { value: undefined, done: true } }) } },
+    });
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    h.flushRaf();
+    const html = h.html()[1];
+    assert.ok(html.includes('<p class="er">Request failed: not enough &lt;VRAM&gt;</p>'), html);
+    assert.ok(html.includes(text), "the text that came stays");
+    assert.equal(h.ctx.BTChat.state().msgs[1].content, text);
+  }
+
   // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")
   {
     const seenAuth = [];
@@ -628,12 +647,14 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(h.html()[5].includes("chunk_4"), "live turn updated");
 
     // Finish stream
-    pushSSE('data: {"usage":{"completion_tokens":5},"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"usage":{"prompt_tokens":1006,"completion_tokens":5},"choices":[]}\n\n');
     pushSSE("data: [DONE]\n\n");
     closeSSE();
     await new Promise(r => setImmediate(r));
     h.flushRaf();
-    assert.ok(h.html()[5].includes("120.0"), "completed turn includes stats line");
+    assert.ok(h.html()[5].includes("1,006 in · 5 out · 120.0 tok/s · TTFT 30 ms"), "the usage frame labels both counts");
+    assert.ok(h.html()[1].includes("10 tok · "), "saved turns without input counts keep their stats");
 
     // Toggle thinking open on turn 1 -> ONLY turn 1 re-parses (body + think = 2 calls), other 5 turns hit cache
     h.resetParseCount();
@@ -657,6 +678,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.click([], { th: "1" }); // trigger draw(false)
     h.flushRaf();
     assert.ok(h.html()[0].includes("Edited <strong>prompt</strong>"), "edited user turn invalidates cache");
+
+    // A changed input count alone invalidates the cached footer.
+    const last = h.ctx.BTChat.state().msgs.at(-1);
+    last.stats.prompt = 0;
+    h.click([], { th: "1" });
+    h.flushRaf();
+    assert.ok(h.html()[5].includes("0 in · 5 out"), "zero input is different from an absent count");
 
     // Retry (replacing last assistant turn) invalidates cached turn
     const msgs = h.ctx.BTChat.state().msgs;

@@ -253,6 +253,7 @@ int resident_plan(Context& context) {
             uint64_t base_ram = have_hm ? hm.pinnable : basalt::platform::pinnable_memory();
             if (base_ram == 0) base_ram = basalt::platform::available_memory();
             in.ram_available = base_ram;
+            if (have_hm && hm.commit_short()) in.ram_physical = hm.physical().pinnable;
         } else {
             const uint64_t host_tot = in.ram_total > 0 ? in.ram_total
                                                        : (have_hm ? hm.host_available : basalt::platform::available_memory());
@@ -264,6 +265,7 @@ int resident_plan(Context& context) {
         in.worker_cores = (int) topo.worker_cores.size();
         in.p_cores = topo.p_cores;
         in.e_cores = topo.e_cores;
+        in.cpus = topo.cpus;
         in.hybrid = topo.is_hybrid;
         in.cpu_quota = cpu::cgroup_cpu_quota();
         const uint64_t lent_bytes =

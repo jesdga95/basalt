@@ -70,7 +70,9 @@ public:
     basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
-    void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
+    uint64_t adapter_id(const std::string& name, bool& known) const override;
+    bool adapter_decode_only(uint64_t id) const override;
+    void set_adapter(uint64_t id) override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return true; }
     bool split_pipeline_overlap_check() const override;

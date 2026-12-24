@@ -86,7 +86,7 @@ class GlmParser:
 
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
-        text = "".join(self._raw_parts).strip("\n")
+        text = "".join(self._raw_parts)
         if isinstance(self.schema, dict) and self.schema:
             value = frontend._decode_param(text, self.schema)
         else:
@@ -150,7 +150,8 @@ class GlmParser:
                 out.append(Event("content", buf[:upto]))
                 self.buf = buf[upto:]
             return False
-        call, think = buf.find(CALL), buf.find(THINK)
+        call = buf.find(CALL) if self.props else -1         # no tools offered: a call is text as written
+        think = buf.find(THINK)
         if think >= 0 and (call < 0 or think < call):
             self._emit(out, think)                                # buf now starts at the opener
             self.buf = self.buf[len(THINK):]
@@ -316,7 +317,5 @@ class Glm5Next(Dialect):
         return "".join(f"<{t:.1f} seconds>{self.video_marker}" for t in times)
 
     def forced_opening(self, name):
-        # The template's own form, tight: the engine replays its tool grammar over these tokens before the model is
-        # asked, and that grammar is built from the adapter's ToolForm, which puts nothing between the opening, the
-        # name and the first <arg_key>.
-        return CALL + (f"{name}{KEY}" if name else "")
+        # The first argument or the end of a parameterless call follows the name.
+        return CALL + (name or "")

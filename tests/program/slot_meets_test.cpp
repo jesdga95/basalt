@@ -219,11 +219,94 @@ void test_trim_waits_for_read() {
     CHECK(rt.checks.size() == 2);
 }
 
+void test_slot_meets_media_prefix() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    const std::string vocab_json =
+        "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"<sys>\":10,\"hi\":11,\"<img_pad>\":12,\"<vid_pad>\":13}";
+    const std::string types = "[1,1,1,1,1,1,1,1,1,1,1,1,3,3]";
+    std::string err;
+    if (!rt.text_tokenizer.load(vocab_json, "", types, err)) { std::printf("FAIL tokenizer: %s\n", err.c_str()); ++g_fail; }
+
+    rt.bs.resize(3);
+    // Slot 0: held text prefix (growth: "a","b" vs canonical "ab") with a turn checkpoint
+    rt.bs[0].cached = true;
+    rt.bs[0].ids = {10, 11, 1, 2};
+    rt.bs[0].checks = {
+        make_cp(ConvCheckpoint::kRoot, {10}),
+        make_cp(ConvCheckpoint::kTurnEnd, {10, 11}),
+    };
+    // Slot 1: held text prefix (shrink: "ab" vs canonical "a","b")
+    rt.bs[1].cached = true;
+    rt.bs[1].ids = {10, 11, 3};
+    // Slot 2: holds images (not a text prefix)
+    rt.bs[2].cached = true;
+    rt.bs[2].ids = {10, 11, 1, 2};
+    rt.bs[2].imgs = {{2, 77}};
+
+    // 1. No recognizable pad configured: stay conservative.
+    {
+        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true);
+        CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
+        CHECK(m[2].match == 0 && m[2].held == 4 && !m[2].turn);
+    }
+
+    opts.image_pad_id = 12;
+    opts.video_pad_id = 13;
+
+    // 2. Growth before image pad: text slot matches with no turn flag; image-holding slot stays conservative.
+    {
+        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true);
+        CHECK(m[0].match == 4 && m[0].held == 4 && !m[0].turn);
+        CHECK(m[1].match == 3 && m[1].held == 3 && !m[1].turn);
+        CHECK(m[2].match == 0 && m[2].held == 4 && !m[2].turn);
+    }
+
+    // 3. Shrink before video pad: slot 1 matches with no turn flag.
+    {
+        auto m = rt.slot_meets({10, 11, 1, 2, 13, 5, 6}, /*media=*/true);
+        CHECK(m[1].match == 3 && m[1].held == 3 && !m[1].turn);
+    }
+
+    // 4. Media pad present earlier than meet.resume: rejected.
+    {
+        auto m = rt.slot_meets({10, 11, 12, 4, 5, 6}, /*media=*/true);
+        CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
+    }
+
+    // 5. Media flag set, but prompt contains no recognizable pad token: stay conservative.
+    {
+        auto m = rt.slot_meets({10, 11, 3, 4, 5, 6}, /*media=*/true);
+        CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
+    }
+
+    // 6. Exact prefix on a media prompt stays unchanged.
+    {
+        auto m = rt.slot_meets({10, 11, 3, 12, 5, 6}, /*media=*/true);
+        CHECK(m[1].match == 3);
+        auto me = rt.slot_meets({10, 11, 1, 2, 12, 5, 6}, /*media=*/true);
+        CHECK(me[0].match == 4 && me[0].held == 4 && !me[0].turn);
+    }
+
+    // 7. Held text introducing a configured pad token is rejected.
+    {
+        opts.image_pad_id = 1;   // ordinary token "a" in slot 0's held={10, 11, 1, 2}
+        opts.video_pad_id = 13;
+        auto m = rt.slot_meets({10, 11, 3, 13, 5, 6}, /*media=*/true);
+        CHECK(m[0].match == 2 && m[0].held == 4 && !m[0].turn);
+    }
+}
+
 int main() {
     test_slot_meets_turn();
     test_slot_meets_stride();
     test_stride_room();
     test_trim_waits_for_read();
+    test_slot_meets_media_prefix();
     if (g_fail) return 1;
     std::printf("slot_meets_test: ok\n");
     return 0;

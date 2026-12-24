@@ -1,6 +1,9 @@
 // src/models/qwen4exp/serve/image_refusal.hpp - the room for an image in free VRAM or in lent expert-cache slots.
 #pragma once
 
+#include "basalt/vision/preprocess.hpp"
+
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -19,6 +22,12 @@ int tensor_image_tokens(uint64_t free_bytes, int min_tokens, int max_tokens, Are
         else hi = mid - 1;
     }
     return lo;
+}
+
+/// The canvas limits with an image held to `limit` merged tokens (0: the model's own limit).
+inline basalt::vision::Geometry image_geometry(basalt::vision::Geometry geo, int limit) {
+    if (limit > 0) geo.max_tokens = std::min(geo.max_tokens, limit);
+    return geo;
 }
 
 /// Why an image of `need` encoder bytes, `k` slots by `cache_slots_for`, does not fit the `room` slots that can be

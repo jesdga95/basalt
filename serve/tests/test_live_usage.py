@@ -230,6 +230,7 @@ class LiveRate(unittest.TestCase):
         self.svc.status.update(first_token=time.time(), generated=1)
         self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
         self.assertEqual(list(gen), [])
+        self.assertEqual((engine.progress, engine.prefill_tok_s_mean), (None, None))
         timings = request_timings(12000, 1, engine.last)
         self.assertEqual(timings["prompt_per_second"], 1000.0)
         engine.lines.put("PP 8000 12000")
