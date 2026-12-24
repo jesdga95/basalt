@@ -2,18 +2,39 @@
 // Included inside namespace basalt::models::mistral5 at the end of sdsa.cu.
 #pragma once
 
+void idx_panels_split(const SdsaCache& c, int k_split, int count, const float* qf, int rows, float* queries,
+                      uint32_t* keys_lo, uint32_t* keys_hi, void* stream) {
+    if (count <= 0 || rows < 32) return;
+    if (k_split <= 0 || k_split >= count || (k_split % kKeyPanel) != 0)
+        throw std::runtime_error("mistral5 idx_panels_split: k_split must lie in (0, count) and align to 128");
+    if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panels_split: rows must be a multiple of 32");
+    if (((uintptr_t) keys_lo & 15u) != 0 || ((uintptr_t) keys_hi & 15u) != 0 || ((uintptr_t) queries & 15u) != 0 ||
+        ((uintptr_t) qf & 15u) != 0)
+        throw std::runtime_error("mistral5 idx_panels_split: buffers must be 16-byte aligned");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t stride = idx_stride(c);
+    bk::launch_pdl(idx_key_panels_kernel, dim3((unsigned) ((k_split + kKeyPanel - 1) / kKeyPanel)), dim3(256), 0, st,
+                   c.idx, stride, keys_lo, k_split, 0);
+    bk::launch_pdl(idx_key_panels_kernel, dim3((unsigned) (((count - k_split) + kKeyPanel - 1) / kKeyPanel)), dim3(256),
+                   0, st, c.idx, stride, keys_hi, count, k_split);
+    bk::launch_pdl(idx_query_panels_kernel, dim3((unsigned) (rows / 32)), dim3(256), 0, st,
+                   reinterpret_cast<const float4*>(qf), reinterpret_cast<uint4*>(queries));
+    check("idx_panels_split");
+}
+
 void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
-                             const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream) {
+                             const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream,
+                             int panel_k_offset) {
     if (rows <= 0 || k_count <= 0) return;
     if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panel_scores_kchunk: rows must be a multiple of 32");
-    if (k_offset % kKeyPanel != 0)
-        throw std::runtime_error("mistral5 idx_panel_scores_kchunk: k_offset must be a multiple of 128");
+    if (k_offset % kKeyPanel != 0 || panel_k_offset < 0 || panel_k_offset % kKeyPanel != 0 || k_offset < panel_k_offset)
+        throw std::runtime_error("mistral5 idx_panel_scores_kchunk: offsets must align to 128 and lie in panel range");
     const int n_tiles = (k_count + kKeyPanel - 1) / kKeyPanel;
     const bool cs = panel_use_stream_stores(rows, ld, stream);
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>,
                    panel_score_grid(rows, n_tiles, stream), dim3(256), 0, (cudaStream_t) stream,
                    reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{},
-                   k_offset / kKeyPanel, n_tiles);
+                   k_offset / kKeyPanel, n_tiles, panel_k_offset / kKeyPanel);
     check("idx_panel_scores_kchunk");
 }
 
