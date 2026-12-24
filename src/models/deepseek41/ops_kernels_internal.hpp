@@ -123,7 +123,9 @@ struct CardScratch {
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
-    uint32_t join_seq = 0;                           // the value it was last armed with
+    uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
+    uint32_t join_seq = 0;                           // the value h_join was last armed with
+    uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
@@ -171,7 +173,7 @@ inline Staging expert_staging(const DsModel& m) {
     if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
     st.xf32 = st.exl3 ? (size_t) rows * (size_t) g.n_embd * sizeof(float) : 0;
-    st.rows = (size_t) routed * g.n_embd * 4;
+    st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
     return st;
 }
 // The staging's device bytes, each buffer at the driver's 2 MiB rounding.
@@ -220,7 +222,15 @@ public:
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
-        if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        if (tier_) {
+            for (const auto& p : tier_->peers()) {
+                if (p) {
+                    std::string e;
+                    (void) p->finish(nullptr, e);
+                }
+            }
+            tier_->pump(-1, core::ExpertTier::kAllPieces);
+        }
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
@@ -345,7 +355,7 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
-    uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
+    uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
