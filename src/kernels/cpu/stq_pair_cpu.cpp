@@ -68,24 +68,24 @@ inline uint16_t half_sum_scaled(uint32_t h) {
     return f16_from_f32(f32_from_f16(sum) * (float) kPairScale);
 }
 
-// the 16-bit window ending at bit e of a tail-biting tile of n/2 uint32 words
-inline uint32_t window16(const uint8_t* tile, int n, int e) {
+// the `window`-bit window ending at bit e of a tail-biting tile of n/2 uint32 words
+inline uint32_t window_bits(const uint8_t* tile, int n, int window, int e) {
     const int nw = n / 2;
     const int hi = (e - 1) / 32, lo = (hi + nw - 1) % nw;
     uint32_t a, b;
     std::memcpy(&a, tile + 4 * lo, 4);
     std::memcpy(&b, tile + 4 * hi, 4);
     const uint64_t v = ((uint64_t) a << 32) | b;
-    return (uint32_t) (v >> ((hi + 1) * 32 - e));
+    return (uint32_t) (v >> ((hi + 1) * 32 - e)) & ((1u << window) - 1u);
 }
 
 // One tile's 256 weights, w[input * 16 + output].  Pair j's codeword decodes to inputs in and in + 1 at output out
 // (tensorCorePerm): in = 2 ((j / 4) % 4) + 8 (j % 2), out = j / 16 + 8 ((j % 4) / 2).
-void decode_tile(const uint8_t* tile, int n, const StqPair& p, float w[256]) {
-    uint16_t cw[128];
-    stq_tile_codewords(tile, n, cw);
+void decode_tile(const uint8_t* tile, int n, int window, const StqPair& p, float w[256]) {
+    uint32_t cw[128];
+    stq_tile_codewords(tile, n, window, cw);
     for (int j = 0; j < 128; ++j) {
-        const uint32_t product = (uint32_t) cw[j] * p.mult;
+        const uint32_t product = cw[j] * p.mult;
         const uint16_t w0 = half_sum_scaled(product & p.mask0);
         const uint16_t w1 = half_sum_scaled(rotl32(product, p.rot) & p.mask1);
         const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
@@ -108,15 +108,15 @@ inline int32_t int_half_signed(uint16_t raw, uint16_t mask_abs) noexcept {
     return (raw & 0x8000u) ? -mag : mag;
 }
 
-void decode_tile_i32(const uint8_t* tile, int n, const StqPair& p, int32_t wq[256]) {
-    uint16_t cw[128];
-    stq_tile_codewords(tile, n, cw);
+void decode_tile_i32(const uint8_t* tile, int n, int window, const StqPair& p, int32_t wq[256]) {
+    uint32_t cw[128];
+    stq_tile_codewords(tile, n, window, cw);
     const uint16_t m0_lo = (uint16_t) (p.mask0 & 0x0fffu);
     const uint16_t m0_hi = (uint16_t) ((p.mask0 >> 16) & 0x0fffu);
     const uint16_t m1_lo = (uint16_t) (p.mask1 & 0x0fffu);
     const uint16_t m1_hi = (uint16_t) ((p.mask1 >> 16) & 0x0fffu);
     for (int j = 0; j < 128; ++j) {
-        const uint32_t prod = (uint32_t) cw[j] * p.mult;
+        const uint32_t prod = cw[j] * p.mult;
         const uint32_t rot = rotl32(prod, p.rot);
         const int32_t w0 = int_half_signed((uint16_t) prod, m0_lo) + int_half_signed((uint16_t) (prod >> 16), m0_hi);
         const int32_t w1 = int_half_signed((uint16_t) rot, m1_lo) + int_half_signed((uint16_t) (rot >> 16), m1_hi);
@@ -126,7 +126,8 @@ void decode_tile_i32(const uint8_t* tile, int n, const StqPair& p, int32_t wq[25
     }
 }
 
-void rows_scalar(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
+void rows_scalar(int n, int window, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
+                 int r0, int r1) {
     constexpr float kInvBlockScale = 1.0f / 4096.0f;
     const int it = n_in / 16;
     const StqPair& p = stq_pair_row(n);
@@ -141,7 +142,7 @@ void rows_scalar(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int
                 for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
                     const int kt = 8 * b + k;
                     int32_t wq[256];
-                    decode_tile_i32(tile_at(w, n, n_in, kt, band), n, p, wq);
+                    decode_tile_i32(tile_at(w, n, n_in, kt, band), n, window, p, wq);
                     for (int t = 0; t < nt; ++t) {
                         const int16_t* q = a[t]->qi + 16 * kt;
                         for (int o = 0; o < 16; ++o) {
@@ -183,22 +184,28 @@ const StqPair& stq_pair_row(int n) {
     return kPairRows[(n - kStqPairMinN) / 2];
 }
 
-void stq_decode_pair(uint16_t codeword, const StqPair& p, uint16_t& w0, uint16_t& w1) noexcept {
-    const uint32_t product = (uint32_t) codeword * p.mult;
+void stq_decode_pair(uint32_t codeword, const StqPair& p, uint16_t& w0, uint16_t& w1) noexcept {
+    const uint32_t product = codeword * p.mult;
     w0 = half_sum_scaled(product & p.mask0);
     w1 = half_sum_scaled(rotl32(product, p.rot) & p.mask1);
 }
 
+void stq_tile_codewords(const uint8_t* tile, int n, int window, uint32_t cw[128]) noexcept {
+    for (int j = 0; j < 128; ++j) cw[j] = window_bits(tile, n, window, ((2 * j + 2) * n) >> 4);
+}
+
 void stq_tile_codewords(const uint8_t* tile, int n, uint16_t cw[128]) noexcept {
-    for (int j = 0; j < 128; ++j) cw[j] = (uint16_t) window16(tile, n, ((2 * j + 2) * n) >> 4);
+    uint32_t wc[128];
+    stq_tile_codewords(tile, n, kStqPairWindow, wc);
+    for (int j = 0; j < 128; ++j) cw[j] = (uint16_t) wc[j];
 }
 
 void stq_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* out) {
-    const int n = stq_pair_n(type), it = n_in / 16, ot = n_out / 16;
+    const int n = stq_pair_n(type), window = stq_pair_window(type), it = n_in / 16, ot = n_out / 16;
     float wv[256];
     for (int nt = 0; nt < ot; ++nt)
         for (int kt = 0; kt < it; ++kt) {
-            decode_tile(tile_at(w, n, n_in, kt, nt), n, stq_pair_row(n), wv);
+            decode_tile(tile_at(w, n, n_in, kt, nt), n, window, stq_pair_row(n), wv);
             for (int i = 0; i < 16; ++i)
                 for (int o = 0; o < 16; ++o) out[(size_t) (16 * nt + o) * n_in + 16 * kt + i] = wv[16 * i + o];
         }
@@ -207,6 +214,7 @@ void stq_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* o
 void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
               int r0, int r1) {
     const int n = stq_pair_n(type);
+    const int window = stq_pair_window(type);
     if (n == 0 || !exl3_isa_ok(isa) || nt < 1 || nt > kExl3MaxTokens || n_in > kExl3MaxN || n_in % kExl3Had ||
         (r0 | r1) % 16) {
         basalt::log::error("basalt", "stq_rows: type %d, isa %d, %d tokens, n_in %d, rows [%d, %d) are not supported", type,
@@ -215,16 +223,16 @@ void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* 
     }
     if constexpr (platform::kArm64) {
         if (isa == Exl3Isa::neon) {
-            exl3_detail::stq_rows_neon(n, w, n_in, a, nt, out, r0, r1);
+            exl3_detail::stq_rows_neon(n, w, n_in, a, nt, out, r0, r1, window);
             return;
         }
     }
-    if (isa == Exl3Isa::avx512) exl3_detail::stq_rows_avx512(n, w, n_in, a, nt, out, r0, r1);
+    if (isa == Exl3Isa::avx512) exl3_detail::stq_rows_avx512(n, w, n_in, a, nt, out, r0, r1, window);
     else if (isa == Exl3Isa::avx2) {
         static const bool vnni = cpu_avxvnni_ok();
-        if (vnni) exl3_detail::stq_rows_avx2_vnni(n, w, n_in, a, nt, out, r0, r1);
-        else exl3_detail::stq_rows_avx2(n, w, n_in, a, nt, out, r0, r1);
-    } else rows_scalar(n, w, n_in, a, nt, out, r0, r1);
+        if (vnni) exl3_detail::stq_rows_avx2_vnni(n, w, n_in, a, nt, out, r0, r1, window);
+        else exl3_detail::stq_rows_avx2(n, w, n_in, a, nt, out, r0, r1, window);
+    } else rows_scalar(n, window, w, n_in, a, nt, out, r0, r1);
 }
 
 namespace {
@@ -421,7 +429,7 @@ void hadamard128_f64(double* v, int n) {
 
 void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16, int n_in,
                        int n_out, const float* x, int ld_x, int nt, float* y, int ld_y) {
-    const int n = stq_pair_n(type);
+    const int n = stq_pair_n(type), window = stq_pair_window(type);
     if (n == 0 || n_in <= 0 || n_out <= 0 || n_in % kExl3Had || n_out % kExl3Had || nt < 1) {
         basalt::log::error("basalt", "stq_dense_ref_f64: unsupported type %d, shape %dx%d, nt %d", type, n_out, n_in, nt);
         std::abort();
@@ -439,7 +447,7 @@ void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, cons
     float wv[256];
     for (int band = 0; band < ot; ++band) {
         for (int kt = 0; kt < it; ++kt) {
-            decode_tile(tile_at(w, n, n_in, kt, band), n, p, wv);
+            decode_tile(tile_at(w, n, n_in, kt, band), n, window, p, wv);
             for (int t = 0; t < nt; ++t) {
                 const double* at = ax.data() + (size_t) t * (size_t) n_in + 16 * kt;
                 double* ut = u.data() + (size_t) t * (size_t) n_out + 16 * band;

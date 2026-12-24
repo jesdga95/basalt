@@ -52,6 +52,8 @@ public:
     void end_window(int rows, cudaStream_t stream);
     /// Before a prompt: every queued copy lands and the tables follow (the prompt reads the places as they are).
     bool prompt_begin(cudaStream_t stream, std::string& err);
+    /// Park the doorbell thread while asleep (no periodic wakeups) and unpark it on wake.
+    void set_parked(bool parked);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

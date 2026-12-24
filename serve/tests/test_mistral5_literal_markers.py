@@ -141,8 +141,23 @@ class RetryRejectedCall(Base):
                     self.assertEqual((call["function"]["name"], json.loads(call["function"]["arguments"])),
                                      ("get_weather", {"city": "Rome"}))
                 self.assertEqual(self.engine.turns, 2)
-                self.assertIn(self.bad + EOS + "[INST]", self.prompt())
+                self.assertNotIn(self.bad, self.prompt())
+                self.assertIn("[/INST]" + EOS + "[INST]", self.prompt())
                 self.assertTrue(self.prompt().endswith("[/INST]"))
+
+    def test_retry_keeps_history_and_thinking_before_the_rejected_call(self):
+        thought = "Try " + CALL + " after the lookup."
+        self.serve("[THINK]" + thought + "[/THINK]Checking. " + self.bad, self.good)
+        prior = {"id": "prev", "type": "function", "function": {"name": "time", "arguments": "{}"}}
+        messages = [{"role": "user", "content": "time?"},
+                    {"role": "assistant", "tool_calls": [prior]},
+                    {"role": "tool", "tool_call_id": "prev", "content": "noon"}] + ASK
+        self.assertEqual(self.streamed({**self.body, "messages": messages}),
+                         (thought, "Checking. ", [("get_weather", '{"city":"Rome"}')], "tool_calls"))
+        prompt = self.prompt()
+        self.assertIn(CALL + "time[ARGS]{}</s>[TOOL_RESULTS]noon[/TOOL_RESULTS]", prompt)
+        self.assertIn("[THINK]" + thought + "[/THINK]Checking. " + EOS + "[INST]", prompt)
+        self.assertNotIn(self.bad, prompt)
 
     def test_second_rejection_is_text_and_stops(self):
         bad2 = CALL + 'time[ARGS]{"a":"x' + CALL + 'time[ARGS]{}"}'
@@ -168,7 +183,7 @@ class RetryRejectedCall(Base):
                         self.assertEqual(call["function"]["name"], "get_weather")
                         self.assertEqual(json.loads(call["function"]["arguments"]), {"city": "Rome"})
                     self.assertEqual(self.engine.turns, 2)
-                    self.assertIn(note + calls + EOS + "[INST]", self.prompt())
+                    self.assertIn("[/INST]" + note + EOS + "[INST]", self.prompt())
 
     def test_any_valid_call_prevents_a_retry(self):
         valid = CALL + "time[ARGS]{}"

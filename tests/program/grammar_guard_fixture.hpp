@@ -113,6 +113,30 @@ inline int scan_text(Guard& g, const std::string& text) {
     return g.scan(ids.data(), (int) ids.size(), 0);
 }
 
+// Muse Glimmer's form of a call, as its adapter sets it
+inline ToolForm atem_form() {
+    ToolForm f;
+    f.call_open = "<atem:function_calls>\n";
+    f.call_close = "</atem:function_calls>";
+    f.fn_open = "<atem:invoke name=\"";
+    f.fn_mid = "\">\n";
+    f.fn_close = "</atem:invoke>\n";
+    f.param_open = "<atem:parameter name=\"";
+    f.param_mid_text = f.param_mid_value = "\">";
+    f.param_close = "</atem:parameter>\n";
+    f.text_end = "</atem:parameter>";
+    f.text_never = {"</atemp", "</atemi", "</atemf"};
+    f.trigger = "<atem:function_calls>";
+    f.call_head = " to=";
+    f.call_join = "<|eom|><|start|>assistant to=";
+    f.call_join_end = "<|message|>";
+    f.call_start = "<atem";
+    f.call_note = " constrain=";
+    return f;
+}
+
 void guard_forms_cases(const std::string& jo, std::string& err);
 void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string& err);
+void guard_calls_cases();
+void guard_replies_cases();
 }  // namespace grammar_guard_test
