@@ -316,7 +316,7 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own = lane_bytes(g, has_drafter()) +
                              (c == 0 ? shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows) + kSessionOwn
-                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, 0, 0, 0, wr) + kCardSlack +
+                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, wr, 0, 0, 0) + kCardSlack +
                                            (has_drafter() ? draft_head_bytes1(g, wr) : 0));
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
@@ -416,7 +416,7 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w);
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
         c.workspace = lane_bytes(g, drafter) + (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows)
-                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, 0, 0, 0, wr) +
+                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr, 0, 0, 0) +
                                                             (drafter ? draft_head_bytes1(g, wr) : 0));
         core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, pool_rows, gran, 0, g.n_layers, i == 0, false,
                                                   g.n_kv / 2);

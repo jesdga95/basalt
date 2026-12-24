@@ -131,12 +131,14 @@ its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with the NVFP4 pack, or on two in tensor mode, a lone active request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass, including on
-`--max-running > 1` servers when no other slot is active (multi-slot rounds keep the 16-row per-slot window). These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. A greedy copy is that wide from
-its start; a sampled one, or one under a grammar, keeps the regular window until a whole window came out as proposed.
+so greedy output is the target's token for token. With the NVFP4 pack, a lone active request at `--spec 16` can check up to 32 rows of
+repeated text or up to 64 rows of a series in one pass: on one card or on two in tensor mode, including on `--max-running > 1` servers
+when no other slot is active (multi-slot rounds keep the 16-row per-slot window), and with one slot on a two-card split when both cards
+have room for the wider windows at the same layer cut. These copies stay within the KV pages a regular 16-row block would need on each
+card. On a split, a partial series leaves the choice between a repeated passage and the neural drafts to the usual policy. When a whole
+series window matches and the series fills another window, the engine skips the intervening DFlash pass. The target checks every
+proposal. A greedy copy is that wide from its start; a sampled one, or one under a grammar, keeps the regular window until a whole
+window came out as proposed.
 
 ## Images and video
 

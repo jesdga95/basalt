@@ -22,7 +22,8 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. A split's later card runs no head.
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
-                bool mx8 = false, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, int verify_rows = kRows) {
+                bool mx8 = false, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, int verify_rows = kRows,
+                bool text_split = false) {
     const bool blog = head && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
@@ -37,7 +38,11 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bo
         s.act_h = a(wg::act_bytes(g.n_ff));
     }
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
-    s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
+    // A lone text split keeps its prompt buffers resident and stages host KV separately.
+    // Its head runs between prompts. The image encoder can park these planes, so never
+    // capture a pointer into them with vision enabled.
+    const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
+    s.hraw = head && !reuse ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.blp = blog && verify_rows > kRows
                 ? f((int64_t) (bk::row_logprobs_scratch_floats(verify_rows, g.n_vocab) + (size_t) verify_rows * bk::kLogprobStride))
@@ -94,7 +99,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 }  // namespace
 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm,
-                      int kv_stage_slots) {
+                      int kv_stage_slots, bool text_split) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
@@ -108,7 +113,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     {
         Shared s;
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, true, use_draft, pack.has_stq, pack.mx8, kv_stage,
-                   slots, rows);
+                   slots, rows, text_split);
         if (sessions > 1)
             lay_shared(s, g, kRows, 1, count, true, use_draft, pack.has_stq, pack.mx8, 0, 0);   // the side scratch
     }
@@ -123,8 +128,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int64_t stage_cells,
-                          size_t kv_stage_bytes, int kv_stage_slots, int rows) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows, int64_t stage_cells,
+                          size_t kv_stage_bytes, int kv_stage_slots) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -154,7 +159,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, main || !head ? m.sessions() : 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
-               alloc_slots, main ? m.verify_rows() : kRows);
+               alloc_slots, main ? m.verify_rows() : kRows,
+               main && m.cut().split() && !m.encoder().staged() && !alias);
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
@@ -178,6 +184,13 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     }
     if (!main) return true;
     if (!prompt.init(m, err)) return false;
+    if (head && !hraw) {
+        if (!prompt.stage_v() || prompt.stage_bytes() < (size_t) R * m.geo().vocab_rows() * sizeof(float)) {
+            err = "the prompt plane cannot hold the split head";
+            return false;
+        }
+        hraw = static_cast<float*>(prompt.stage_v());
+    }
     if (m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
         side = std::make_unique<Shared>();
         if (!side->init(m, kRows, false, err)) return false;

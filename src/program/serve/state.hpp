@@ -446,6 +446,7 @@ public:
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
     bool lookup_prompt_rows = false;
+    bool lookup_full_series = false;
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
                       const int32_t* drafts, int count, bool fields = false) const {
         const auto bytes = [this](int32_t id) { return token_bytes(id); };
@@ -456,6 +457,7 @@ public:
                 return text_tokenizer.encode_proposal(s, ids) &&
                        std::all_of(ids.begin(), ids.end(), [this](int32_t id) { return id >= 0 && id < n_vocab; });
             });
+        if (lookup_full_series && k != rows - 1) return 0;
         if (k > 0 && count > 0 && out[0] != drafts[0]) return 0;
         // Only pay for a larger target shape when the proposal fills it.
         return k == rows - 1 ? k : std::min(k, basalt::spec::DraftPolicy::kMaxT - 1);
