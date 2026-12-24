@@ -1,9 +1,9 @@
-// src/models/museglimmer/kernels/stq_dense.cu - dense STQ-Trellis (PAIR1) decode kernels for Muse Glimmer:
+// src/kernels/cuda/stq_dense.cu - dense STQ-Trellis (PAIR1) decode kernels:
 // scratch carving, input/output/SwiGLU stages, unified T = 1..8 band-pair kernel, and public API.
 // Weight-stationary T = 9..64 kernels live in stq_dense_ws.cu so every TU stays compact and compiles quickly.
 // All T in 1..64 execute the exact same per-warp K-block partition (NWARP = 4), the exact same mma.m16n8k16
 // accumulation order, and the exact same warp reduction order, guaranteeing bit-identical rows across T and position.
-#include "basalt/models/museglimmer/stq_dense.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 
@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::museglimmer {
+namespace basalt::kernels {
 namespace {
 
 namespace bk = basalt::kernels;
@@ -26,7 +26,7 @@ using namespace stq_detail;
 
 void check_cuda(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 struct Carve {
@@ -77,8 +77,8 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.u_gu = c.take<float>(2u * (size_t) rows * (size_t) StqPromptScratch::kStripRows);
 }
 
-// Compile-time vs runtime PAIR1 decoder policies so one stage body serves static (hot rates) and dynamic rates; the
-// dynamic policy resolves the rate and decode parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch.
+// Compile-time vs runtime PAIR1 decoder policies so one stage body serves static (hot rates) and dynamic rates;
+// both take a dual launch's per-matrix (m = 0: w0, m = 1: w1) parameters, the dynamic one resolving the rate too.
 template<int N>
 struct StaticDecodePolicy {
     using LW = StaticPairWin<N>;
@@ -86,9 +86,9 @@ struct StaticDecodePolicy {
     static constexpr int kN = N;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, af);
+        lw.frag(w, pp.cw_mask, af);
     }
 };
 
@@ -101,7 +101,7 @@ struct DynDecodePolicy {
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, pp.cw_mask, af);
     }
 };
 
@@ -140,7 +140,8 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     const int n = Policy::rate_n(a, m);
     const int W = n >> 1;
     const LW lw = Policy::make(lane, n);
-    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1};
+    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1,
+                        (m == 0) ? a.cw_mask : a.cw_mask1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
@@ -342,6 +343,9 @@ void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
         throw std::invalid_argument("stq_dense: shape not divisible by 128");
     if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
         throw std::invalid_argument("stq_dense: invalid PAIR1 rate_n");
+    if (m.window != 16 && m.window != 18) throw std::invalid_argument("stq_dense: window must be 16 or 18");
+    if (m.window == 18 && (m.rate_n < 44 || m.rate_n > 64))
+        throw std::invalid_argument("stq_dense: W18 rate_n outside 44..64");
     if (T < 1 || T > 64 || T > sc.max_rows) throw std::invalid_argument("stq_dense: T outside 1..max_rows");
     if (m.K > sc.max_k || m.rows > sc.max_out) throw std::invalid_argument("stq_dense: scratch too small");
 }
@@ -368,6 +372,8 @@ DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T
     a.mult1 = pr1.mult;
     a.mask0_1 = pr1.mask0;
     a.mask1_1 = pair_mask1_rot3(pr1);
+    a.cw_mask = pair_cw_mask(m0.window);
+    a.cw_mask1 = pair_cw_mask(m1 ? m1->window : m0.window);
     return a;
 }
 
@@ -493,4 +499,4 @@ void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T,
     check_cuda("stq_dense_out_prepped");
 }
 
-}  // namespace basalt::models::museglimmer
+}  // namespace basalt::kernels

@@ -162,8 +162,8 @@ the prompt path.
 A batch admission reads its prompt one grid chunk at a time on a worker thread while the serving thread runs the other
 slots' rounds. The model's `prefill_chunk` makes its card current itself (`PrefillRequest::beside` says windows run beside
 it) and shares no scratch, stream or session with decode windows. The step policy is vLLM's chunked prefill: after each
-round of `rows` rows the chunk may read `model::step_tokens(rows)` = 2048 less those rows of prompt tokens' worth of its
-layers (`model/beside.hpp`), then the next round runs. A read gives way at a chunk boundary to a much shorter waiting
+round of `rows` rows the chunk may read the model's `beside_step_tokens` (2048 by default; a Muse Glimmer STQ pack asks for
+256) less those rows of prompt tokens' worth of its layers (`model/beside.hpp`), then the next round runs. A read gives way at a chunk boundary to a much shorter waiting
 request when the server asks (`BYIELD`): its slot keeps the part read, and the same request goes on from there. The chunk runs at the greatest stream priority and the windows at the lowest; the chunk holds its next layers
 while a round's drafts run (`beside_yield`), so short launches never queue behind its long blocks. The rounds go on whatever
 waits in the engine's queue behind the read (the next request's command is taken once the read is done either way). A model

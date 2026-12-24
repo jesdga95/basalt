@@ -321,7 +321,8 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool rea
     return false;
 }
 
-bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
+bool set_access(uint8_t* va, uint64_t bytes, bool read_only, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok || va == nullptr || bytes == 0) return false;
     CUmemAccessDesc access{};
@@ -330,6 +331,7 @@ bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
     access.flags = read_only ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     const CUresult r = v.set_access(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, &access, 1);
     if (r == CUDA_SUCCESS) return true;
+    if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
     basalt::log::warn("basalt memory", "cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
                       (unsigned long long) bytes);
     return false;
