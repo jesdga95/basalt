@@ -207,9 +207,9 @@ Each stage keeps its 32 most routed experts by default. Use `--draft-experts 64`
 Both `--draft-experts 128` and `--draft-experts 0` keep all 128.
 
 Keep `data/profiles/deepseek41-dspark-3x128.prof` beside the installation's other profiles. If this file is missing or
-empty, startup and `--gpu-plan` report the missing profile. If the file is nonempty but the ranking cannot be parsed,
-the planner and loader use all 128 experts per stage. This can take several GiB more VRAM. Check the startup line for
-the number actually loaded.
+empty, startup and `--gpu-plan` report the missing profile. If you request fewer than 128 experts and the ranking
+cannot be parsed, both warn and use all 128 experts per stage. This can take several GiB more VRAM. The startup
+line shows the number actually loaded.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
@@ -221,6 +221,7 @@ target release. Where the target specifies a mask token or ordered target layers
 that includes a token table must use the same token IDs as the target.
 The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
 all use IQ2_XXS within that stage. The [pack guide](../model-file/deepseek.md#deepseek-pack) explains how to attach a drafter.
+If the pack already has a drafter, the converter refuses the attachment before reading the new weights.
 Attachment and rollback lock the single-file pack. If another writer holds the lock, the command exits without
 changing the pack. Check which drafter is attached before retrying.
 

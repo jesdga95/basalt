@@ -363,8 +363,13 @@ class DeepSeek41Test(unittest.TestCase):
     def test_adding_refuses_what_does_not_fit(self):
         d = self.drafter()
         self._convert_with_tiny_dspark(self.args(dspark=str(d)))
-        with self._tiny_dspark_preflight(), self.assertRaises(SystemExit):   # it has one already
-            convert.add_dspark(self.into_args(dspark=str(d)))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        with patch.object(convert_splice, "dspark_source") as preflight:
+            with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
+                convert.add_dspark(self.into_args(dspark=str(d)))
+            preflight.assert_not_called()
+        self.assertEqual(pack.read_bytes(), original)
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_detects_changed_drafter_before_committing(self):
