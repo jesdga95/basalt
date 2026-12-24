@@ -191,6 +191,10 @@ int lock_errno();
 /// How long this thread's last lock_file_within waited, in milliseconds (0 before any); the actual elapsed time,
 /// overshoot included, so a report names what the wait cost rather than the bound it was given.
 int64_t lock_waited_ms();
+/// Whether this thread's last failed lock attempt failed on contention (another holder) rather than on a
+/// permanent failure (the file cannot be opened): the distinction a probe reads instead of treating every
+/// failure as a writer being there.
+bool lock_failed_on_contention();
 /// Lets go of a lock `lock_file` took; a lock not held is left alone.
 void unlock_file(FileLock& lock);
 

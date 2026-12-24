@@ -49,6 +49,8 @@ bool lock_contended(int err) { return err == EWOULDBLOCK || err == EAGAIN; }
 #endif
 }  // namespace
 
+bool lock_failed_on_contention() { return lock_contended(g_lock_err); }
+
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
 

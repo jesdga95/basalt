@@ -3,7 +3,9 @@
 
 #include "basalt/core/conversation_store.hpp"
 
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <array>
@@ -274,21 +276,43 @@ inline uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cel
 
 using namespace conversation_store_format;
 
-// The directory's lock file for this process, taken once however deep the calls that hold it go (all of them under
-// mu_, which keeps the depth).  Not taken, it holds nothing: the store goes on as the only process in the directory.
+// The directory's lock file for this process, taken once however deep the calls that hold it go.  The OS lock is
+// taken before the caller takes mu_, so a holder that does not let go costs a dropped operation, never a
+// mutex held through the wait; dir_lock_mu_ keeps a nested scope from mistaking an acquisition still in
+// progress for a held lock.  Fail-closed: when the outermost acquisition fails, held() is false and the
+// caller skips the operation that needed the lock - a depth counted without holding it would let two
+// processes remove and place files in one directory at once.
 class ConversationStore::DirLock {
 public:
     explicit DirLock(ConversationStore& st) : st_(st) {
-        if (st_.dir_lock_depth_++ == 0 &&
-            !basalt::platform::lock_file_within(st_.dir_ + "/" + kLockName, kDirLockWaitMs, st_.dir_lock_))
-            basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s: %s", st_.dir_.c_str(),
-                              kLockName, std::strerror(basalt::platform::lock_errno()));
+        std::lock_guard<std::mutex> guard(st_.dir_lock_mu_);
+        if (st_.dir_lock_depth_++ > 0) return;   // nested: the outermost scope holds (or failed) the OS lock
+        try {
+            if (!basalt::platform::lock_file_within(st_.dir_ + "/" + kLockName, kDirLockWaitMs, st_.dir_lock_,
+                                                    [] { basalt::core::progress_beat(); })) {
+                basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s: %s (%lld ms waited)",
+                                  st_.dir_.c_str(), kLockName,
+                                  basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()).c_str(),
+                                  (long long) basalt::platform::lock_waited_ms());
+                return;   // depth stays counted, held stays false: nested scopes report the failure too
+            }
+        } catch (...) {
+            --st_.dir_lock_depth_;   // no DirLock object is made: do not leave the depth counted
+            throw;
+        }
+        st_.dir_lock_held_ = true;
     }
     ~DirLock() {
-        if (--st_.dir_lock_depth_ == 0) basalt::platform::unlock_file(st_.dir_lock_);
+        std::lock_guard<std::mutex> guard(st_.dir_lock_mu_);
+        if (--st_.dir_lock_depth_ == 0) {
+            basalt::platform::unlock_file(st_.dir_lock_);
+            st_.dir_lock_held_ = false;
+        }
     }
     DirLock(const DirLock&) = delete;
     DirLock& operator=(const DirLock&) = delete;
+    /// Whether the directory's OS lock is held (nested scopes report the outermost acquisition).
+    bool held() const { return st_.dir_lock_held_; }
 
 private:
     ConversationStore& st_;

@@ -222,9 +222,9 @@ private:
     Entry& place_locked(std::unique_ptr<Entry> e);
     void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
-                   std::string* staged);
+                   std::string* staged, bool background, const std::function<void()>& progress);
     bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,
-                   std::string* staged);
+                   std::string* staged, bool background, const std::function<void()>& progress);
     Entry* find_entry_locked(const Match& m) const;
     void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
     void drop_locked(size_t index, bool keep_file = false);
@@ -281,6 +281,8 @@ private:
     int64_t row_cells_ = 1;
     basalt::platform::FileLock dir_lock_{};   ///< the directory's lock file while held (dir_lock_depth_ > 0)
     int dir_lock_depth_ = 0;
+    std::mutex dir_lock_mu_;                   ///< guards dir_lock_depth_ / dir_lock_held_ while a DirLock takes the OS lock
+    bool dir_lock_held_ = false;               ///< the outermost DirLock holds the OS lock (depth_ > 0 alone does not say so)
     int64_t refreshed_at_ = 0;                ///< when refresh_locked() last looked, on the file clock
     /// The directory's writer lock while this store writes a conversation, from before its first file until the index has
     /// it: one process writes at a time, and the others remove no unused file meanwhile.  Set and cleared under mu_.
