@@ -81,6 +81,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.ple_token = t.ple_token;
     v.ple.token = &v.ple_token;
     v.ple.prev = v.ple_prev;
+    v.adapter = adapter_of(b);
 }
 
 // Ensures every backed elastic KV granule of slot `b` overlapping `[pos, max_cells)` is privately writable.
@@ -144,6 +145,7 @@ bool Engine::drop_shared_slot(int b, std::string& e) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool Engine::zero_slot(int b, std::string& e, int64_t keep_cells) {
+    kv_short = false;   // set below when the cells a shared slot backs again have no room
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     bool had_shared = false;

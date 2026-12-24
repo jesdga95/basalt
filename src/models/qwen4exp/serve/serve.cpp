@@ -39,7 +39,7 @@ private:
 }  // namespace
 
 int Engine::init_slots() {
-    rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1) * (g.adapters != nullptr ? 2 : 1));
     if (tp.active) tp_rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
@@ -333,7 +333,7 @@ basalt::model::Result Session::prepare() {
         if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
-        e_.state_tp_vision_room();
+        e_.size_tp_vision();
     }
     return {};
 }

@@ -67,7 +67,8 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         a.range = std::make_unique<ElasticArray>();
         std::string why;
         // a range the driver would not reserve is not allocated whole instead: the arena is elastic or it is not
-        if (!a.range->open(a.reserved, why, 1, /*shareable=*/!host_, host_) || a.range->plain() != flat_) {
+        if (!a.range->open(a.reserved, why, 1, /*shareable=*/!host_, host_) || a.range->plain() != flat_ ||
+            a.range->host_vmm() != host_) {
             err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
                               std::to_string(a.reserved >> 20) + " MiB)"
                         : "KvArena: cannot reserve the address range of a KV pool";
@@ -184,8 +185,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
             uint8_t* const base = a.range->data();
-            // the range backs [at, end) and zeroes it (a flat range is backed already: it is zeroed here; a range in RAM
-            // is not zeroed)
+            // the range backs [at, end) and zeroes it (a flat range is backed already: it is zeroed here)
             std::string why;
             if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
                 (void) cudaGetLastError();

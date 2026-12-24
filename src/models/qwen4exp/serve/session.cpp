@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "slot_read.hpp"
 #include "../load/window_rows.hpp"
 #include <utility>
 #include <vector>
@@ -128,7 +129,7 @@ int Session::max_lookup_window() const {
 
 int Session::solo_series_rows(const SeriesHistory& h) const {
     if (!e_.ver.series_rows() || !h.solo_windows) return 0;
-    if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_) return 0;
+    if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_ || e_.adapter_of(b_) >= 0) return 0;
     // A shared round breaks the solo run. A short tail cannot amortize another graph.
     const bool peer = e_.peer.valid();
     if ((!peer || h.solo_windows != h.windows) && !series::ready(h.solo_windows, h.offered, h.accepted)) return 0;
@@ -147,7 +148,7 @@ int Session::window_limit(int64_t) const {
     // The first window may fall back to a segment if the slot cannot bind its solo graphs.
     // Only an already bound slot can use the extra rows, and only while it runs alone.
     if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
-    return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ ? 0 : basalt::kernels::kSegMaxT;
+    return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ && e_.adapter_of(b_) < 0 ? 0 : basalt::kernels::kSegMaxT;
 }
 
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
@@ -190,6 +191,7 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 // (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
 // the serving thread.
 bool Session::batch_stage0_capable() const {
+    if (e_.adapter_of(b_) >= 0) return false;   // the pipeline's graphs are the base model's
     if (!e_.pipe_batch_on || e_.n_stages != 2 || (!e_.mtp_on && !e_.df_on) || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
     // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
@@ -908,7 +910,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {Status::Error, err};
+    if (r.pos == 0 && !e_.zero_slot(b_, err, read_positions(0, r.n_tokens, r.total_tokens)))
+        return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);

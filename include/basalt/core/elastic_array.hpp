@@ -22,11 +22,8 @@ public:
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
     /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle so a prefix
     /// can end inside a grow; other ranges cap each mapping at 8 MiB (rounded up to a step) unless backed by a reservoir.
-    /// `host`: the backing is pinned system memory the CPU and the GPU share (vmm::map_host, its granularity), never a
-    /// reservoir's pages nor shared; the new bytes are not zeroed, and a driver without host virtual memory management
-    /// fails the open.
-    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false,
-              bool host = false);
+    /// With `host_vmm`, backs the range with host NUMA VMM (pinned host RAM mapped into the GPU) when supported.
+    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false, bool host_vmm = false);
     /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
     /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
     bool open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules = 4);
@@ -62,8 +59,7 @@ public:
     uint64_t privatize_bytes(uint64_t offset) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
-    /// The last ensure failed only because the device (a host array: the driver's pinned RAM) lacked the memory (nothing
-    /// was mapped).
+    /// The last ensure failed only because the device lacked the memory (nothing was mapped).
     bool out_of_memory() const { return out_of_memory_; }
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
@@ -78,6 +74,8 @@ public:
     uint64_t shared_prefix_with(const ElasticArray& other, uint64_t max_bytes) const;
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
+    /// The array is backed by host NUMA VMM rather than device VRAM.
+    bool host_vmm() const { return host_vmm_; }
 
 private:
     struct Page;
@@ -96,8 +94,8 @@ private:
     bool out_of_memory_ = false;
     bool shareable_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
-    bool host_ = false;    // backed by pinned system memory
     bool borrowed_ = false;   // the range is another array's (open_at): it is not released here
+    bool host_vmm_ = false;   // backed by host NUMA VMM rather than device VRAM
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };

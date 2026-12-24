@@ -33,7 +33,7 @@ bool Request::leave_in_slot() {
         runtime_.live = std::move(solo_book.live);
         runtime_.live_imgs = std::move(solo_book.live_imgs);
         runtime_.live_ok = solo_book.live_ok;
-        runtime_.cvec_cached = solo_book.cvec;
+        runtime_.adapter_cached = solo_book.adapter;
         runtime_.checks = std::move(solo_book.checks);
         if (solo_moved) {   // its cells went to this request (hold_slot)
             runtime_.live.clear();
@@ -193,7 +193,7 @@ Flow Request::complete() {
             sl.sum_offloaded = dc.offloaded;
             in_batch = true;
             sl.ids = runtime_.live;
-            sl.cvec = runtime_.cvec_cached;
+            sl.adapter = runtime_.adapter_cached;
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
@@ -227,7 +227,7 @@ Flow Request::complete() {
             sb = BSlot{};
             sb.sfx = std::move(sfx);
             sb.ids = runtime_.live;
-            sb.cvec = runtime_.cvec_cached;
+            sb.adapter = runtime_.adapter_cached;
             sb.imgs = runtime_.live_imgs;
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
             sb.idle_busy = runtime_.busy_now();

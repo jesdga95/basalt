@@ -94,9 +94,9 @@ Images need `--vision dynamic` (`basalt serve` starts with vision off). Each ima
 (the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
 
 - In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
-  free VRAM on the second card for each image. If the largest image would not fit at startup, a warning estimates the
-  limit in merged tokens and square pixels. Free memory can change. Use a smaller image or lower `--max-running` or
-  `--max-context` to leave more room.
+  free VRAM on the second card for each image. If the largest image would not fit at startup, larger images are scaled
+  down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
+  `--max-context` to read them at full size. The limit is set once per start and does not apply to video.
 - Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
   resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
   picture's rows go across both cards.

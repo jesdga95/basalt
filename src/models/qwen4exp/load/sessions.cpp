@@ -170,8 +170,7 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: its streams failed", st.dev);
             return 1;
         }
-        // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
-        if (!basalt::kernels::cvec_replicate(err)) {
+        if (context.adapters != nullptr && !context.adapters->upload(err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }
@@ -220,6 +219,17 @@ int sessions(Context& context) {
         for (size_t i = 0; i < stages.size(); ++i) {
             stages[i]->lb = split_at[i];
             stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
+        }
+        if (context.adapters != nullptr) {
+            bool ok = context.adapters->upload_experts(0, split_at[0], err);
+            for (const auto& st : stages) {
+                const basalt::core::OnDevice on(st->dev);
+                ok = ok && context.adapters->upload_experts(st->lb, st->le, err);
+            }
+            if (!ok) {
+                basalt::log::error("basalt generate", "layer split: %s", err.c_str());
+                return 1;
+            }
         }
     }
 
