@@ -18,6 +18,19 @@ conversion and `--verify`. Basalt reads each expert's gate and up halves from th
 the matching `down_proj` from the checkpoint, then applies the same NVFP4 rounding as for a complete GGUF.
 The source files must come from the same checkpoint revision. A partially populated expert set fails conversion.
 
+For the pinned Hy4.1 checkpoint, the 82 routed expert tensors each occupy their own shard. To prepare a smaller
+GGUF, create a separate directory with links to the tokenizer, configuration files and all shards except those
+holding `model.layers.*.mlp.experts.*` or `model.dfly_layers.*`. Give that directory a copy of the safetensors
+index listing only the linked shards. Keep the original checkpoint intact. Run llama.cpp's
+`convert_hf_to_gguf.py` on the separate directory with `--outtype bf16 --no-ple`. This leaves the Engram
+metadata in the GGUF. Basalt reads the four BF16 tables from the original checkpoint in layer order.
+
+```sh
+python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF" --nvfp4 \
+    --mmproj mmproj-Hy4.1-flash.gguf --dfly "$HF/model-00132-of-00132.safetensors" --out Hy4.1-flash-NVFP4.basalt
+python3 tools/convert/convert.py --verify Hy4.1-flash-NVFP4.basalt --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF"
+```
+
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
 projector and the DFly2 drafter:
 

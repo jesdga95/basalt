@@ -175,8 +175,15 @@ class Hy4FlashBf16Test(unittest.TestCase):
                                    moe_intermediate_size=128, routed_expert_hidden_size=64)
         cfg.write_text(json.dumps(conf))
         g = self.writer
-        g.tensors = [t for t in g.tensors if not S.is_expert(t.name)]
+        g.tensors = [t for t in g.tensors if not S.is_expert(t.name) and t.name != H.ENGRAM_TENSOR]
         backbone = g.write(self.t / "Hy4.1-flash-BF16.gguf")
+        g.add_raw(H.ENGRAM_TENSOR, [WIDTH, TABLE_ROWS], "BF16", self.table)
+        for i, layer in enumerate((1, 11, 21, 31)):
+            name = f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"
+            size = len(self.table) // 4
+            header = json.dumps({name: dict(dtype="BF16", shape=[TABLE_ROWS // 4, WIDTH], data_offsets=[0, size])}).encode()
+            table = self.hf / f"model-{8 - i:05}-of-00008.safetensors"
+            table.write_bytes(len(header).to_bytes(8, "little") + header + self.table[i * size:(i + 1) * size])
         for layer in (1, 2):
             mats = []
             for role in H.ROLES:
@@ -187,7 +194,7 @@ class Hy4FlashBf16Test(unittest.TestCase):
             for i, (role, data) in enumerate((("gate_up", np.concatenate(mats[:2], axis=1)), ("down", mats[2]))):
                 name = f"model.layers.{layer}.mlp.experts.{role}_proj"
                 header = json.dumps({name: dict(dtype="BF16", shape=data.shape, data_offsets=[0, data.nbytes])}).encode()
-                path = self.hf / f"model-{2 * layer - 1 + i:05}-of-00004.safetensors"
+                path = self.hf / f"model-{2 * layer - 1 + i:05}-of-00008.safetensors"
                 path.write_bytes(len(header).to_bytes(8, "little") + header + data.tobytes())
         full = g.write(self.t / "full.gguf")
         reference = self.build(gguf=[str(full)])
@@ -197,6 +204,13 @@ class Hy4FlashBf16Test(unittest.TestCase):
         for section in ("experts", "experts.layout", "dense", "gguf", "engram"):
             self.assertEqual(pack.read(section), reference.read(section), section)
         self.assertTrue(verify_pack.verify(str(out), str(backbone), 2, hf_dir=self.hf))
+        with self.assertRaisesRegex(S.ConvertError, "supply .*--hf-dir"):
+            verify_pack.verify(str(out), str(backbone), 2)
+        expected = table.read_bytes()
+        table.write_bytes(expected.replace(b"[10, 96]", b"[15, 64]"))
+        with self.assertRaisesRegex(SystemExit, "engram_layer.*must be BF16"):
+            convert.convert_bf16(self.args(gguf=[str(backbone)], out=str(self.t / "wrong-table.basalt")))
+        table.write_bytes(expected)
         path.unlink()
         with self.assertRaisesRegex(SystemExit, "missing .*down_proj"):
             convert.convert_bf16(self.args(gguf=[str(backbone)], out=str(self.t / "missing.basalt")))
