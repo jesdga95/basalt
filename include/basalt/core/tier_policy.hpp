@@ -107,6 +107,171 @@ inline bool evict_policy_from_name(const char* text, EvictPolicy& out) {
     return true;
 }
 
+// The data-driven choice between freq and lru (auto once it has measured enough): every window of routed lookups is
+// scored by where it was served, the scores of a policy slide over its last windows, and the incumbent gives way only
+// to a clear lead. kFreqVramThreshold above is then the cold-start default alone, not the decision.
+
+/// The service of one window of routed lookups, by source: the main card's VRAM, the second card(s), the RAM tier and
+/// the pack file. It is the tier's hits_, peer_hits_, ram_hits_ and file_hits_ over the window; every routed lookup is
+/// served by exactly one of them, so lookups() is the window's routed expert count.
+struct EvictWindow {
+    uint64_t main = 0;   ///< served by the main card's VRAM
+    uint64_t peer = 0;   ///< served by a second card
+    uint64_t ram = 0;    ///< served from the pinned RAM tier
+    uint64_t file = 0;   ///< read from the pack file
+    uint64_t lookups() const { return main + peer + ram + file; }
+};
+
+/// The fetch cost of each source in units of one second-card fetch, the start defaults for our hardware: a main card
+/// hit costs nothing (the expert sits where the GPU computes it), a peer fetch is one PCIe copy, a RAM read one host
+/// read of the same bytes and a file read one SSD read. They are named so the measurements (bus shares, read
+/// timings) can replace them; nothing here is fitted.
+inline constexpr double kEvictCostPeer = 1.0;
+inline constexpr double kEvictCostRam = 2.0;
+inline constexpr double kEvictCostFile = 10.0;
+
+/// One window's fetch cost, and per routed lookup: the score the policy choice compares (lower is better; it folds
+/// the hit rate and the per-source cost into one number, a main card hit being free).
+inline double evict_cost(const EvictWindow& w) {
+    return (double) w.peer * kEvictCostPeer + (double) w.ram * kEvictCostRam + (double) w.file * kEvictCostFile;
+}
+inline double evict_cost_per_lookup(const EvictWindow& w) {
+    return w.lookups() == 0 ? 0.0 : evict_cost(w) / (double) w.lookups();
+}
+
+/// The sliding window of one policy's measured scores: the last kEvictSamples windows it ran, each with the window
+/// index it ran at. A sample older than kEvictHorizon windows is not compared: the workload may have changed.
+inline constexpr int kEvictSamples = 4;
+inline constexpr uint64_t kEvictProbeEvery = 16;   ///< windows an incumbent runs before the other policy is probed again
+inline constexpr uint64_t kEvictHorizon = 40;      ///< spans two probe rounds, so a probed policy collects kEvictMinSamples
+
+struct EvictStats {
+    struct Sample {
+        uint64_t at = 0;   ///< window index
+        double cost = 0;   ///< fetch cost per routed lookup
+    };
+    Sample ring[kEvictSamples];
+    int n = 0;     ///< samples stored (up to kEvictSamples)
+    int next = 0;  ///< where the next sample goes
+
+    void add(uint64_t window, double cost) {
+        ring[next] = {window, cost};
+        next = (next + 1) % kEvictSamples;
+        if (n < kEvictSamples) ++n;
+    }
+    /// How many samples are newer than kEvictHorizon windows before `window`.
+    int fresh(uint64_t window) const {
+        int c = 0;
+        for (int i = 0; i < n; ++i) c += ring[i].at + kEvictHorizon > window;
+        return c;
+    }
+    /// The mean cost of the fresh samples, or -1 without any.
+    double mean(uint64_t window) const {
+        double sum = 0;
+        int c = 0;
+        for (int i = 0; i < n; ++i)
+            if (ring[i].at + kEvictHorizon > window) {
+                sum += ring[i].cost;
+                ++c;
+            }
+        return c == 0 ? -1.0 : sum / (double) c;
+    }
+};
+
+/// The lead a challenger needs: with kEvictMinSamples fresh samples on both sides, its mean cost per lookup must be
+/// kEvictLead below the incumbent's (relative). Inside the band the incumbent stays: hysteresis, so one noisy window
+/// never flips the policy.
+inline constexpr int kEvictMinSamples = 2;
+inline constexpr double kEvictLead = 0.15;
+/// Windows after a switch that are not scored: the cache still holds the old policy's victims.
+inline constexpr int kEvictWarmup = 1;
+/// Routed expert lookups in one scored window (the tier closes a window when it served this many).
+inline constexpr uint64_t kEvictWindowLookups = 32768;
+
+/// Whether `challenger` clearly beats `incumbent` at `window`: both have kEvictMinSamples fresh samples and the
+/// challenger's mean is kEvictLead (relative) below the incumbent's.
+inline bool evict_clearly_better(const EvictStats& challenger, const EvictStats& incumbent, uint64_t window) {
+    if (challenger.fresh(window) < kEvictMinSamples || incumbent.fresh(window) < kEvictMinSamples) return false;
+    const double have = incumbent.mean(window), want = challenger.mean(window);
+    return want < have * (1.0 - kEvictLead);
+}
+
+/// Chooses the main card's victim policy from measured windows instead of a fixed rule.
+///
+/// Every finished window is scored (evict_cost_per_lookup) by the policy that ran it and kept in that policy's
+/// sliding ring (EvictStats). The incumbent keeps the card unless the other policy clearly leads (kEvictLead on
+/// fresh samples). When the other policy has no fresh sample it is probed: kEvictWarmup discarded windows, then one
+/// scored window; it becomes the incumbent only if it clearly leads, else the incumbent returns. So a changed
+/// workload can win the other policy back, at the named price of the probe (kEvictWarmup + 1 of every
+/// kEvictProbeEvery windows). Until both policies have enough data the cold-start policy (resolve_evict_policy's
+/// 48 GiB split) runs unchanged.
+class EvictChooser {
+public:
+    explicit EvictChooser(EvictPolicy cold_start)
+        : cold_(cold_start), incumbent_(cold_start), running_(cold_start) {}
+
+    /// Folds one finished window, served by current(), and returns the policy of the next window.
+    EvictPolicy observe(const EvictWindow& w) {
+        if (w.lookups() == 0) return running_;   // nothing served: no evidence
+        const uint64_t now = window_++;
+        if (mode_ == Mode::Warmup || mode_ == Mode::ProbeWarmup) {
+            if (--left_ <= 0) mode_ = mode_ == Mode::Warmup ? Mode::Run : Mode::Probe;
+            return running_;
+        }
+        stats_[index(running_)].add(now, evict_cost_per_lookup(w));
+        if (mode_ == Mode::Probe) {
+            last_probe_ = now;
+            probed_ = true;
+            if (evict_clearly_better(stats_[index(other())], stats_[index(incumbent_)], now)) {
+                incumbent_ = other();
+                mode_ = Mode::Run;   // the probe ran this policy warm: it stays
+            } else {
+                running_ = incumbent_;
+                mode_ = Mode::Warmup;   // the probe took the incumbent's slots: its first window is cold
+                left_ = kEvictWarmup;
+            }
+            return running_;
+        }
+        // the incumbent ran this window (Mode::Run)
+        if (evict_clearly_better(stats_[index(other())], stats_[index(incumbent_)], now)) {
+            incumbent_ = other();
+            running_ = incumbent_;
+            mode_ = Mode::Warmup;
+            left_ = kEvictWarmup;
+            last_probe_ = now;
+            probed_ = true;
+            return running_;
+        }
+        if (stats_[index(incumbent_)].fresh(now) >= kEvictMinSamples &&
+            (!probed_ || now - last_probe_ >= kEvictProbeEvery)) {   // the other's sample would be stale: probe it
+            running_ = other();
+            mode_ = Mode::ProbeWarmup;
+            left_ = kEvictWarmup;
+            if (left_ == 0) mode_ = Mode::Probe;
+        }
+        return running_;
+    }
+
+    EvictPolicy current() const { return running_; }     ///< the policy the next window runs
+    EvictPolicy incumbent() const { return incumbent_; } ///< the policy the comparison believes in
+    EvictPolicy cold_start() const { return cold_; }
+    const EvictStats& stats(EvictPolicy p) const { return stats_[index(p)]; }
+    uint64_t windows() const { return window_; }
+
+private:
+    enum class Mode { Run, Warmup, Probe, ProbeWarmup };
+    static int index(EvictPolicy p) { return p == EvictPolicy::Freq ? 0 : 1; }
+    EvictPolicy other() const { return incumbent_ == EvictPolicy::Freq ? EvictPolicy::Lru : EvictPolicy::Freq; }
+
+    EvictPolicy cold_, incumbent_, running_;
+    EvictStats stats_[2];   ///< [Freq, Lru]
+    Mode mode_ = Mode::Run;
+    int left_ = 0;            ///< windows left in the warmup or probe
+    uint64_t window_ = 0;     ///< windows observed (scored or discarded)
+    uint64_t last_probe_ = 0;
+    bool probed_ = false;
+};
+
 /// Which CPU lookup the SSD share counts: one whose blob has no RAM place (the CPU reads it from the mapped file), or whose
 /// RAM place a file read is filling for this very lookup (`reading`). A lookup served from a place that an earlier lookup
 /// already filled is a RAM lookup: that read was counted by the lookup that started it. The SSD lookups are a subset of

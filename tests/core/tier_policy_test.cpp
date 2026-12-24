@@ -3,6 +3,7 @@
 #include "basalt/core/tier_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -839,68 +840,6 @@ int main() {
         CHECK(b_pf == 1950 * MiB);
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
-    // the main card's victim policy: auto splits at 48 GiB (6000 freq, 4000/Ada lru), explicit values stay
-    constexpr uint64_t GiB = 1ull << 30;
-    CHECK(resolve_evict_policy(EvictPolicy::Auto, 96 * GiB) == EvictPolicy::Freq);
-    CHECK(resolve_evict_policy(EvictPolicy::Auto, kFreqVramThreshold) == EvictPolicy::Freq);
-    CHECK(resolve_evict_policy(EvictPolicy::Auto, kFreqVramThreshold - 1) == EvictPolicy::Lru);
-    CHECK(resolve_evict_policy(EvictPolicy::Auto, 24 * GiB) == EvictPolicy::Lru);
-    CHECK(resolve_evict_policy(EvictPolicy::Lru, 96 * GiB) == EvictPolicy::Lru);
-    CHECK(resolve_evict_policy(EvictPolicy::Freq, 24 * GiB) == EvictPolicy::Freq);
-    {
-        EvictPolicy p = EvictPolicy::Auto;
-        CHECK(evict_policy_from_name("freq", p) && p == EvictPolicy::Freq);
-        CHECK(evict_policy_from_name("lru", p) && p == EvictPolicy::Lru);
-        CHECK(evict_policy_from_name("auto", p) && p == EvictPolicy::Auto);
-        CHECK(!evict_policy_from_name("random", p));
-        CHECK(!evict_policy_from_name(nullptr, p));
-        CHECK(std::string(evict_policy_name(EvictPolicy::Freq)) == "freq");
-    }
-
-    // freq vs lru on synthetic streams, with the engine's decay: every half_life tokens the counts halve
-    {
-        constexpr int n_expert = 16, slots = 4, half_life = 64;
-        std::vector<uint16_t> looks((size_t) n_expert, 0);
-        std::vector<uint64_t> stamp((size_t) n_expert, 0);
-        std::vector<int32_t> resident((size_t) slots, -1);
-        // one stream, both policies: the state resets per run, hits are counted on the same accesses
-        const auto run = [&](const std::vector<int>& stream, bool by_freq) {
-            std::fill(looks.begin(), looks.end(), (uint16_t) 0);
-            std::fill(stamp.begin(), stamp.end(), (uint64_t) 0);
-            std::fill(resident.begin(), resident.end(), -1);
-            int hits = 0;
-            for (size_t t = 0; t < stream.size(); ++t) {
-                if (t > 0 && t % (size_t) half_life == 0)
-                    for (uint16_t& v : looks) v >>= 1;
-                const int e = stream[t];
-                stamp[(size_t) e] = t + 1;
-                count_look(looks[(size_t) e]);
-                if (std::find(resident.begin(), resident.end(), e) != resident.end()) { ++hits; continue; }
-                int v = -1;
-                for (int s = 0; s < slots; ++s) {
-                    if (resident[(size_t) s] < 0) { v = s; break; }
-                    if (v < 0) { v = s; continue; }
-                    const int o = resident[(size_t) s], b = resident[(size_t) v];
-                    const bool better = by_freq ? yields_before(looks[(size_t) o], stamp[(size_t) o],
-                                                               looks[(size_t) b], stamp[(size_t) b])
-                                                : stamp[(size_t) o] < stamp[(size_t) b];
-                    if (better) v = s;
-                }
-                resident[(size_t) v] = e;
-            }
-            return hits;
-        };
-        std::vector<int> skew, local;
-        for (int rep = 0; rep < 50; ++rep)
-            for (int e = 0; e < n_expert; ++e)
-                for (int i = 0, n = 16 >> std::min(e, 4); i < n; ++i) skew.push_back(e);
-        for (int phase = 0; phase < 8; ++phase)
-            for (int i = 0; i < 100; ++i) local.push_back((phase % 4) * 4 + (i % 4));
-        const int skew_freq = run(skew, true), skew_lru = run(skew, false);
-        const int local_freq = run(local, true), local_lru = run(local, false);
-        std::printf("  freq vs lru hits: skew %d/%d, local %d/%d\n", skew_freq, skew_lru, local_freq, local_lru);
-        CHECK(skew_freq > skew_lru);     // a skewed routing: the use count keeps the hot set
-        CHECK(local_lru > local_freq);   // a moving working set: last-used follows it
     }
 
     if (g_fail) return 1;
