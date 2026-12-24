@@ -39,7 +39,11 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bo
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
-    s.io = (int32_t*) a(2 * R * 4);
+    s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
+    if (g.adapter_rank > 0) {
+        s.gu = f(2 * R * g.n_ff);
+        s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
+    }
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
@@ -267,7 +271,7 @@ bool Session::init(std::string& err) {
     });
     if (ok && cudaMallocHost((void**) &pick_h_, 4 * kBatchRows) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
-    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 3 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
     if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);
