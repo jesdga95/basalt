@@ -45,10 +45,11 @@ A file name, an object, or a list of these. A list is added up into one adapter.
 | `scale` | How strongly it applies. `1` by default; not `0` |
 | `layers` | `[first, last]`: only these layers. All by default |
 | `mode` | For a control vector, and required unless its file names one: `add` adds it to the residual stream, `project` removes its direction from it. A LoRA takes none |
+| `decode-only` | For a control vector only (`false` by default). When `true`, prompts run neutrally on the base model so KV, RAM, and disk caches are shared with the base model, and the vector steers only decode; the neutral prompt state is restored when the reply ends. Refused on weight or embedding LoRAs |
 
 Two strengths of one adapter are two entries.
 
-Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project]` on the `basalt serve` command line is always on.
+Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project][,decode-only=1|0]` on the `basalt serve` command line is always on.
 
 ## What a file may change
 
@@ -106,4 +107,4 @@ wrong one.
 - **Muse Glimmer 1.5** takes them with its NVFP4 pack on one card: not with an 8-bit or STQ pack, and not with `gpu-mode` `split`.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
 - **DeepSeek 4.1** does not take factors for routed experts yet: a file that has them stops the start. **Mistral 5 Nano** takes none either.
-- **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start.
+- **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.

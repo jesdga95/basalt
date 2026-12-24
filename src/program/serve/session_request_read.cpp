@@ -3,6 +3,8 @@
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
+#include <optional>
+
 namespace basalt::program::serve {
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
@@ -231,7 +233,7 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
     // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
-    if (fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
+    if (fw <= 1 && !req_decode_only && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
         next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
         fold_p0 = at;
         at = to;
@@ -240,8 +242,9 @@ Flow SessionRequest::read_to(int64_t to) {
     const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
-        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
-                                                      runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
+        if (batch && !req_decode_only &&
+            (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                                             runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;
@@ -416,6 +419,29 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            // No extra stop or KV copy. Hold the running state locally until the read succeeds.
+            std::optional<ConvCheckpoint> pass;
+            if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
+                root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
+                document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                                   runtime_.conversations->enabled(), runtime_.disk.enabled())) {
+                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
+                    if (pass || !document_pass(pos, end)) return true;
+                    const size_t bytes = st.bytes();
+                    if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
+                    runtime_.ckd_finish();
+                    try {
+                        pass.emplace().ids.assign(ids32.begin(), ids32.begin() + pos);
+                        pass->state_a.resize(bytes);
+                    } catch (const std::bad_alloc&) {
+                        pass.reset();
+                        return true;   // the extra checkpoint is optional
+                    }
+                    pass->source = ConvCheckpoint::kPeriodic;
+                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
+                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+                };
+            }
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -424,6 +450,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
+            if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
@@ -484,7 +511,8 @@ Flow SessionRequest::read_to(int64_t to) {
     mark_first_phase(FirstTokenTiming::Other);
     if (ck_to >= 0 &&
         !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : stride_checkpoint(ck_to) ? ConvCheckpoint::kPeriodic : ConvCheckpoint::kTurnEnd, ids)) {
+                                  : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
+                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

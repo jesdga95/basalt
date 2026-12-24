@@ -15,6 +15,8 @@ int Engine::mtp_store_for_slot(int b) const {
 
 // Slot b holds cells for `positions` on every stage before a prompt read writes them.
 bool Engine::read_back(int b, int64_t positions, std::string& e) {
+    kv_short = false;
+    if (!slot_kv_usable_all(b, e)) return false;
     if (kv_floor <= 0) return true;
     bool lent = false;
     for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
@@ -32,7 +34,10 @@ bool Engine::read_back(int b, int64_t positions, std::string& e) {
         },
         [&](int64_t want) {
             const basalt::model::Result r = slot_kv_back(b, want);
-            if (!r.ok()) e = r.message;
+            if (!r.ok()) {
+                kv_short = r.status == basalt::model::Status::Refused;
+                e = r.message;
+            }
             return r.ok();
         });
 }
@@ -48,8 +53,11 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
+    if (const auto pr = privatize_slot(b, r.pos); !pr.ok()) {
+        e = pr.message;
+        return pr.status == basalt::model::Status::Refused ? 2 : 1;
+    }
     if (!read_back(b, read_positions(r.pos, r.n_tokens, r.total_tokens), e)) return kv_short ? 2 : 1;
-    if (!privatize_slot(b, r.pos, e)) return kv_short ? 2 : 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);

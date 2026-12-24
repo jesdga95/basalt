@@ -23,6 +23,7 @@ from serve.service_status import ServiceStatus
 from serve.service_prompt import ServicePrompt, continued_reply
 from serve.service_raw import ServiceRaw
 from serve.service_sleep import ServiceSleep
+from serve.service_stream import ServiceStream
 from serve.service_think import ServiceThink, ThinkWatch, phase_sampling
 from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
@@ -35,8 +36,8 @@ UNOPENED = ("between", "header")
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
-class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn, ServiceFinish, ServiceThink,
-              ServiceSleep, ServiceCore):
+class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStream, ServiceTurn, ServiceFinish,
+              ServiceThink, ServiceSleep, ServiceCore):
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""
         self.pool_gpu = self.gpu_index
@@ -167,6 +168,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                "reasoning_tokens": 0}
                 return
             with turn:
+                if tools and hasattr(parser, "pending_tool_call"):
+                    # A retry replaces the parser. Poll the one decoding the current attempt.
+                    self.monitor.watch_tool(turn, lambda limit: None if cancel.is_set() else parser.pending_tool_call(limit))
                 try:
                     self._start_request(st, rate, par, wait_key, path, ids, max_new)
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo
