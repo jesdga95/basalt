@@ -58,6 +58,11 @@ def main(argv=None) -> int:
             "general.name": a.name,
             "tokenizer.chat_protocol": a.chat_protocol,
             "tokenizer.ggml.pre": a.chat_protocol,
+            "general.sampling.temp": 1.0,
+            "general.sampling.top_p": 0.95,
+            "general.sampling.top_k": 20,
+            "general.sampling.min_p": 0.0,
+            "general.sampling.penalty_repeat": 1.0,
         },
         "sources": [],
     }

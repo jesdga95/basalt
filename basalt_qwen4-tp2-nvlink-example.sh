@@ -28,6 +28,12 @@
 #   CONV_CACHE_MIB=4096
 #   CACHE              config, logs and packs (default: $HOME/.cache/basalt)
 #   THINKING_LOOP_COVERAGE=0.7  repeated-reasoning share that closes thinking (0 = off)
+#   TEMPERATURE=1.0             server default temperature for requests that leave it out
+#   TOP_P=0.95                  server default top_p
+#   TOP_K=20                    server default top_k
+#   MIN_P=0.0                   server default min_p
+#   PRESENCE_PENALTY=0.0        server default presence_penalty
+#   REPEAT_PENALTY=1.05         server default repetition_penalty (1 = off)
 #   FNX_L39_ZERO_HEADS=1  zero blk.39.attn_output heads 9 & 12 at load to curb 180K+ thinking loops (0 = off)
 #
 set -euo pipefail
@@ -85,6 +91,12 @@ CONV_CACHE_MIB="${CONV_CACHE_MIB:-4096}"
 BATCH="${BATCH:-1}"
 GRAMMAR="${GRAMMAR:-0}"
 THINKING_LOOP_COVERAGE="${THINKING_LOOP_COVERAGE:-0.7}"
+TEMPERATURE="${TEMPERATURE:-1.0}"
+TOP_P="${TOP_P:-0.95}"
+TOP_K="${TOP_K:-20}"
+MIN_P="${MIN_P:-0.0}"
+PRESENCE_PENALTY="${PRESENCE_PENALTY:-0.0}"
+REPEAT_PENALTY="${REPEAT_PENALTY:-1.05}"
 
 # NVLink P2P and prefill tuning defaults
 EXPERT_RAM_GIB="${EXPERT_RAM_GIB:-$DEF_EXPERT_RAM_GIB}"
@@ -218,6 +230,12 @@ launch_server() {
         --host 127.0.0.1 \
         --port "$PORT" \
         --thinking-loop-coverage "$THINKING_LOOP_COVERAGE" \
+        --temperature "$TEMPERATURE" \
+        --top-p "$TOP_P" \
+        --top-k "$TOP_K" \
+        --min-p "$MIN_P" \
+        --presence-penalty "$PRESENCE_PENALTY" \
+        --repetition-penalty "$REPEAT_PENALTY" \
         >> "$SERVER_LOG" 2>&1 &
     echo $! > "$PIDFILE"
 }
