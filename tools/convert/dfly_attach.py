@@ -124,10 +124,9 @@ def add_dfly(a, source_record=None) -> None:
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     try:
-        append_section(str(pack), SECTION, str(src), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
-    except (ValueError, FileExistsError) as e:
+        new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        committed = append_section(str(pack), SECTION, str(src), new_meta, a.undo_dir,
+                                   expected_meta=m.sections["meta"][2])
+    except (ValueError, OSError) as e:
         die(str(e))
-    m = ModelFile(str(pack))
-    if not m.verify(SECTION) or not m.verify("meta"):
-        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
-    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
+    print(f"done: {pack} is {committed.total_bytes} bytes, {len(committed.names())} sections")

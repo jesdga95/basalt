@@ -415,6 +415,34 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(pack.read_bytes(), expected)
         self.assertFalse((self.t / "undo").exists())
 
+    def test_append_reports_its_own_commit_if_another_drafter_takes_its_place(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        replacement = self.t / "replacement.gguf"
+        replacement.write_bytes(draft.read_bytes() + b"\0" * SECTION_ALIGN)
+        original_meta = json.loads(ModelFile(str(pack)).read("meta"))
+        output = io.StringIO()
+        attached_bytes = None
+
+        def append_then_replace(path, name, src, meta, undo, **kwargs):
+            nonlocal attached_bytes
+            committed = model_file.append_section(path, name, src, meta, undo, **kwargs)
+            attached_bytes = pack.stat().st_size
+            model_file.undo_append(path, undo)
+            original_meta["dspark"] = convert_splice.dspark_record(replacement.stat().st_size)
+            model_file.append_section(path, name, str(replacement), json.dumps(original_meta).encode(),
+                                      str(self.t / "other-undo"))
+            return committed
+
+        with self._tiny_dspark_preflight(), patch.object(convert_splice, "append_section", append_then_replace), \
+                contextlib.redirect_stdout(output):
+            convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        current = ModelFile(str(pack))
+        self.assertEqual(current.read("dspark/gguf"), replacement.read_bytes())
+        self.assertNotEqual(attached_bytes, current.total_bytes)
+        self.assertIn(f"is {attached_bytes} bytes, {len(current.names())} sections", output.getvalue())
+
     def test_append_handles_missing_and_duplicate_source_records(self):
         draft = self.drafter()
         record = convert_splice.source_record(draft)

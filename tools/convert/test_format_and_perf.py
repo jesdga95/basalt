@@ -331,6 +331,129 @@ class ModelFileAppendUndoTest(unittest.TestCase):
             m = ModelFile(str(pack))
             self.assertTrue(m.verify("extra"))
             self.assertEqual(m.read("extra"), src.read_bytes())
+            after = pack.read_bytes()
+            with self.assertRaisesRegex(ValueError, "no committed append header"):
+                undo_append(str(pack), str(t / "undo1"))
+            self.assertEqual(pack.read_bytes(), after)
+
+    def test_consumed_undo_cannot_remove_a_byte_identical_later_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src = t / "model.basalt", t / "extra.bin"
+            self._make_pack(pack, b"base weights", b'{"v":1}')
+            before = pack.read_bytes()
+            src.write_bytes(b"new weights")
+            undo = t / "undo"
+            append_section(str(pack), "extra", str(src), b'{"v":2}', str(undo))
+            after = pack.read_bytes()
+            undo_append(str(pack), str(undo))
+            undo_append(str(pack), str(undo))
+            self.assertEqual(pack.read_bytes(), before)
+
+            append_section(str(pack), "extra", str(src), b'{"v":2}', str(t / "undo2"))
+            self.assertEqual(pack.read_bytes(), after)
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                undo_append(str(pack), str(undo))
+            self.assertEqual(pack.read_bytes(), after)
+
+    def test_legacy_undo_recovers_an_original_header_with_an_interrupted_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, undo = t / "model.basalt", t / "undo"
+            base_meta = b'{"v":1}'
+            self._make_pack(pack, b"base weights", base_meta)
+            before = pack.read_bytes()
+            undo.mkdir()
+            (undo / "header.bin").write_bytes(before[:HEADER_BYTES])
+            (undo / "meta.bin").write_bytes(base_meta)
+            with pack.open("ab") as f:
+                f.write(b"interrupted payload")
+            self.assertEqual(undo_append(str(pack), str(undo)), len(before))
+            self.assertEqual(pack.read_bytes(), before)
+
+    def test_undo_rejects_mixed_original_and_committed_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src, undo = t / "model.basalt", t / "extra.bin", t / "undo"
+            self._make_pack(pack, b"base weights", b'{"v":1}')
+            src.write_bytes(b"new weights")
+            append_section(str(pack), "extra", str(src), b'{"v":3}', str(undo))
+            after = pack.read_bytes()
+
+            other, other_meta = t / "other.basalt", b'{"v":2}'
+            self._make_pack(other, b"base weights", other_meta)
+            with other.open("rb") as f:
+                (undo / "header.bin").write_bytes(f.read(HEADER_BYTES))
+            (undo / "meta.bin").write_bytes(other_meta)
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                undo_append(str(pack), str(undo))
+            self.assertEqual(pack.read_bytes(), after)
+
+    def test_readback_excludes_undo_and_restores_original_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src = t / "model.basalt", t / "extra.bin"
+            undo = t / "undo"
+            self._make_pack(pack, b"base weights", b'{"v":1}')
+            before = pack.read_bytes()
+            old_meta_off, old_meta_size = ModelFile(str(pack)).section("meta")
+            src.write_bytes(b"new weights")
+            verify_range = model_file._verify_range
+            checked = []
+
+            def fail_meta(f, off, size, digest):
+                with self.assertRaisesRegex(BlockingIOError, "another writer"):
+                    undo_append(str(pack), str(undo))
+                f.seek(old_meta_off)
+                self.assertEqual(f.read(old_meta_size), b"\0" * old_meta_size)
+                checked.append(digest)
+                return verify_range(f, off, size, digest) and len(checked) == 1
+
+            new_meta = b'{"v":2}'
+            with mock.patch.object(model_file, "_verify_range", side_effect=fail_meta):
+                with self.assertRaisesRegex(ValueError, "new sections do not read back"):
+                    append_section(str(pack), "extra", str(src), new_meta, str(undo))
+            self.assertEqual(checked, [hashlib.sha256(src.read_bytes()).digest(), hashlib.sha256(new_meta).digest()])
+            self.assertEqual(pack.read_bytes(), before)
+
+            committed = append_section(str(pack), "extra", str(src), new_meta, str(t / "undo2"))
+            self.assertEqual(committed.names(), ["dense", "extra", "meta"])
+            self.assertEqual(committed.total_bytes, pack.stat().st_size)
+            after = pack.read_bytes()
+            with self.assertRaisesRegex(ValueError, "no committed append header"):
+                undo_append(str(pack), str(undo))
+            self.assertEqual(pack.read_bytes(), after)
+
+    def test_different_attachments_refuse_stale_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src = t / "model.basalt", t / "extra.bin"
+            base_meta, first_meta = b'{"v":1}', b'{"v":1,"first":true}'
+            self._make_pack(pack, b"base weights", base_meta)
+            src.write_bytes(b"new weights")
+            first = append_section(str(pack), "first", str(src), first_meta, str(t / "undo1"))
+            after = pack.read_bytes()
+            with self.assertRaisesRegex(ValueError, "metadata changed"):
+                append_section(str(pack), "second", str(src), b'{"v":1,"second":true}', str(t / "undo2"),
+                               expected_meta=hashlib.sha256(base_meta).digest())
+            self.assertFalse((t / "undo2").exists())
+            self.assertEqual(pack.read_bytes(), after)
+
+            combined_meta = b'{"v":1,"first":true,"second":true}'
+            combined = append_section(str(pack), "second", str(src), combined_meta, str(t / "undo2"),
+                                      expected_meta=hashlib.sha256(first_meta).digest())
+            self.assertEqual(first.names(), ["dense", "first", "meta"])
+            self.assertEqual(first.total_bytes, len(after))
+            self.assertEqual(combined.names(), ["dense", "first", "second", "meta"])
+            self.assertEqual(ModelFile(str(pack)).read("meta"), combined_meta)
+
+            committed = pack.read_bytes()
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                undo_append(str(pack), str(t / "undo1"))
+            self.assertEqual(pack.read_bytes(), committed)
+            undo_append(str(pack), str(t / "undo2"))
+            self.assertEqual(pack.read_bytes(), after)
+            undo_append(str(pack), str(t / "undo1"))
 
     def test_undo_append_refuses_wrong_pack_and_corrupt_undo_files(self):
         with tempfile.TemporaryDirectory() as tmp:
