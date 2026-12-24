@@ -120,6 +120,14 @@ def built_flag_mismatch(listed: set[str]) -> tuple[set[str], set[str]] | None:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_vision_cache_budget(self):
+        self.assertEqual(parse([])[0].vision_cache_mib, 1024)
+        self.assertEqual(parse(["--vision-cache-mib", "0"])[0].vision_cache_mib, 0)
+        with self.assertRaises(SystemExit):
+            parse(["--vision-cache-mib", "-1"])
+        settings = {"models": [{"model": "m.basalt", "vision-cache-mib": 4096}]}
+        self.assertEqual(model_settings(build_parser(), ["--config", conf(settings)])[0][0].vision_cache_mib, 4096)
+
     def test_bench_takes_only_engine_settings_and_gpu_selection(self):
         path = conf({"server": {"port": 9000, "open": True},
                      "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
@@ -403,7 +411,7 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
         # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
-        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, which this engine "
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, museglimmer, which this engine "
                                                 "build left out"):
             check_engine_flags(["--kv-resident", "40960"], known, "x")
 

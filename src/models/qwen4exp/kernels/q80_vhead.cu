@@ -2,6 +2,7 @@
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot the exact rows repeat.
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q80p.cuh"
@@ -11,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -49,13 +51,20 @@ struct VScratch {   // the screen's last block clears the histogram and the coun
 // host), then each card's words, a 64-byte line each, carrying the number of the window they belong to.
 constexpr int kLinkSeq = 0;             // the host: this window
 constexpr int kLinkIn = 16;             // CUDA0: the window whose input is in the input block
-constexpr int kLinkPub = 32;            // CUDA0: the window whose thresholds follow (words 33..40)
+constexpr int kLinkPub = 32;            // CUDA0: the window whose thresholds follow (words 36..43)
 constexpr int kLinkDone = 48;           // the peer: the window whose list is in the list block (bit 31: it gave up)
 constexpr int kLinkErr = 56;            // CUDA0: the window whose share did not answer
 constexpr int kLinkWords = 64;
 constexpr unsigned kLinkFail = 0x80000000u;
 constexpr unsigned long long kPubWaitNs = 2000000ull;     // a share waits this long for CUDA0's thresholds
 constexpr unsigned long long kLinkWaitNs = 200000000ull;  // either card waits this long for the other's input or list
+
+// The host sets the sequence before launch and leaves it unchanged until both streams drain.
+// Poll independently of that read and acquire the payload only after the matching signal.
+__device__ __forceinline__ unsigned link_seq(const unsigned* link) {
+    return doorbell_load_relaxed(link + kLinkSeq);
+}
+
 __device__ __forceinline__ unsigned long long dm_now_ns() {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -515,7 +524,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        last = atomicAdd(&vs->done, 1u) == gridDim.x - 1;
+        last = atomicInc(&vs->done, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -550,29 +559,21 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
             vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
         for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
     }
-    if (tid == 0) vs->done = 0u;
-    if (pub != nullptr) {   // CUDA0: the thresholds, then the window they belong to
-        __syncthreads();
-        if (tid == 0) {
-            __threadfence();
-            volatile unsigned* l = pub;
-            for (int c = 0; c < NC; ++c) l[kLinkPub + 1 + c] = __float_as_uint(__ldcg(&vs->thr[c]));
-            __threadfence_system();
-            l[kLinkPub] = l[kLinkSeq];
-            __threadfence_system();
-        }
+    // All producing warps must finish before lane zero publishes or tightens the thresholds.
+    if (pub || sub) __syncthreads();
+    if (pub && tid == 0) {
+        for (int c = 0; c < NC; ++c) pub[kLinkPub + 4 + c] = __float_as_uint(__ldcg(&vs->thr[c]));
+        doorbell_store_release(pub + kLinkPub, link_seq(pub));
     }
     if (sub != nullptr && tid == 0) {   // the share: CUDA0's thresholds of this window, when they come in time
-        __threadfence();
-        const volatile unsigned* l = sub;
-        const unsigned want = l[kLinkSeq];
+        const unsigned want = link_seq(sub);
         unsigned long long t0 = 0;
         for (unsigned i = 0;; ++i) {
-            if (l[kLinkPub] == want) {
-                __threadfence_system();
-                const uint4* p = reinterpret_cast<const uint4*>(sub + kLinkPub);   // words 32..43
-                const uint4 a = __ldcv(p), b = __ldcv(p + 1), c3 = __ldcv(p + 2);
-                const unsigned t[8] = {a.y, a.z, a.w, b.x, b.y, b.z, b.w, c3.x};
+            if (doorbell_load_relaxed(sub + kLinkPub) == want) {
+                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+                const auto* thresholds = reinterpret_cast<const uint4*>(sub + kLinkPub + 4);
+                const uint4 a = __ldcv(thresholds), b = __ldcv(thresholds + 1);
+                const unsigned t[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
                 for (int c = 0; c < NC; ++c) vs->thr[c] = fmaxf(__ldcg(&vs->thr[c]), __uint_as_float(t[c]));
                 break;
             }
@@ -600,11 +601,7 @@ __global__ void __launch_bounds__(256) q80p_post_kernel(const uint4* __restrict_
     if (threadIdx.x == 0) *(volatile int*) ((uint8_t*) in + ko) = __ldg(k);
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) {
-        volatile unsigned* l = link;
-        l[kLinkIn] = l[kLinkSeq];
-        __threadfence_system();
-    }
+    if (threadIdx.x == 0) doorbell_store_release(link + kLinkIn, link_seq(link));
 }
 
 // The share: this window's input from the input block into x and k (its own memory), once CUDA0 posted it; an input
@@ -614,12 +611,15 @@ __global__ void __launch_bounds__(256) q80p_fetch_kernel(const uint4* in, int n1
                                                          VScratch* __restrict__ vs) {
     __shared__ int ok;
     if (threadIdx.x == 0) {
-        const volatile unsigned* l = link;
-        const unsigned want = l[kLinkSeq];
+        const unsigned want = link_seq(link);
         unsigned long long t0 = 0;
         bool got = false;
         for (unsigned i = 0;; ++i) {
-            if (l[kLinkIn] == want) { got = true; break; }
+            if (doorbell_load_relaxed(link + kLinkIn) == want) {
+                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+                got = true;
+                break;
+            }
             if ((i & 63u) == 0u) {
                 const unsigned long long t = dm_now_ns();
                 if (t0 == 0) t0 = t;
@@ -627,7 +627,6 @@ __global__ void __launch_bounds__(256) q80p_fetch_kernel(const uint4* in, int n1
             }
             __nanosleep(32);
         }
-        __threadfence_system();
         ok = got;
         if (!got) { *k = 0; vs->fail = 1u; }
     }
@@ -661,7 +660,7 @@ __global__ void __launch_bounds__(256) q80p_list_kernel(const float* __restrict_
     }
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(&vs->ldone, 1u) == gridDim.x - 1;
+    if (threadIdx.x == 0) last = atomicInc(&vs->ldone, gridDim.x - 1) == gridDim.x - 1;
     __syncthreads();
     if (!last) return;
     __threadfence();
@@ -674,11 +673,8 @@ __global__ void __launch_bounds__(256) q80p_list_kernel(const float* __restrict_
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {   // the list is complete: the window it belongs to
-        vs->ldone = 0u;
-        volatile unsigned* l = link;
-        l[kLinkDone] = l[kLinkSeq] | (vs->fail != 0u ? kLinkFail : 0u);
+        doorbell_store_release(link + kLinkDone, link_seq(link) | (vs->fail != 0u ? kLinkFail : 0u));
         vs->fail = 0u;
-        __threadfence_system();
     }
 }
 
@@ -692,13 +688,15 @@ __global__ void __launch_bounds__(256) q80p_merge_kernel(float* __restrict__ y, 
     const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (__ldg(k) == 0) return;
     if (threadIdx.x == 0) {
-        volatile unsigned* l = link;
-        const unsigned want = l[kLinkSeq];
+        const unsigned want = link_seq(link);
         unsigned long long t0 = 0;
         unsigned d = 0;
         for (unsigned i = 0;; ++i) {
-            d = l[kLinkDone];
-            if ((d & ~kLinkFail) == want) break;
+            d = doorbell_load_relaxed(link + kLinkDone);
+            if ((d & ~kLinkFail) == want) {
+                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+                break;
+            }
             if ((i & 63u) == 0u) {
                 const unsigned long long t = dm_now_ns();
                 if (t0 == 0) t0 = t;
@@ -707,8 +705,7 @@ __global__ void __launch_bounds__(256) q80p_merge_kernel(float* __restrict__ y, 
             __nanosleep(32);
         }
         ok = (d & kLinkFail) == 0u;
-        if (!ok) l[kLinkErr] = want;
-        __threadfence_system();
+        if (!ok) doorbell_store_release(link + kLinkErr, want);
     }
     __syncthreads();
     if (!ok || j >= ncols) return;
@@ -909,9 +906,18 @@ void q80p_vhead_prepare() {
     check("q80p_vhead_prepare");
 }
 
+void q80p_vhead_begin(void* link) {
+    auto* words = static_cast<unsigned*>(link);
+    // Both streams have drained. Discard stale publications before reusing window one.
+    if (words[kLinkSeq] == kLinkFail - 1) std::fill_n(words, kLinkWords, 0u);
+    const unsigned next = words[kLinkSeq] + 1;
+    std::atomic_ref<unsigned>(words[kLinkSeq]).store(next, std::memory_order_release);
+}
+
 bool q80p_vhead_link_failed(const void* link) {
-    const volatile unsigned* l = (const volatile unsigned*) link;
-    return l[kLinkErr] != 0u && l[kLinkErr] == l[kLinkSeq];
+    auto* words = static_cast<const unsigned*>(link);
+    const unsigned error = std::atomic_ref<const unsigned>(words[kLinkErr]).load(std::memory_order_acquire);
+    return error != 0u && error == words[kLinkSeq];
 }
 
 void q80p_vhead_list(const float* y, int n_out, int ncols, const int* k, void* scratch, void* list, void* link,

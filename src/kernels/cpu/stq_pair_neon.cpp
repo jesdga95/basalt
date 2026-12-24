@@ -361,8 +361,8 @@ void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int
 
 }  // namespace
 
-void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
-    for (int b = 0; b < n / kExl3Had; ++b) {
+void prep_stq_neon(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
+    for (int b = b0; b < b1; ++b) {
         float32x4_t r[32];
         for (int i = 0; i < 32; ++i)
             r[i] = vmulq_f32(vld1q_f32(x + b * kExl3Had + 4 * i), f16x4(suh_f16 + 2 * (b * kExl3Had + 4 * i)));

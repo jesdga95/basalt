@@ -345,7 +345,7 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     return true;
 }
 
-bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err) {
+bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err) {
     if (!impl_) {
         err = "started without --vision";
         return false;
@@ -361,6 +361,8 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
     const Rgb pic = resize_lanczos(src, p.w(), p.h());
     if (!run(pic, nullptr, 1, rows, err)) return false;
+    w = p.w();
+    h = p.h();
     n_rows = p.cells();
     return true;
 }

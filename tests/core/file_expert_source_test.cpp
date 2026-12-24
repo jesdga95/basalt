@@ -353,6 +353,47 @@ void test_file_cache_keep() {
             "a tier far short keeps the whole floor");
 }
 
+// Windows reading: the commit charge bounds what the tier allocates, the OS file cache takes RAM but no commit charge, so
+// the keep bites only as far as the physical RAM is short (#4249: 19.6 GiB of RAM, 12.7 GiB of commit, 13.6 GiB of experts).
+void test_file_cache_keep_commit() {
+    using basalt::core::FileCache;
+    using basalt::core::file_cache_keep;
+    using basalt::core::kMinFileCacheBytes;
+    using basalt::core::plan_reserve;
+    using basalt::core::ram_tier_room;
+    using basalt::platform::commit_limited_memory;
+    constexpr uint64_t kGiB = 1ull << 30;
+    const FileCache flash{(uint64_t) (1.6 * kGiB), 3584ull << 20};
+    const uint64_t ram_res = 2 * kGiB, extra = plan_reserve(ram_res) - ram_res;
+    const uint64_t want = (uint64_t) (13.6 * kGiB);
+    const auto keep_of = [&](double phys, double commit) {
+        return file_cache_keep(commit_limited_memory((uint64_t) (phys * kGiB), (uint64_t) (commit * kGiB)), ram_res, true, extra,
+                               want, flash);
+    };
+    // commit-short with RAM to spare: the cache sits in RAM the commit bound does not count, so nothing is pushed out
+    require(keep_of(19.6, 12.7) == 0, "a commit-short tier with RAM above it keeps no cache out of the commit room");
+    // both short: the cache only gives up what the physical RAM lacks beyond the commit-bounded room
+    const uint64_t both = keep_of(14.0, 12.7);
+    require(both > 0 && both < keep_of(12.8, 12.7), "both short: only the RAM beyond the commit room is kept");
+    require(keep_of(12.8, 12.7) >= kMinFileCacheBytes, "RAM barely above the commit room keeps nearly the whole floor");
+    // RAM the tighter: the reading is the physical one, the keep as without a commit limit
+    const uint64_t ram_only = file_cache_keep(commit_limited_memory(8 * kGiB, 40 * kGiB), ram_res, true, extra, want, flash);
+    require(ram_only == file_cache_keep(8 * kGiB - ram_res, extra, true, want, flash),
+            "RAM short only: the keep is the one without a commit limit");
+    require(ram_only >= kMinFileCacheBytes, "RAM short only keeps the whole floor");
+    // no commit limit: the same number as the scalar keep
+    basalt::platform::HostMemory plain;
+    plain.available = plain.pinnable = plain.host_available = plain.host_pinnable = 12 * kGiB;
+    require(file_cache_keep(plain, ram_res, true, extra, want, flash) ==
+                file_cache_keep(12 * kGiB - ram_res, extra, true, want, flash),
+            "no commit limit: unchanged");
+    // the reporter's room: 4 GiB of experts no longer go to the SSD for the cache
+    const uint64_t usable_c = basalt::platform::ram_usable(commit_limited_memory((uint64_t) (19.6 * kGiB), (uint64_t) (12.7 * kGiB)),
+                                                           ram_res, true);
+    const uint64_t old_keep = file_cache_keep(usable_c, extra, true, want, flash);
+    require(old_keep >= kMinFileCacheBytes && ram_tier_room(usable_c, extra, true) < want, "before: the cache cost the tier");
+}
+
 void test_plan_reserve() {
     using basalt::core::kPostPlanHostBytes;
     using basalt::core::plan_reserve;
@@ -814,6 +855,21 @@ void test_arena_v8_mixed_layout() {
         }
     }
     arena.close();
+    if (!basalt::platform::arena_source_version(files.experts.path).empty()) {
+        const auto backing = (dir.path / "reuse.arena").string();
+        require(arena.open(files, layers, experts, 2, err, backing), "first fill: " + err);
+        require(arena.blob(0, 0)[131072] == 0, "expected unmarked byte");
+        arena.close();
+        require(arena.open(files, layers, experts, 2, err, backing), "reuse: " + err);
+        require(arena.load_gib_per_second() == 0, "a matching arena should skip loading");
+        arena.close();
+        fs::rename(dir.path / "experts.bin", dir.path / "previous.bin");
+        markers.emplace_back(131072, 'Z');   // outside all three sampled regions
+        create_experts(dir.path, total, markers);
+        require(!arena.open(files, layers, experts, 2, err, backing) &&
+                    err.find("shared arena source changed") != std::string::npos,
+                "refuse stale expert bytes after a same-size pack replacement");
+    }
 }
 
 void test_v8_spare_best_fit() {
@@ -925,6 +981,7 @@ int main() {
         test_plan_reserve();
         test_ram_tier_room();
         test_file_cache_keep();
+        test_file_cache_keep_commit();
         test_cgroup_memory_budget();
         test_cgroup_memory_stat_text();
         test_host_memory();

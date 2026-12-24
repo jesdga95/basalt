@@ -12,8 +12,14 @@ int SessionRuntime::init_before_input() {
     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
     const double off_card = session().off_card_expert_share();
-    policy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    bpolicy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+    const int lookup = session().max_lookup_window();
+    const bool timed = session().timed_windows() && !o.reproducible;
+    const bool wide_solo = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
+                           lookup >= basalt::spec::DraftPolicy::kMaxT &&
+                           session().measured_rounds() && session().copy_drafts();
+    lookup_prompt_numbers = wide_solo && !o.reproducible;
+    policy.emplace(lookup, 0.03, timed, off_card, wide_solo);
+    bpolicy.emplace(lookup, 0.03, timed, off_card, wide_solo);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
@@ -25,29 +31,38 @@ int SessionRuntime::init_before_input() {
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
     // and every restore is paid for in major faults.
-    conversations->enable_default_lock();
+    if (o.conversation_cache_page_lock) conversations->enable_default_lock();
     if (o.conversation_cache_disk_mib > 0) {
         const auto t0 = Clock::now();
         std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
-        const uint64_t identity = basalt::core::conversation_store_hash_file(
-            o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
-        std::string de;
         disk.set_row_cells(session().disk_row_cells());
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
-        } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
-            basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
         } else {
-            conversations->set_spill(true);
-            const auto st = disk.stats();
-            basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
-                              "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
-                              (double) st.bytes / 1073741824.0,
-                              (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
-                              park_mode_text(),
-                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            std::string extra;
+            const bool extra_ok = session().disk_identity_extra(extra);
+            if (!extra_ok) {
+                basalt::log::warn("basalt serve", "conversation cache on disk off: an external input file cannot be identified");
+            } else {
+                if (!extra.empty()) text += " " + extra;
+                const uint64_t identity = basalt::core::conversation_store_hash_file(
+                    o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+                std::string de;
+                if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+                    basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
+                } else {
+                    conversations->set_spill(true);
+                    const auto st = disk.stats();
+                    basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
+                                      "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
+                                      "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
+                                      (double) st.bytes / 1073741824.0,
+                                      (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
+                                      park_mode_text(),
+                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                }
+            }
         }
     }
     if (o.grammar) {   // the token texts the grammar walks, read from the pack's tokenizer files

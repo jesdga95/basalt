@@ -165,10 +165,21 @@ modes it runs.
 With tools offered, the server discards a DSML call block whose first parameter has no enclosing invocation.
 Text after the block remains visible. An unrecognized opening marker can still arrive as text. Never execute
 tool syntax extracted from prose. Use the API's structured calls and validate the tool name and arguments.
+When the request offers no tools, a call stays in the thinking or answer as text.
 
 Use `tool_choice: "required"` only on turns that must call a tool. With automatic choice, prose remains valid.
 Setting `strict: true` enables the tools grammar when it is off. It adds no second grammar when already on.
 `--force-call-on-reopen` applies to block-based thinking dialects and has no effect here.
+
+### A reply that opens with `</think>`
+
+With thinking on, a reply may start with a close tag. The server holds the text after it until it can tell an empty
+thinking block from reasoning that started late: a second `</think>` makes the held text the reasoning, and an offered tool's call or
+the end of the reply releases it as the answer. Leading whitespace before the first tag counts as no reasoning.
+The tag cannot settle every case, so the characters around the second one decide. A tag between quotes or backticks,
+or with a space on both sides or a space before it and punctuation after it (`the </think> tag`, `Use </think>.`), is
+a literal tag in the answer, and the text before it stays in the answer. A space on one side only, or none, ends the
+reasoning. A genuinely empty block with no later boundary holds its answer until the reply ends.
 
 ## Drafting
 
