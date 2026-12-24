@@ -765,6 +765,8 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
 template<int NWARP>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : (NWARP == 6 ? 4 : 3))) exl3_pair_rows_v8_dev_kernel(
     PairV8DevArgs a) {
+    // CUDA 13.3 spills one register per thread at five warps. Use spare shared memory within the launch bounds.
+    if constexpr (NWARP == 5) asm volatile(".pragma \"enable_smem_spilling\";");
     __shared__ float part[NWARP][8][16];
     __shared__ uint32_t wsmem[NWARP][2][4][32];
     exl3_pair_rows_v8_dev_stage<NWARP>(a, blockIdx.x, blockIdx.y, part, wsmem);

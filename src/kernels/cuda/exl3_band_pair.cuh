@@ -715,7 +715,7 @@ __device__ __forceinline__ void exl3_pair_bands_v8_stage(const PairV8Args& a,
                 // The W16 specialization receives high-rate buckets only; low-rate buckets keep the LOW_RATE kernel.
                 band_pair_high<STAGE_W, 16, false>(tiles, n, bk.mult, bk.mask0, bk.mask1, b0, b1, xm, (size_t) e, nc,
                                                    a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
-            } else if (bk.window == cpu::kStqPairW18Window) {
+            } else if (NWARP != 8 && bk.window == cpu::kStqPairW18Window) {
                 band_pair_high<STAGE_W, 18, false>(tiles, n, bk.mult, bk.mask0, bk.mask1, b0, b1, xm, (size_t) e, nc,
                                                    a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
             } else {
@@ -738,7 +738,7 @@ __device__ __forceinline__ void exl3_pair_bands_v8_stage(const PairV8Args& a,
 // Band-pair multi-rate kernel: LOW_RATE=true handles KIND=1 batches (N <= 42) with compact 168-word SMEM stages
 // and hoisted WIDE activation loads; LOW_RATE=false handles high-rate batches up to N=64: WSPEC=18 / 16 are
 // single-window specializations, WSPEC=0 is the mixed-window kernel selecting the block-uniform bucket window.
-// Covers all 36 PAIR1 type ids (25 W16 + 11 W18) and all NWARP configurations at STACK:0.
+// At eight warps the launcher separates W18, so WSPEC=0 only combines low and high W16 rates.
 template<int NWARP, bool LOW_RATE, int WSPEC = 0>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3))
 exl3_pair_bands_v8_kernel(PairV8Args a) {

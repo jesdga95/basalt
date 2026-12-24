@@ -78,6 +78,11 @@ void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, boo
     }
 }
 
+int pair_v8_warps(int n_in) {
+    const int nb = n_in / kHad;
+    return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : 8;
+}
+
 void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_band_pair, cudaStream_t s) {
     // Use the band-pair cp.async kernel whenever the band-pair grid stays populated (>= 512 blocks), or when the
     // caller's combined mixed-window batch already fills that grid (a small per-window subset must not silently drop
@@ -86,9 +91,9 @@ void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_
     const bool use_band_pair =
         (a.n_out % 32 == 0) && gy > 0 && (force_band_pair || ((long long) a.n_mat * (a.n_out / 32) * gy >= 512));
     const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
-    const int nb = a.n_in / kHad;
-    if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair, low_rate, wspec);
-    else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair, low_rate, wspec);
+    const int warps = pair_v8_warps(a.n_in);
+    if (warps == 4) launch_pair_v8_w<4>(grid, s, a, use_band_pair, low_rate, wspec);
+    else if (warps == 5) launch_pair_v8_w<5>(grid, s, a, use_band_pair, low_rate, wspec);
     else launch_pair_v8_w<8>(grid, s, a, use_band_pair, low_rate, wspec);
 }
 
@@ -154,6 +159,9 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         return true;
     }
 
+    // At eight warps, carrying both extractors spills registers on CUDA 13.0.
+    // Keep W16 and W18 in separate launches without changing the occupancy target.
+    const bool split_windows = h18_c && (low_c || h16_c) && pair_v8_warps(n_in) == 8;
     auto launch_subset = [&](int which, bool low_rate, int wspec) {
         PairV8Args a = init_args();
         int pos = 0, nb = 0;
@@ -165,7 +173,7 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         if (nb == 0) return;
         a.total_groups = pos;
         a.n_buckets = nb;
-        dispatch_pair_v8(a, low_rate, wspec, false, s);
+        dispatch_pair_v8(a, low_rate, wspec, split_windows, s);
     };
 
     const int low_gy = low_c > 65535 ? 65535 : low_c;
@@ -177,7 +185,10 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
     const long long blocks_high = (long long) n_mat * (n_out / 32) * high_gy;
     const bool split_low = low_c > 0 && high_c > 0 && blocks_low >= 1024 && blocks_high >= 512;
 
-    if (high_c == 0) {
+    if (split_windows) {
+        launch_subset(1 | 2, h16_c == 0, low_c ? 0 : 16);
+        launch_subset(4, false, 18);
+    } else if (high_c == 0) {
         launch_subset(1, true, 16);   // all low: compact LOW_RATE kernel
     } else if (h18_c == 0) {
         // All W16 windows (low and/or high): pure high-rate batches take the single-window W16 specialization; a
