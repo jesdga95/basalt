@@ -225,13 +225,41 @@ bool Session::init(std::string& err) {
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
         std::vector<uint64_t> full, ring;
         pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+        std::vector<uint64_t> dev_full;
+        std::vector<void*> dev_at;
+        int64_t dev_cs = 0;
         if (!full.empty()) {
             if (m_.kv_host_vmm()) {
-                full_at.reserve(full.size());
-                for (const uint64_t cb : full) {
-                    void* p = pooled.add(cb, m_.context(), err, /*host_vmm=*/true);
-                    if (!p) return false;
-                    full_at.push_back(p);
+                full_at.assign(full.size(), nullptr);
+                size_t g_idx = 0;
+                for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
+                    if (g_.swa[(size_t) l]) continue;
+                    const uint64_t cb = full[2 * g_idx];
+                    if (m_.layer_host_vmm(l)) {
+                        void* pk = pooled.add(cb, m_.context(), err, /*host_vmm=*/true);
+                        void* pv = pooled.add(cb, m_.context(), err, /*host_vmm=*/true);
+                        if (!pk || !pv) return false;
+                        full_at[2 * g_idx] = pk;
+                        full_at[2 * g_idx + 1] = pv;
+                    } else {
+                        dev_full.push_back(cb);
+                        dev_full.push_back(cb);
+                    }
+                    ++g_idx;
+                }
+                if (!dev_full.empty()) {
+                    dev_cs = pooled.add_cells(dev_full, m_.context(), dev_at, err, false);
+                    if (dev_cs == 0) return false;
+                    size_t di = 0;
+                    g_idx = 0;
+                    for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
+                        if (g_.swa[(size_t) l]) continue;
+                        if (!m_.layer_host_vmm(l)) {
+                            full_at[2 * g_idx] = dev_at[di++];
+                            full_at[2 * g_idx + 1] = dev_at[di++];
+                        }
+                        ++g_idx;
+                    }
                 }
             } else if ((full_cs = pooled.add_cells(full, m_.context(), full_at, err, false)) == 0) {
                 return false;
@@ -251,7 +279,7 @@ bool Session::init(std::string& err) {
                 c.cap = m_.context();
                 c.k = full_at[full_next++];
                 c.v = full_at[full_next++];
-                c.cs = c.vcs = full_cs ? full_cs : cb;
+                c.cs = c.vcs = full_cs ? full_cs : (m_.layer_host_vmm(l) ? cb : dev_cs);
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it

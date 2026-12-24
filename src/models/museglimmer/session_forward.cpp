@@ -246,7 +246,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
-            if (!g_.swa[(size_t) k]) return k;
+            if (m_.layer_host_vmm(k)) return k;
         return l1;
     };
     int g_idx = 0;
@@ -277,10 +277,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree_pos;
-        p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
+        p.warm_keys = (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         int used_buf = -1;
-        if (m_.kv_host_vmm() && s.window == 0) {
+        if (m_.layer_host_vmm(l) && s.window == 0) {
             if (async_stage) {
                 used_buf = g_idx & 1;
                 cudaStreamWaitEvent(st, x.kv_copy_done[used_buf], 0);
