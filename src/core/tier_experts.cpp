@@ -200,6 +200,20 @@ struct TierExperts::Impl {
         return true;
     }
 
+    // Where the CPU reads each expert off the card. A lookup of an expert in the pack's file reads it over the RAM place of
+    // another one, so the places the tables took before the lookups no longer hold what they name.
+    bool place_host(std::string& err) {
+        for (size_t i = 0; i < blob.size(); ++i) {
+            if (on_card[i]) continue;
+            const int l = (int) (i / (size_t) n_expert), e = (int) (i % (size_t) n_expert);
+            if (!(blob[i] = tier->host_blob(l, e))) {
+                err = name + ": expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
+                return false;
+            }
+        }
+        return true;
+    }
+
     // The copies the window before carried land and the tables take them, without reading the log: a drafter runs
     // between the windows, and its pairs read the tables, which would otherwise still point at the slots the pending
     // copies are overwriting.
@@ -209,7 +223,8 @@ struct TierExperts::Impl {
     }
 
     // The pending window's choices through the tier's lookups and promotions, after the copies the window before carried
-    // landed and the tables took them.
+    // landed and the tables took them. With experts in the pack's file (`reads_open`) a lookup reuses a RAM place, so every
+    // layer's merge is waited for first, and the last read lands before the CPU's places are taken again.
     bool learn(cudaStream_t stream, std::string& err) {
         tier->settle();
         if (!place(stream, err)) return false;
@@ -220,6 +235,13 @@ struct TierExperts::Impl {
             err = name + ": the choice log's fence: " + cudaGetErrorString(ce);
             return false;
         }
+        const bool refill = tier->reads_open();
+        if (refill)
+            for (cudaEvent_t e : done_ev)
+                if (const cudaError_t ce = window_sync::host_sync(e); ce != cudaSuccess) {
+                    err = name + ": the merges' fence: " + cudaGetErrorString(ce);
+                    return false;
+                }
         const int n = log_rows * k;
         tier->begin_token(log_rows);
         int32_t uniq[kBellPairs];
@@ -239,7 +261,7 @@ struct TierExperts::Impl {
             tier->promote(l, lk);
         }
         log_rows = 0;
-        return true;
+        return !refill || (tier->await_reads(err) && place_host(err));
     }
 };
 
