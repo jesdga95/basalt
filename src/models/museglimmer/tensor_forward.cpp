@@ -386,7 +386,7 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
         c.ready = ts.ready[rank], c.ready_seq = ++ts.ready_seq[rank];
         wg::gemm(c, act, rows, x.ws, st);
         const int values = (int) (wg::early_rows(c) / 256 * 256);
-        return TpEarly{c.ready, c.ready_seq, values, (int) (ts.link_clocks * (double) bk::tp_fine_row_bytes(values))};
+        return TpEarly{c.ready, c.ready_seq, values, (int) (ts.link_clocks * (double) bk::tp_row_bytes(values))};
     };
 
     const LayerWeights& w = m_.layer(l, rank);

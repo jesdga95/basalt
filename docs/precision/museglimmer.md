@@ -72,10 +72,9 @@ Eight prompts as above, against A16:
 
 ## Tensor parallel
 
-Tensor on two cards is not bitwise against one card. In decode each card sends its partial sums as int8 codes with a BF16
-scale per 32 values, and both cards add the same coded partials, so they hold the same bits. In a prompt the attention's heads
-cross as the NVFP4 rows the output product reads and both cards hold its exact FP32 sum; the MLP's partial sums still cross
-rounded. The tensor path is opt-in, not the default.
+Tensor on two cards is not bitwise against one card. Each card sends its partial sums as 10-bit codes with a BF16 scale per 32
+values, and both cards add the same coded partials, so they hold the same bits. In a prompt the attention's heads cross as the
+NVFP4 rows the output product reads, and both cards hold its exact FP32 sum. The tensor path is opt-in, not the default.
 
 71 conversations of the [Quality suite](#quality-suite) (58,083 scored rows, decode windows of 16 rows, `--kv nvfp4`), run on a
 fine-tune of the release (`Muse-Glimmer-1.5-30B-OBLITERATED`, NVFP4), each setup against split with `--kv fp16`:

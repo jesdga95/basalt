@@ -33,7 +33,7 @@ constexpr int kNodes = 104;
 constexpr int kMaxRows = 512;
 constexpr int kRows[] = {1, 16, 64, 512};
 constexpr int kBenchRows[] = {1, 16, 64, 512};
-constexpr double kPackedBytes = 1.3125;   // a value's bytes over the link (tp_fine_row_bytes)
+constexpr double kPackedBytes = 1.3125;   // a value's bytes over the link (tp_row_bytes)
 constexpr double kRelFloor = 1e-2;       // relative-error denominator floor; keeps near-zero outputs meaningful
 
 int fails = 0;
@@ -174,13 +174,13 @@ struct TestLinks {
 };
 
 // A partial's first n values as they read back from its packed row (kernels/tp_rows.hpp): per 32 values a BF16 scale (the
-// largest magnitude / `top`, rounded up) and codes of at most `top`: 511 in a decode window's rows, 127 in a prompt's.
-std::vector<float> coded(const std::vector<float>& y, size_t n, float top) {
+// largest magnitude / 511, rounded up) and 10-bit codes.
+std::vector<float> coded(const std::vector<float>& y, size_t n) {
     std::vector<float> back(n);
     for (size_t g = 0; g < n; g += 32) {
         float m = 0.f;
         for (size_t i = 0; i < 32; ++i) m = std::max(m, std::fabs(y[g + i]));
-        const float want = m * (1.0f / top);
+        const float want = m * (1.0f / 511.0f);
         uint32_t b;
         std::memcpy(&b, &want, 4);
         if (b & 0xffffu) b = (b & 0xffff0000u) + 0x10000u;
@@ -348,7 +348,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
                 if (!t) sym = want_x[0] == want_x[1] && want_a[0] == want_a[1] && want_x[0] != h_x;
             }
             if (!same || !sym) ++fails;
-            std::printf("%s exchange beside its product     int8 rows=%3d K=%5lld planned as card %d early values=%4d sym=%d bitwise=%d over %d runs\n",
+            std::printf("%s exchange beside its product     10bit rows=%3d K=%5lld planned as card %d early values=%4d sym=%d bitwise=%d over %d runs\n",
                         same && sym ? "ok" : "FAIL", rows, (long long) K, plan, early, sym, same, kTimes);
         }
         for (int r = 0; r < 2; ++r) {
@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
                 kTileRows, kBroadcastTileRows, p2p ? "the receiving card (P2P)" : "host memory");
     std::printf("  ref = current FP32 fused Basalt kernel, cpu = CPU double reference; max rel denominator floor = %.0e\n",
                 kRelFloor);
-    std::printf("  the partials cross as packed int8 rows; cpu sums them as coded, ref the exact ones\n");
+    std::printf("  the partials cross as packed 10-bit rows; cpu sums them as coded, ref the exact ones\n");
     std::printf("  broadcast has no fused FP32 baseline: its bitwise check is against the input (CPU copy)\n");
     std::printf("  bounds: vs ref abs<=5e-2 rel<=1.5 (a near-zero output moves by ~1e-2 with the 1e-2 floor); vs cpu, fp32 output\n");
     std::printf("          abs<=1e-4 rel<=1e-2, bf16 out abs<=3e-2 rel<=2e-2\n");
@@ -559,7 +559,7 @@ int main(int argc, char** argv) {
             const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
             const std::vector<uint16_t> ra = device_to_host(ref_act, rows, 0, st[0], "down ref act");
             std::vector<double> cx, ca;
-            const std::vector<float> c0 = coded(h_y0, n, 511.f), c1 = coded(h_y1, n, 511.f);
+            const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
             cpu_add_norm_pack(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, h_wn.data(), 1e-5f, rows,
                               kWidth, cx, ca);
             const Err x_ref = max_err(gx0, rx), a_ref = max_err(ga0, ra);
@@ -598,7 +598,7 @@ int main(int argc, char** argv) {
             const char* place_txt = rows == 64 ? (place ? "1" : "0") : "-";
             std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e "
                         "act.ref=%.2e/%.2e act.cpu=%.2e/%.2e\n",
-                        ok ? "ok" : "FAIL", "tp_allreduce_add_norm_pack", "fine", rows, (int) sym,
+                        ok ? "ok" : "FAIL", "tp_allreduce_add_norm_pack", "10bit", rows, (int) sym,
                         (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel, a_ref.abs, a_ref.rel,
                         a_cpu.abs, a_cpu.rel);
             fails += !ok;
@@ -654,7 +654,7 @@ int main(int argc, char** argv) {
                 const std::vector<float> gx1 = device_to_host(d_x[1], rows, 1, st[1], "down x1");
                 const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
                 std::vector<double> cx, cnext;
-                const std::vector<float> c0 = coded(h_y0, n, 511.f), c1 = coded(h_y1, n, 511.f);
+                const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
                 cpu_ffn_end(h_x.data(), c0.data(), c1.data(), h_npost.data(), 1e-8f,
                             has_next ? h_nextw.data() : nullptr, 1e-5f, rows, kWidth, cx, cnext);
                 const Err x_ref = max_err(gx0, rx), x_cpu = max_err(gx0, cx);
@@ -733,12 +733,12 @@ int main(int argc, char** argv) {
                 if (mode == 0) {
                     std::printf("%s %-28s %-4s rows=%3d next=none sym=%d same=%d place=%s x.ref=%.2e/%.2e "
                                 "x.cpu=%.2e/%.2e\n",
-                                ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", "fine", rows, (int) sym,
+                                ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", "10bit", rows, (int) sym,
                                 (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel);
                 } else {
                     std::printf("%s %-28s %-4s rows=%3d next=%-3s sym=%d same=%d place=%s x.ref=%.2e/%.2e "
                                 "x.cpu=%.2e/%.2e %s.ref=%.2e/%.2e %s.cpu=%.2e/%.2e\n",
-                                ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", "fine", rows, next_name,
+                                ok ? "ok" : "FAIL", "tp_allreduce_ffn_end", "10bit", rows, next_name,
                                 (int) sym, (int) same, place_txt, x_ref.abs, x_ref.rel, x_cpu.abs, x_cpu.rel,
                                 next_name, n_ref.abs, n_ref.rel, next_name, n_cpu.abs, n_cpu.rel);
                 }
@@ -783,7 +783,7 @@ int main(int argc, char** argv) {
             check_cuda(cudaSetDevice(0), "dev0");
             mg::add_norm(ref_x, ref_p, d_w[0], 1e-8f, rows, kWidth, st[0]);
             const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
-            const std::vector<float> c0 = coded(h_y0, n, 127.f), c1 = coded(h_y1, n, 127.f);
+            const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
             std::vector<double> cx;
             cpu_add_norm(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, rows, kWidth, cx);
             const Err to_ref = max_err(g0, rx), to_cpu = max_err(g0, cx);
@@ -796,7 +796,7 @@ int main(int argc, char** argv) {
             }
             const bool ok = sym && same && place && to_ref.abs <= 5e-2 && to_cpu.abs <= 1e-4 && to_cpu.rel <= 1e-2;
             std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e\n", ok ? "ok" : "FAIL",
-                        "tp_pack_rows+sum_add_norm", "int8", rows, (int) sym, (int) same, rows == 64 ? (place ? "1" : "0") : "-",
+                        "tp_pack_rows+sum_add_norm", "10bit", rows, (int) sym, (int) same, rows == 64 ? (place ? "1" : "0") : "-",
                         to_ref.abs, to_ref.rel, to_cpu.abs, to_cpu.rel);
             fails += !ok;
             prev_x = g0;
@@ -928,13 +928,13 @@ int main(int argc, char** argv) {
                     mg::tp_allreduce_add_norm_pack(d_x[r], d_p[r], d_w[r], 1e-8f, d_wn[r], 1e-5f, d_act[r], rows, kWidth,
                                                    links[r], s);
                 };
-                print_bench("tp_allreduce_add_norm_pack", "fine", rows, bytes,
+                print_bench("tp_allreduce_add_norm_pack", "10bit", rows, bytes,
                             bench_us(tl.err_h, 16, 7, launch_pack));
                 const auto launch_ffn = [&](int r, cudaStream_t s) {
                     mg::FfnEnd fe{d_x[r], d_p[r], d_npost[r], 1e-8f, 1e-5f, d_nextw[r], d_act[r], nullptr};
                     mg::tp_allreduce_ffn_end(fe, rows, kWidth, links[r], s);
                 };
-                print_bench("tp_allreduce_ffn_end", "fine", rows, bytes,
+                print_bench("tp_allreduce_ffn_end", "10bit", rows, bytes,
                             bench_us(tl.err_h, 16, 7, launch_ffn));
             }
         }
@@ -977,7 +977,7 @@ int main(int argc, char** argv) {
             std::sort(ms.begin(), ms.end());
             const double med = ms[ms.size() / 2];
             const double p95 = ms[(95 * (ms.size() - 1)) / 100];
-            std::printf("%s rows=%2d (%4.0f KiB/sync): min=%.3f ms  med=%.3f ms (%.2f us/sync)  p95=%.3f ms\n", "fine",
+            std::printf("%s rows=%2d (%4.0f KiB/sync): min=%.3f ms  med=%.3f ms (%.2f us/sync)  p95=%.3f ms\n", "10bit",
                         rows, rows * kWidth * kPackedBytes / 1024, ms.front(), med, med * 1000.0 / kNodes, p95);
             for (int r = 0; r < 2; ++r) {
                 check_cuda(cudaSetDevice(r), "dev");
