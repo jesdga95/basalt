@@ -58,6 +58,20 @@ def _headers() -> dict:
     return headers
 
 
+class _SafeRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows redirects without carrying the Authorization header to another host: HF's resolve/main answers with a
+    redirect to its storage, and the token is for huggingface.co alone — urllib would otherwise send it there too."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirects)
+
+
 def repo_path(pack_url) -> str | None:
     """owner/name of a Hugging Face repository URL, or None for anything else (the docs' pack field)."""
     try:
@@ -83,7 +97,7 @@ def _common_prefix(model_id: str, name: str) -> int:
 
 
 def _files(url: str, timeout: float):
-    with urllib.request.urlopen(urllib.request.Request(url, headers=_headers()), timeout=timeout) as r:
+    with _OPENER.open(urllib.request.Request(url, headers=_headers()), timeout=timeout) as r:
         data = json.load(r)
     if isinstance(data, dict):
         data = data.get("tree") or data.get("siblings") or []
@@ -268,12 +282,19 @@ class Manager:
                 if offset:
                     request.add_header("Range", f"bytes={offset}-")
                 try:
-                    response = urllib.request.urlopen(request, timeout=60)
+                    response = _OPENER.open(request, timeout=60)
                 except urllib.error.HTTPError as e:
                     if e.code == 416 and offset:
-                        os.replace(part, target)  # the origin says the part is the whole file
-                        self._update(model_id, state="done", done=offset, total=offset, speed=0)
-                        return
+                        # a 416 only proves the offset is past the end, not that the part is whole: a stale part can
+                        # be longer than the pack. Promote it only when the pack's known size is exactly the offset;
+                        # otherwise drop it and start over.
+                        if isinstance(size, int) and size == offset:
+                            os.replace(part, target)
+                            self._update(model_id, state="done", done=offset, total=offset, speed=0)
+                            return
+                        part.unlink(missing_ok=True)
+                        offset = 0
+                        continue
                     raise
                 if offset and getattr(response, "status", 200) == 206:
                     first, range_total = _content_range(response.headers.get("Content-Range"))
