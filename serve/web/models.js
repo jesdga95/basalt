@@ -112,10 +112,12 @@ function card(model) {
   const why = packs.map(p => p.alias && serveErr[p.alias]).find(Boolean);
   return `<details class="mcard" role="listitem"${isLive ? ' data-live="1"' : ""} data-model="${esc(model.id)}"${expanded.has(model.id) ? " open" : ""}>
     <summary class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="msub">${sub}</div><div class="mflags">${badge}${live}</div></summary>
-    <dl class="mspec">${specHtml}</dl>
-    <div class="mbody">${rows || `<p class="mempty">${esc(BTI18N.t('models.noPack'))}</p>`}</div>
-    ${why ? `<p class="mfail">${esc(BTI18N.t('models.serveFailed', { why }))}</p>` : ""}
-    ${downloadBlock(model)}
+    <div class="mcard-body">
+      <dl class="mspec">${specHtml}</dl>
+      <div class="mbody">${rows || `<p class="mempty">${esc(BTI18N.t('models.noPack'))}</p>`}</div>
+      ${why ? `<p class="mfail">${esc(BTI18N.t('models.serveFailed', { why }))}</p>` : ""}
+      ${downloadBlock(model)}
+    </div>
   </details>`;
 }
 

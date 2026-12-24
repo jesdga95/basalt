@@ -119,6 +119,7 @@ async function main() {
     assert.equal((html.match(/<details class="mcard"/g) || []).length, 4, "each card is a details that folds");
     assert.ok(!html.includes(' open>'), "cards start folded");
     assert.ok(html.includes('class="msub"'), "the header carries the compact facts line");
+    assert.equal((html.match(/class="mcard-body"/g) || []).length, 4, "the body sits under the header band");
     assert.equal((html.match(/class="mcell"/g) || []).length, 4 * 4 + 2, "each spec field is its own cell");
 
     // an opened card stays open across the redraws the poll makes, and folds again
