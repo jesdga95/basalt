@@ -11,7 +11,8 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 Engram tables use E4M3 and DFly2.1 uses its BF16 projections. The standard pack takes about 183.5 GiB
 on disk and loaded 122.1 GiB of weights in the [WikiText-2 comparison](../precision/hy4-flash.md#hy41-flash).
 Allow additional room for the context and working buffers. The KV cache defaults to FP16.
-Use `--kv fp8` to save memory at long context, with a [measured loss in top-1 agreement](../precision/hy4-flash.md#hy41-q6_k-cache-precision).
+For a smaller sparse cache, experimental `--kv int8` kept 89.06% top-1 agreement on the short WikiText-2 check.
+`--kv fp8` and `--kv nvfp4` save more memory with [larger losses in agreement](../precision/hy4-flash.md#hy41-q6_k-cache-precision).
 Image processing remains unverified.
 
 From the Basalt checkout, set `LLAMA` to a llama.cpp checkout with Hy4.1 support (tested with

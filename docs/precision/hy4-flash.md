@@ -37,24 +37,72 @@ the dump clipped logits more than 16 below each row maximum and encoded them as 
 
 ### Hy4.1 Q6_K cache precision
 
-FP16 remains the default. With `--kv fp8`, the sparse layers use 656 bytes per cached row
-instead of 1,152. The window layers keep their FP16 rings. The smaller cache cost 183 top-1
-matches on the same 25,500 WikiText-2 predictions.
+FP16 remains the default. INT8 saves 448 bytes per sparse row and lost 84 top-1 matches
+on the same 25,500 WikiText-2 predictions. FP8 saves 496 bytes and lost 183 matches.
+The window layers keep their FP16 rings. These measurements use the same Q6_K weights throughout.
 
 | KV | Engine | Matches | Top-1 | Mean KLD | p99 KLD | PPL / base |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | FP16 | `f1b3a4c4e` | 22,795 | 89.39% | 0.14432 | 2.7655 | 1.02307 |
+| INT8 | `7fe22d3af` | 22,711 | 89.06% | 0.16250 | 3.2598 | 1.02349 |
 | FP8 | `6f03950e3` | 22,612 | 88.67% | 0.16968 | 3.3533 | 1.02347 |
+| NVFP4 | `7fe22d3af` | 22,265 | 87.31% | 0.20445 | 3.8040 | 0.99148 |
 
-FP8 minus FP16, with one paired standard error from 2,000 bootstrap samples of whole chunks
-(seed 0), was −0.72 ± 0.27 percentage points for top-1, +0.02536 ± 0.00874 for mean KLD and
-+0.00040 ± 0.00804 for the PPL ratio. Both top-1 and KLD moved outside the paired error bar.
+Each difference below subtracts FP16. The uncertainty is one paired standard error from
+2,000 bootstrap samples of whole chunks (seed 0).
 
-To repeat, use the Q6_K command above with separate log directories. Pass `--kv fp16` or
-`--kv fp8` and `--expert-cache 3608` after `--`. The FP16 run used auto sizing, which gave
-the same per-layer counts as the explicit FP8 run. Both started with 697 peer experts and
+| KV | Top-1 change (percentage points) | Mean KLD change | PPL ratio change |
+| --- | ---: | ---: | ---: |
+| INT8 | −0.33 ± 0.26 | +0.01818 ± 0.00809 | +0.00042 ± 0.00824 |
+| FP8 | −0.72 ± 0.27 | +0.02536 ± 0.00874 | +0.00040 ± 0.00804 |
+| NVFP4 | −2.08 ± 0.24 | +0.06013 ± 0.00819 | −0.03159 ± 0.00946 |
+
+NVFP4 saved 736 bytes per sparse row but lost 530 top-1 matches. Its lower PPL reflects
+the likelihood of the recorded next tokens. On the 2,835 predictions where FP16 gave the
+recorded token a negative log likelihood above 10, NVFP4 reduced total negative log likelihood
+by 917.32. It increased the total by 117.49 on the remaining 22,665 predictions. This split
+uses the FP16 result to select the groups. It describes this sample only.
+
+To repeat, use the Q6_K command above with separate log directories. Pass `--kv MODE`
+and `--expert-cache 3608` after `--`, using the lowercase format name for MODE.
+The FP16 run used auto sizing, which gave the same per-layer counts as the explicit
+compressed runs. All started with 697 peer experts and
 allowed promotions. Check the chunk, position, target, reference NLL and reference top pick
-in both `rows.tsv` files before pairing. This checks short chunks, not long-context retrieval.
+in both `rows.tsv` files before pairing. These checks cover short chunks. Long-context retrieval needs separate testing.
+
+### Sparse cache timing with DFly2.1
+
+On an RTX 5090 at 475 W, `hy4flash_kernels_parity` at `795df0e85` timed 200 calls
+with 32 heads and 2,048 selected cells. Each entry gives microseconds per attention call
+and effective GB/s counting each unique cache row once across the heads and queries.
+Compressed rows saved capacity but took longer to read and decode in this test.
+
+| KV | One query (µs, GB/s) | Two queries (µs, GB/s) | Six queries (µs, GB/s) |
+| --- | ---: | ---: | ---: |
+| FP16 | 15.97, 148 | 27.56, 86 | 46.84, 50 |
+| INT8 | 16.79, 86 | 28.38, 51 | 49.44, 29 |
+| FP8 | 17.15, 78 | 27.62, 49 | 48.60, 28 |
+| NVFP4 | 17.46, 49 | 28.55, 30 | 51.34, 17 |
+
+The end-to-end runs at `7fe22d3af` added an RTX 5060 Ti at 180 W with 861 peer
+experts. Each process used 3,731 primary copies and live promotions. Use a fresh
+log directory per run. The FP16 rows bracketed a separate scheduling experiment.
+Generated lengths and accepted drafts varied, so the single compressed runs do
+not establish a throughput gain.
+
+```sh
+bin/basalt-bench --model Hy4.1-flash-Q6_K.basalt --gpu 0,1 --gpu-mode peer \
+    -t conv,prose --spec 8 --seed 1 --logs run-int8 -o json -- --suffix-draft 0 \
+    --pool-workers 15 --peer-reserve-mib 768 --vram-reserve-mib 768 --kv int8 --expert-cache 3731
+```
+
+| KV | Conversation tok/s | ms/window | passes/s | Prose tok/s | ms/window | passes/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 run 1 | 51.01 | 35.65 | 28.05 | 56.68 | 26.80 | 37.31 |
+| FP16 run 2 | 49.18 | 36.08 | 27.71 | 53.87 | 26.68 | 37.49 |
+| INT8 | 49.07 | 35.70 | 28.01 | 54.29 | 27.23 | 36.72 |
+| FP8 | 48.82 | 37.41 | 26.73 | 52.92 | 26.40 | 37.88 |
+| NVFP4 | 50.72 | 37.55 | 26.63 | 55.25 | 26.78 | 37.34 |
 
 ### Checking DFly2.1 at long context
 
