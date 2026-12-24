@@ -209,6 +209,40 @@ class StreamingSession(unittest.TestCase):
         self.assertEqual([list(r[0]) for r in engine.requests],
                          [[ord("A")], [ord("A"), *list(tok.encode("one")), ord("B")]])   # A, the reply, then B
 
+    def test_an_ids_session_refuses_string_stops(self):
+        svc, tok, engine = service("one")
+        stream = InputStream()
+        stream.push([ord("A")])
+        stream.close()
+        with self.assertRaises(ValueError) as cm:
+            self.events(svc, stream, sampling={"stop": ["ne"]})
+        self.assertIn("string stops", str(cm.exception))
+        self.assertEqual(engine.requests, [])           # refused before the chunk generates
+
+    def test_an_ids_chunk_cannot_add_a_string_stop(self):
+        svc, tok, engine = service("one")
+        stream = InputStream()
+        stream.push(StreamingInput([ord("A")], {"stop": ["ne"]}))
+        stream.close()
+        with self.assertRaises(ValueError) as cm:
+            self.events(svc, stream)
+        self.assertIn("string stops", str(cm.exception))
+        self.assertEqual(engine.requests, [])
+
+    def test_a_text_session_carries_only_the_visible_reply_past_a_stop(self):
+        tok = ByteTokenizer()
+        engine = SessionEngine(tok, ["one", "two"], max_context=4096)
+        svc = build(tok, engine)
+        stream = InputStream()
+        stream.push("A")
+        stream.push("B")
+        stream.close()
+        evs = self.events(svc, stream, sampling={"stop": ["ne"]}, session="s")
+        # "ne" cuts "one" to the visible "o"; the continuation carries "o", not the stopped "one"
+        self.assertEqual("".join(x for kind, x in evs if kind == "piece"), "otwo")
+        self.assertEqual([list(r[0]) for r in engine.requests],
+                         [list(tok.encode("A")), list(tok.encode("AoB"))])
+
     def test_a_mixed_session_is_refused(self):
         svc, tok, engine = service()
         stream = InputStream()

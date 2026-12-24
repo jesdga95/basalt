@@ -20,6 +20,7 @@ from typing import Iterator
 from serve.prompt import CTX_SLACK, PromptText
 from serve.protocol import InputStream, StreamingInput, StreamCancelled, StreamTimeout
 from serve.service_core import QUEUE_BEAT_S
+from serve.util.text import stop_strings
 
 INPUT_BEAT_S = QUEUE_BEAT_S      # a session waiting for its next input chunk keeps the stream alive this often
 ENDED = ("cancel", "error", "disconnect")     # a chunk that ends this way ends the session
@@ -60,6 +61,13 @@ class ServiceStream:
                 mode = "ids" if isinstance(prompt, list) else "text"
             elif (mode == "ids") != isinstance(prompt, list):
                 raise ValueError("a streaming session's chunks are text or token ids, not both")
+            if mode == "ids":
+                # a string stop cuts the visible text at a character boundary that need not fall on a token
+                # boundary; the ids that continue the session cannot represent that prefix exactly, so an ids
+                # session does not take string stops. the terminal stop ids still end each chunk.
+                if stop_strings(sampling) or stop_strings(chunk.sampling):
+                    raise ValueError("a token-id session does not take string stops: a stop can cut a token, "
+                                     "and the session continues with token ids")
             cap = max_new
             own = chunk.sampling
             if own is not None:

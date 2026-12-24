@@ -43,7 +43,10 @@ check that both pages still render.
   `Content-Length` - and each chunk continues the session's context while the session generates; the body's
   end ends the input. The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
   at each chunk's end, `{"done": ...}` for the session); `"stream": false` answers the whole session as one
-  JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing.
+  JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing. A token-id
+  session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with
+  token ids, which cannot represent that prefix exactly - such a request is refused. The model's own end
+  tokens still end each chunk, and text sessions take string stops as `/v1/completions` does.
 
   ```bash
   { printf '%s\n' '{"max_tokens": 64}'
