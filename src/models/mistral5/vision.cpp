@@ -342,14 +342,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     vision::Image img;
     std::vector<uint8_t> alpha;
     if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return false;
-    if (!alpha.empty()) {   // a transparent picture over white, as PIL's paste with its alpha as the mask
-        for (size_t i = 0; i < alpha.size(); ++i)
-            for (int c = 0; c < 3; ++c) {
-                const int a = alpha[i], s = img.rgb[i * 3 + c];
-                const int t = 255 * (255 - a) + s * a + 128;
-                img.rgb[i * 3 + c] = (uint8_t) (((t >> 8) + t) >> 8);
-            }
-    }
+    vision::over_white(img, alpha);
     const ImagePlan p = plan_image(img.w, img.h, impl_->image);
     std::vector<float> planar;
     preprocess(img, p, planar);
