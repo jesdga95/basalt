@@ -85,20 +85,24 @@ function downloadBlock(model) {
 
 function card(model) {
   const packs = model.packs || [];
+  const kind = KIND[model.type] ? BTI18N.t(KIND[model.type]) : model.type;
+  const context = ctx(model.maxContext);
+  const inputs = (model.input || []).map(i => INPUT[i] ? BTI18N.t(INPUT[i]) : i).join(" · ");
   const badge = model.downloaded
     ? `<span class="mstate done">${esc(BTI18N.t('models.badgeDownloaded'))}</span>`
     : `<span class="mstate">${esc(BTI18N.t('models.badgeNotDownloaded'))}</span>`;
-  const live = packs.some(p => loaded.has(p.alias)) ? `<span class="mstate hot">${esc(BTI18N.t('ui.loaded'))}</span>` : "";
-  const inputs = (model.input || []).map(i => INPUT[i] ? BTI18N.t(INPUT[i]) : i).join(" · ");
-  const spec = [[BTI18N.t('models.fType'), esc(KIND[model.type] ? BTI18N.t(KIND[model.type]) : model.type)],
-    [BTI18N.t('models.fContext'), esc(ctx(model.maxContext))]];
+  const isLive = packs.some(p => loaded.has(p.alias));
+  const live = isLive ? `<span class="mstate hot">${esc(BTI18N.t('ui.loaded'))}</span>` : "";
+  const sub = [kind, context, model.drafter].filter(Boolean)
+    .map(v => `<span>${esc(v)}</span>`).join(`<i class="msep" aria-hidden="true">·</i>`);
+  const spec = [[BTI18N.t('models.fType'), esc(kind)], [BTI18N.t('models.fContext'), esc(context)]];
   if (model.drafter) spec.push([BTI18N.t('models.fDrafter'), esc(model.drafter)]);
   if (inputs) spec.push([BTI18N.t('models.fInputs'), esc(inputs)]);
   if (model.precision) spec.push([BTI18N.t('models.fPrecision'),
     `<a href="${esc(DOCS_BLOB + model.precision)}" target="_blank" rel="noopener">${esc(BTI18N.t('models.docs'))}</a>`]);
   if (model.pack) spec.push([BTI18N.t('models.fPack'),
     `<a href="${esc(model.pack)}" target="_blank" rel="noopener">${esc(BTI18N.t('models.repo'))}</a>`]);
-  const specHtml = spec.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("");
+  const specHtml = spec.map(([k, v]) => `<div class="mcell"><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("");
   const rows = packs.map(p => `<div class="mpack">
       <span class="mfile">${esc(p.alias || p.file)}</span>
       <span class="mtag${p.registered ? "" : " dim"}">${esc(BTI18N.t(p.registered ? 'models.config' : 'models.onDisk'))}</span>
@@ -106,8 +110,8 @@ function card(model) {
       <span class="mmeta">${esc(p.file)}${p.size != null ? ` · ${esc(gib(p.size))}` : ""}</span>
     </div>`).join("");
   const why = packs.map(p => p.alias && serveErr[p.alias]).find(Boolean);
-  return `<details class="mcard" role="listitem" data-model="${esc(model.id)}"${expanded.has(model.id) ? " open" : ""}>
-    <summary class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="mflags">${badge}${live}</div></summary>
+  return `<details class="mcard" role="listitem"${isLive ? ' data-live="1"' : ""} data-model="${esc(model.id)}"${expanded.has(model.id) ? " open" : ""}>
+    <summary class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="msub">${sub}</div><div class="mflags">${badge}${live}</div></summary>
     <dl class="mspec">${specHtml}</dl>
     <div class="mbody">${rows || `<p class="mempty">${esc(BTI18N.t('models.noPack'))}</p>`}</div>
     ${why ? `<p class="mfail">${esc(BTI18N.t('models.serveFailed', { why }))}</p>` : ""}
