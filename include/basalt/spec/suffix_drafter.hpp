@@ -80,6 +80,11 @@ public:
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
                        const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false) const;
 
+    /// Reordered fields from the prompt, when three completed reply rows agree on one mapping.
+    /// A control token has no bytes. The encoder uses only immutable tables and local scratch.
+    int propose_fields(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
+                       const std::function<bool(std::string_view, std::vector<int32_t>&)>& encode) const;
+
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }

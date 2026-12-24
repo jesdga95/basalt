@@ -26,4 +26,7 @@ void chunk(const Bank& bank, int device, int adapter, std::span<const Step> step
 /// The id of the adapter called `name` in `bank` (null: an engine without any): ModelSession::adapter_id.
 uint64_t id_of(const Bank* bank, const std::string& name, bool& known);
 
+/// Whether the adapter with `id` in `bank` applies only to decode: ModelSession::adapter_decode_only.
+bool decode_only_of(const Bank* bank, uint64_t id);
+
 }  // namespace basalt::adapter

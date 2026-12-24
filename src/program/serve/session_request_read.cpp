@@ -231,7 +231,7 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
     // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
-    if (fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
+    if (fw <= 1 && !req_decode_only && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
         next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
         fold_p0 = at;
         at = to;
@@ -240,8 +240,9 @@ Flow SessionRequest::read_to(int64_t to) {
     const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
-        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
-                                                      runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
+        if (batch && !req_decode_only &&
+            (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                                             runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;

@@ -17,7 +17,7 @@ int SessionRuntime::init_before_input() {
     const bool wide_solo = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
                            lookup >= basalt::spec::DraftPolicy::kMaxT &&
                            session().measured_rounds() && session().copy_drafts();
-    lookup_prompt_numbers = wide_solo && !o.reproducible;
+    lookup_prompt_rows = wide_solo && !o.reproducible;
     policy.emplace(lookup, 0.03, timed, off_card, wide_solo);
     bpolicy.emplace(lookup, 0.03, timed, off_card, wide_solo);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());

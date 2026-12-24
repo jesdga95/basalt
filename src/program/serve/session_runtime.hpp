@@ -109,6 +109,8 @@ public:
     void kv_ceiling_note() override;
     bool slot_logit_bias() override { return sessions_[0]->slot_logit_bias(); }
     uint64_t adapter_id(const std::string& name, bool& known) override { return sessions_[0]->adapter_id(name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return sessions_[0]->adapter_decode_only(id); }
+    bool restore_slot_checkpoint(int b, const ConvCheckpoint& c) override;
     LookupCounts lookup_counts() override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->expert_map(total, homes, routed);
@@ -375,7 +377,8 @@ private:
     Flow complete_begin() override;
     Flow make_room() override;
     bool release_room() override;
-    void set_adapter() override { rt_.session().set_adapter(want_adapter); }
+    void set_adapter(uint64_t id) override { rt_.session().set_adapter(id); }
+    bool capture_neutral_snap(int64_t to, ConvCheckpoint& out) override;
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;

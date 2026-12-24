@@ -52,21 +52,23 @@ __device__ __forceinline__ void dq_bfly(float* v, int step = 1) {
 
 // The shared half of states8 for the four states a warp needs: B = 0 is the states 0..3 of the row group 16 n8 + g,
 // B = 1 the states 4..7 of 16 n8 + 8 + g.  st[i] is states8's st[4 B + i].  For PAIR1 only the odd entries are used.
-template<int K2, int N, int B>
+template<int K2, int N, int B, int W>
 __device__ __forceinline__ void states4(const uint32_t* __restrict__ tile, int lane, uint32_t (&st)[4]) {
     const int e0 = step_end_of<K2, N>(8 * lane - 1);
     constexpr int kEnd[8] = {step_end_of<K2, N>(0), step_end_of<K2, N>(1), step_end_of<K2, N>(2), step_end_of<K2, N>(3),
                              step_end_of<K2, N>(4), step_end_of<K2, N>(5), step_end_of<K2, N>(6), step_end_of<K2, N>(7)};
     if constexpr (N > 0) {
         st[0] = st[2] = 0;
-        if constexpr (kEnd[7] - kEnd[1] + 16 <= 32) {
+        constexpr uint32_t mask = (1u << W) - 1u;
+        static_assert(kEnd[4 * B + 3] - kEnd[4 * B + 1] + W <= 32);
+        if constexpr (kEnd[7] - kEnd[1] + W <= 32) {
             const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
-            st[1] = (v >> (kEnd[7] - kEnd[4 * B + 1])) & 0xffffu;
-            st[3] = (v >> (kEnd[7] - kEnd[4 * B + 3])) & 0xffffu;
+            st[1] = (v >> (kEnd[7] - kEnd[4 * B + 1])) & mask;
+            st[3] = (v >> (kEnd[7] - kEnd[4 * B + 3])) & mask;
         } else {
             const uint32_t v = window32<K2, N>(tile, e0 + kEnd[4 * B + 3]);
-            st[1] = (v >> (kEnd[4 * B + 3] - kEnd[4 * B + 1])) & 0xffffu;
-            st[3] = v & 0xffffu;
+            st[1] = (v >> (kEnd[4 * B + 3] - kEnd[4 * B + 1])) & mask;
+            st[3] = v & mask;
         }
     } else if constexpr (kEnd[7] - kEnd[0] + 16 <= 32) {
         const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
@@ -99,7 +101,7 @@ static_assert(8 * kDqHalfK * sizeof(__half) <= kDqSmem, "the fp16 staging layout
 // 2. Each thread reads 16 rows of one input column, runs the outputs' stages 1..4 in registers and 5..7 in three
 //    shuffles, scales, and stores fp16 into the shared staging layout.
 // 3. Consecutive lanes read 8 halfs each (one uint4) of four rows and write them with 16-byte stores.
-template<int K2, int N>
+template<int K2, int N, int W>
 __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb, float* __restrict__ sm) {
     const uint32_t* __restrict__ w = M.w;
     const __half* __restrict__ suh = M.suh;
@@ -114,8 +116,8 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb, float* __rest
     for (int kt = 0; kt < 8; ++kt) {
         const uint32_t* tp = w + band_words<K2, N>(8 * nb + n8, kt_n) + (size_t) (8 * kb + kt) * tile_stride<K2, N>();
         uint32_t s0[4];
-        if (b) states4<K2, N, 1>(tp, lane, s0);
-        else states4<K2, N, 0>(tp, lane, s0);
+        if (b) states4<K2, N, 1, W>(tp, lane, s0);
+        else states4<K2, N, 0, W>(tp, lane, s0);
 #pragma unroll
         for (int h8 = 0; h8 < 2; ++h8) {
             float a, c;
@@ -241,14 +243,14 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb, float* __rest
     }
 }
 
-template<int K2, int N>
+template<int K2, int N, int W = 16>
 __global__ void exl3_dequant_kernel(DqArgs a) {
     __shared__ __align__(16) float sm[kDqSmemF];
     int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
     while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
     const DqMat& M = a.m[i];
     const int idx = (int) blockIdx.x - M.base;
-    exl3_dequant_stage<K2, N>(M, idx % M.nkb, idx / M.nkb, sm);
+    exl3_dequant_stage<K2, N, W>(M, idx % M.nkb, idx / M.nkb, sm);
 }
 
 }  // namespace
