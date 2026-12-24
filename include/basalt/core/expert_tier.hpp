@@ -748,6 +748,7 @@ private:
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
+    bool ram_held_ = false;                 ///< a layer holds RAM places: cover_ > 0, or a peerless layer its own
     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty

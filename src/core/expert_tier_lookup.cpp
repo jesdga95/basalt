@@ -234,13 +234,8 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
 }
 
 uint64_t ExpertTier::ram_bytes() const {
-    if (ram_.empty() || cover_ <= 0) return 0;
-    uint64_t n = 0;
-    for (int l = 0; l < n_layers_; ++l)
-        n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                 ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + ((!spare_.empty() && spare_[(size_t) l] >= 0) ? 1 : 0)) *
-                       s_.layers[(size_t) l].blob_bytes;
+    uint64_t n = 0;   // every layer's span as allocated: a peerless layer's own places, and a swap's spare while it is out
+    for (const core::RamAllocation& a : ram_allocations_) n += a.bytes();
     return n;
 }
 
