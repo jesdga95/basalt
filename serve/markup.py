@@ -35,10 +35,37 @@ def _line_start(text: str, at: int) -> bool:
     return not text[start:at].strip(" \t")
 
 
+def _advance_code_span(text: str, start: int, end: int, span: int, tick_run: int) -> tuple[int, int]:
+    """Update inline Markdown code-span state over `text[start:end]`.
+    `span` is the delimiter length of the open span (0 when outside one); `tick_run` carries a trailing backtick run
+    across chunk boundaries so split delimiters such as double backticks match as one run."""
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch == "\n":
+            if tick_run:
+                span = tick_run if span == 0 else (0 if tick_run == span else span)
+                tick_run = 0
+            span = 0
+            i += 1
+        elif ch == "`":
+            tick_run += 1
+            i += 1
+        else:
+            if tick_run:
+                span = tick_run if span == 0 else (0 if tick_run == span else span)
+                tick_run = 0
+            i += 1
+    return span, tick_run
+
+
 def _inline_backticks(text: str, at: int) -> bool:
-    """True when `at` sits inside an unclosed inline backtick span on its line."""
+    """True when `at` sits inside an unclosed inline Markdown backtick span on its line."""
     nl = text.rfind("\n", 0, at)
-    return text.count("`", nl + 1, at) % 2 == 1
+    span, run = _advance_code_span(text, nl + 1, at, 0, 0)
+    if run:
+        span = run if span == 0 else (0 if run == span else span)
+    return span != 0
 
 
 def _last_opener(text: str, needle: str, start: int, end: int) -> int:
@@ -125,8 +152,10 @@ class ToolMarkupHold:
         self.sent: list[str] = []
         self.prev = ""                     # the last characters sent (a line start at the reply's start)
         self.fences = 0                    # ``` marks sent so far
-        self._line_ticks = 0               # ` marks sent since the last newline
-        self._probing = False              # mid-line <tool_call> held until we know if DSML follows
+        self._code_span = 0                # open inline backtick delimiter length on this line (0: outside)
+        self._tick_run = 0                 # trailing backtick count carried across chunk boundaries
+        self._probing = False              # possible <tool_call> held until confirmed as line-start or DSML
+        self._probe_line_start = False     # True when the probed opener began at a line start
         self.calls = False                 # a tool call came out: the reply does not end in dead markup
 
     @property
@@ -154,37 +183,104 @@ class ToolMarkupHold:
             self.sent.append(ev.text)
             self.prev = (self.prev + ev.text)[-16:]
             self.fences += ev.text.count("```")
-            nl = ev.text.rfind("\n")
-            if nl >= 0:
-                self._line_ticks = ev.text.count("`", nl + 1)
-            else:
-                self._line_ticks += ev.text.count("`")
+            self._code_span, self._tick_run = _advance_code_span(
+                ev.text, 0, len(ev.text), self._code_span, self._tick_run)
         return ev
 
-    def _opener(self, text: str) -> tuple[int, bool]:
-        """(at, probing) for a call opener outside a fence in `text`, or (-1, False).  `probing` is True for a mid-line
-        `<tool_call>` outside inline backticks whose following text may still turn out to be DSML."""
+    def _in_code_span_at(self, text: str, at: int) -> bool:
+        span, run = _advance_code_span(text, 0, at, self._code_span, self._tick_run)
+        if run:
+            span = run if span == 0 else (0 if run == span else span)
+        return span != 0
+
+    def _opener(self, text: str) -> tuple[int, bool, bool]:
+        """(at, probing, line_start) for a call opener outside a fence in `text`, or (-1, False, False).
+        `probing` is True for a partial `<tool_call>` suffix across chunks or a mid-line `<tool_call>` outside inline
+        backticks whose following text may still turn out to be DSML."""
         if "<" not in text:
-            return -1, False
+            return -1, False, False
         for m in _OPENER.finditer(text):
             at = m.start()
             if (self.fences + text.count("```", 0, at)) % 2 != 0:
                 continue
             seen = self.prev + text[:at] if at else self.prev
             if _line_start(seen, len(seen)):
-                return at, False
+                return at, False, True
             if m.group() != CALL_START:
                 continue
-            nl = text.rfind("\n", 0, at)
-            ticks = text.count("`", nl + 1, at) if nl >= 0 else self._line_ticks + text.count("`", 0, at)
-            if ticks % 2 != 0:
+            if self._in_code_span_at(text, at):
                 continue
             after = text[at + len(CALL_START):].lstrip()
             if after.startswith(_DSML):
-                return at, False
+                return at, False, False
             if _DSML.startswith(after):
-                return at, True
-        return -1, False
+                return at, True, False
+        max_p = min(len(CALL_START) - 1, len(text))
+        for k in range(max_p, 0, -1):
+            if not text.endswith(CALL_START[:k]):
+                continue
+            at = len(text) - k
+            if (self.fences + text.count("```", 0, at)) % 2 != 0:
+                continue
+            seen = self.prev + text[:at] if at else self.prev
+            if _line_start(seen, len(seen)):
+                return at, True, True
+            if not self._in_code_span_at(text, at):
+                return at, True, False
+        return -1, False, False
+
+    def _clear_held(self) -> None:
+        self.held = []
+        self.closed = False
+        self._probing = False
+        self._probe_line_start = False
+        self._text_parts.clear()
+        self._close_tail = ""
+
+    def _push_content(self, text: str, out: list) -> None:
+        while text:
+            if not self.held:
+                at, probing, line_start = self._opener(text) if self.armed else (-1, False, False)
+                if at < 0:
+                    out.append(self._send(Event("content", text)))
+                    return
+                if at:
+                    out.append(self._send(Event("content", text[:at])))
+                text = text[at:]
+                self._probing = probing
+                self._probe_line_start = line_start
+            self.held.append(Event("content", text))
+            self._text_parts.append(text)
+            if self._probing:
+                held = self.text
+                if len(held) < len(CALL_START):
+                    if CALL_START.startswith(held):
+                        return
+                elif held.startswith(CALL_START):
+                    if self._probe_line_start:
+                        self._probing = False
+                    else:
+                        after = held[len(CALL_START):].lstrip()
+                        if after.startswith(_DSML):
+                            self._probing = False
+                        elif _DSML.startswith(after):
+                            return
+                if self._probing:
+                    nxt = held.find("<", 1)
+                    if nxt < 0:
+                        out += self.release()
+                        return
+                    self._clear_held()
+                    out.append(self._send(Event("content", held[:nxt])))
+                    text = held[nxt:]
+                    continue
+            if not self.closed:                         # until a closer arrives the block is open: held, no scan
+                near = self._close_tail + text
+                self.closed = CALL_END in near or FUNC_END in near
+                self._close_tail = near[-_CLOSE_TAIL:]
+            if self.closed and text.strip() and dead_markup_tail(self.text) is None:
+                out += self.release()                   # text after the block: the reply goes on
+            return
 
     def push(self, evs: list) -> list:
         out = []
@@ -196,33 +292,11 @@ class ToolMarkupHold:
                 out.append(ev)
                 continue
             text = ev.text or ""
-            if not self.held:
-                at, probing = self._opener(text) if self.armed and text else (-1, False)
-                if at < 0:
+            if not text:
+                if not self.held:
                     out.append(self._send(ev))
-                    continue
-                if at:
-                    out.append(self._send(Event("content", text[:at])))
-                ev, text = Event("content", text[at:]), text[at:]
-                self._probing = probing
-            self.held.append(ev)
-            if text:
-                self._text_parts.append(text)
-            if self._probing:
-                after = self.text[len(CALL_START):].lstrip()
-                if after.startswith(_DSML):
-                    self._probing = False
-                elif not _DSML.startswith(after):
-                    out += self.release()
-                    continue
-                else:
-                    continue
-            if not self.closed:                         # until a closer arrives the block is open: held, no scan
-                near = self._close_tail + text
-                self.closed = CALL_END in near or FUNC_END in near
-                self._close_tail = near[-_CLOSE_TAIL:]
-            if self.closed and text.strip() and dead_markup_tail(self.text) is None:
-                out += self.release()                   # text after the block: the reply goes on
+                continue
+            self._push_content(text, out)
         return out
 
     def split(self, at: int) -> list:
@@ -246,17 +320,14 @@ class ToolMarkupHold:
         return out
 
     def release(self) -> list:
-        evs, self.held, self.closed, self._probing = self.held, [], False, False
-        self._text_parts.clear()
-        self._close_tail = ""
+        evs = self.held
+        self._clear_held()
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
         """The held text, dropped: the reply's end is written again in its place."""
         text = self.text
-        self.held, self.closed, self._probing = [], False, False
-        self._text_parts.clear()
-        self._close_tail = ""
+        self._clear_held()
         return text
 
     def reply_text(self) -> str:
