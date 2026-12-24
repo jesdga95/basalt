@@ -332,7 +332,7 @@ class ServicePrompt:
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
         img_counts = tuple(r for r in results if isinstance(r, int)) if images else None
-        if type(self).encode_prompt is ServicePrompt.encode_prompt and "encode_prompt" not in self.__dict__:
+        if media and type(self).encode_prompt is ServicePrompt.encode_prompt and "encode_prompt" not in self.__dict__:
             return self._encode_prompt_cached(messages, tools, kwargs, spliced, force, img_counts)
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
