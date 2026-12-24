@@ -1,7 +1,8 @@
 // include/basalt/program/model_registry.hpp - the one table that names every supported model and says what a pack holds.
 //
 // A pack is identified from what every pack carries: its architecture and the shape in its GGUF metadata (layers, width,
-// routed experts), and its quant from the tensor formats it stores (the routed experts' format from experts.layout, else
+// routed experts), with an optional HF config dimension to distinguish releases sharing a shape.
+// Its quant comes from the tensor formats it stores (the routed experts' format from experts.layout, else
 // the dense weights'). The UD packs quantize their blocks by difficulty, so their experts hold several types and no one
 // type names them: such a pack takes its quant from the UD tag in its name ("Model UD-IQ2_XS" is IQ2_XS),
 // the tag the converter read off the source GGUF's file name, and a mix with no tag and no majority type is "Unknown".
@@ -41,6 +42,8 @@ struct ModelShape {
     int64_t layers, width, experts;
     const char* community_kv;   ///< the KV format a community row passes when the model takes no int8; empty: int8
     const char* alt_arch;       ///< a second general.architecture the same pack family carries, or nullptr
+    const char* config_key = nullptr;  ///< Additional dimension in hf_config. Put specific rows before fallbacks.
+    int64_t config_value = 0;
 };
 
 /// Sets the models the registry knows (the array must outlive the program); a second call replaces the first.

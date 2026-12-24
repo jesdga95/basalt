@@ -136,6 +136,10 @@ PackIdentity identify_pack_meta(const core::Json& meta, const std::string& exper
         if (!shape_matches(e.layers, *kv, p + "block_count") || !shape_matches(e.width, *kv, p + "embedding_length") ||
             !shape_matches(e.experts, *kv, p + "expert_count"))
             continue;
+        if (e.config_key) {
+            const core::Json* config = meta.get("hf_config");
+            if (!config || kv_int(*config, e.config_key) != e.config_value) continue;
+        }
         id.known = true;
         id.model = e.model;
         id.community_kv = e.community_kv;
