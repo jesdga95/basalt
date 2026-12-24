@@ -199,7 +199,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         std::exit(1);
     }
     std::memcpy(L.tm, maps, sizeof L.tm);
-    L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
+    L.nu = up_q8_inline(a) ? CN_MIN_NU : 0;   // whole q8_1 blocks
     launch_pdl(kKernels[a.i8_down != nullptr ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();

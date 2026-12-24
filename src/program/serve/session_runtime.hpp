@@ -108,6 +108,9 @@ public:
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override;
     bool slot_logit_bias() override { return sessions_[0]->slot_logit_bias(); }
+    uint64_t adapter_id(const std::string& name, bool& known) override { return sessions_[0]->adapter_id(name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return sessions_[0]->adapter_decode_only(id); }
+    bool restore_slot_checkpoint(int b, const ConvCheckpoint& c) override;
     LookupCounts lookup_counts() override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->expert_map(total, homes, routed);
@@ -118,11 +121,11 @@ public:
     // session_write.cpp
     std::vector<CardFacts> card_facts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
+                 const std::vector<ConvCheckpoint>& cks, uint64_t adapter, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
+                            const std::vector<ConvCheckpoint>& cks, uint64_t adapter, std::string& e, bool* failed = nullptr);
     bool writes_beside(const basalt::core::ConversationSource& src) const;
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
@@ -134,18 +137,27 @@ public:
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
     /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
+                        const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(size_t held, int64_t kept) override;
-    bool park_untiered();
+    bool park_untiered(bool handoff);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
     int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
-    bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
-    bool slot_copy_possible(int b, int64_t positions) override {
-        return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+    bool slots_copy_checkpoints() const override {
+        return sessions_[0]->copies_cells() || (conversations && conversations->enabled());
+    }
+    bool slots_share_prefixes() const override {
+        return slots_copy_checkpoints() && sessions_[0]->shares_prompt_prefixes();
+    }
+    bool slot_copy_possible(int b, int64_t positions) override;
+    bool checkpoint_copies(int b, int64_t positions) const override {
+        if (b < 0 || (size_t) b >= bs.size() || bs.size() <= 1 || bs[(size_t) b].swapped || positions <= 0) return false;
+        const auto& src = *sessions_[(size_t) b];
+        return sessions_[b == 0 ? 1 : 0]->can_copy_cells_from(src, positions) ||
+               (conversations && conversations->enabled() && src.cells_bytes(positions) > 0);
     }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
@@ -163,6 +175,9 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
+    bool pool_trim_partials(int b);
+    bool release_partials(int b);
+    basalt::model::Result pool_admit(int b, int64_t positions);
     basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;
@@ -355,6 +370,9 @@ public:
 
 private:
     Flow prepare_image() override;
+    void shift_media(int64_t delta) override {
+        for (Block& b : blocks_) b.at += delta;
+    }
     int64_t held_tokens();
     std::string rows_needed(int64_t from) const;
     Flow admit_room() override;
@@ -362,7 +380,8 @@ private:
     Flow complete_begin() override;
     Flow make_room() override;
     bool release_room() override;
-    void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
+    void set_adapter(uint64_t id) override { rt_.session().set_adapter(id); }
+    bool capture_neutral_snap(int64_t to, ConvCheckpoint& out) override;
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
@@ -380,6 +399,7 @@ private:
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
+    int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
     DoneCounts done_counts() override;
     void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
     void progress_line(const char* tag, int64_t at_pos);

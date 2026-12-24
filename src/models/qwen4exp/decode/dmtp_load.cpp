@@ -306,8 +306,10 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     const int NT = (int) c_.targets.size(), groups = (int) (N / c_.conv_group), B = c_.block, R = kTapRows;
     big_ = wf == DmtpWeights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
     small_ = wf == DmtpWeights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
-    std::vector<uint8_t> host((size_t) section.bytes);
-    if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    std::vector<uint8_t> local;
+    if (!section.held && !read_range(section, local, err)) return false;
+    const auto& host = section.held ? *section.held : local;
+    if (host.size() != section.bytes) { err = "dmtp: wrong section size"; return false; }
     bool ok = true;
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     if (wf == DmtpWeights::Bf16) {
@@ -475,8 +477,8 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     if (!err.empty()) return false;
     pred_ = pred;
     succ_ = succ;
-    host.clear();
-    host.shrink_to_fit();
+    local.clear();
+    local.shrink_to_fit();
     if (q8d != nullptr) {
         cudaFree(q8d);
         q8d = nullptr;

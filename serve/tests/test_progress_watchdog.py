@@ -520,7 +520,7 @@ class BatchReaderTest(unittest.TestCase):
 
     def test_bt_across_the_old_deadline_then_a_short_idle_completes(self):
         clock = FakeClock()
-        q = IdleThenQueue(["BT 0 90", "BDONE 0 10 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
+        q = IdleThenQueue(["BT 0 90", "BDONE 0 1 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
         e = self._engine(q)
         e.batch_progress = 0.0                 # the per-request clock.window(), not shared progress, must clear the latch
         with mock.patch("time.monotonic", clock):

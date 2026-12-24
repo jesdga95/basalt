@@ -14,6 +14,7 @@ int Prefill::Run::Chunk::finish() {
     if (!ple_land()) return -1;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
     if (issuer.joinable()) {
         issuer.join();
+        if (!seq.empty() && !wait_issued(seq.size() - 1)) return -1;
         owner.stats_.ms_experts_host += iss_ms;
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;

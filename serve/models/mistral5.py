@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -31,6 +32,8 @@ RESULTS, RESULTS_END = "[TOOL_RESULTS]", "[/TOOL_RESULTS]"
 SETTINGS, SETTINGS_END = "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
 THINK, THINK_END = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
+_CALL, _ARGS = "\U000F2700", "\U000F2701"  # Detokenizer marks only the control IDs
+_EMBEDDED_CALL = re.compile(_CALL + r"\s*[\w.-]+\s*" + _ARGS)
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
 TURN_JOIN = "\n\n"                    # between the texts of consecutive messages of one role
@@ -205,18 +208,28 @@ def _finite_number(raw: str) -> float:
     return value
 
 
+def _unmark(text: str) -> str:
+    return text.replace(_CALL, CALL).replace(_ARGS, ARGS)
+
+
 class Mistral5Parser:
     """Incremental parser of the model's text. `state` is "reasoning", "content" or "call". The model opens its thinking
     with [THINK] and closes it with [/THINK]; a call is [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object,
     up to the next call or the reply's end. Text that may still grow into a marker is held back."""
 
-    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True, *, marked: bool = False):
         self.state = "content"
         self.buf = ""
+        self._opener, self._separator = (_CALL, _ARGS) if marked else (CALL, ARGS)
+        # A marked opener is one control character. A literal '[' already belongs to the arguments.
+        self._call_hold = () if marked else _CALL_HOLD
+        self.tools_offered = bool(tools)  # none offered: a call is text as written
         self.stream_tools = stream_tools
         self.call: ToolCall | None = None
         self.name_done = False
+        self.call_retry_prompt: str | None = None
         self._args: list[str] = []
+        self._pending: tuple[str, list[str]] | None = None
         self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
         self._esc = False
         self.lead = True                  # nothing of the answer written yet: leading newlines are format
@@ -229,23 +242,52 @@ class Mistral5Parser:
             if not text:
                 return
             self.lead = False
-        out.append(Event(kind, text))
+        out.append(Event(kind, _unmark(text)))
+
+    def pending_tool_call(self, limit: int) -> dict | None:
+        """The monitor can read the tail while the parser buffers the call. Only _end_call validates it."""
+        pending = self._pending
+        if pending is None:
+            return None
+        name, pieces = pending
+        if not pieces:
+            return None
+        # Pieces are only appended. Read one extra character to detect truncation without joining the whole call.
+        tail, left = [], limit + 1
+        for piece in reversed(pieces):
+            tail.append(piece[-left:])
+            left -= len(tail[-1])
+            if not left:
+                break
+        text = _unmark("".join(reversed(tail)))
+        return {"name": name, "arguments": text[-limit:], "truncated": len(text) > limit, "unvalidated": True}
 
     def _end_call(self, out: list, cut: bool = False) -> None:
         """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
         is dropped."""
-        raw = "".join(self._args).strip()
+        self._pending = None
+        marked = "".join(self._args).strip()
+        raw = _unmark(marked)
         try:
             args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number)
         except ValueError:
             args = None
-        if isinstance(args, dict):
+        # A missing quote can swallow another call header and accidentally form valid JSON.
+        # Leave the whole span as text rather than executing either fragment.
+        embedded = _EMBEDDED_CALL.search(marked)
+        if isinstance(args, dict) and not embedded:
+            self.call_retry_prompt = None
             # A client cannot retract a streamed call if the arguments later turn out to be plain text.
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
                 out.append(Event("tool_args", raw, call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
         elif not cut:                     # arguments that do not parse: the text as the model wrote it
+            if embedded:
+                # The server may ask for a fresh call at a normal stop. Neither fragment is a tool result.
+                self.call_retry_prompt = (EOS + INST + "Your last tool call contained another call inside its arguments. "
+                                          "Nothing ran. Write the call again with one JSON object per call, "
+                                          "or answer directly if no tool is needed." + INST_END)
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []
         self._in_str = self._esc = False
@@ -265,7 +307,7 @@ class Mistral5Parser:
                     in_str = False
             elif c == '"':
                 in_str = True
-            elif c == "[" and buf.startswith(CALL, i):
+            elif c == self._opener[0] and buf.startswith(self._opener, i):
                 self._in_str, self._esc = False, False
                 return i
         self._in_str, self._esc = in_str, esc
@@ -286,14 +328,14 @@ class Mistral5Parser:
             self.buf = buf[len(buf) - keep:]
             return False
         if self.state == "content":
-            think, call = buf.find(THINK), buf.find(CALL)
+            think, call = buf.find(THINK), buf.find(self._opener) if self.tools_offered else -1
             if think >= 0 and (call < 0 or think < call):
                 self._emit(out, "content", buf[:think])
                 self.buf, self.state = buf[think + len(THINK):], "reasoning"
                 return True
             if call >= 0:
                 self._emit(out, "content", buf[:call].rstrip("\n") if self.lead else buf[:call])
-                self.buf, self.state = buf[call + len(CALL):], "call"
+                self.buf, self.state = buf[call + len(self._opener):], "call"
                 return True
             keep = frontend.hold_back(buf, HOLD)
             self._emit(out, "content", buf[:len(buf) - keep])
@@ -301,21 +343,23 @@ class Mistral5Parser:
             return False
         # a call: its name up to [ARGS], then the arguments up to the next call
         if not self.name_done:
-            at = buf.find(ARGS)
+            at = buf.find(self._separator)
             if at < 0:
                 return False
-            self.call = ToolCall(buf[:at].strip(), {})
+            self.call = ToolCall(_unmark(buf[:at].strip()), {})
+            # Publish the name and its own append-only argument list together, even across consecutive calls.
+            self._pending = (self.call.name, self._args)
             self.name_done = True
-            self.buf = buf[at + len(ARGS):]
+            self.buf = buf[at + len(self._separator):]
             return True
         nxt = self._next_call(buf)
-        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
+        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, self._call_hold)]
         if piece:
             self._args.append(piece)
         self.buf = buf[len(piece):]
         if nxt >= 0:
             self._end_call(out)
-            self.buf = self.buf[len(CALL):]
+            self.buf = self.buf[len(self._opener):]
             return True
         return False
 
@@ -347,6 +391,7 @@ class Mistral5Parser:
 
 class Mistral5(Dialect):
     name = "mistral5"
+    marked_controls = (CALL, ARGS)
     uses_template_source = False
     stop_texts = (EOS,)
     reasoning_close = THINK_END
@@ -378,8 +423,11 @@ class Mistral5(Dialect):
     def template(self, source):
         return Mistral5Template()
 
+    def control_mark(self, tag):
+        return {CALL: _CALL, ARGS: _ARGS}[tag]
+
     def parser(self, thinking, tools, stream_tools=True):
-        return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+        return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools, marked=True)
 
     def literal_tags(self, controls):
         return frontend.literal_tags(controls)

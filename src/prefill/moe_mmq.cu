@@ -281,8 +281,7 @@ int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
     if (t == kMxfp8) return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
-    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                           (cudaStream_t) stream);
+    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, pad512(cols), rows, (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
 }
 

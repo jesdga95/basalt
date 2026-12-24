@@ -9,6 +9,8 @@ static int compact_parity() {
     constexpr int nv = 262144, rows = 32;
     constexpr size_t bytes = rows * 3072 * sizeof(float);
     std::vector<float> logits((size_t) nv * rows, -INFINITY);
+    // The first row has finite mass below the compact prefix. It still counts towards top-p.
+    std::fill_n(logits.begin(), nv, -9.f);
     for (int t = 0; t < rows; ++t) {
         const int count = t == 0 ? 1024 : 65 + 3 * t;
         for (int j = 0; j < count; ++j)
@@ -26,28 +28,72 @@ static int compact_parity() {
         return try_sample_compact(d.l, n, nv, p, d.o, scratch, room, nullptr);
     };
     int bad = 0;
-    for (int k : {33, 64, 0}) {
-        p.top_k = k;
-        p.min_p = k == 33 ? 0.f : k == 64 ? 0.75f : 0.25f;
-        p.top_p = k == 0 ? 1.f : 0.8f;
+    auto compare = [&] {
         const auto want = d.sample(p, nullptr);
         check(cudaMemset(d.o, 0xfe, rows * sizeof(int)), "clear compact picks");
         if (!draw(rows, bytes)) ++bad;
         std::vector<int> got(rows);
         check(cudaMemcpy(got.data(), d.o, rows * sizeof(int), cudaMemcpyDeviceToHost), "compact picks");
         for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
+        return got[0];
+    };
+    for (int k : {33, 64, 0}) {
+        p.top_k = k;
+        p.min_p = k == 33 ? 0.f : k == 64 ? 0.75f : 0.25f;
+        p.top_p = k == 0 ? 1.f : 0.8f;
+        compare();
     }
+    const auto floor = p;
+    p.min_keep = 1;
+    p.top_p = .9f;
+    const auto sel = mirror_sorted(logits.data(), nv, {}, p);
+    for (float min_p : {0.f, .005f, .75f}) {
+        p.min_p = min_p;
+        const int want = mirror_pick_any(sel, nv, p, 0);
+        bad += compare() != want;
+        // The same counter and logits must give the same pick in a solo draw.
+        p.top_k = -1;
+        check(cudaMemset(d.o, 0xfe, sizeof(int)), "clear solo nucleus pick");
+        if (!draw(1, bytes)) ++bad;
+        int solo = -1;
+        check(cudaMemcpy(&solo, d.o, sizeof(solo), cudaMemcpyDeviceToHost), "solo nucleus pick");
+        bad += solo != want;
+        p.top_k = 0;
+    }
+    p = floor;
+    auto expect_retry = [&] {
+        check(cudaMemset(d.o, 0xfe, 2 * sizeof(int)), "clear compact fallback");
+        if (!draw(2, bytes)) ++bad;
+        int got[2];
+        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact fallback");
+        bad += got[0] != -1 || got[1] != -1;
+    };
     // Both candidate overflow and an all-masked row must request a retry.
     std::fill_n(logits.begin(), nv, 0.f);
     std::fill_n(logits.begin() + nv, nv, -INFINITY);
     check(cudaMemcpy(d.l, logits.data(), 2 * nv * sizeof(float), cudaMemcpyHostToDevice), "compact fallback rows");
     for (int k : {0, 64}) {
         p.top_k = k;
-        if (!draw(2, bytes)) ++bad;
-        int got[2];
-        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact fallback");
-        bad += got[0] != -1 || got[1] != -1;
+        expect_retry();
     }
+    p.top_k = 0;
+    p.min_keep = 1;
+    p.top_p = .9f;
+    p.min_p = 0.f;
+    expect_retry();
+    p = floor;
+    // Exactly on a nucleus boundary, then too much tail mass to certify the prefix.
+    std::fill_n(logits.begin(), nv, -INFINITY);
+    logits[0] = logits[1] = 0.f;
+    std::fill_n(logits.begin() + nv, nv, -9.f);
+    logits[nv] = 0.f;
+    check(cudaMemcpy(d.l, logits.data(), 2 * nv * sizeof(float), cudaMemcpyHostToDevice), "nucleus retry rows");
+    p.top_k = 0;
+    p.top_p = .5f;
+    p.min_p = 0.f;
+    if (draw(2, bytes)) ++bad;  // min_keep > 1
+    p.min_keep = 1;
+    expect_retry();
     if (draw(rows, 0)) ++bad;
     uint64_t dummy = 0;
     p.row_seeds = &dummy;

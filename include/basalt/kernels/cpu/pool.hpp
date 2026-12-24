@@ -29,6 +29,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <semaphore>
 #include <thread>
@@ -66,12 +67,14 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 
 /// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
 /// (`Auto` or `P-cores`) takes its P-cores less the host thread and then (`Auto`) every E-core, and a cgroup CPU quota
-/// caps the workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool
-/// without the program layer.
-int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
+/// caps the workers and the host thread together.  `cpus`: the logical CPUs of all cores (0: not known); `Auto` leaves an
+/// eighth of them, at least two, free beside the host thread as long as half the E-cores stay (a CPU with SMT siblings has
+/// them free anyway).
+/// A pure function of the machine's counts, so a model sizes its pool without the program layer.
+int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity, int cpus);
 /// The smaller count the auto affinity's pool measures against auto_pool_workers on a hybrid CPU (ExpertPool's tuning):
 /// half the E-cores, under the same caps.  0 when the two are equal (not hybrid, or the caps bind both).
-int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota);
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, int cpus);
 /// A pool's start-up size: the threads it starts, and `low` (0: none), a smaller count it measures against them.
 struct PoolCount {
     int workers = 1;
@@ -79,15 +82,17 @@ struct PoolCount {
 };
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
 /// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  With neither flag given, a hybrid
-/// CPU's pool measures the count with half the E-cores (`low`) against the one with all of them (ExpertPool's tuning).
+/// CPU's pool measures the count with half the E-cores (`low`) against auto_pool_workers' (ExpertPool's tuning).
 /// It holds whatever the quant and the cards, so no model decides it.
 PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are never
-    /// pinned to single cores (on multi-L3 non-hybrid hosts they are balanced across multi-core L3 groups while the OS
-    /// places each worker within its group), and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// pinned to single cores: on hybrid CPUs with `PCores`, each worker's processor mask is restricted to the
+    /// performance cores while the OS places workers inside them (`Auto` and `All` stay unpinned); on multi-L3
+    /// non-hybrid hosts they are balanced across multi-core L3 groups.  Each worker owns one `ExpertScratch`, so
+    /// nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
@@ -119,7 +124,11 @@ public:
     /// (ExpertTierSpec::shared_pool, the split's two cards) has its drivers block until the other's batch is done -
     /// which is what one worker budget for both cards means: all workers serve whichever card has CPU work.
     /// `decode`: the layer is a decode window's CPU share, which the tuning counts (start/finish pairs always count).
-    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode = false);
+    /// `after`: called on the caller's thread for every job and token of it once their outputs stand, with the down
+    /// product's FP32 input (not for the EXL3 family's formats, which keep none).
+    using AfterDown = std::function<void(const ExpertJobMulti& job, int token, const float* h)>;
+    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode = false,
+                                const AfterDown* after = nullptr);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
     /// experts runs whole in start. Returns true iff the batch was left running and the caller owns the pool gate until
@@ -221,8 +230,15 @@ private:
     void run_phase(int mode, int n_tasks);
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
-    void native_gu_range(int e, int r0, int r1);
+    /// `which`: 0 the gate rows only, 1 the up rows only (a fused_stq_ batch), -1 both.
+    void native_gu_range(int e, int r0, int r1, int which = -1);
     void native_quantize(int e);
+    /// After gate/up rows [r0, r1) of expert `e` (`which` as native_gu_range): the task that completes the expert's
+    /// rows quantizes its intermediate, or with `fused_stq_` the task that completes a block's rows finishes that block.
+    void gu_rows_done(int e, int r0, int r1, int which);
+    /// After down rows [r0, r1) of expert `e` in a fused_stq_ batch: the task that completes a 128-row block of the
+    /// output finishes it.
+    void down_rows_done(int e, int r0, int r1);
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
     /// while the gate/up parts finish, stopping early once they have.
     void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
@@ -262,7 +278,7 @@ private:
     /// on the joiner).  A pool shared by two tiers (ExpertTierSpec::shared_pool) has its drivers take turns.
     std::binary_semaphore batch_gate_{1};
     std::atomic<bool> batch_held_{false};   // a start/finish pair holds the gate
-    void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n);   // the caller holds the gate
+    void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n, const AfterDown* after = nullptr);   // the caller holds the gate
     int n_ = 0;
     /// Workers with id < active_ take work, the others block in `active_.wait`; written only while every worker is
     /// parked, before the next publish, and notified.
@@ -315,6 +331,15 @@ private:
         std::atomic<int> ready{0};
     };
     std::unique_ptr<FusedExpert[]> fused_;
+    // A batch whose experts are all STQ on both projections, with the same shapes in whole 128-row blocks
+    // (`fused_stq_`), finishes an expert's intermediate a block at a time, and its tasks are finer: the gate and the up
+    // rows of a part are two tasks, and the down rows come in parts smaller than the 128-row output blocks, each block
+    // finished by the part that completes it.  Per expert, the rows each block of the intermediate and of the output
+    // still waits for.
+    struct FusedBlocks;
+    std::unique_ptr<FusedBlocks[]> fused_blocks_;
+    bool fused_stq_ = false;
+    static constexpr int kStqDownRows = 64;   ///< a fused_stq_ batch's down rows per part, before the short tail parts
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
     // task list (epoch << 32 | tasks << 16 | next index); the gate/up and down parts per expert in each list
     int n_groups_ = 0;

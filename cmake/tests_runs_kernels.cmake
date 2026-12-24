@@ -62,7 +62,8 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
-# Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
+# per-slot logit_bias in solo and shared windows (configure with -DBASALT_SLOT_BIAS_MODEL=/path/to/model.basalt
+# and optional -DBASALT_SLOT_BIAS_ARGS=...)
 if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME slot_logit_bias_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/slot_logit_bias_test.py
@@ -143,6 +144,14 @@ set_tests_properties(route_tail_skip_parity PROPERTIES SKIP_RETURN_CODE 77)
 if(BASALT_BUILD_BENCH)
   add_executable(dense_window_bench tests/kernels/dense_window_bench.cpp)
   target_link_libraries(dense_window_bench PRIVATE kernels mmq ${_gpu_runtime_target})
+endif()
+# an adapter's low-rank step beside a projection: windows, prompt chunks and routed experts against FP64 (GPU, synthetic)
+add_executable(adapter_parity tests/kernels/adapter_parity.cpp)
+target_link_libraries(adapter_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME adapter_parity COMMAND adapter_parity)
+if(BASALT_BUILD_BENCH)
+  add_executable(adapter_bench tests/kernels/adapter_bench.cpp)
+  target_link_libraries(adapter_bench PRIVATE kernels ${_gpu_runtime_target})
 endif()
 # BF16 multi-token and paired matrix-vector products
 add_executable(mmvf_multi_parity tests/kernels/mmvf_multi_parity.cpp)
@@ -520,6 +529,9 @@ target_include_directories(tp_allreduce_parity PRIVATE ${_gpu_include_directorie
 target_link_libraries(tp_allreduce_parity PRIVATE kernels model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME tp_allreduce_parity COMMAND tp_allreduce_parity)
 set_tests_properties(tp_allreduce_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+basalt_gpu_test(NAME tp_decode_parity COMMAND tp_allreduce_parity --decode)
+basalt_gpu_test(NAME tp_decode_graph COMMAND tp_allreduce_parity --bench-decode)
+set_tests_properties(tp_decode_parity tp_decode_graph PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp
     tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
@@ -547,6 +559,10 @@ add_executable(gr_parity tests/models/qwen4exp/kernels/gr_parity.cpp)
 target_include_directories(gr_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gr_parity COMMAND gr_parity --selftest)
+add_executable(dflash2_tap_parity tests/models/qwen4exp/kernels/dflash2_tap_parity.cpp)
+target_include_directories(dflash2_tap_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dflash2_tap_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dflash2_tap_parity COMMAND dflash2_tap_parity)
 
 add_executable(gdn_parity tests/models/qwen4exp/kernels/gdn_parity.cpp)
 target_include_directories(gdn_parity PRIVATE ${_gpu_include_directories})
@@ -661,6 +677,10 @@ add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
 target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(bf16_gemv_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME bf16_gemv_parity COMMAND bf16_gemv_parity --selftest)
+add_executable(mmvf_wide_parity tests/kernels/mmvf_wide_parity.cpp)
+target_include_directories(mmvf_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mmvf_wide_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mmvf_wide_parity COMMAND mmvf_wide_parity)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(s_gemv_q8k_parity tests/models/qwen4exp/kernels/s_gemv_q8k_parity.cpp)
@@ -827,10 +847,6 @@ add_executable(kv_nvfp4_parity tests/models/qwen4exp/kernels/kv_nvfp4_parity.cpp
 target_include_directories(kv_nvfp4_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_nvfp4_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
-add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
-target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
 
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.

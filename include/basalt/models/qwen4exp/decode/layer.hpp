@@ -306,9 +306,17 @@ int64_t qsa_kv_resident();
 /// Disk-backed INT8 KV streaming directory (empty: disabled).
 void qsa_set_kv_disk_dir(const std::string& dir);
 const std::string& qsa_kv_disk_dir();
-/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
-/// in whole blocks) must fit at once, with room to spare.
+/// The fewest resident cells a streamed layer may have: one verify window's selections must fit at once, with room
+/// to spare - the window's rows x 514 whole blocks (kv_stream.hpp), floored at main's 20,480 cells for 8-row windows.
+/// The rows are the process's widest window, set with the KV flags below.
 int64_t qsa_kv_resident_min();
+/// The same for windows of `rows` queries: kernels::solo_window_rows at the run's flags (a slot run resolves a
+/// segment at a time, so its segments, not the batch window's total, are the bound).
+int64_t qsa_kv_resident_min_for_rows(int rows);
+/// The widest single-sequence window this process streams KV for (set before sizing sessions, with the KV flags;
+/// 0 restores main's 8). qsa_kv_resident_min() and --kv-disk's staging follow it.
+void qsa_set_kv_window_rows(int rows);
+int qsa_kv_window_rows();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their

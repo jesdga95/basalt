@@ -122,6 +122,12 @@ class Settings(unittest.TestCase):
         self.model.write_bytes(b"x")
         self.engine = self.here / "basalt"
         self.engine.write_bytes(b"")
+        # the interpreter running the tests is not the one the server runs with: answer the lock's own versions so the
+        # environment line does not depend on the machine the suite runs on
+        wanted = doctor.locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        patch = mock.patch.object(doctor, "installed_version", lambda name: wanted.get(name))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def args(self, *more: str) -> list[str]:
         return ["--tag", "basalt doctor", "--engine-bin", str(self.engine), *more]

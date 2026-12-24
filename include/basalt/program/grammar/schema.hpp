@@ -4,7 +4,7 @@
 // enum, const, properties/required/additionalProperties, items/prefixItems, minItems/maxItems, minLength/maxLength,
 // integer minimum/maximum, pattern, format, anyOf/oneOf/allOf, local ). What llama.cpp ignores is ignored here
 // too: uniqueItems, number bounds, a pattern that is not anchored or has no grammar form (any string is accepted);
-// what it refuses (a  outside the document) is refused.
+// what it refuses (a  outside the document) is refused. Unlike there, a number's exponent may start with 0, as in JSON.
 //
 // tool_call_gbnf writes the tool-call text the server parses:
 //   <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>

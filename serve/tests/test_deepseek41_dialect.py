@@ -13,6 +13,7 @@ from serve.models.qwen import Qwen
 BOS, EOS, A, U = enc.bos_token, enc.eos_token, enc.ASSISTANT_SP_TOKEN, enc.USER_SP_TOKEN
 CALLS = "<｜DSML｜ calls>\n"
 CALLS_END = "</｜DSML｜ calls>"
+TOOLS = [{"name": "run"}]
 
 
 def invoke(name, **params):
@@ -24,7 +25,7 @@ def invoke(name, **params):
     return out + "</｜DSML｜ invoke>\n"
 
 
-def parse(text, thinking, cuts=None, tools=None):
+def parse(text, thinking, cuts=None, tools=TOOLS):
     """(reasoning, content, calls, streamed argument JSON per call) from feeding `text` in pieces."""
     p = DeepseekParser(thinking=thinking, tools=tools)
     pieces, last = [], 0
@@ -303,7 +304,7 @@ class Parse(unittest.TestCase):
         self.all_splits("a < b and <｜D not a tag", False, ("", "a < b and <｜D not a tag", []))
 
     def test_tool_events_stream_in_order(self):
-        p = DeepseekParser(thinking=False)
+        p = DeepseekParser(thinking=False, tools=TOOLS)
         evs = []
         for ch in CALLS + invoke("f", s="ab", n=("1", False)) + CALLS_END:
             evs += p.feed(ch)
@@ -348,9 +349,9 @@ class Parse(unittest.TestCase):
         broken = CALLS + '<｜DSML｜ parameter name="code">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
         for text, expected in ((broken, ""), (broken + CALLS_END + "After.", "After.")):
             for cuts in ([], list(range(1, len(text)))):
-                result = parse(text, False, cuts, tools=[{"name": "run"}])
+                result = parse(text, False, cuts)
                 self.assertEqual(result, ("", expected, [], []))
-        self.assertEqual(parse(broken, False)[1], broken)
+        self.assertEqual(parse(broken, False, tools=None)[1], broken)
 
     def test_malformed_invoke_does_not_stall_or_drop_tail(self):
         # malformed parameter tag inside invoke recovers cleanly and preserves trailing text
@@ -388,10 +389,10 @@ class Parse(unittest.TestCase):
         self.assertEqual(content, " see <｜DSML｜ calls>\n<｜DSML｜ inv")
 
     def test_stream_tools_false_drops_cut_call_and_keeps_complete_call(self):
-        p = DeepseekParser(thinking=False, stream_tools=False)
+        p = DeepseekParser(thinking=False, tools=TOOLS, stream_tools=False)
         evs = p.feed(CALLS + '<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="s" string="true">abc') + p.finish()
         self.assertEqual([e for e in evs if e.kind in ("tool_start", "tool_args", "tool_call")], [])
-        p2 = DeepseekParser(thinking=False, stream_tools=False)
+        p2 = DeepseekParser(thinking=False, tools=TOOLS, stream_tools=False)
         evs2 = p2.feed(CALLS + invoke("f", s="abc") + CALLS_END) + p2.finish()
         self.assertEqual([(e.kind, e.call.name, e.call.arguments) for e in evs2], [("tool_call", "f", {"s": "abc"})])
 
@@ -406,11 +407,11 @@ class Seam(unittest.TestCase):
     def test_forced_openings_parse_back(self):
         d = DeepSeek41()
         text = d.nothink_lead + d.forced_opening("get_time")
-        p = d.parser(False, None)
+        p = d.parser(False, TOOLS)
         evs = p.feed(text + '<｜DSML｜ parameter name="city" string="true">X</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
                      + CALLS_END)
         self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["get_time"])
-        evs = d.parser(False, None).feed(d.forced_opening(None) + 'f">\n</｜DSML｜ invoke>\n' + CALLS_END)
+        evs = d.parser(False, TOOLS).feed(d.forced_opening(None) + 'f">\n</｜DSML｜ invoke>\n' + CALLS_END)
         self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["f"])
 
     def test_dsml_marker_in_a_message_is_marked(self):

@@ -5,41 +5,42 @@ import json
 import math
 import os
 import re
-import socket
-import sys
-import threading
 import time
 from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
+from serve.adapted import base_of, on_replica
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
-                            peer_of, remote_reason, url_host)
+from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed, page_origin,
+                            peer_of, remote_reason)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
+from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
-from serve.util.ui_state import UIState, stream_state
-from serve.handler_body import BadBody, body_reading
+from serve.util.ui_state import stream_state
+from serve.handler_body import BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONTROL_BODY_MAX, page_routes
-from serve.handler_raw import RawRoutes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
+from serve.handler_raw import RawRoutes, stream_request
+from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
 
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
 POST_ONLY_PATHS = frozenset({
-    "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
-    "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+    "/v1/chat/completions", "/v1/completions", "/v1/completions/stream", "/v1/messages", "/v1/messages/count_tokens",
+    "/v1/responses", "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream",
+    "/api/extra/tokencount",
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
 # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
@@ -79,6 +80,9 @@ OWN_PAGE_ROUTES = {
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
+    "/api/salty/propose": "a config change can be proposed",
+    "/api/salty/save": "the config can be changed",
+    **CONFIG_ROUTES,
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -103,6 +107,7 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
+    "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -113,6 +118,8 @@ BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/re
 def _serves(path: str, surface) -> bool:
     """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
     routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
+    if (path == "/api/config" or path.startswith("/api/config/")) and path not in CONFIG_ROUTES:
+        return False
     if surface is None or path in BOTH_PATHS:
         return True
     web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
@@ -183,6 +190,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
             return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
+        def _session_date_kw(self, kw, req, session, *, pin: bool = True):
+            """Template kwargs with the session's pinned date, and the call that pins it once the prompt has rendered."""
+            return session_date_kw(router.session_dates, self.svc.dialect, kw, req, session, pin=pin)
+
         def log_message(self, fmt, *args):
             pass
 
@@ -192,10 +203,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_header("X-Request-Id", self.live.id)
             super().end_headers()
 
-        def _open_live(self, rid: str, req: dict) -> None:
+        def _open_live(self, rid: str, req: dict, session=None) -> None:
             """Register this request under its response id (and the client's x-client-request-id) for answer now."""
-            client = (self.headers.get("x-client-request-id") or "").strip()[:256] or None
-            self.live = router.live.open(rid, self._session_id(req), client)
+            self.live = router.live.open(rid, self._session_id(req) if session is None else session, (self.headers.get("x-client-request-id") or "").strip()[:256] or None)
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
@@ -237,18 +247,17 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
             prefix = ""
-            if live is not None and not live.session and self.svc in router.pools:
+            if live is not None and not live.session and base_of(self.svc) in router.pools:
                 if messages is None:
                     prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
                 else:
                     # Each message has its own boundary so adding turns preserves the earlier prefix.
-                    chunks = ["chat\n"]
-                    remaining = POOL_PREFIX_CHARS - len(chunks[0])
+                    chunks, remaining = ["chat\n"], POOL_PREFIX_CHARS - len("chat\n")
                     for message in messages:
                         chunk = json.dumps(message, sort_keys=True, ensure_ascii=False)[:remaining] + "\n"
                         chunks.append(chunk)
@@ -257,7 +266,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, forced=forced)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -272,7 +281,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             self.wfile.flush()
                         except OSError:
                             raise ClientGone from None
-            self.svc = self.turn.replica
+            self.svc = on_replica(self.svc, self.turn.replica)
 
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
@@ -310,7 +319,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self.end_headers()
 
         def _stream_error(self, obj) -> None:
-            """An error after the stream's headers went out (a request that waited for a swap), in the API's own form."""
+            """An error after the stream's headers went out, in the API's own form."""
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
             if path == "/v1/messages":
@@ -467,7 +476,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                 self._json(404, {"error": {"message": "model not found"}})
                                 return
                         else:
-                            svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
+                            svcs = list(router.services) if getattr(router, "services", None) else [router.shown()]
                         body = render_prometheus(prom_entries(router, svcs)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
@@ -492,54 +501,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
                 if self._authorized():
-                    stream_state(self, self.server.ui_state)
+                    stream_state(self, self.server.ui_state,
+                                 may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
-                if router.registering and not router.services:
-                    return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
-                                            "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
-                shown = router.shown()
-                load = shown.load_progress()
-                body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                        "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                        "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                        "percent": load.get("percent") if load else None, "swap": router.swap_status(),
-                        **router.extra_fields()}
-                if shown.loading and getattr(shared, "health_loading_503", False):
-                    # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
-                    pct = body["percent"]
-                    message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
-                        (load or {}).get("kind"), "loading the model's weights")
-                    return self._json(503, {**body, "status": "loading",
-                                            "progress": pct / 100.0 if isinstance(pct, (int, float)) else None,
-                                            "message": message},
-                                      {"Retry-After": str(RETRY_AFTER_S)})
-                self._json(200, body)
+                return self._health()
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
                     return
-                shown = router.shown()
-                with shown.status_lock:
-                    s = dict(shown.status)
-                    live = list(shown.live_reqs.values())
-                    if live:                          # batch mode: self.status is a start-time copy;
-                        st = dict(live[-1][0])        # serve the newest request
-                        st.setdefault("started", shown.status.get("started"))
-                        s.update(st)
-                    elif not s.get("busy"):           # no request running: a finished copy is stale
-                        s.update(phase=None, generated=0)
-                    # the rate belongs to the service, as in metrics(): any running request decoding,
-                    # though the one shown may still be reading its prompt
-                    decoding = any(st.get("first_token") is not None for st, _ in live) or \
-                               (not live and s.get("first_token"))
-                now = time.time()
-                if s.get("busy"):
-                    s["elapsed_s"] = round(now - s["started"], 1)
-                    if decoding:
-                        s["tokens_per_s"] = round(shown._tok_s(), 1)
-                        s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
-                for k in ("started", "first_token"):
-                    s.pop(k, None)
-                self._json(200, s)
+                self._status()
             elif path == "/api/extra/version":
                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
             elif path in ("/v1/models", "/models"):
@@ -558,11 +527,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, router.slot_rows(router.shown()))
             elif path == "/v1/status":
                 if self._authorized():
-                    status = router.shown().v1_status() if router.services else {"service": "basalt"}
-                    startup = {"startup": router.registry.status()} if router.registry is not None else {}
-                    build = router.build()
-                    self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
-                                     **router.extra_fields()})
+                    self._v1_status()
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
@@ -619,9 +584,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return
             try:
                 body_limit = CONTROL_BODY_MAX if own_what is not None else None
-                req = json.loads(self._body(body_limit) or b"{}")
-                if not isinstance(req, dict):
-                    raise ValueError("send a JSON object")
+                if path == "/v1/completions/stream":
+                    req, stream_lines = stream_request(self)     # the first NDJSON line; the rest streams in
+                else:
+                    req, stream_lines = _json_object(self._body(body_limit) or b"{}"), None
+                if path in ("/api/salty/propose", "/api/salty/save"):
+                    return self._salty_change(path, req)
+                if path in CONFIG_ROUTES:
+                    return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')
@@ -662,7 +632,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if target is None:
                         self._json(404, {"error": {"message": "model not found"}})
                         return
-                    self.svc = target
+                    self.svc = target = base_of(target)
                     if path in ("/v1/unload", "/models/unload"):
                         result = router.unload(target)
                         if result == "busy":
@@ -769,11 +739,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
-                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
-                    "/api/extra/generate/stream", "/api/extra/tokencount")
+                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/v1/completions/stream",
+                    "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
-                if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
+                if self.svc is None and router.one_name and isinstance(requested, str) and requested.strip():
                     # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
                     # as Strata and llama.cpp's single-model servers do (#456). The reply names the served model, never
                     # the requested one (below). A missing or blank name stays a 404: a conversation must name its model.
@@ -793,6 +763,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._openai(req)
                     elif path == "/v1/completions":
                         self._completions(req)
+                    elif path == "/v1/completions/stream":
+                        self._completions_stream(req, stream_lines)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
                         self._kobold_generate(req)
                     elif path == "/api/extra/tokencount":
@@ -871,79 +843,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     return Handler
 
 
-class Server(ThreadingHTTPServer):
-    # On Windows SO_REUSEADDR lets a second process hijack an already-bound port; use SO_EXCLUSIVEADDRUSE instead.
-    allow_reuse_address = os.name != "nt"
-    request_queue_size = 256      # socketserver's backlog of 5 resets some clients of a burst of simultaneous connections
-
-    router: Router | None = None
-    web: Server | None = None                   # split ports: the page's listener, which ends with this one
-
-    def __init__(self, server_address, request_handler_cls, *args, **kwargs):
-        # socketserver only knows AF_INET; an IPv6 literal needs the other family, or the
-        # bind fails with getaddrinfo and the port probe blames a port that is free
-        if ":" in server_address[0]:
-            self.address_family = socket.AF_INET6
-        self.log_stop = threading.Event()
-        super().__init__(server_address, request_handler_cls, *args, **kwargs)
-
-    def server_bind(self):
-        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
-
-    def shutdown(self):
-        self.log_stop.set()
-        if self.web is not None:
-            self.web.shutdown()
-        if getattr(self, "ui_state", None) is not None:
-            self.ui_state.close()
-        super().shutdown()
-
-    def server_close(self):
-        self.log_stop.set()
-        if self.web is not None:
-            self.web.server_close()
-        if getattr(self, "ui_state", None) is not None:
-            self.ui_state.close()
-        super().server_close()
-        if self.router is not None:
-            self.router.stop_telemetry()           # serve() started the sampler, so closing the server ends it
-
-    def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionError):   # a hang-up needs no stack trace
-            super().handle_error(request, client_address)
-
-
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
-    """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
-    `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Without `web_port`: one socket."""
-    router = target if isinstance(target, Router) else Router([target])
-    shared = router.shared
-    split = web_port is not None
-    names = host_names_for(host, shared.allowed_hosts, shared.trusted_origins)
-    if split:
-        names |= host_names_for(web_host, shared.allowed_hosts, shared.trusted_origins)
-    shared.host_names = names
-    if router.services:                                 # with models still to register, they start it
-        router.start_telemetry()
-    if not split:
-        httpd = Server((host, port), make_handler(router))
-        httpd.ui_state = UIState(router)
-    else:
-        # the API on an address of its own is named to the page; on any address or the page's, the page uses its own host
-        api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
-        httpd = Server((host, port), make_handler(router, surface="api", web_port=web_port))
-        try:
-            web = Server((web_host, web_port), make_handler(router, surface="web",
-                                                            api_script=api_origin_script(api_host, port)))
-        except OSError:
-            httpd.server_close()
-            raise
-        web.ui_state = UIState(router)
-        httpd.web = web
-        threading.Thread(target=web.serve_forever, daemon=True).start()
-    httpd.router = router
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None, sock=None):
+    return serve_http(target, make_handler=make_handler, api_origin_script=api_origin_script,
+                      host=host, port=port, web_host=web_host, web_port=web_port, sock=sock)

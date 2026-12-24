@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
+import model_sections as S
 from checkpoint_file import E4M3
 
 UE4M3 = E4M3[:127].astype(np.float32)     # the finite non-negative E4M3FN codes, ascending
@@ -100,6 +101,43 @@ def _e4m3_f64_into(flat: np.ndarray, out: np.ndarray, mag_buf: np.ndarray, tmp_b
         np.greater(m, inf_u, out=b)
         if b.any():
             o[b] = np.uint8(0x7D) | ((u[b] >> sh_s) & sign_u).astype(np.uint8) if keep_neg_zero else np.uint8(0x7D)
+
+
+def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
+    """[rows][K] values as MXFP8 (type 46). `scales` [rows][K/32] power-of-two FP32 scales (the release's), or None for
+    the smallest power of two that brings each 32 values' largest magnitude within E4M3's 448. Codes round to nearest
+    even, saturating at 448."""
+    rows, K = x.shape
+    if K % 128:
+        raise S.ConvertError(f"an MXFP8 matrix has a multiple of 128 columns, not {K}")
+    b = np.ascontiguousarray(x, dtype=np.float32).reshape(rows, K // 32, 32)
+    if not np.isfinite(b).all():
+        raise S.ConvertError("non-finite weight")
+    if scales is None:
+        amax = np.abs(b).max(axis=2)
+        au = amax.view(np.uint32)
+        exp = (au >> np.uint32(23)).astype(np.int32)
+        mant = au & np.uint32(0x7FFFFF)
+        e = np.where(exp > 0, exp - 135 + (mant > np.uint32(0x600000)), -127)
+        e = np.clip(e, -127, 127)
+    else:
+        s = np.ascontiguousarray(scales, dtype=np.float32).reshape(rows, K // 32)
+        bits = s.view(np.uint32)
+        exp = bits >> np.uint32(23)
+        if ((bits & np.uint32(0x807FFFFF)) != 0).any() or (exp == 0).any() or (exp == 255).any():
+            raise S.ConvertError("an MXFP8 scale is not a positive power of two")
+        e = exp.astype(np.int32) - 127
+    work = np.ldexp(b, -e[:, :, None]).astype(np.float32)
+    np.clip(work, -448.0, 448.0, out=work)
+    flat = work.reshape(-1)
+    codes = np.empty(flat.size, dtype=np.uint8)
+    step = min(flat.size, 1 << 16)
+    _e4m3_f32_into(flat, codes, np.empty(step, np.uint32), np.empty(step, np.uint32), np.empty(step, np.uint32),
+                   np.empty(step, np.bool_), keep_neg_zero=False)
+    out = np.empty((rows, K // 128, 132), dtype=np.uint8)
+    out[:, :, :4] = (e + 127).astype(np.uint8).reshape(rows, K // 128, 4)
+    out[:, :, 4:] = codes.reshape(rows, K // 128, 128)
+    return out.tobytes()
 
 
 def e4m3_round(x: np.ndarray) -> np.ndarray:

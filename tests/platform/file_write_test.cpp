@@ -13,6 +13,7 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -144,6 +145,29 @@ int main() {
         check(mode_of(dir + "/c.bin") == 0600, "an unbuffered file is owner-only");
 #endif
         remove_file(dir + "/c.bin");
+    }
+    {   // one holder at a time, a second open in the same process included
+        const std::string path = dir + "/held.lock";
+        FileLock first;
+        check(lock_file(path, first), "a lock file is created and locked");
+        std::atomic<bool> taken{false};
+        bool second_ok = false;
+        std::thread other([&] {
+            FileLock second;
+            second_ok = lock_file(path, second);
+            taken = true;
+            unlock_file(second);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(!taken, "a second taker waits for the holder");
+        unlock_file(first);
+        other.join();
+        check(second_ok && taken, "it has the lock once the holder lets go");
+        unlock_file(first);
+        check(first.handle == -1, "a lock let go twice is left alone");
+        FileLock none;
+        check(!lock_file(dir + "/missing/held.lock", none) && none.handle == -1, "a lock in a missing directory fails");
+        remove_file(path);
     }
     remove_file(dir);
     remove_file(dir.substr(0, dir.rfind('/')));

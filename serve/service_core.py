@@ -389,6 +389,7 @@ class ServiceCore:
         self.reasoning_wrap_up_mode = "model"
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
+        self.terse = False                               # Qwen4: append the Sharp terse block when a request sets no terse switch
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
@@ -398,7 +399,8 @@ class ServiceCore:
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
-    _totals_broken = False   # disk errors: print once then stop trying
+    _totals_broken = False
+    _totals_warned = False
 
     def load_totals(self, pricing_cli: set[str] | None = None) -> None:
         """Read saved lifetime counters and pricing on startup.  Called once from server.py after
@@ -444,9 +446,12 @@ class ServiceCore:
             snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
             snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
             totals_write_file(self.totals_path, snap)
+            self._totals_warned = False
         except OSError as e:
-            if not self._totals_broken:
-                self._totals_broken = True
+            # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
+            self._totals_broken = not isinstance(e, PermissionError)
+            if self._totals_broken or not self._totals_warned:
+                self._totals_warned = True
                 print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
 
     def reasoning_budget(self, req, *, use_default: bool = True) -> int | None:

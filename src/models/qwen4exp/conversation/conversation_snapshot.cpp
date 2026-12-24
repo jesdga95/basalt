@@ -266,7 +266,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                return paged_transfer(false, src[i], page, stride, p, n, at, error);
+                if (!paged_transfer(false, src[i], page, stride, p, n, at, error)) return false;
+                progress_beat();   // a long conversation can take longer than the watchdog interval to park
+                return true;
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
@@ -380,7 +382,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         size_t page = 0, stride = 0;
         page_span(st, l, src[i]->size(), i, page, stride);
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error);
+                if (!paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error)) return false;
+                progress_beat();
+                return true;
             })) return false;
     }
     return settle_resident(st, g, upto, error);
@@ -453,13 +457,38 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const std::array<size_t,5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (!sizes[i]) continue;
         size_t page = 0, from_stride = 0, to_stride = 0;
         page_span(from, a, sizes[i], i, page, from_stride);
         page_span(to, b, sizes[i], i, page, to_stride);
+        // Skip bytes already backed by identical COW-shared physical granules (which are mapped read-only).
+        uint64_t shared = 0, ptr_off = 0;
+        if (from.kv_group != nullptr && to.kv_group != nullptr)
+            shared = from.kv_group->shared_prefix_for_ptr(*to.kv_group, src[i], dst[i], ptr_off);
+        if (shared == 0 && from.kv_arena != nullptr && to.kv_arena != nullptr)
+            shared = from.kv_arena->shared_prefix_for_ptr(*to.kv_arena, src[i], dst[i], ptr_off);
+        const size_t n_pages = page > 0 ? sizes[i] / page : 0;
+        size_t start_page = 0;
+        if (shared > 0 && page > 0 && from_stride == to_stride) {
+            while (start_page < n_pages && ptr_off + (uint64_t) start_page * from_stride + page <= shared) ++start_page;
+            if (start_page < n_pages && ptr_off + (uint64_t) start_page * from_stride < shared) {
+                const uint64_t p_off = ptr_off + (uint64_t) start_page * from_stride;
+                const size_t skip = (size_t) (shared - p_off);
+                const size_t rem = page - skip;
+                if (!transfer(static_cast<uint8_t*>(dst[i]) + start_page * to_stride + skip,
+                              static_cast<const uint8_t*>(src[i]) + start_page * from_stride + skip, rem, error))
+                    return false;
+                ++start_page;
+            }
+        }
+        if (start_page >= n_pages) continue;
+        const size_t rem_pages = n_pages - start_page;
+        uint8_t* const d_at = static_cast<uint8_t*>(dst[i]) + start_page * to_stride;
+        const uint8_t* const s_at = static_cast<const uint8_t*>(src[i]) + start_page * from_stride;
         if (from_stride == page && to_stride == page) {
-            if (!transfer(dst[i], src[i], sizes[i], error)) return false;
-        } else if (sizes[i]) {   // pages of the shared ranges are apart: the pages copy as one 2-D copy
-            const cudaError_t e = cudaMemcpy2D(dst[i], to_stride, src[i], from_stride, page, sizes[i] / page, cudaMemcpyDefault);
+            if (!transfer(d_at, s_at, rem_pages * page, error)) return false;
+        } else {   // pages of the shared ranges are apart: the pages copy as one 2-D copy
+            const cudaError_t e = cudaMemcpy2D(d_at, to_stride, s_at, from_stride, page, rem_pages, cudaMemcpyDefault);
             if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
         }
     }

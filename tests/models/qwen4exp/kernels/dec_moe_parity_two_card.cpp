@@ -1,5 +1,8 @@
 #include "dec_moe_parity.hpp"
 
+#include <atomic>
+#include <thread>
+
 namespace dec_moe_parity_test {
 
 void two_card_checks(LayerCase& c) {
@@ -40,7 +43,7 @@ void two_card_checks(LayerCase& c) {
             K::NativeExpertLayout* d_lay = dmal<K::NativeExpertLayout>(64);
             ck(cudaMemcpy(d_lay, lays.data(), 64 * sizeof(K::NativeExpertLayout), cudaMemcpyHostToDevice), "lay");
             void* pscr = dmal<uint8_t>(K::dec_moe_peer_scratch_bytes((int) H, (int) FF));
-            unsigned int* parr = dmal<unsigned int>(4);
+            unsigned int* parr = dmal<unsigned int>(16);
             const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42);
             ck(cudaSetDevice(0), "dev0");
             const int T = 3, n = T * (int) KK;
@@ -50,6 +53,11 @@ void two_card_checks(LayerCase& c) {
             for (int t = 0; t < T; ++t)
                 for (int j = 0; j < KK; ++j) ids[t * KK + j] = (t * 7 + j * 13) % 64;
             for (int i = 0; i < n; ++i) np += res0[ids[i]] < 0 && res1[ids[i]] >= 0;
+            if (np == 0 && a3b && l == 0) {
+                for (int e = 0; e < NE && !np; ++e)
+                    if (res0[e] < 0 && res1[e] >= 0) { ids[0] = e; ++np; }
+                if (!np) { std::printf("warm peer test needs a peer expert\n"); std::exit(2); }
+            }
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
             // `r0` / `r1` / `pt`: other residency tables and the peer's pointer table than the window's own (null: its own)
             int wT = T, xoff = 4;   // the window's rows, and the row offset the rings alternate their inputs by
@@ -59,7 +67,7 @@ void two_card_checks(LayerCase& c) {
                 h_words[48] = 0xfffffff0u;   // no CPU wait
                 if (peer_on) {
                     ck(cudaSetDevice(1), "dev1");
-                    ck(cudaMemsetAsync(parr, 0, 16, s1), "arrive");
+                    ck(cudaMemsetAsync(parr, 0, 64, s1), "arrive");
                     K::DmPeerArgs pa;
                     pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride; pa.seq_m = h_words + 16;
                     pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = pt != nullptr ? pt : d_ptab; pa.lay = d_lay;
@@ -117,6 +125,46 @@ void two_card_checks(LayerCase& c) {
                 // a window whose last ring sends the peer nothing has no done count to check
                 bool done_ok = rows.empty() || h_words[32] == (uint32_t) RINGS;
                 if (!done_ok) { std::printf("  peer done word %u, want %d\n", h_words[32], RINGS); ++g_fail; }
+                // Replay alternating inputs with warm-up enabled. Release the first launch early,
+                // then reuse its counters and scratch for a full window with a delayed second ring.
+                if (a3b && l == 0 && !rows.empty() && pblocks > 1) {
+                    const size_t codes = 2 * NE * H;
+                    auto* rq = dmal<int8_t>(codes);
+                    auto* rs = dmal<float>(codes / 32);
+                    ck(cudaMemsetAsync(rq, 0, codes, s1), "router");
+                    ck(cudaMemsetAsync(rs, 0, codes / 32 * sizeof(float), s1), "scales");
+                    ck(cudaMemcpyAsync(d_ptab + NE, d_ptab, NE * sizeof(*d_ptab), cudaMemcpyDeviceToDevice, s1), "warm table");
+                    for (int count : {1, RINGS}) {
+                        std::memset(h_words, 0, 256);
+                        std::fill_n(h_peer, (size_t) n * H, -1234.0f);
+                        ck(cudaMemsetAsync(parr, 0, 64, s1), "warm arrivals");
+                        K::DmPeerArgs pa;
+                        pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride;
+                        pa.seq_m = h_words + 16; pa.done_m = h_words + 32; pa.diag_m = h_words + 48;
+                        pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
+                        pa.n_expert = NE; pa.k = KK; pa.n_embd = H; pa.n_ff = FF;
+                        pa.steps = RINGS; pa.scratch = pscr; pa.arrive = parr; pa.rq = rq; pa.rs = rs;
+                        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                        std::atomic_ref<uint32_t> seq(h_words[16]), done(h_words[32]);
+                        for (uint32_t r = 1; r <= (uint32_t) count; ++r) {
+                            if (r == 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            seq.store(r | (uint32_t) T << 16 | 1u << 28, std::memory_order_release);
+                            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                            while (done.load(std::memory_order_acquire) < r)
+                                if (std::chrono::steady_clock::now() > deadline) std::exit(2);
+                            if (done.load(std::memory_order_acquire) != r) { ++g_fail; break; }
+                        }
+                        if (count < RINGS) seq.store(UINT32_MAX, std::memory_order_release);
+                        ck(cudaStreamSynchronize(s1), "warm drain");
+                        if (count == RINGS) {
+                            std::copy_n(h_peer, (size_t) n * H, b.begin());
+                            report("warm peer restart", l, ndiff_rows(a, b, rows), rows.size() * H);
+                            if (h_words[48] != 0) ++g_fail;
+                        }
+                    }
+                    cudaFree(rq);
+                    cudaFree(rs);
+                }
             }
             // a copy: an expert both cards hold gives the peer's rows the same bits as CUDA0's, once CUDA0 gives its copy up.
             // Both cards hold every blob (the expert's slot is its blob on each); window A has CUDA0 hold the copies, window B
@@ -308,8 +356,8 @@ void two_card_checks(LayerCase& c) {
                     std::vector<double> rt;
                     for (int r = 0; r < RINGS; ++r) {
                         const auto t0 = std::chrono::steady_clock::now();
-                        *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28;
-                        while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1) {}
+                        std::atomic_ref<uint32_t>(h_words[16]).store(((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28, std::memory_order_release);
+                        while (std::atomic_ref<uint32_t>(h_words[32]).load(std::memory_order_acquire) < (uint32_t) r + 1) {}
                         rt.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
                     }
                     ck(cudaSetDevice(1), "dev1");
@@ -389,8 +437,8 @@ void two_card_checks(LayerCase& c) {
                                     quiet = 0;
                                 }
                                 const auto t0 = std::chrono::steady_clock::now();
-                                *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28;
-                                while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1) {}
+                                std::atomic_ref<uint32_t>(h_words[16]).store(((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28, std::memory_order_release);
+                                while (std::atomic_ref<uint32_t>(h_words[32]).load(std::memory_order_acquire) < (uint32_t) r + 1) {}
                                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                                 if (r >= 2) (busy ? during : idle).push_back(us);
                                 if (!busy && !active) ++quiet;
@@ -480,8 +528,8 @@ void two_card_checks(LayerCase& c) {
                         std::vector<double> rt;
                         for (int r = 0; r < RINGS; ++r) {
                             const auto t0 = std::chrono::steady_clock::now();
-                            *(volatile uint32_t*) (h_words + 16) = ((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28;
-                            while (*(volatile uint32_t*) (h_words + 32) < (uint32_t) r + 1) {}
+                            std::atomic_ref<uint32_t>(h_words[16]).store(((uint32_t) r + 1) | (uint32_t) T << 16 | 1u << 28, std::memory_order_release);
+                            while (std::atomic_ref<uint32_t>(h_words[32]).load(std::memory_order_acquire) < (uint32_t) r + 1) {}
                             const auto t1 = std::chrono::steady_clock::now();
                             rt.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
                             while (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() <
