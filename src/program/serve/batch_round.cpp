@@ -59,6 +59,8 @@ void rebind_win_ptrs(SlotWin& w) {
         w.d.next_token = w.out.data();
     }
     w.d.history = w.history.empty() ? nullptr : w.history.data();
+    if (w.d.tree_accepted != nullptr) w.d.tree_accepted = &w.tree_acc;
+    if (w.d.most_accepted != nullptr) w.d.most_accepted = &w.most_acc;
 }
 
 }  // namespace

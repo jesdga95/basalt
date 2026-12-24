@@ -242,7 +242,7 @@ void Session::look_report(bool again) {
     looks_[3] += again;
     static ngram::ReaderStats was;   // the small reads of the n-gram table since the last line
     if (looks_[0] % 100 == 0) {
-        const ngram::ReaderStats& s = m_.engram_reader().stats();
+        const ngram::ReaderStats s = m_.engram_reader().snapshot();
         const double n = std::max(1.0, (double) (s.reads - was.reads));
         basalt::log::info("basalt deepseek41", "lab small reads: %.1f rows a window asked, %.0f%% at hand, %.1f reads, %.2f ms each, the decode waited %.2f ms a window for them",
                           (double) (s.requests - was.requests) / 100, 100.0 * (double) (s.cache_hits - was.cache_hits) / std::max(1.0, (double) (s.requests - was.requests)),

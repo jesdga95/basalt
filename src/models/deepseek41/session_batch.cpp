@@ -234,6 +234,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     ra.k = g_.n_used;
     ra.weight_scale = g_.weight_scale;
     std::string err;
+    ops_->set_ghost(nullptr);   // lab: a lone window's look ahead would replay that window's rows
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
     const int32_t* wpos[2] = {nullptr, nullptr};
     for (int il = il_lo; il < il_hi; ++il) {
@@ -243,6 +244,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!hand_off_rows(R)) return false;
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
             set_card(head_);
+            ops_->set_ghost(nullptr);
             st = stream_;
             if (lossy_) lossy_->publish_held(stream_);
             if (drafter_ && drafter_card_ == head_)

@@ -24,8 +24,9 @@ struct ResidentTabs {
     float wait = 0.f;  ///< lab: above 0, the tail is what carries less than this part of its token's weight, whatever its rank (1: all of it)
     float wait_ram = 0.f;   ///< lab: the same for an expert held in RAM (table value 1): below it the CPU does not compute it either
     float wait_draft = 0.f; ///< lab: above 0, the drafts' rows (all but a window's first) wait for a missing expert only from this part on
-    uint32_t care = 0;      ///< lab: bit r: the window's row r waits from `wait_care` on instead (LAB_LOOK); only with `wait` above 0
-    float wait_care = 0.f;
+    /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows
+    /// whose bit is set in [2] (LAB_LOOK, LAB_WAIT_START). Read by every launch, so that a replayed graph sees this window's values.
+    const int32_t* live = nullptr;
     /// lab: 0 on a card, 1 in RAM, 2 nowhere
     ROUTE_LOSSY_HD int where(int32_t e) const {
         int v = 2;

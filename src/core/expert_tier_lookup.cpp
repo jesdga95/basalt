@@ -941,6 +941,7 @@ void ExpertTier::learn_hot(int layer, const int32_t* wants, int n, const int32_t
         if (wishes_.empty()) return;
         const auto best = std::max_element(wishes_.begin(), wishes_.end(), [&](const Wish& a, const Wish& b) { return hot_now(id(a)) < hot_now(id(b)); });
         const Wish w = *best;
+        if (span_ == 0) land(w.layer);   // a copy to the card may still be read from the place that is given up
         const int32_t slot = take_place(w.layer, ids, k, false, layer);
         if (slot < 0) return;
         wished_[id(w)] = 0;

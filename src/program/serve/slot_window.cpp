@@ -118,8 +118,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.n_tokens = T;
     w.d.pos = sl.p;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
-    w.tree_acc = -1;
+    w.tree_acc = w.most_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
+    if (T > 1) w.d.most_accepted = &w.most_acc;   // lab: these rows are a reply's drafts, not a prompt's tail
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
@@ -188,6 +189,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    if (w.most_acc >= 0) a = std::min(a, w.most_acc);
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.script_guard.on && script_vocab) {

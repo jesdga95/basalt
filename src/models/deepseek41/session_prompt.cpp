@@ -201,6 +201,7 @@ size_t Session::running_bytes() const {
 
 void Session::end_prompt() {
     in_prompt_ = false;
+    reply_from_ = -1;   // lab
     reopen_plan_ = 0;
     last_drawn_.drawn = false;
     has_sampling_ = false;

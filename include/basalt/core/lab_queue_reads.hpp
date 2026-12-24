@@ -158,6 +158,7 @@ private:
         if (--j->out > 0 || j->next < j->bytes) return;
         {
             std::lock_guard<std::mutex> g(mu_);
+            for (std::deque<Job*>* q : {&q_, &low_}) q->erase(std::remove(q->begin(), q->end(), j), q->end());   // its owner may push it again at once
             j->state.store(j->ok ? 1 : 2, std::memory_order_release);
         }
         cv_.notify_all();
@@ -184,7 +185,7 @@ private:
     }
     void run() {
         Piece at[kMost];
-        int out = 0;
+        int out = 0, held = 0;   // held: how often in a row nothing was allowed to start
         std::string err;
         platform::Completion done[kMost + 4];
         for (;;) {
@@ -209,10 +210,11 @@ private:
                 if (quit_) return;
                 while (!q_.empty() && q_.front()->next >= q_.front()->bytes) q_.pop_front();
                 while (!low_.empty() && low_.front()->next >= low_.front()->bytes) low_.pop_front();
-                if (q_.empty() && low_.empty()) cv_.wait(lk, [&] { return quit_ || !q_.empty() || !low_.empty(); });
-                else cv_.wait_for(lk, std::chrono::microseconds(150));   // held back by a read the decode waits for
+                if (q_.empty() && low_.empty()) held = 0, cv_.wait(lk, [&] { return quit_ || !q_.empty() || !low_.empty(); });
+                else cv_.wait_for(lk, std::chrono::microseconds(++held < 200 ? 150 : 5000));   // held back by a read the decode waits for, or between two replies
                 continue;
             }
+            held = 0;
             const int n = file_.wait(done, depth_ + 4, 1);
             for (int c = 0; c < n; ++c) {
                 if (done[c].tag >= (uint64_t) depth_ || at[done[c].tag].j == nullptr) continue;

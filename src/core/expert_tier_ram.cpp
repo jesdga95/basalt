@@ -480,7 +480,8 @@ bool ExpertTier::open_route(std::string& err) {
         return true;
     }
     const size_t n = (size_t) n_layers_ * n_expert_;
-    if (cudaMalloc((void**) &held_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
+    // lab: 4 words more: set_care's thresholds and rows, read on the card (a window's recorded graph would keep a kernel's own arguments for good)
+    if (cudaMalloc((void**) &held_dev_, (n + 4) * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, (n + 4) * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
         cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess ||
         cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess) {
@@ -523,6 +524,12 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         cudaMemcpyAsync(held_dev_ + (size_t) l * ne, held_pin_ + (size_t) l * ne, (size_t) (hi - l) * ne * 4, cudaMemcpyHostToDevice, stream);
         l = hi + 1;   // layer hi was checked (and is unchanged, or past the end)
     }
+    if (care_fast_ >= 0.0f) {
+        const size_t at = (size_t) n_layers_ * ne;
+        std::memcpy(held_pin_ + at, &care_fast_, 4), std::memcpy(held_pin_ + at + 1, &care_slow_, 4), std::memcpy(held_pin_ + at + 2, &care_rows_, 4);
+        held_pin_[at + 3] = 0;
+        cudaMemcpyAsync(held_dev_ + at, held_pin_ + at, 16, cudaMemcpyHostToDevice, stream);
+    }
     cudaEventRecord(held_ev_, stream);
 }
 
@@ -547,7 +554,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     static const float wait_draft = std::getenv("LAB_WAIT_DRAFT") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_DRAFT")) : 0.f;   // lab: for the drafts' rows (1: they never wait)
     t.wait_draft = wait_draft;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];
-    if (care_fast_ >= 0.0f) t.wait = care_fast_, t.wait_draft = 0.0f, t.care = care_rows_, t.wait_care = care_slow_;
+    if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.wait_draft = 0.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_;
     return t;
 }
 
