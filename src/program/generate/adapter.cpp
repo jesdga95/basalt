@@ -460,7 +460,6 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.kv_resident = o.kv_resident;
     lreq.kv_floor = o.kv_floor;
     lreq.diag_rows = o.diag_rows;
-    lreq.reproducible = o.reproducible;
     return true;
 }
 
