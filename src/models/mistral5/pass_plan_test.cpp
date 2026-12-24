@@ -46,42 +46,61 @@ int main_chunks(int rows, int chunk, int cap, int window_rows) {
 }  // namespace
 
 int main() {
-    // a read runs in chunks above 1,024 rows with experts off the card on a peer placement, above 320 rows with experts off
-    // the card on one card or in tensor mode, else above two decode windows (all experts on the card)
-    expect(kPromptChunkFromPeer, 1024, "peer off-card chunk threshold");
+    // a read runs in chunks above 1,024 rows with experts off the card on a peer placement while the expert tier is not frozen
+    // (the tier may fetch and promote the experts the window path relies on), above 320 rows with experts off the card on one
+    // card, in tensor mode or with --diag-tier-frozen (the frozen tier does not fetch or promote), else above two decode
+    // windows (all experts on the card)
+    expect(kPromptChunkFromPeer, 1024, "peer off-card unfrozen chunk threshold");
     expect(kPromptChunkFromOffCard, 320, "single-card off-card chunk threshold");
-    expect(prompt_chunk_from(true, true, W), 1024, "peer off-card: short reads stay on decode windows");
-    expect(prompt_chunk_from(true, true, 31), 1024, "peer off-card: threshold does not follow the window size");
-    expect(prompt_chunk_from(true, false, W), 320, "single-card off-card: keeps the 320-row cutoff");
-    expect(prompt_chunk_from(true, false, 31), 320, "single-card off-card: threshold does not follow the window size");
-    expect(prompt_chunk_from(false, false, W), 2 * W, "on-card: threshold is two windows");
-    expect(prompt_chunk_from(false, false, 31), 62, "on-card: threshold follows the window size");
-    expect(prompt_chunk_from(false, true, W), 2 * W, "on-card with a peer tier: threshold is still two windows");
+    expect(prompt_chunk_from(true, true, false, W), 1024, "peer off-card unfrozen: short reads stay on decode windows");
+    expect(prompt_chunk_from(true, true, false, 31), 1024, "peer off-card unfrozen: threshold does not follow the window size");
+    expect(prompt_chunk_from(true, true, true, W), 320, "peer off-card frozen: keeps the 320-row cutoff");
+    expect(prompt_chunk_from(true, true, true, 31), 320, "peer off-card frozen: threshold does not follow the window size");
+    expect(prompt_chunk_from(true, false, false, W), 320, "single-card off-card unfrozen: keeps the 320-row cutoff");
+    expect(prompt_chunk_from(true, false, false, 31), 320, "single-card off-card unfrozen: threshold does not follow the window size");
+    expect(prompt_chunk_from(true, false, true, W), 320, "single-card off-card frozen: keeps the 320-row cutoff");
+    expect(prompt_chunk_from(true, false, true, 31), 320, "single-card off-card frozen: threshold does not follow the window size");
+    expect(prompt_chunk_from(false, false, false, W), 2 * W, "on-card unfrozen: threshold is two windows");
+    expect(prompt_chunk_from(false, false, false, 31), 62, "on-card unfrozen: threshold follows the window size");
+    expect(prompt_chunk_from(false, false, true, W), 2 * W, "on-card frozen: threshold is two windows");
+    expect(prompt_chunk_from(false, false, true, 31), 62, "on-card frozen: threshold follows the window size");
+    expect(prompt_chunk_from(false, true, false, W), 2 * W, "on-card with a peer tier: threshold is still two windows");
+    expect(prompt_chunk_from(false, true, true, W), 2 * W, "on-card with a peer tier, frozen: threshold is still two windows");
     // dispatch boundary: rows <= cutoff stay on decode windows, rows > cutoff run as chunks
     for (int window : {W, 31}) {
-        const int peer = prompt_chunk_from(true, true, window);
-        expect_true(1024 <= peer, "peer off-card: 1,024 rows stay on decode windows");
-        expect_true(1025 > peer, "peer off-card: 1,025 rows run as a chunk");
-        expect_true(1026 > peer, "peer off-card: 1,026 rows run as a chunk");
-        const int single = prompt_chunk_from(true, false, window);
-        expect_true(320 <= single, "single-card off-card: 320 rows stay on decode windows");
-        expect_true(321 > single, "single-card off-card: 321 rows run as a chunk");
-        expect_true(1024 > single, "single-card off-card: 1,024 rows run as a chunk");
-        expect_true(1025 > single, "single-card off-card: 1,025 rows run as a chunk");
-        expect_true(1026 > single, "single-card off-card: 1,026 rows run as a chunk");
-        const int on = prompt_chunk_from(false, false, window);
-        expect(on, 2 * window, "on-card: cutoff is two windows");
-        expect_true(2 * window <= on, "on-card: a two-window read stays on decode windows");
-        expect_true(2 * window + 1 > on, "on-card: one row over two windows runs as a chunk");
-        expect_true(1024 > on, "on-card: 1,024 rows run as a chunk");
-        expect_true(1025 > on, "on-card: 1,025 rows run as a chunk");
-        expect_true(1026 > on, "on-card: 1,026 rows run as a chunk");
+        const int peer = prompt_chunk_from(true, true, false, window);
+        expect_true(1024 <= peer, "peer off-card unfrozen: 1,024 rows stay on decode windows");
+        expect_true(1025 > peer, "peer off-card unfrozen: 1,025 rows run as a chunk");
+        expect_true(1026 > peer, "peer off-card unfrozen: 1,026 rows run as a chunk");
+        const int peer_frozen = prompt_chunk_from(true, true, true, window);
+        expect_true(320 <= peer_frozen, "peer off-card frozen: 320 rows stay on decode windows");
+        expect_true(321 > peer_frozen, "peer off-card frozen: 321 rows run as a chunk");
+        expect_true(1024 > peer_frozen, "peer off-card frozen: 1,024 rows run as a chunk");
+        expect_true(1025 > peer_frozen, "peer off-card frozen: 1,025 rows run as a chunk");
+        expect_true(1026 > peer_frozen, "peer off-card frozen: 1,026 rows run as a chunk");
+        for (bool frozen : {false, true}) {
+            const int single = prompt_chunk_from(true, false, frozen, window);
+            expect_true(320 <= single, "single-card off-card: 320 rows stay on decode windows");
+            expect_true(321 > single, "single-card off-card: 321 rows run as a chunk");
+            expect_true(1024 > single, "single-card off-card: 1,024 rows run as a chunk");
+            expect_true(1025 > single, "single-card off-card: 1,025 rows run as a chunk");
+            expect_true(1026 > single, "single-card off-card: 1,026 rows run as a chunk");
+            const int on = prompt_chunk_from(false, false, frozen, window);
+            expect(on, 2 * window, "on-card: cutoff is two windows");
+            expect_true(2 * window <= on, "on-card: a two-window read stays on decode windows");
+            expect_true(2 * window + 1 > on, "on-card: one row over two windows runs as a chunk");
+            expect_true(1024 > on, "on-card: 1,024 rows run as a chunk");
+            expect_true(1025 > on, "on-card: 1,025 rows run as a chunk");
+            expect_true(1026 > on, "on-card: 1,026 rows run as a chunk");
+        }
     }
-    expect_true(32 <= prompt_chunk_from(false, false, W), "on-card W=16: 32 rows stay on decode windows");
-    expect_true(33 > prompt_chunk_from(false, false, W), "on-card W=16: 33 rows run as a chunk");
-    expect_true(32 <= prompt_chunk_from(false, false, 31), "on-card W=31: 32 rows stay on decode windows");
-    expect_true(62 <= prompt_chunk_from(false, false, 31), "on-card W=31: 62 rows stay on decode windows");
-    expect_true(63 > prompt_chunk_from(false, false, 31), "on-card W=31: 63 rows run as a chunk");
+    for (bool frozen : {false, true}) {
+        expect_true(32 <= prompt_chunk_from(false, false, frozen, W), "on-card W=16: 32 rows stay on decode windows");
+        expect_true(33 > prompt_chunk_from(false, false, frozen, W), "on-card W=16: 33 rows run as a chunk");
+        expect_true(32 <= prompt_chunk_from(false, false, frozen, 31), "on-card W=31: 32 rows stay on decode windows");
+        expect_true(62 <= prompt_chunk_from(false, false, frozen, 31), "on-card W=31: 62 rows stay on decode windows");
+        expect_true(63 > prompt_chunk_from(false, false, frozen, 31), "on-card W=31: 63 rows run as a chunk");
+    }
     // no stream for a short chunk
     expect(pass_chunks(R, R, 1, 0, W), 1, "one chunk");
     expect(pass_chunks(2 * R + 3000, R, 1, 0, W), 1, "one slot, more rows: the next pass takes the rest");

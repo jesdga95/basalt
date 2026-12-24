@@ -9,13 +9,14 @@ namespace basalt::models::mistral5 {
 /// The read length above which a prompt read runs as a chunk rather than windows: a chunk copies in every expert the card lacks,
 /// while a decode window streams its rows through the tier; a short read in a batch slot folds into the decode rounds beside
 /// other requests. A read longer than this is a chunk: above kPromptChunkFromPeer rows with experts off the card on a peer
-/// placement (experts on a second card), above kPromptChunkFromOffCard rows with experts off the card on one card or in tensor
-/// mode, else above two windows (all experts on the card).
+/// placement (experts on a second card) while the expert tier is not frozen (the tier may fetch and promote the experts the
+/// window path relies on), above kPromptChunkFromOffCard rows with experts off the card on one card, in tensor mode or with
+/// --diag-tier-frozen (the frozen tier does not fetch or promote them), else above two windows (all experts on the card).
 inline constexpr int kPromptChunkFromOffCard = 320;
 inline constexpr int kPromptChunkFromPeer = 1024;
-inline int prompt_chunk_from(bool experts_off, bool peer_experts, int window_rows) {
+inline int prompt_chunk_from(bool experts_off, bool peer_experts, bool tier_frozen, int window_rows) {
     if (!experts_off) return 2 * window_rows;
-    return peer_experts ? kPromptChunkFromPeer : kPromptChunkFromOffCard;
+    return peer_experts && !tier_frozen ? kPromptChunkFromPeer : kPromptChunkFromOffCard;
 }
 
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
