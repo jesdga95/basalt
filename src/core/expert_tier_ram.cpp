@@ -59,51 +59,7 @@ void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
-    if (shared_held_) {
-        // Complete copies-only packing only: device homes, peer homes or file spill would write back into
-        // RAM places, which the shared (immutable) region cannot take. Anything else closes the region and
-        // falls through to the private tier with the placement already planned.
-        if (homes_.main == 0 && homes_.peer == 0 && homes_.file == 0 && homes_.ram == n_expert_ && peers_.empty()) {
-            cover_ = n_expert_;
-            ram_.assign((size_t) n_layers_, nullptr);
-            ram_idx_.assign((size_t) n_layers_ * (size_t) n_expert_, -1);
-            ram_compact_.assign((size_t) n_layers_, 0);
-            ram_compact_span_.assign((size_t) n_layers_, 0);
-            ram_compact_off_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);  // unused (compact off); sized like the private path
-            last_miss_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);        // lookup() derefs this unguarded
-            spare_.assign((size_t) n_layers_, -1);  // canonical backing needs no swap spare: no home ever leaves for RAM
-            for (int l = 0; l < n_layers_; ++l) {
-                ram_[(size_t) l] = shared_ram_.data() + shared_layer_off_[(size_t) l];
-                ram_compact_span_[(size_t) l] = (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
-                for (int e = 0; e < n_expert_; ++e)
-                    ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e] = e;
-            }
-            ram_allocations_.resize((size_t) n_layers_);
-            ram_queued_ = true;
-            ram_t0_ = std::chrono::steady_clock::now();
-            if (shared_owner_) {
-                const int experts_file = plan.file_fd(s_.fd);
-                for (int l = 0; l < n_layers_; ++l)
-                    for (int e = 0; e < n_expert_; ++e) {
-                        core::LoadItem it;
-                        it.file = experts_file;
-                        it.off = blob_off_at(l, e);
-                        it.bytes = blob_bytes_at(l, e);
-                        it.host = ram_ptr(l, e);
-                        plan.add(it);
-                    }
-            }
-            basalt::log::info(s_.area.c_str(), "shared RAM expert tier: %s, %d experts per layer in the shared region",
-                              shared_owner_ ? "owner populates every expert" : "attacher maps every expert", n_expert_);
-            return true;
-        }
-        basalt::log::warn(s_.area.c_str(),
-                          "shared RAM expert tier: placement is not complete copies-only (main %d, peer %d, RAM %d, file %d), using a private tier",
-                          homes_.main, homes_.peer, homes_.ram, homes_.file);
-        shared_ram_.close();
-        shared_held_ = false;
-        shared_owner_ = false;
-    }
+    if (shared_held_ && load_shared_ram(plan)) return true;
     cover_ = homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
@@ -396,18 +352,7 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
-    // Shared mode excludes sector packing by construction (the probe refuses it): the region's bytes are
-    // transformed exactly once, by the owner, before readiness reaches any attacher.
-    if (shared_held_ && s_.mxfp4_sector_layers) {
-        err = s_.name + ": MXFP4 sector packing is not available with a shared RAM expert tier";
-        return false;
-    }
-    if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
-    if (!init_sparse_down(err, !(shared_held_ && !shared_owner_))) return false;
-    if (shared_held_) {
-        if (shared_owner_) shared_ram_.mark_ready();
-        if (!shared_pin(err)) return false;
-    }
+    if (!shared_attach_transforms(err)) return false;
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -421,8 +366,7 @@ bool ExpertTier::attach(std::string& err) {
 
 // Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
 // so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
-// With permute=false (a shared-region attacher) only the sparse_down metadata is adopted: the owner's transform
-// is already in the region.
+// With permute=false (shared-region attacher) only sparse_down metadata is adopted: the owner's transform is in the region.
 bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
@@ -500,18 +444,16 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     }
     sparse_down_ = true;
     for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
-    if (!permute) {
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!permute)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts already permuted in the shared region",
                           n_layers_, n_expert_);
-    } else {
-        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (homes_.main > 0)
-            basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
-                              n_layers_, homes_.main, cover_, dt);
-        else
-            basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
-                              n_layers_, n_expert_, dt);
-    }
+    else if (homes_.main > 0)
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
+                          n_layers_, homes_.main, cover_, dt);
+    else
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
+                          n_layers_, n_expert_, dt);
     return true;
 }
 
@@ -662,20 +604,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
-    if (shared_held_) {
-        // The owner has landed its reads (attach() transforms and publishes next); an attacher waits for
-        // that publication here, before anything reads the region. Pinning is separate (shared_pin in
-        // attach, after the transform), so the private pinning below does not run.
-        if (!shared_owner_ && !shared_ram_.await_ready(s_.name.c_str())) {
-            err = s_.name + ": the shared RAM expert tier owner did not publish";
-            return false;
-        }
-        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
-        basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s (shared %s)",
-                          (double) shared_region_bytes_ / 1073741824.0, cover_, n_expert_, s,
-                          shared_owner_ ? "owner" : "attacher");
-        return true;
-    }
+    if (shared_held_) return shared_await_landed(err);
     if (cover_ > 0) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)

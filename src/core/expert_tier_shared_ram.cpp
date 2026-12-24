@@ -213,4 +213,76 @@ void ExpertTier::shared_probe(bool unified, int main_homes, int peer_slots, int 
     }
 }
 
+bool ExpertTier::load_shared_ram(core::LoadPlan& plan) {
+    // Complete copies-only packing only: device homes, peer homes or file spill would write back into
+    // RAM places, which the shared (immutable) region cannot take. Anything else closes the region and
+    // falls through to the private tier with the placement already planned.
+    if (homes_.main == 0 && homes_.peer == 0 && homes_.file == 0 && homes_.ram == n_expert_ && peers_.empty()) {
+        cover_ = n_expert_;
+        ram_.assign((size_t) n_layers_, nullptr);
+        ram_idx_.assign((size_t) n_layers_ * (size_t) n_expert_, -1);
+        ram_compact_.assign((size_t) n_layers_, 0);
+        ram_compact_span_.assign((size_t) n_layers_, 0);
+        ram_compact_off_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);  // unused (compact off); sized like the private path
+        last_miss_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);        // lookup() derefs this unguarded
+        spare_.assign((size_t) n_layers_, -1);  // canonical backing needs no swap spare: no home ever leaves for RAM
+        for (int l = 0; l < n_layers_; ++l) {
+            ram_[(size_t) l] = shared_ram_.data() + shared_layer_off_[(size_t) l];
+            ram_compact_span_[(size_t) l] = (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
+            for (int e = 0; e < n_expert_; ++e)
+                ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e] = e;
+        }
+        ram_allocations_.resize((size_t) n_layers_);
+        ram_queued_ = true;
+        ram_t0_ = std::chrono::steady_clock::now();
+        if (shared_owner_) {
+            const int experts_file = plan.file_fd(s_.fd);
+            for (int l = 0; l < n_layers_; ++l)
+                for (int e = 0; e < n_expert_; ++e)
+                    plan.add({experts_file, blob_off_at(l, e), blob_bytes_at(l, e), nullptr, -1, ram_ptr(l, e)});
+        }
+        basalt::log::info(s_.area.c_str(), "shared RAM expert tier: %s, %d experts per layer in the shared region",
+                          shared_owner_ ? "owner populates every expert" : "attacher maps every expert", n_expert_);
+        return true;
+    }
+    basalt::log::warn(s_.area.c_str(),
+                      "shared RAM expert tier: placement is not complete copies-only (main %d, peer %d, RAM %d, file %d), using a private tier",
+                      homes_.main, homes_.peer, homes_.ram, homes_.file);
+    shared_ram_.close();
+    shared_held_ = false;
+    shared_owner_ = false;
+    return false;
+}
+
+bool ExpertTier::shared_await_landed(std::string& err) {
+    // The owner has landed its reads (attach() transforms and publishes next); an attacher waits for
+    // that publication here, before anything reads the region. Pinning is separate (shared_pin in
+    // attach, after the transform), so the private pinning in land_ram does not run.
+    if (!shared_owner_ && !shared_ram_.await_ready(s_.name.c_str())) {
+        err = s_.name + ": the shared RAM expert tier owner did not publish";
+        return false;
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
+    basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s (shared %s)",
+                      (double) shared_region_bytes_ / 1073741824.0, cover_, n_expert_, s,
+                      shared_owner_ ? "owner" : "attacher");
+    return true;
+}
+
+bool ExpertTier::shared_attach_transforms(std::string& err) {
+    // Shared mode excludes sector packing by construction (the probe refuses it): the region's bytes are
+    // transformed exactly once, by the owner, before readiness reaches any attacher.
+    if (shared_held_ && s_.mxfp4_sector_layers) {
+        err = s_.name + ": MXFP4 sector packing is not available with a shared RAM expert tier";
+        return false;
+    }
+    if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
+    if (!init_sparse_down(err, !(shared_held_ && !shared_owner_))) return false;
+    if (shared_held_) {
+        if (shared_owner_) shared_ram_.mark_ready();
+        if (!shared_pin(err)) return false;
+    }
+    return true;
+}
+
 }  // namespace basalt::core

@@ -818,6 +818,9 @@ private:
     uint64_t shared_region_bytes_ = 0;
     bool shared_try_open(uint64_t host_room);
     bool shared_pin(std::string& err);
+    bool load_shared_ram(core::LoadPlan& plan);
+    bool shared_await_landed(std::string& err);
+    bool shared_attach_transforms(std::string& err);
     void shared_probe(bool unified, int main_homes, int peer_slots, int ram_cap,
                           const platform::HostMemory& hm, uint64_t usable,
                           uint64_t ram_reserve, uint64_t plan_extra,
