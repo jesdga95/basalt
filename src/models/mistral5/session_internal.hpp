@@ -204,6 +204,7 @@ public:
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
+    void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
@@ -230,6 +231,9 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    bool copies_cells() const override { return !m_.tp2(); }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -444,6 +448,7 @@ private:
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
+    int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
     int64_t cs_ = 0;                          // the cell stride
     uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
     std::vector<SdsaCache> caches_;           // [sparse attention layer]

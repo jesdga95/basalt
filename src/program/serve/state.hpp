@@ -499,8 +499,23 @@ public:
     uint64_t hold_prompt(HeldPrompt&& p);
     /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
     void take_prompt_ids(const std::string& line);
-    /// PMATCH <handle> | PFREE <handle>, from the main loop.
+    /// PHEAD <handle> <other,...>: exact starts shared by immutable held prompts, answered by the input thread.
+    void prompt_heads(const std::string& line);
+    /// Long starts shared by held prompts, considered before the request reads past their boundaries.
+    std::vector<int64_t> shared_prompt_cuts(const std::vector<int32_t>& ids);
+    /// Whether concurrent prompts may add mid-prompt checkpoints at shared prefix boundaries.
+    virtual bool slots_share_prefixes() const { return slots_copy_checkpoints(); }
+    int64_t prefix_min() const {
+        return o.batch > 1 && o.prompt_cache > 1 && slots_share_prefixes()
+            ? std::max(o.prompt_cache_root, basalt::model::flag_default::prompt_cache_root) : 0;
+    }
+    /// Free a held prompt handle on the input thread and queue its partial-slot owner handoff for the main loop.
+    void prompt_free_input(const std::string& line);
+    /// Apply queued partial-slot owner releases/handoffs on the main loop.
+    void drain_partial_releases();
+    /// PMATCH <handle> and direct PFREE <handle> on the main loop.
     void prompt_command(const std::string& line);
+    std::vector<std::pair<uint64_t, uint64_t>> freed_partial_owners_{};   ///< guarded by gent_mu: {freed_handle, replacement}
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};
@@ -593,6 +608,7 @@ public:
         std::vector<int32_t> pend;
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
+        bool pend_limit = false;    ///< keep folded shared-prefix tail groups within round_rows(1)
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;

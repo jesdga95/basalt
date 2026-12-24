@@ -107,6 +107,12 @@ int run_prompt_parts_test() {
               "headers, final checkpoints, uncached reads and decoders retain their group");
         check(limit({{7, 2, 1, 5}}, 4) == Groups{{7}, {2, 1}, {5}},
               "an oversized forced window runs alone without dropping or reordering slots");
+        // Shared-prefix folded tails without a pending turn checkpoint also stay within preferred rows.
+        Groups shared = {{0, 1, 2, 3, 4, 5}};
+        basalt::program::serve::limit_folded_groups(
+            shared, {6, 8, 8, 8, 8, 8}, 32, [](size_t i) { return i >= 1; });
+        check(shared == Groups{{0, 1, 2, 3}, {4, 5}},
+              "concurrent folded shared-prefix tails split to stay within the device-planned row cap");
     }
     {
         struct Image { int64_t start; uint64_t hash; };
@@ -164,6 +170,26 @@ int run_prompt_parts_test() {
         check(cut() == 397, "a 64-token question fits");
         ids.insert(ids.begin() + 399, kText);
         check(cut() < 0, "a 65-token question stays with the document");
+    }
+    {
+        using basalt::program::serve::document_question;
+        std::vector<int32_t> ids(384, kText);
+        ids.front() = kTurn;
+        ids.insert(ids.end(), {0, 1, 2, 3, kText});
+        const auto cut = [&](std::string_view a, std::string_view b, std::string_view c, std::string_view d) {
+            const std::string_view line[]{a, b, c, d};
+            return document_question(ids, 388, kTurn, [&](int32_t id) -> std::string_view {
+                return id >= 0 && id < 4 ? line[id] : "\n";
+            });
+        };
+        check(cut("Task: Return", " the", " code", ".") == 384, "a labeled task needs no question mark");
+        check(cut("Query", ":", " code", ".") == 384, "a query can split before the colon and space");
+        check(cut("Re", "quest", ":", " code") == 384, "a request label can span several tokens");
+        check(cut("Re", "quest", ":", " ") < 0, "a label alone does not qualify");
+        check(cut("task: Return", " the", " code", ".") < 0, "a label is case sensitive");
+        check(cut("Query", ":", "code", ".") < 0, "a colon without a space does not start a query");
+        check(cut("Task", ":", " ", " code") < 0, "a label requires exactly one space");
+        check(cut("My ", "Task: ", "code", ".") < 0, "a label in the middle of a line is ordinary text");
     }
     {
         using basalt::program::serve::repeated_document_boundary;
@@ -258,6 +284,26 @@ int run_prompt_parts_test() {
         basalt::core::ConversationCheckpoint::Source source = basalt::core::ConversationCheckpoint::kTurnEnd;
         uint64_t used = 0;
     };
+    {
+        struct Tagged {
+            enum Source { kTurnEnd, kPeriodic, kRoot };
+            std::vector<int32_t> ids;
+            std::vector<int32_t> imgs;
+            Source source;
+            bool anchor = false;
+        };
+        std::vector<Tagged> checks{{{1}, {}, Tagged::kPeriodic}, {{1, 2}, {}, Tagged::kRoot},
+                                  {{1, 2, 3}, {}, Tagged::kTurnEnd}, {{1, 2, 3, 4}, {}, Tagged::kTurnEnd}};
+        check(basalt::program::serve::checkpoint_root(checks) == 1,
+              "an earlier sharing anchor does not replace the declared system root");
+        check(basalt::program::serve::slot_checkpoint_victim(checks) == 2,
+              "slot turn rotation keeps both the system root and its earlier shared anchor");
+        std::vector<Tagged> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, std::vector<int32_t>{1, 2, 3, 4},
+            [](const int32_t* a, size_t n, const int32_t* b) { return std::equal(a, a + n, b); }, kept);
+        check(kept.size() == 4 && kept[0].ids.size() == 1 && kept[1].source == Tagged::kRoot && kept[3].ids.size() == 4,
+              "sharing keeps periodic cuts in the stride budget without displacing the system root");
+    }
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
     };

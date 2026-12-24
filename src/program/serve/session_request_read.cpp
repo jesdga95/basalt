@@ -485,7 +485,8 @@ Flow SessionRequest::read_to(int64_t to) {
     mark_first_phase(FirstTokenTiming::Other);
     if (ck_to >= 0 &&
         !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : stride_checkpoint(ck_to) ? ConvCheckpoint::kPeriodic : ConvCheckpoint::kTurnEnd, ids)) {
+                                  : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
+                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

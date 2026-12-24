@@ -273,11 +273,6 @@ class RawRoutes:
         self._open_live("strm-" + uuid.uuid4().hex[:24], req)
         self._take_turn(stream, prompt="")
         self.svc.load()
-        ctx = self.svc.engine.max_context
-        if ctx <= 0:
-            ctx = getattr(self.svc.engine, "known_ctx", 0)
-        if max_new <= 0:
-            max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
         cancel = self._client_cancel()
         inp = InputStream()
         inp.feed(_chunks_of(lines))
