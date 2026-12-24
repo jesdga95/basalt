@@ -117,7 +117,11 @@ int main() {
     }
     check(available_memory() > 0, "available_memory reads");
 
+    const ProcessMemory sample{1234, 40, 900, 7, 64};
 #if defined(_WIN32)
+    check(sample.stall_line() == "  memory: 40 MiB resident, 64 MiB private commit, 900 MiB RAM available; "
+                                 "1234 total page faults so far\n",
+          "stall report names private commit and all faults");
     // A small process can have less than one MiB of private commit.
     const ProcessMemory before = process_memory();
     void* untouched = VirtualAlloc(nullptr, 16ull << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -125,8 +129,12 @@ int main() {
     check(untouched && VirtualFree(untouched, 0, MEM_RELEASE), "allocate and release untouched private pages");
     check(pm.footprint_mib >= before.footprint_mib + 15 && pm.footprint_mib <= before.footprint_mib + 17,
           "footprint counts untouched private commit");
+    check(pm.swap_mib == 0, "untouched private commit is not reported as swap");
     trimmed_view_case();
 #else
+    check(sample.stall_line() == "  memory: 40 MiB resident, 7 MiB in swap, 900 MiB RAM available; "
+                                 "1234 major page faults so far\n",
+          "stall report names swap and major faults");
     const ProcessMemory pm = process_memory();
     check(pm.footprint_mib == pm.rss_mib, "footprint is the resident set");
 #endif

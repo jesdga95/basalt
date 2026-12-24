@@ -107,6 +107,13 @@ mode takes, is refused before the load and in `--gpu-plan`); the model states wh
 it (a split cut that fits is kept; without `gpu-share`, one that does not fit moves layers onto a card with room, and a
 part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
 
+Host VMM mappings for a RAM expert tier and its direct-staging ring are scoped to the model's cards (`ExpertTierSpec::gpus`):
+the access descriptors, cumulative pin budget (`host_vmm_pin_budget`) and mapped-VRAM limit
+(`min_mapped_vram`) cover only those cards, and each allocation is tracked per card when only one model card reads it.
+An extra host-mappable card visible to the process for an offloaded encoder or drafter is not a reader, so mapping the
+arena into it would consume that card's residency for nothing. With no card list, the helpers fall back to the previous
+behavior over the active host-mappable cards.
+
 ### What a model declares
 
 ```cpp

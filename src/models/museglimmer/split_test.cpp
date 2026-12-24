@@ -35,6 +35,41 @@ int main() {
     constexpr uint64_t kGiB = 1ull << 30;
     constexpr uint64_t kCardSlack = 256 * kMiB;
 
+    {
+        Pack pack;
+        pack.geo.draft.block = kRows;
+        basalt::model::LoadRequest req;
+        req.draft = true, req.spec = kRows, req.sessions = 1;
+        req.gpus.cards.resize(2);
+        req.gpus.cards[0].device = 0, req.gpus.cards[1].device = 1;
+        const auto rows = [&] { return verify_rows(pack, req, true); };
+        check(rows() == kLookupRows, "a lone slot on a pair can use wide lookup");
+        req.sessions = 2;
+        check(rows() == kRows, "batch slots keep the neural width");
+        req.sessions = 1, req.spec = 8;
+        check(rows() == kRows, "short speculation keeps the neural width");
+        req.spec = 0;
+        check(rows() == kRows, "plain decoding stays narrow");
+        req.spec = kRows, req.gpus.diag_same = true;
+        check(rows() == kRows, "a simulated pair stays narrow");
+        req.gpus.diag_same = false, pack.mx8 = true;
+        check(rows() == kRows, "MXFP8 stays narrow");
+        pack.mx8 = false, pack.has_stq = true;
+        check(rows() == kRows, "STQ stays narrow");
+        pack.has_stq = false;
+        req.gpus.cards.resize(3);
+        check(rows() == kRows, "a longer split stays narrow");
+
+        struct Pool {
+            int64_t page;
+            uint64_t growth(int64_t end) const { return (end + page - 1) / page; }
+        };
+        const std::vector<Pool> pools{{1024}, {256}};
+        check(lookup_limit(pools, 192) == 0 && lookup_limit(pools, 193) == 32 && lookup_limit(pools, 225) == 16,
+              "a boundary on the second card alone caps lookup");
+        check(lookup_limit(pools, 241) == 0, "a new page for the neural block also admits a full lookup");
+    }
+
     // Fail each hand-off in turn. No consumer may run after a failed launch or wait.
     for (int n = 2; n <= kSplitCards; ++n) {
         bool ordered = true;
@@ -68,21 +103,25 @@ int main() {
         pair.first = {0, 30};
         pair.devices = {0, 1};
         pair.n_layers = 52;
-        check(stage_first_int8(weights, pair, 0, KvType::I8) && !stage_first_int8(weights, pair, 30, KvType::I8),
-              "only the first card can stage in the spare NVFP4 buffers");
+        const auto stages = [&](KvType kv, SplitStage first, SplitStage second) {
+            return split_stage(weights, pair, 0, kv) == first && split_stage(weights, pair, 30, kv) == second;
+        };
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "both cards can stage long INT8 reads");
+        pair.devices = {1, 0};
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "staging follows the split in either order");
         for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
-            check(!stage_first_int8(weights, pair, 0, kv), "split staging is limited to INT8 cells");
+            check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
         weights.has_stq = true;
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "STQ keeps its prompt workspace");
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
         weights.has_stq = false;
         weights.mx8 = true;
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "MXFP8 has no packed NVFP4 down input");
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "MXFP8 has no packed NVFP4 down input");
         weights.mx8 = false;
-        pair.devices[1] = 0;
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "a repeated device is excluded");
+        pair.devices = {0, 0};
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "a repeated device cannot lend the down input");
         pair.first.push_back(44);
         pair.devices = {0, 1, 2};
-        check(!stage_first_int8(weights, pair, 0, KvType::I8), "other split widths keep their existing attention");
+        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "other split widths keep their existing attention");
     }
     Pack p;
     p.geo.n_layers = 4;
@@ -118,6 +157,8 @@ int main() {
     check(s.layer.size() == 4 && s.layer[0] == layer_alloc + 2 * cell * 2208,
           "a window layer: its allocated tensors and its ring (128 + 2048, whole 96s)");
     check(s.layer[3] == layer_alloc + 2 * cell * 4096, "a global layer: its allocated tensors and its cells at the context");
+    const basalt::model::SplitSpec sh = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, reserve, /*kv_host_vmm=*/true);
+    check(sh.layer[0] == s.layer[0] && sh.layer[3] == layer_alloc, "host-VMM split excludes global KV from VRAM layer bytes while keeping SWA rings");
     check(s.fixed.size() == 2 && s.fixed[0] == 3200 && s.fixed[1] == 200, "the main card's fixed part and each card's own");
     check(s.room[0] == 100000 && s.room[1] == 50000, "card 0 keeps reserve only (no extra kSplitMargin) and card 1 keeps kSplitMargin");
 
@@ -467,11 +508,27 @@ int main() {
         check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
               "the existing projection buffers cover 106496 INT8 cells");
         check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
-              "only the excess of both FP16 planes is reserved at 256K");
-        // Split inference never expands prompt KV, even when the global layers have a long context.
+              "host staging reserves the excess of both FP16 planes at 256K");
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            for (const auto kv : {KvType::I8, KvType::N4, KvType::F8}) {
+                const auto workspace = [&](int64_t context) { return attach_bytes(ps, context, kv, 4, false); };
+                const auto base = workspace(106496);
+                check(workspace(262144) == base && workspace(1048576) == base,
+                      "single-card device KV stages inside the projection buffers at every context");
+            }
+            check(attach_bytes(ps, 262144, KvType::I8, 1, false, kRows, true, 0) ==
+                      attach_bytes(ps, 262144, KvType::I8, 1, false) + (168ull << 20),
+                  "host INT8 still fits both decode slots in the prompt planes");
+            const auto staging = [&](int sessions, int buffers) {
+                return attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, buffers) -
+                       attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, 0);
+            };
+            // Each N4 plane takes 27 MiB per window, rounded once per allocation to 2 MiB pages.
+            check(staging(2, 2) == 4 * (54ull << 20), "each ping-pong buffer holds both 192K windows");
+            check(staging(1, 2) == 4 * (28ull << 20), "a single session needs one window per buffer");
+            check(staging(2, 1) == 2 * (28ull << 20), "the low-memory path keeps its one-window footprint");
             basalt::model::MemoryAsk ask;
             ask.req.gpus = c;
             ask.req.draft = false;
@@ -484,7 +541,81 @@ int main() {
                 plan_split_memory(ask, ps, 262144, kv, plan);
                 const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
-                      "split workspace excludes the single-device prompt planes at 256K");
+                      "split workspace also stays bounded at 256K");
+            }
+
+            // Hold the layer cut fixed. Losing even one byte of the wider fit on either side
+            // must keep the same layers and restore the original scratch and pooled logits.
+            Pack nv;
+            Geometry& g = nv.geo;
+            g.n_layers = 52, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968;
+            g.n_head = 32, g.n_kv = 2, g.hd = 128, g.window = 2048;
+            g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 128;
+            g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+            g.swa.assign(52, true);
+            for (int l = 3; l < 52; l += 4) g.swa[(size_t) l] = false;
+            ask.req.gpus.cards[0].device = 0, ask.req.gpus.cards[1].device = 1;
+            ask.req.gpus.diag_cut = 24;
+            ask.req.draft = true, ask.req.spec = 16;
+            const auto plan = [&] {
+                basalt::model::MemoryPlan p;
+                plan_split_memory(ask, nv, 8192, KvType::I8, p);
+                return p;
+            };
+            const auto wide = plan();
+            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64);
+            const uint64_t text = full - basalt::core::cuda_malloc_bytes(64 * g.vocab_rows() * sizeof(float));
+            check(wide.cards.size() == 2 && wide.cards[0].workspace == text &&
+                      wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
+                  "a roomy cut counts the wide scratch on both cards");
+            ask.req.vision = true;
+            const auto vision = plan();
+            check(vision.cards.size() == 2 && vision.cards[0].workspace == full,
+                  "the image encoder can borrow the prompt plane, so the head stays separate");
+            ask.req.vision = false;
+            const auto scratch = [](const Geometry& geo, int sessions, int rows, bool split) {
+                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, rows, false, -1, split);
+            };
+            Geometry big = g;
+            big.n_vocab = kChunk * g.n_embd / 64 + 1;
+            check(scratch(big, 1, 64, true) == scratch(big, 1, 64, false) &&
+                      scratch(g, 2, 64, true) == scratch(g, 2, 64, false) &&
+                      scratch(g, 1, 16, true) == scratch(g, 1, 16, false),
+                  "an oversized, batched or ordinary head keeps its own scratch");
+            // Choose the share that places exactly 24 layers with ordinary scratch. Widening
+            // the verification must leave the same layers (and hence the same later card KV).
+            ask.req.spec = 8;
+            const auto base = plan();
+            ask.req.spec = 16;
+            check(base.cards.size() == 2, "the ordinary split fits at the reference cut");
+            if (base.cards.size() == 2 && wide.cards.size() == 2) {
+                const auto bytes = [](const auto& card) { return card.weights + card.workspace + card.kv; };
+                const double share = (double) bytes(base.cards[0]) / (double) (bytes(base.cards[0]) + bytes(base.cards[1]));
+                ask.req.gpus.diag_cut = 0;
+                ask.req.gpus.given = {share, 1.0 - share};
+                const auto by_share = plan();
+                check(by_share.cards.size() == 2 && by_share.cards[0].workspace == wide.cards[0].workspace &&
+                          by_share.cards[1].kv == wide.cards[1].kv,
+                      "wider scratch keeps the original share's cut when both cards have room");
+                ask.req.gpus.given.clear();
+                ask.req.gpus.diag_cut = 24;
+            }
+            for (size_t i = 0; i < wide.cards.size(); ++i) {
+                const auto& w = wide.cards[i];
+                ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
+                const auto narrow = plan();
+                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true) &&
+                          narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
+                          wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
+                      "one tight card retains the original cut with 16-row scratch and logits");
+                if (!i) {
+                    auto cards = ask.req.gpus;
+                    cards.diag_cut = 0, cards.main_first = true;
+                    cards.cards[0].free = ask.cards[0].free, cards.cards[1].free = ask.cards[1].free;
+                    check(split_verify_rows(nv, ask.req, 8192, KvType::I8, cards) == kRows,
+                          "a wider main-first split must not take a layer away from the main card");
+                }
+                ask.cards[i].free = ask.cards[i].total;
             }
         } else {
             cudaGetLastError();
@@ -562,6 +693,62 @@ int main() {
         const double rel = r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0;
         const std::string msg = "wide-K (19968) CPU PAIR1 chunked SIMD matches f64 reference (rel=" + std::to_string(rel) + ")";
         check(rel < 5e-4, msg.c_str());
+    }
+    // Hybrid host-VMM floor: exact endpoints at 0/partial/full residency and 16-slot --kv-pool full budget check.
+    {
+        Pack mp;
+        mp.geo.n_layers = 52;
+        mp.geo.n_embd = 3072;
+        mp.geo.n_head = 24;
+        mp.geo.n_kv = 4;
+        mp.geo.hd = 128;
+        mp.geo.n_vocab = 200000;
+        mp.geo.window = 512;
+        mp.geo.swa.assign(52, true);
+        int globals = 0;
+        for (int l = 3; l < 52; l += 4) { mp.geo.swa[(size_t) l] = false; ++globals; }
+        mp.geo.draft.layers = 4;
+        mp.geo.draft.n_kv = 4;
+        mp.geo.draft.hd = 128;
+        mp.geo.draft.block = kRows;
+
+        const uint64_t gran = 2 * kMiB;
+        const int64_t ctx = 100003;
+        const int sessions = 16;
+        const int rows = 16;
+        const KvType kv = KvType::F16;
+        const auto s_dev = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, false);
+        const auto s_host = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true);
+        const auto s_0 = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, 0);
+        const auto s_all = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, globals);
+        bool endpoints_ok = true;
+        for (int64_t q : {int64_t(0), int64_t(1), int64_t(127), int64_t(511), int64_t(512), int64_t(2049), ctx}) {
+            endpoints_ok &= s_0.plan.conv(q) == s_host.plan.conv(q);
+            endpoints_ok &= s_all.plan.conv(q) == s_dev.plan.conv(q);
+        }
+        check(endpoints_ok, "hybrid kv_floor_shape matches host (0) and device (all) at every q");
+
+        const auto s_8 = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, 8);
+        const uint64_t host_c = s_host.plan.conv(ctx);
+        const uint64_t delta8 = s_8.plan.conv(ctx) - host_c;
+        const uint64_t one_conv = 1 * kGiB;
+        const uint64_t free_after_host = 512 * kMiB + (uint64_t) sessions * delta8;
+        const uint64_t free_b = one_conv + free_after_host;
+        std::vector<uint8_t> map;
+        basalt::core::KvFloorShape fs = s_host;
+        std::vector<basalt::core::KvFloorShape> fss = {fs};
+        uint64_t extra = 0;
+        std::string err;
+        const int kept = assign_host_vmm_layers(mp, ctx, kv, true, rows, gran, sessions, free_b, one_conv,
+                                                /*kv_floor=*/-1, /*kv_host_vmm=*/true, /*kv_host_vmm_auto=*/true,
+                                                map, fs, fss, extra, err);
+        const uint64_t mixed_c = fs.plan.conv(ctx);
+        const uint64_t actual_room = free_after_host + host_c;
+        const uint64_t full_need = (uint64_t) sessions * mixed_c;
+        check(err.empty() && kept > 0 && kept < globals && full_need <= actual_room,
+              "hybrid auto 16-slot --kv-pool full never double-credits first slot pages");
+        std::printf("   16-slot auto: kept=%d/%d, full_need=%llu <= room=%llu\n", kept, globals,
+                    (unsigned long long) full_need, (unsigned long long) actual_room);
     }
     return fail ? 1 : 0;
 }

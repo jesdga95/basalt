@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include <vector>
 
 using basalt::program::conv_cache::eviction_victim;
@@ -106,6 +107,12 @@ int run_prompt_parts_test() {
               "headers, final checkpoints, uncached reads and decoders retain their group");
         check(limit({{7, 2, 1, 5}}, 4) == Groups{{7}, {2, 1}, {5}},
               "an oversized forced window runs alone without dropping or reordering slots");
+        // Shared-prefix folded tails without a pending turn checkpoint also stay within preferred rows.
+        Groups shared = {{0, 1, 2, 3, 4, 5}};
+        basalt::program::serve::limit_folded_groups(
+            shared, {6, 8, 8, 8, 8, 8}, 32, [](size_t i) { return i >= 1; });
+        check(shared == Groups{{0, 1, 2, 3}, {4, 5}},
+              "concurrent folded shared-prefix tails split to stay within the device-planned row cap");
     }
     {
         struct Image { int64_t start; uint64_t hash; };
@@ -121,6 +128,86 @@ int run_prompt_parts_test() {
         check(media_prefix_boundary(imgs, 0, 60) == -1, "one image retains only the existing after-media checkpoint");
         imgs.clear();
         check(media_prefix_boundary(imgs, 0, 60) == -1, "text requests add no checkpoint");
+    }
+    {
+        using basalt::program::serve::document_question;
+        using basalt::program::serve::document_pass;
+        using basalt::program::serve::document_pass_room;
+        check(document_pass_room(7, 6, false, false) && !document_pass_room(6, 6, false, false) &&
+              !document_pass_room(5, 6, false, false), "a spare checkpoint beyond the regular slots is required");
+        check(!document_pass_room(9, 6, true, false) && !document_pass_room(9, 6, false, true) &&
+              !document_pass_room(9, 6, true, true), "a parked pass must not compete with other conversations");
+        check(document_pass(98304, 131072) && document_pass(32768, 81920) && document_pass(32768, 40960),
+              "an interior pass can cover a late edit");
+        check(!document_pass(32767, 65536) && !document_pass(32768, 81921) && !document_pass(32768, 40959) &&
+              !document_pass(131072, 131072), "skip early passes and the document tail");
+        const auto bytes = [](int32_t token) -> std::string_view {
+            switch (token) {
+                case 10: return ".\r\n";
+                case 11: return "now?";
+                case 12: return "\nWhat";
+                case 13: return {};
+                default: return "word";
+            }
+        };
+        std::vector<int32_t> ids(402, kText);
+        ids[13] = kTurn;
+        ids[396] = 10;
+        ids[400] = 11;
+        const auto cut = [&] { return document_question(ids, (int64_t) ids.size() - 1, kTurn, bytes); };
+        check(document_question(ids, 401, kTurn, bytes, 392) == 397 &&
+              document_question(ids, 401, kTurn, bytes, 397) < 0 && document_question(ids, 401, kTurn, bytes, 399) < 0,
+              "checkpoint the revised document only beyond the restored prefix");
+        check(cut() == 397, "save through the newline after 384 tokens including the unique user marker");
+        check(document_question(ids, 400, kTurn, bytes) < 0 && document_question(ids, 401, -1, bytes) < 0,
+              "a partial turn or disabled marker adds no document checkpoint");
+        ids[13] = kText;
+        check(cut() < 0, "missing user marker");
+        ids[14] = kTurn;
+        check(cut() < 0, "a long system header cannot count towards the document");
+        ids[13] = kTurn;
+        check(cut() < 0, "more than one user turn");
+        ids[14] = kText;
+        ids[396] = 12;
+        check(cut() < 0, "a newline inside a token cannot split the question from the document");
+        ids[396] = 10;
+        ids[397] = 13;
+        check(cut() < 0, "a special token or missing tokenizer bytes interrupts the question");
+        ids[397] = 10;
+        check(cut() < 0, "a three-token final line is too short");
+        ids[397] = ids[400] = kText;
+        ids[395] = 11;
+        check(cut() < 0, "a question mark in the document does not qualify the last line");
+        ids[400] = 11;
+        ids.insert(ids.begin() + 399, 60, kText);
+        check(cut() == 397, "a 64-token question fits");
+        ids.insert(ids.begin() + 399, kText);
+        check(cut() < 0, "a 65-token question stays with the document");
+    }
+    {
+        using basalt::program::serve::document_question;
+        std::vector<int32_t> ids(384, kText);
+        ids.front() = kTurn;
+        ids.insert(ids.end(), {0, 1, 2, 3, kText});
+        const auto cut = [&](std::string_view a, std::string_view b,
+                             std::string_view c, std::string_view d, int64_t from = 0) {
+            const std::string_view line[]{a, b, c, d};
+            return document_question(ids, 388, kTurn, [&](int32_t id) -> std::string_view {
+                return id >= 0 && id < 4 ? line[id] : "\n";
+            }, from);
+        };
+        check(cut("Task: Return", " the", " code", ".") == 384, "a labeled task needs no question mark");
+        check(cut("Task: Return", " the", " code", ".", 383) == 384 &&
+              cut("Task: Return", " the", " code", ".", 384) < 0 &&
+              cut("Task: Return", " the", " code", ".", 385) < 0,
+              "a labeled request can only create a document checkpoint beyond the restored prefix");
+        check(cut("Query", ":", " code", ".") == 384, "a query can split before the colon and space");
+        check(cut("Re", "quest", ":", " code") == 384, "a request label can span several tokens");
+        check(cut("Re", "quest", ":", " ") < 0, "a label alone does not qualify");
+        check(cut("task: Return", " the", " code", ".") < 0, "a label is case sensitive");
+        check(cut("Query", ":", "code", ".") < 0, "a colon without a space does not start a query");
+        check(cut("Task", ":", " ", " code") < 0, "a label requires exactly one space");
+        check(cut("My ", "Task: ", "code", ".") < 0, "a label in the middle of a line is ordinary text");
     }
     {
         using basalt::program::serve::repeated_document_boundary;
@@ -215,6 +302,26 @@ int run_prompt_parts_test() {
         basalt::core::ConversationCheckpoint::Source source = basalt::core::ConversationCheckpoint::kTurnEnd;
         uint64_t used = 0;
     };
+    {
+        struct Tagged {
+            enum Source { kTurnEnd, kPeriodic, kRoot };
+            std::vector<int32_t> ids;
+            std::vector<int32_t> imgs;
+            Source source;
+            bool anchor = false;
+        };
+        std::vector<Tagged> checks{{{1}, {}, Tagged::kPeriodic}, {{1, 2}, {}, Tagged::kRoot},
+                                  {{1, 2, 3}, {}, Tagged::kTurnEnd}, {{1, 2, 3, 4}, {}, Tagged::kTurnEnd}};
+        check(basalt::program::serve::checkpoint_root(checks) == 1,
+              "an earlier sharing anchor does not replace the declared system root");
+        check(basalt::program::serve::slot_checkpoint_victim(checks) == 2,
+              "slot turn rotation keeps both the system root and its earlier shared anchor");
+        std::vector<Tagged> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, std::vector<int32_t>{1, 2, 3, 4},
+            [](const int32_t* a, size_t n, const int32_t* b) { return std::equal(a, a + n, b); }, kept);
+        check(kept.size() == 4 && kept[0].ids.size() == 1 && kept[1].source == Tagged::kRoot && kept[3].ids.size() == 4,
+              "sharing keeps periodic cuts in the stride budget without displacing the system root");
+    }
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
     };
@@ -555,7 +662,8 @@ int run_prompt_parts_test() {
     {
         // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged
         struct FakeSlot {
-            bool active = false, cached = false, cvec = true;
+            bool active = false, cached = false;
+            uint64_t adapter = 0;
             std::vector<int32_t> ids, imgs;
             std::vector<FakeCk> checks;
         };
@@ -568,36 +676,36 @@ int run_prompt_parts_test() {
         slots[0].active = true;   // decodes on past its turn checkpoint
         slots[0].ids = {1, 2, 3, 4, 5, 6, 9, 9, 9};
         slots[0].checks = {{{1, 2}, {}}, {{1, 2, 3, 4, 5, 6}, {}}, {{1, 2, 3, 9}, {}}};
-        auto s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
+        auto s = basalt::program::serve::slot_start(slots, 1, 0, 0, false, eligible);
         check(s.slot == 0 && s.tokens == 6 && s.at == &slots[0].checks[1],
               "a decoding slot's turn checkpoint starts a request in another slot; another branch's does not");
-        check(basalt::program::serve::slot_start(slots, 0, true, 0, false, eligible).slot == -1, "the request's own slot is no source");
-        check(basalt::program::serve::slot_start(slots, 1, false, 0, false, eligible).slot == -1, "another control vector setting: none");
-        check(basalt::program::serve::slot_start(slots, 1, true, 6, false, eligible).slot == -1, "nothing longer than the start already held");
-        check(basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible).at == &slots[0].checks[1],
+        check(basalt::program::serve::slot_start(slots, 0, 0, 0, false, eligible).slot == -1, "the request's own slot is no source");
+        check(basalt::program::serve::slot_start(slots, 1, 1, 0, false, eligible).slot == -1, "another adapter: none");
+        check(basalt::program::serve::slot_start(slots, 1, 0, 6, false, eligible).slot == -1, "nothing longer than the start already held");
+        check(basalt::program::serve::slot_start(slots, 1, 0, 0, true, eligible).at == &slots[0].checks[1],
               "a decoding slot's live end is never a source");
         const auto reject_deep = [&](int slot, const auto& ids, const auto& imgs) {
             return (slot != 0 || ids.size() < 6) && starts(ids, imgs);
         };
-        const auto short_start = basalt::program::serve::slot_start(slots, 1, true, 0, false, reject_deep);
+        const auto short_start = basalt::program::serve::slot_start(slots, 1, 0, 0, false, reject_deep);
         check(short_start.slot == 0 && short_start.at == &slots[0].checks[0],
               "a refused checkpoint leaves the slot's shorter eligible checkpoint");
-        check(basalt::program::serve::slot_start(slots, 1, true, 2, false, reject_deep).slot == -1,
+        check(basalt::program::serve::slot_start(slots, 1, 0, 2, false, reject_deep).slot == -1,
               "a refused checkpoint leaves the already held resume point");
         slots[0].active = false;
-        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible).slot == -1, "a slot that neither decodes nor keeps its conversation: none");
+        check(basalt::program::serve::slot_start(slots, 1, 0, 0, false, eligible).slot == -1, "a slot that neither decodes nor keeps its conversation: none");
         slots[2].cached = true;   // idle, its whole conversation a start of the prompt
         slots[2].ids = {1, 2, 3, 4, 5, 6, 7};
         slots[2].checks = {{{1, 2, 3, 4}, {}}};
-        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
+        s = basalt::program::serve::slot_start(slots, 1, 0, 0, false, eligible);
         check(s.slot == 2 && s.tokens == 4 && s.at == &slots[2].checks[0], "without live ends an idle slot gives its checkpoint");
-        s = basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible);
+        s = basalt::program::serve::slot_start(slots, 1, 0, 0, true, eligible);
         check(s.slot == 2 && s.tokens == 7 && s.at == nullptr, "with live ends an idle slot gives its whole conversation");
         slots[0].active = true;
         slots[2].checks = {{{1, 2, 3, 4, 5, 6}, {}}};
-        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
+        s = basalt::program::serve::slot_start(slots, 1, 0, 0, false, eligible);
         check(s.slot == 0 && s.at == &slots[0].checks[1], "two slots with the same start: the first one");
-        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, reject_deep).at == &slots[2].checks[0],
+        check(basalt::program::serve::slot_start(slots, 1, 0, 0, false, reject_deep).at == &slots[2].checks[0],
               "the second slot wins an equal match refused by the first slot");
         // a request in slot 1 whose only match is in the solo chain (slot 0's conversation): the longest past the floor
         const std::vector<FakeCk> solo = {{{1, 2}, {}}, {{1, 2, 3, 4, 5}, {}}, {{1, 2, 3, 9, 9, 9}, {}}, {{1, 2, 3, 4, 5}, {}}};

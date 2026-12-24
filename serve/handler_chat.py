@@ -14,7 +14,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call
+from serve.frontend import anthropic_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
@@ -33,7 +33,7 @@ class ChatRoutes:
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         session = self._session_id(req)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools)
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
@@ -54,7 +54,7 @@ class ChatRoutes:
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         kw, commit_date = self._session_date_kw(kw, req, session)
-        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+        ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
@@ -78,13 +78,9 @@ class ChatRoutes:
             cancel.set()                                 # client left: stop the engine
             chunks.close()
         except EngineDied as e:                          # mid-stream
-            err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
-            err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+            self._json(500, {"error": {"type": "server_error", "message": str(e)}})
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -171,9 +167,9 @@ class ChatRoutes:
         except OSError:
             cancel.set()                                 # client left: stop the engine
         except EngineDied as e:                          # mid-stream: response.failed
-            self._responses_failed(asm, self._died(e), "server_error", send)
+            self._responses_failed(asm, 503, self._died(e), "server_error", send)
         except ValueError as e:                          # engine ERR after the stream started
-            self._responses_failed(asm, str(e), "server_error", send)
+            self._responses_failed(asm, 500, str(e), "server_error", send)
         finally:
             try:
                 items.close()
@@ -181,8 +177,9 @@ class ChatRoutes:
                 # A primed replay may never have started if writing the headers failed.
                 generation.close()
 
-    def _responses_failed(self, asm, message, code, send):
+    def _responses_failed(self, asm, status, message, code, send):
         e = asm.failed(message, code)
+        self.svc.monitor.json(status, e["response"])     # not _json: this API's own failure event goes out
         try:
             send(e)
             self.wfile.flush()
@@ -201,7 +198,7 @@ class ChatRoutes:
         tools, names, skipped = responses_api.request_tools(req)
         tools, choice = responses_api.allowed_tool_choice(req.get("tool_choice"), tools, names)
         try:
-            tools, force = forced_call(choice, tools, self.svc.dialect.forced_opening)
+            prompt_tools, tools, force = self.svc.chat_tools(choice, tools)
         except ValueError as e:
             raise ResponsesError(str(e), "tool_choice") from None
         kw = responses_api.template_kwargs(req)
@@ -252,7 +249,7 @@ class ChatRoutes:
         self.svc.load()
         kw, commit = self._session_date_kw(kw, req, session)
         try:
-            ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
+            ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                  image_access=self._image_access())
         except ResponsesError:
             raise
@@ -268,7 +265,7 @@ class ChatRoutes:
     def _anthropic(self, req):
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         session = self._session_id(req)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools)
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs
         kw.update(self.svc.dialect.format_kwargs(response_format))
@@ -289,7 +286,7 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         kw, commit_date = self._session_date_kw(kw, req, session)
-        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+        ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
@@ -313,11 +310,7 @@ class ChatRoutes:
             cancel.set()
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
-            err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+            self._json(503, {"type": "error", "error": {"type": "api_error", "message": self._died(e)}})
         except ValueError as e:                          # engine ERR after the stream started
             message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
-            err = {"type": "error", "error": {"type": "api_error", "message": message}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+            self._json(500, {"type": "error", "error": {"type": "api_error", "message": message}})
