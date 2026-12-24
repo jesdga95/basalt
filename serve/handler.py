@@ -477,7 +477,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                 self._json(404, {"error": {"message": "model not found"}})
                                 return
                         else:
-                            svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
+                            svcs = list(router.services) if getattr(router, "services", None) else [router.shown()]
                         body = render_prometheus(prom_entries(router, svcs)).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
