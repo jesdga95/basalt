@@ -694,5 +694,61 @@ int main() {
         const std::string msg = "wide-K (19968) CPU PAIR1 chunked SIMD matches f64 reference (rel=" + std::to_string(rel) + ")";
         check(rel < 5e-4, msg.c_str());
     }
+    // Hybrid host-VMM floor: exact endpoints at 0/partial/full residency and 16-slot --kv-pool full budget check.
+    {
+        Pack mp;
+        mp.geo.n_layers = 52;
+        mp.geo.n_embd = 3072;
+        mp.geo.n_head = 24;
+        mp.geo.n_kv = 4;
+        mp.geo.hd = 128;
+        mp.geo.n_vocab = 200000;
+        mp.geo.window = 512;
+        mp.geo.swa.assign(52, true);
+        int globals = 0;
+        for (int l = 3; l < 52; l += 4) { mp.geo.swa[(size_t) l] = false; ++globals; }
+        mp.geo.draft.layers = 4;
+        mp.geo.draft.n_kv = 4;
+        mp.geo.draft.hd = 128;
+        mp.geo.draft.block = kRows;
+
+        const uint64_t gran = 2 * kMiB;
+        const int64_t ctx = 100003;
+        const int sessions = 16;
+        const int rows = 16;
+        const KvType kv = KvType::F16;
+        const auto s_dev = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, false);
+        const auto s_host = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true);
+        const auto s_0 = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, 0);
+        const auto s_all = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, globals);
+        bool endpoints_ok = true;
+        for (int64_t q : {int64_t(0), int64_t(1), int64_t(127), int64_t(511), int64_t(512), int64_t(2049), ctx}) {
+            endpoints_ok &= s_0.plan.conv(q) == s_host.plan.conv(q);
+            endpoints_ok &= s_all.plan.conv(q) == s_dev.plan.conv(q);
+        }
+        check(endpoints_ok, "hybrid kv_floor_shape matches host (0) and device (all) at every q");
+
+        const auto s_8 = kv_floor_shape(mp, kv, ctx, sessions, true, rows, gran, 0, -1, true, true, 8);
+        const uint64_t host_c = s_host.plan.conv(ctx);
+        const uint64_t delta8 = s_8.plan.conv(ctx) - host_c;
+        const uint64_t one_conv = 1 * kGiB;
+        const uint64_t free_after_host = 512 * kMiB + (uint64_t) sessions * delta8;
+        const uint64_t free_b = one_conv + free_after_host;
+        std::vector<uint8_t> map;
+        basalt::core::KvFloorShape fs = s_host;
+        std::vector<basalt::core::KvFloorShape> fss = {fs};
+        uint64_t extra = 0;
+        std::string err;
+        const int kept = assign_host_vmm_layers(mp, ctx, kv, true, rows, gran, sessions, free_b, one_conv,
+                                                /*kv_floor=*/-1, /*kv_host_vmm=*/true, /*kv_host_vmm_auto=*/true,
+                                                map, fs, fss, extra, err);
+        const uint64_t mixed_c = fs.plan.conv(ctx);
+        const uint64_t actual_room = free_after_host + host_c;
+        const uint64_t full_need = (uint64_t) sessions * mixed_c;
+        check(err.empty() && kept > 0 && kept < globals && full_need <= actual_room,
+              "hybrid auto 16-slot --kv-pool full never double-credits first slot pages");
+        std::printf("   16-slot auto: kept=%d/%d, full_need=%llu <= room=%llu\n", kept, globals,
+                    (unsigned long long) full_need, (unsigned long long) actual_room);
+    }
     return fail ? 1 : 0;
 }

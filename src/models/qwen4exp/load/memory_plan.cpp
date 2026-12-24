@@ -4,6 +4,7 @@
 // pack's metadata and small sections.
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/exact_slots.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
@@ -26,6 +27,7 @@
 #include "context.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "late_bytes.hpp"
+#include "peer_deal.hpp"
 #include "peer_keep.hpp"
 #include "pin_plan.hpp"
 #include "profile_cache.hpp"
@@ -205,14 +207,19 @@ uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const 
 // card - one sizing with the start's keep (peer_keep.hpp): the tier's own loads, which the plan's idle figure has not
 // paid, the mappings locked after the cache, and the first peer's split and prompt rows beside them
 std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelGeometry& g,
-                                          int64_t slots, int64_t ranked, uint64_t pinned, const core::NativeHead::Form& head,
+                                          int64_t slots, const std::vector<uint64_t>& peer_slots, uint64_t pinned,
+                                          const core::NativeHead::Form& head,
                                           int64_t n_vocab, uint64_t prompt_bytes, uint64_t adapters, model::MemoryPlan& p) {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
     s.reserve = (uint64_t) std::max(o.peer_reserve_mib, 128) * kMiB;
     for (size_t i = 0; i < o.peer_reserves_mib.size(); ++i) s.reserves.push_back((uint64_t) std::max(o.peer_reserve_for(i), 128) * kMiB);
-    const int64_t units = o.peer_exclusive ? ranked - slots : ranked;
-    for (int64_t k = 0; k < units; ++k) s.unit.push_back(core::PeerExperts::slot_bytes(k % g.n_layers));
+    if (!peer_slots.empty()) {
+        s.unit = engine_local::peer_deal_bytes(peer_slots, (size_t) slots, !o.peer_exclusive);
+    } else {
+        const int64_t units = g.n_layers * g.n_expert - (o.peer_exclusive ? slots : 0);
+        for (int64_t k = 0; k < units; ++k) s.unit.push_back(core::PeerExperts::slot_bytes(k % g.n_layers));
+    }
     std::vector<uint64_t> keep(ask.cards.size(), 0);
     for (size_t i = 1; i < ask.cards.size(); ++i) {
         engine_local::PeerKeep t;
@@ -340,6 +347,7 @@ struct PlanPack {
     std::string profile;   // the engine's expert profile for this model, when it ships one
     generate::ProfileCache cache;
     std::vector<int64_t> profile_blobs;
+    std::vector<uint64_t> peer_slots;   // the peer tier sizes a slot by layer, in the same profile order
     std::set<std::string> names;
     core::FileRange hc_fp8;
     uint64_t arena = 0, native = 0;
@@ -385,7 +393,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         if (!key.empty() && platform::file_size(prof, prof_bytes) && prof_bytes > 0) k.profile = prof;
     }
     const std::string& profile = o.expert_profile.empty() ? k.profile : o.expert_profile;
-    if (!split && o.expert_cache <= 0 && !profile.empty()) {
+    if (!split && !profile.empty()) {
         // Use the start's ranking (model.cpp), including a saved adaptive order when it is valid.
         std::vector<std::pair<int32_t, int32_t>> pairs;
         int64_t slots = 0;
@@ -405,6 +413,10 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         k.profile_blobs.reserve(pairs.size());
         for (const auto& pair : pairs) k.profile_blobs.push_back((int64_t) layout.blob_size(pair.first, pair.second));
         k.cache.reset(k.profile_blobs);
+        if (ask.cards.size() > 1) {
+            k.peer_slots.reserve(pairs.size());
+            for (const auto& pair : pairs) k.peer_slots.push_back(core::PeerExperts::slot_bytes(pair.first));
+        }
     }
     const core::Json* tensors = meta.get("tensors");
     // the weights the start lays out before the cache (weights): the dense arena of the tensors no other copy serves, the
@@ -511,6 +523,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t experts_bytes = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) experts_bytes += lay.layer_total_bytes(l);
     const int64_t n_experts = g.n_layers * g.n_expert;
+    const int64_t ranked = k.profile_blobs.empty() ? n_experts : (int64_t) k.profile_blobs.size();
+    const int64_t cap = o.expert_cache > 0 ? std::min<int64_t>(o.expert_cache, ranked) : n_experts;
     const int64_t want = ask.context > 0 ? ask.context : o.max_context;
     const int sessions = std::max(o.batch, 1);
     p.kv = ask.kv;
@@ -660,6 +674,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.expert_bytes = experts_bytes;
         const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);
         pf.cache_room = (uint64_t) std::max<int64_t>(0, sizing_free - (int64_t) c.reserve - (int64_t) (sized.held() + sized.first + batch_first));
+        if (o.expert_cache > 0 && !k.profile_blobs.empty()) pf.cache_room = k.cache.fit(pf.cache_room, 0, cap).bytes;
         pf.profile_blobs = k.profile_blobs;
         if (pf.profile_blobs.empty()) {
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -693,8 +708,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             // the room the start's hold finds (pool_floor_room): its free memory above the reserve and the headroom, and the
             // cache down to the lowest segment that leaves a prompt loan its slots (lowest_cut); the cache's own size cancels
             const int64_t cache_slots = std::clamp<int64_t>(
-                (sizing_free - (int64_t) (c.reserve + sized.held() + sized.first)) / (int64_t) slot, 0,
-                o.expert_cache > 0 ? std::min<int64_t>(o.expert_cache, n_experts) : n_experts);
+                (sizing_free - (int64_t) (c.reserve + sized.held() + sized.first)) / (int64_t) slot, 0, cap);
             const int64_t cut = loan_cut(r, g, want, cache_slots, slot, (c.kv_full - c.kv) * (uint64_t) sessions,
                                          (int64_t) c.reserve, slot_windows ? (int64_t) serve::kGraphHeadroom : 0);
             fc.free = (uint64_t) std::max<int64_t>(0, sizing_free - (int64_t) (held.held() + c.reserve + headroom) - cut);
@@ -709,7 +723,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const uint64_t tail = c.kv_full > c.kv ? c.kv_full - c.kv : 0;
         const int64_t left = room_slots - (int64_t) ((tail + slot - 1) / slot);
         if (!k.profile_blobs.empty()) {
-            const auto fit = k.cache.fit((uint64_t) room_slots * slot, (uint64_t) std::max<int64_t>(left, 0) * slot);
+            // With an explicit count the last pair can use the bytes left over after the last whole stride.
+            const uint64_t available = (uint64_t) std::max<int64_t>(room, 0);
+            const auto fit = o.expert_cache > 0
+                ? k.cache.fit(available, available > tail ? available - tail : 0, cap)
+                : k.cache.fit((uint64_t) room_slots * slot, (uint64_t) std::max<int64_t>(left, 0) * slot);
+            if (o.expert_cache > 0 && fit.slots < cap && p.why.empty())
+                p.why = core::exact_slots_refusal(o.expert_cache, fit.slots, "", available + c.reserve, reserve.mib);
             c.experts = fit.slots;
             c.experts_full = fit.full;
             c.expert_bytes = fit.bytes;
@@ -721,20 +741,19 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         p.cards.push_back(c);
         on_gpus_full = c.experts_full;
-        if (peer) {   // the peers hold the experts the main card lacks, then copies of its coldest (TierPeers)
-            // A short profile cannot place its unranked pairs on a peer either.
-            const int64_t ranked = k.profile_blobs.empty() ? n_experts : (int64_t) k.profile_blobs.size();
-            const auto peers = peer_cards(ask, r, g, c.experts, ranked, la.pinned, head_form, n_vocab, peer_prompt.peer,
+        if (peer && p.why.empty()) {   // peers can take the rest of the ranking, then copies unless exclusive
+            const auto peers = peer_cards(ask, r, g, c.experts, k.peer_slots, la.pinned, head_form, n_vocab, peer_prompt.peer,
                                           adapters.dense + adapters.experts, p);
             int64_t dealt = 0;
             for (const model::CardMemory& q : peers) dealt += q.experts;
             on_gpus_full = std::min(ranked, c.experts_full + dealt);
         }
-        // a token reads K experts in every layer: a cache that the full context's KV leaves fewer slots than that cannot run
-        // (a KV floor's refusal stands)
-        if (p.why.empty() && left < least) {
+        // A token reads K experts per layer. A packed profile can leave more slots than the largest stride
+        // predicts. A short profile or an explicit cap does not reduce the room available for a token.
+        const int64_t working = std::max(left, c.experts_full);
+        if (p.why.empty() && working < least) {
             p.why = "--max-context " + std::to_string(want) + ": its KV leaves the main card's expert cache " +
-                    std::to_string(std::max<int64_t>(left, 0)) + " slots, a token needs " + std::to_string(least);
+                    std::to_string(working) + " slots, a token needs " + std::to_string(least);
         } else if (p.why.empty() && room < (int64_t) slot) {
             p.why = "the main card has " + std::to_string(c.free >> 20) + " MiB free; the dense weights, the session and the reserve take " +
                     std::to_string((c.weights + c.workspace + c.kv + c.reserve + c.runtime) >> 20) + " MiB, which leaves no expert cache";

@@ -4,6 +4,7 @@
 // picture sent by its name alone is read from the conversation that holds it, and asked for where none does.
 #include "session_runtime.hpp"
 
+#include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 
 #include <cstdio>
@@ -44,7 +45,20 @@ struct FakeSession final : basalt::model::ModelSession {
     std::vector<int> text_parts;
     int pass_callbacks = 0;
 
-    bool document_checkpoints() const override { return true; }
+    int grid = 0;
+    int64_t lag = 0, interval = 0;
+    std::vector<int64_t> saved;
+
+    bool document_checkpoints() const override { return lag == 0; }
+    int prefill_window_rows() const override { return grid; }
+    int64_t checkpoint_lag_rows() const override { return lag; }
+    int64_t prompt_checkpoint_rows() const override { return interval; }
+    size_t running_bytes() const override { return lag > 0 ? 1 : 0; }
+    basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& state) override {
+        if (save) saved.push_back(pos);
+        state.head = {1};
+        return {};
+    }
 
     bool prefill_mixed_images() const override { return mixed; }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
@@ -210,6 +224,45 @@ int main() {
         CHECK(req.execute() == Flow::next);
         CHECK(h.sess->text_parts == std::vector<int>({40960, 4}));
         CHECK(h.sess->pass_callbacks == (enabled ? 1 : 0));
+    }
+
+    // A retained window can save behind a completed read. Both settings preserve the turn checkpoint
+    // and the prefill calls. Explicit intervals have their own cuts and take precedence.
+    enum class Mode { Off, On, Periodic, NoRoom, Tier, Device, Auto, Split, Reproducible, LowRam };
+    for (Mode mode : {Mode::Off, Mode::On, Mode::Periodic, Mode::NoRoom, Mode::Tier, Mode::Device, Mode::Auto,
+                      Mode::Split, Mode::Reproducible, Mode::LowRam}) {
+        Harness h(false, -1, 4);
+        h.opts.late_edit_checkpoint = mode != Mode::Off;
+        h.opts.max_context = 32768;
+        h.opts.batch = 1;
+        h.opts.turn_token = 3;
+        h.opts.reply_role_token = 4;
+        h.opts.kv_host_vmm = mode != Mode::Device;
+        h.opts.kv_host_vmm_auto = mode == Mode::Auto;
+        h.opts.prompt_cache_every = mode == Mode::Periodic ? 2048 : 0;
+        h.opts.reproducible = mode == Mode::Reproducible;
+        h.opts.conversation_cache_min_free_mib = mode == Mode::LowRam ? INT32_MAX : 0;
+        h.rt->bs.resize(1);
+        h.rt->check_pool = mode == Mode::NoRoom ? 4 : 7;
+        h.rt->check_bytes = 1;
+        if (mode != Mode::Tier) h.rt->conversations.emplace(0, 0);
+        h.sess->lag = 2048;
+        h.sess->grid = mode == Mode::Split ? 0 : 2048;
+        h.sess->interval = h.opts.prompt_cache_every;
+        h.rt->line = "GEN 1 temperature=0 1,3";
+        for (int i = 2; i < 9214; ++i) h.rt->line += ",1";
+        h.rt->line += ",3,4";
+        SessionRequest req(*h.rt);
+        CHECK(req.execute() == Flow::next);
+        if (mode == Mode::Periodic) {
+            CHECK(h.sess->text_parts == std::vector<int>({2048, 2048, 2048, 3071}));
+            CHECK(h.sess->saved == std::vector<int64_t>({2048, 4096, 6144, 9214}));
+        } else {
+            CHECK(h.sess->text_parts == std::vector<int>({9215}));
+            const bool admitted = mode == Mode::On &&
+                h.rt->capture_admit(1 + 2 * 8192 * sizeof(int32_t), h.rt->untiered_park_floor());
+            CHECK(h.sess->saved == (admitted ? std::vector<int64_t>{8192, 9214} : std::vector<int64_t>{9214}));
+        }
     }
 
     // 1. Legacy .sve: two adjacent images with no separator token between them.

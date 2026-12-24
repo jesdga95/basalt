@@ -193,7 +193,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
     kind, name = tool_choice_of(tool_choice)
     if kind == "none":
         return None, None
-    if kind in ("auto", "none"):
+    if kind == "auto":
         return tools, None
     names = [t.get("name") for t in tools or []]
     if kind == "required":
