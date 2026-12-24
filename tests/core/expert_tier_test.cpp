@@ -155,9 +155,9 @@ int main() {
         bool ok = tier.open(reserve, h_rows, plan, err);
         if (ok) {
             core::Loader loader;
-            ok = loader.run(plan, err);
-            if (ok) CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // attach records CUDA pinning
-            if (ok) ok = tier.attach(err);
+            // Completed layers can register with CUDA during load, before attach.
+            CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));
+            ok = loader.run(plan, err) && tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
         CHECK(ok);
