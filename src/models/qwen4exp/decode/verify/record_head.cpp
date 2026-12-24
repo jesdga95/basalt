@@ -9,7 +9,6 @@
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -112,6 +111,8 @@ bool Verifier::WindowRecorder::head() {
             return true;
         }
         bool tp_sampled_here = false;
+        // an adapter moves every row, so none may be left at a bound
+        const bool all_rows = touched_place(models::qwen4exp::head_place(g));
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
@@ -152,7 +153,7 @@ bool Verifier::WindowRecorder::head() {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
-                    if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
+                    if (v_.head_keep_d_ != nullptr && !all_rows && T <= i8p_vhead_columns())
                         i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
                                   v_.head_keep_d_, v_.vhead_scratch_, cs);
                     else
@@ -189,14 +190,14 @@ bool Verifier::WindowRecorder::head() {
                     if (!ok) { err = "verify: the split head's hand-off failed"; return false; }
                 } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
-                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
+                else if (v_.head_->type() == 14 && !all_rows && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
                     q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                               v_.vhead_scratch_, cs, v_.batch_rec_ ? nullptr : v_.head_from_d_);
                 else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kGlueMaxT && q80p_supported((int) N, T))   // (a wider window: every row exact, the plain head)
+                else if (v_.head_->planes() && !all_rows && v_.head_keep_d_ != nullptr && T <= kGlueMaxT && q80p_supported((int) N, T))   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())
@@ -208,6 +209,7 @@ bool Verifier::WindowRecorder::head() {
                 return false;
             }
         }
+        adapt_head();
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.

@@ -24,7 +24,10 @@ uint64_t Engine::row_hash(int c, int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
-    if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
+    // A multi-slot server completes the return here, before the adaptive round ranks: ranking around the
+    // loan-protected experts would pick different victims than the synchronous refill's restored residency.
+    if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
+        !finish_loan_return(true, e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
@@ -205,6 +208,14 @@ bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest
     return slot_windows_s0(ss, reqs, n, 0, w, e) && slot_windows_s1(w, e);
 }
 
+uint64_t Session::adapter_id(const std::string& name, bool& known) const {
+    return basalt::adapter::id_of(e_.g.adapters, name, known);
+}
+
+void Session::set_adapter(uint64_t id) {
+    if (e_.g.adapters != nullptr) e_.slot_adapter[(size_t) b_] = e_.g.adapters->by_id(id);
+}
+
 bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, int c, WinArgs& w, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     struct SlotDrawn { bool valid; int64_t pos; int32_t anchor; int n; int bank; } drawn[MR];
@@ -257,6 +268,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
                 }
             }
             ch.v0->set_slot_sampling(s.b_, sp);
+            if (g.adapters != nullptr) ch.v0->set_slot_adapter(s.b_, adapter_of(s.b_));
         }
         lens[i] = r.n_tokens;
         pos[i] = r.pos;
@@ -294,8 +306,16 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
+        drive.d.row_adapter = nullptr;
+        if (adapter_of(slots[0]) >= 0 && g.adapters->experts()) {
+            row_adapter.clear();
+            for (int i = 0; i < n; ++i) row_adapter.insert(row_adapter.end(), (size_t) lens[i], adapter_of(slots[i]));
+            drive.d.adapters = g.adapters;
+            drive.d.row_adapter = row_adapter.data();
+        }
     }
-    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
+    // A multi-slot server waits for the whole publication, never routing around a missing expert.
+    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();

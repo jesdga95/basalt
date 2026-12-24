@@ -706,6 +706,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                  out, stream, grid_groups, 0.0f);
 }
 
+const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream) {
+    if (exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f || L.relu2_cap > 0.0f)
+        return nullptr;
+    const long long n = (long long) cap_entries * L.n_ff;
+    const size_t fa = ((size_t) n * sizeof(float) + 255) & ~(size_t) 255;   // grouped_impl's rows
+    const float* gate = (const float*) scratch;
+    const float* up = (const float*) ((const uint8_t*) scratch + fa);
+    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
+    swiglu_entries_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, up, h, n);
+    check("native_expert_hidden");
+    return h;
+}
+
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,

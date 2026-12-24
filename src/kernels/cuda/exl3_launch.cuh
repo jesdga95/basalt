@@ -227,8 +227,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
             switch (n) {
 #define X(N)                                                                                        \
     case N:                                                                                         \
-        set_smem<0, N, 18>();                                                                       \
-        exl3_dequant_kernel<0, N, 18><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                    \
+        exl3_dequant_kernel<0, N, 18><<<(unsigned) base, kDqT, 0, s>>>(a);                           \
         break;
                 STQ_PAIR_W18_RATES(X)
 #undef X
@@ -238,8 +237,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
             switch (n) {
 #define X(N)                                                                                        \
     case N:                                                                                         \
-        set_smem<0, N, 16>();                                                                       \
-        exl3_dequant_kernel<0, N, 16><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                    \
+        exl3_dequant_kernel<0, N><<<(unsigned) base, kDqT, 0, s>>>(a);                               \
         break;
                 STQ_PAIR_RATES(X)
 #undef X
@@ -252,8 +250,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     switch (cpu::exl3_k2(type)) {
 #define X(K2)                                                                                 \
     case K2:                                                                                  \
-        set_smem<K2, 0>();                                                                    \
-        exl3_dequant_kernel<K2, 0><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                 \
+        exl3_dequant_kernel<K2, 0><<<(unsigned) base, kDqT, 0, s>>>(a);                        \
         break;
         EXL3_RATES(X)
 #undef X
