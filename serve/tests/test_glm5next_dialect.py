@@ -243,9 +243,10 @@ class Parser(unittest.TestCase):
 class ForcedChoice(unittest.TestCase):
     """Without a grammar the model can still extend the name the server wrote."""
 
-    def events(self, suffix, *, thinking=False, stream=True, choice="search"):
+    def events(self, suffix, *, thinking=False, stream=True, choice="search", params=None,
+               grammar=False, strict=False, expected_opening=None):
+        from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
         from serve.engine.mock import MockEngine
-        from serve.frontend import forced_call
         from serve.service import Service
         from serve.util.text import ByteTokenizer
 
@@ -254,15 +255,48 @@ class ForcedChoice(unittest.TestCase):
         tok.SPECIALS = tok.SPECIALS + ["<|user|>", "<|observation|>", THINK_END]
         script = (["done" + THINK_END] if thinking else []) + [suffix + "<|endoftext|>"]
         engine = MockEngine(tok, script)
-        svc = Service(engine, tok, dialect.template(TEMPLATE), dialect=dialect, grammar=False)
-        tools = [{"name": name, "parameters": {"type": "object"}} for name in ("search", "search_web")]
+        svc = Service(engine, tok, dialect.template(TEMPLATE), dialect=dialect, grammar=grammar)
+        tools = [{"name": "search_web", "parameters": {"type": "object"}},
+                 {"name": "search", "parameters": params or {"type": "object"}}]
         tc = {"type": "function", "name": choice} if choice else "required"
-        tools, force = forced_call(tc, tools, dialect.forced_opening)
-        ids, thinking, limit = svc.prepare(MESSAGES, tools, {"enable_thinking": thinking}, 256, force=force)
-        events = [ev for kind, ev in svc.run(ids, thinking, tools, limit, {}, threading.Event(),
+        raw = [{"type": "function", "function": dict(tool, strict=strict)} for tool in tools]
+        prompt_tools, tools, force = svc.chat_tools(tc, tools, raw)
+        spec = svc.grammar_for(tools, tc, raw, None)
+        ids, thinking, limit = svc.prepare(MESSAGES, prompt_tools, {"enable_thinking": thinking}, 256, force=force)
+        events = [ev for kind, ev in svc.run(ids, thinking, tools, limit, {GRAMMAR_KEY: spec}, threading.Event(),
                                              force=force, stream_tools=stream) if kind == "event"]
         self.assertTrue(tok.decode(engine.last_prompt).endswith(force))
+        self.assertEqual(force, expected_opening or CALL + (choice or ""))
         return [ev for ev in events if ev.kind.startswith("tool")]
+
+    def test_required_argument_delimits_a_forced_name_without_grammar(self):
+        params = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+        for thinking in (False, True):
+            for stream in (False, True):
+                for grammar, strict in ((False, False), (True, False), (False, True)):
+                    with self.subTest(thinking=thinking, stream=stream, grammar=grammar, strict=strict):
+                        prefix = CALL + "search" + ("" if grammar or strict else KEY)
+                        suffix = call("search", q="Paris").removeprefix(prefix)
+                        events = self.events(suffix, thinking=thinking, stream=stream, params=params,
+                                             grammar=grammar, strict=strict, expected_opening=prefix)
+                        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                         [("search", {"q": "Paris"})])
+                        if stream:
+                            self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")),
+                                             {"q": "Paris"})
+
+    def test_prefilled_key_still_filters_later_calls_by_name(self):
+        params = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+        prefix = CALL + "search" + KEY
+        suffix = call("search", q="Paris").removeprefix(prefix) + call("search_web", q="Nice")
+        events = self.events(suffix, params=params, expected_opening=prefix)
+        self.assertEqual([e.call.name for e in events if e.kind == "tool_start"], ["search"])
+        self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"q": "Paris"})
+
+    def test_optional_argument_can_be_omitted(self):
+        params = {"type": "object", "properties": {"q": {"type": "string"}}, "required": []}
+        events = self.events(CALL_END, params=params)
+        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"], [("search", {})])
 
     def test_named_choice_never_streams_or_returns_a_longer_name(self):
         for thinking in (False, True):
