@@ -38,7 +38,10 @@ class Tail(unittest.TestCase):
                            ("x\n```\n" + CALL, (6, "fence")),   # one fence mark: the reply left a fence open
                            ("I will inspect." + DSML_BLOCK, (15, "cut_off")),
                            ("I will inspect." + DSML_BLOCK + "</tool_call>", (15, "unreadable")),
-                           ("I wrote `" + DSML_BLOCK + "`", None)):
+                           ("I wrote `" + DSML_BLOCK + "`", None),
+                           ("I wrote ``" + DSML_BLOCK + "``", None),
+                           ("I wrote `` `x` " + DSML_BLOCK + "``", None),
+                           ("I wrote ``x`` " + DSML_BLOCK, (14, "cut_off"))):
             with self.subTest(text=text[:34]):
                 self.assertEqual(dead_markup_tail(text), want)
         self.assertEqual(markup_names(STRAY), ["bash"])
@@ -84,7 +87,8 @@ class Hold(unittest.TestCase):
                 self.assertEqual(dead_markup_tail(hold.text), (0, "cut_off"))
 
         for prose in ("Use <tool_call> to call a tool.",
-                      "I wrote `" + DSML_BLOCK + "` as an example."):
+                      "I wrote `" + DSML_BLOCK + "` as an example.",
+                      "I wrote ``" + DSML_BLOCK + "`` as an example."):
             for chunked in (False, True):
                 with self.subTest(prose=prose[:24], chunked=chunked):
                     hold = ToolMarkupHold(armed=True)
@@ -96,6 +100,42 @@ class Hold(unittest.TestCase):
                     out += hold.release()
                     self.assertEqual("".join(e.text or "" for e in out), prose)
                     self.assertIsNone(dead_markup_tail(prose))
+
+    def test_every_split_inside_tool_call_opener(self):
+        reply = "I will inspect." + DSML_BLOCK
+        start = len("I will inspect.")
+        for cut in range(start + 1, start + len("<tool_call>")):
+            with self.subTest(kind="dsml", cut=cut):
+                hold = ToolMarkupHold(armed=True)
+                out = hold.push([Event("content", reply[:cut])]) + hold.push([Event("content", reply[cut:])])
+                self.assertEqual("".join(e.text or "" for e in out), "I will inspect.")
+                self.assertEqual(hold.text, DSML_BLOCK)
+                self.assertEqual(dead_markup_tail(hold.text), (0, "cut_off"))
+
+        prose = "Use <tool_call> to call a tool."
+        pstart = len("Use ")
+        for cut in range(pstart + 1, pstart + len("<tool_call>")):
+            with self.subTest(kind="prose", cut=cut):
+                hold = ToolMarkupHold(armed=True)
+                out = hold.push([Event("content", prose[:cut])]) + hold.push([Event("content", prose[cut:])])
+                out += hold.release()
+                self.assertEqual("".join(e.text or "" for e in out), prose)
+                self.assertEqual(hold.held, [])
+
+        # Double-backtick delimiter split across chunks still keeps the literal example visible.
+        lit = "I wrote ``" + DSML_BLOCK + "``"
+        hold = ToolMarkupHold(armed=True)
+        out = hold.push([Event("content", lit[:9])]) + hold.push([Event("content", lit[9:])])
+        self.assertEqual("".join(e.text or "" for e in out), lit)
+        self.assertEqual(hold.held, [])
+        self.assertIsNone(dead_markup_tail(lit))
+
+        # A false-alarm prefix followed by a real DSML opener still holds the real opener.
+        mixed = "Check <toolx" + DSML_BLOCK
+        hold = ToolMarkupHold(armed=True)
+        out = hold.push([Event("content", mixed[:11])]) + hold.push([Event("content", mixed[11:])])
+        self.assertEqual("".join(e.text or "" for e in out), "Check <toolx")
+        self.assertEqual(hold.text, DSML_BLOCK)
 
 
 class Retry(unittest.TestCase):
