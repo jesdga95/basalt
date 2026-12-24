@@ -13,6 +13,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "../../../kernels/cuda/sm_count_cache.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -338,18 +339,34 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
 }
 
 int dense_sk_sm_count() {
-    static std::atomic<int> sms[64];
+    static SmCountCache<> cache;
     int dev = 0;
-    (void) cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return 1;
-    int n = sms[dev].load(std::memory_order_relaxed);
-    if (n == 0) {
-        int v = 0;
-        (void) cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        n = v > 0 ? v : 1;
-        sms[dev].store(n, std::memory_order_relaxed);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
     }
-    return n;
+    return cache.get(dev, [](int d, int& v) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    });
+}
+
+DenseSkMmaPlan select_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms) noexcept {
+    if ((n_in != 2048 && n_in != 4096) || ncols <= kMmaWideFrom || ((uintptr_t) x & 15) != 0 || n_out0 <= 0 ||
+        n_out1 < 0 || n_out0 % 64 != 0 || n_out1 % 64 != 0)
+        return {};
+    const int rows = n_out0 + n_out1;
+    const int sm = sms > 0 ? sms : 1;
+    if (rows / 32 > 65535 || !(rows > 2048 || ncols > 32 || rows >= 32 * sm)) return {};
+    const bool by128 = n_out0 % 128 == 0 && n_out1 % 128 == 0;
+    // Large 128-aligned shapes keep BM=128 (128x32 st4 up to 32 cols, 128x64 st2 above) with weight-stationary grid
+    // order so fewer waves launch on smaller SM counts while adjacent token tiles share weights in L2.
+    if (rows >= 4096 && by128) return ncols <= 32 ? DenseSkMmaPlan{128, 32, 4} : DenseSkMmaPlan{128, 64, 2};
+    if (ncols <= 64 || (rows < 2048 && ncols <= 128)) return DenseSkMmaPlan{32, 32, 4};
+    return DenseSkMmaPlan{64, 64, 2};
 }
 
 template <int CH, int BM, int BN, int WM, int WN, int ST>
@@ -378,32 +395,21 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
-    // The tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to
-    // 32 columns (its weights read in more CTAs).  Keep BM=128 (1 CTA/SM) when the grid fits in a single wave on the
-    // device's SMs, and switch to higher-occupancy BM=64 schedules when BM=128 would spill into partial tail waves.
-    const int rows = n0 + n1;
-    const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
-    const int sms = dense_sk_sm_count();
-    // The MMA path copies q8_1 blocks with cp16z (requires 16-byte aligned x) and places row blocks on blockIdx.y
-    // (<= 65535).  Admit medium row counts (>= 32*sms) at ncols 9..32 so devices with enough SMs covered by 32-row
-    // tiles read the weights once instead of repeating 8-column launches.
-    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && rows / 32 <= 65535 &&
-        (rows > 2048 || ncols > 32 || rows >= 32 * sms)) {
-        if (rows >= 4096 && by128) {
-            if (ncols <= 32) {
-                if (rows / 128 <= sms) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-                else launch_mma<CH, 64, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            } else {
-                const int tiles64 = (ncols + 63) / 64;
-                if ((rows / 128) * tiles64 <= sms) launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-                else if (ncols <= 64) launch_mma<CH, 64, 64, 4, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-                else launch_mma<CH, 64, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            }
-        } else if (ncols <= 64 || (rows < 2048 && ncols <= 128)) {
-            launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-        } else {
-            launch_mma<CH, 64, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-        }
+    const DenseSkMmaPlan plan = select_mma_plan(Chain<CH>::K, ncols, n0, n1, x, dense_sk_sm_count());
+    if (plan.bm == 128 && plan.bn == 32) {
+        launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
+    if (plan.bm == 128 && plan.bn == 64) {
+        launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
+    if (plan.bm == 32 && plan.bn == 32) {
+        launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
+    if (plan.bm == 64 && plan.bn == 64) {
+        launch_mma<CH, 64, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         return;
     }
     const int full = ncols / 8, rest = ncols % 8;
@@ -441,6 +447,10 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
         basalt::log::error("basalt", "dense_sk: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms) noexcept {
+    return select_mma_plan(n_in, ncols, n_out0, n_out1, x, sms);
 }
 
 }  // namespace basalt::kernels
