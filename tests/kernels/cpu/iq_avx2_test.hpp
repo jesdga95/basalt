@@ -66,5 +66,6 @@ using DotFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int
 int check_q8_1_finite(bool avx512);
 int check_q8_k_edge(bool avx512);
 int check_multitoken_bounds(bool vnni, bool avx512);
-int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937& rng, std::normal_distribution<float>& nd);
+int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, std::mt19937& rng,
+                  std::normal_distribution<float>& nd);
 }  // namespace iq_avx2_test

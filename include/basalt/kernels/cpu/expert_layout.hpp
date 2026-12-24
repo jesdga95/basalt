@@ -77,6 +77,9 @@ bool cpu_avx512_novbmi_ok();
 bool cpu_avx2_ok();
 /// Whether this CPU (and its OS) also has the 256-bit AVX-VNNI instructions (`vpdpwssd`, `vpdpbusd`) and BMI2.
 bool cpu_avxvnni_ok();
+/// Whether AVX2 and BMI2 are available with the hardware-fast PDEP/PEXT implementation. Unknown processors and
+/// processors with the older microcoded implementation return false.
+bool cpu_bmi2_fast_ok();
 /// Whether this CPU (and its OS) also has the 256-bit AVX-VNNI-INT8 instructions (`vpdpbssd`).
 bool cpu_avxvnni_int8_ok();
 /// Whether this CPU (and its OS) runs AVX (Sandy Bridge and newer): the AVX1 router dot (kq_avx1.cpp).

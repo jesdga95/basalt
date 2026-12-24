@@ -1,5 +1,5 @@
-// tests/kernels/cpu/iq1_avx2_test.cpp - bit-exact parity and microbenchmark for AVX2 multi-token
-// IQ1_S (19) and IQ1_M (29) expert rows against ggml-cpu's single-token vec_dot.
+// tests/kernels/cpu/iq1_avx2_test.cpp - bit-exact parity and microbenchmark for AVX2, AVX2+BMI2 and AVX-VNNI
+// multi-token IQ1_S (19) and IQ1_M (29) expert rows against ggml-cpu's single-token vec_dot.
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -87,7 +87,8 @@ std::vector<float> dequant_q8k(const uint8_t* act, int cols) {
 
 using Iq1RowsFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
 
-int test_rows(const char* tag, Iq1RowsFn fn, ggml_type type, int rows, int cols, uint64_t seed) {
+int test_rows(const char* tag, Iq1RowsFn fn, ggml_type type, int rows, int cols, uint64_t seed,
+              Iq1RowsFn base = nullptr) {
     const auto* tc = ggml_get_type_traits_cpu(type);
     const auto* qt = ggml_get_type_traits(type);
     const size_t rb = ggml_row_size(type, cols);
@@ -110,6 +111,17 @@ int test_rows(const char* tag, Iq1RowsFn fn, ggml_type type, int rows, int cols,
         for (int t = 0; t < kMaxNt; ++t) op[t] = got.data() + (size_t) t * rows;
         const int r0 = 3, r1 = rows - 4;
         fn((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
+        if (base) {
+            std::vector<float> expected((size_t) kMaxNt * rows, kSentinel);
+            float* expected_op[kMaxNt];
+            for (int t = 0; t < kMaxNt; ++t) expected_op[t] = expected.data() + (size_t) t * rows;
+            base((int) type, w.data(), rb, cols, ap, nt, expected_op, r0, r1);
+            if (std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)) != 0) {
+                std::printf("FAIL %s[%s] rows=%d cols=%d nt=%d: differs from base\n", ggml_type_name(type), tag, rows,
+                            cols, nt);
+                ++failures;
+            }
+        }
         size_t diff = 0;
         for (int t = 0; t < kMaxNt; ++t) {
             for (int r = 0; r < rows; ++r) {
@@ -344,11 +356,17 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool vnni = cpu_avxvnni_ok();
-    std::printf("iq1_avx2_test: %s, AVX-VNNI %s\n", cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
+    const bool bmi2 = cpu_bmi2_fast_ok();
+    std::printf("iq1_avx2_test: %s, AVX-VNNI %s, fast BMI2 %s\n", cpu_name().c_str(), vnni ? "yes" : "no",
+                bmi2 ? "yes" : "no");
     int failures = 0;
     for (ggml_type t : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M}) {
         failures += test_rows("base", iq1_256_rows_base, t, 37, 256, 100 + (uint64_t) t);
         failures += test_rows("base", iq1_256_rows_base, t, 29, 2304, 200 + (uint64_t) t);
+        if (bmi2) {
+            failures += test_rows("bmi2", iq1_256_rows_bmi2, t, 37, 256, 100 + (uint64_t) t, iq1_256_rows_base);
+            failures += test_rows("bmi2", iq1_256_rows_bmi2, t, 29, 2304, 200 + (uint64_t) t, iq1_256_rows_base);
+        }
         if (vnni) {
             failures += test_rows("vnni", iq1_256_rows_vnni, t, 37, 256, 100 + (uint64_t) t);
             failures += test_rows("vnni", iq1_256_rows_vnni, t, 29, 2304, 200 + (uint64_t) t);
