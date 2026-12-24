@@ -157,6 +157,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    mirrored_ = 0;
     view_ = &v;
     bool ok = true;
     if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);

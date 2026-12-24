@@ -22,6 +22,15 @@ inline void split_check(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) throw std::runtime_error(std::string(operation) + ": " + core::cuda_error_text(status));
 }
 
+// A failed body may have left a capture open on either card.
+inline void abandon_capture(cudaStream_t stream) {
+    cudaStreamCaptureStatus state;
+    if (cudaStreamIsCapturing(stream, &state) != cudaSuccess || state == cudaStreamCaptureStatusNone) return;
+    cudaGraph_t graph = nullptr;
+    cudaStreamEndCapture(stream, &graph);
+    if (graph) cudaGraphDestroy(graph);
+}
+
 // Only enqueue a wait after the corresponding graph and its completion event were submitted.
 template<class Launch, class Wait>
 bool launch_split(int cards, Launch launch, Wait wait) {
@@ -32,6 +41,16 @@ bool launch_split(int cards, Launch launch, Wait wait) {
 
 class MuseGlimmerModel;
 struct Shared;
+
+// A regular card has one graph. For shared attention, each global layer ends the preceding
+// graph at the exchange, runs the two groups side by side, then rejoins the card's stream.
+struct SplitGraph {
+    struct Group {
+        core::CapturedGraph send, local, remote;
+    };
+    std::vector<Group> groups;
+    core::CapturedGraph tail;
+};
 
 struct SplitShared {
     struct Card {
@@ -53,7 +72,7 @@ struct SplitShared {
     std::vector<float*> tap;
     std::vector<void*> host;               ///< the page-locked allocations
     /// One graph per card plus the main card's optional final graph.
-    model::GraphLru<std::vector<core::CapturedGraph>> batch{128};
+    model::GraphLru<std::vector<SplitGraph>> batch{128};
 
     ~SplitShared();
     bool init(const MuseGlimmerModel& m, int rows, std::string& err);

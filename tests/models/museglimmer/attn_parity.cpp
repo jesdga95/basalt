@@ -36,6 +36,63 @@ void ck(cudaError_t e) {
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
+// Check the data exchanged between cards independently of peer access. Decode the two groups
+// into separate buffers on this device, then check every BF16 result against the full launch.
+void split_groups(const mg::Attn& full, int64_t first, int n, const std::vector<uint16_t>& expected) {
+    constexpr int W = mg::kPeerWidth;
+    constexpr int64_t step = mg::kv_cell_bytes(mg::KvType::I8, 1, mg::kHeadDim);
+    const size_t half = (size_t) n * W;
+    const int64_t end = first + n;
+    mg::SegKv kv;
+    kv.cs = step + 16, kv.vcs = step + 32, kv.cap = end;
+    ck(cudaMalloc(&kv.k, kv.cs * end));
+    ck(cudaMalloc(&kv.v, kv.vcs * end));
+    unsigned* packet;
+    float *q, *g;
+    uint16_t* out;
+    ck(cudaMalloc(&q, half * sizeof(float)));
+    ck(cudaMalloc(&g, half * sizeof(float)));
+    ck(cudaMalloc(&out, half * sizeof(uint16_t)));
+    const size_t words = std::max((size_t) first * mg::kPeerCellWords, (size_t) n * mg::kPeerPacketWords);
+    ck(cudaMalloc(&packet, words * sizeof(unsigned)));
+    if (first) {
+        // Deliberately split the transfer at an odd position.
+        const int cut = (int) first / 2 | 1;
+        for (int i : {0, cut}) {
+            const int count = (i ? (int) first : cut) - i;
+            if (count <= 0) continue;
+            mg::seed_peer_heads(true, full.kv.c[0], i, count, packet, nullptr);
+            mg::seed_peer_heads(false, kv, i, count, packet, nullptr);
+        }
+    }
+    mg::hand_off_heads(full, n, packet, nullptr);
+    mg::take_heads(kv, n, full.pos, q, g, packet, nullptr);
+    auto a = full;
+    a.first_group = true;
+    ck(cudaMemset(a.act, 0xff, 2 * half * sizeof(uint16_t)));
+    mg::attn_decode(a, n, nullptr);
+    auto b = full;
+    b.q = q, b.gate = g, b.ld_gate = W, b.sh.n_head = mg::kPeerHeads, b.sh.n_kv = 1;
+    b.act = out, b.kv.c[0] = kv;
+    mg::attn_decode(b, n, nullptr);
+    std::vector<uint16_t> local(2 * half), peer(half);
+    ck(cudaMemcpy(local.data(), a.act, 2 * half * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    ck(cudaMemcpy(peer.data(), out, half * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    bool exact = true;
+    for (size_t i = 0; i < half; ++i) {
+        const size_t at = i / W * 2 * W + i % W;
+        exact &= expected[at] == local[at] && expected[at + W] == peer[i] && local[at + W] == 0xffff;
+    }
+    check(exact, "two INT8 groups match all heads and the local half leaves its neighbor untouched");
+    ck(cudaFree(kv.k));
+    ck(cudaFree(kv.v));
+    ck(cudaFree(packet));
+    ck(cudaFree(q));
+    ck(cudaFree(g));
+    ck(cudaFree(out));
+}
+
+
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
          mg::KvType type = mg::KvType::F16, bool decode = false) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
@@ -125,6 +182,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
             std::vector<uint16_t> wide(count);
             ck(cudaMemcpy(wide.data(), dout, count * sizeof(uint16_t), cudaMemcpyDeviceToHost));
             check(partial == replay && bits == wide, "global decode partials and output match at full grid size");
+            if (type == mg::KvType::I8 && n <= mg::kRows) split_groups(d, a.pos0, n, bits);
         }
         std::transform(bits.begin(), bits.end(), dst, basalt::kernels::f32_from_bf16);
         ck(cudaFree(scratch));
@@ -222,6 +280,8 @@ int main() {
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
+    run("int8 decode, five rows from zero", 0, 128, 0, 5, 0.25, mg::KvType::I8, true);
+    run("int8 decode, four rows straddling a tile", 0, 160, 127, 4, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, across 4096 keys", 0, 4160, 4089, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);

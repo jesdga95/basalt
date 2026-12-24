@@ -42,7 +42,20 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
     const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
                          ((uint64_t) head << 8) | (uint64_t) rows;
-    if (m_.cut().split()) return split_window(rows, head, logits_, key, err, dma_prefix) && check(err);
+    if (m_.cut().split()) {
+        // A rejection can rewind the next window. Only trust the prefix before its first write.
+        mirrored_ = std::min(mirrored_, min_pos);
+        try {
+            const bool share = !tree && !positions && !view_ && head > 0 && rows >= 2 && rows <= kRows &&
+                               pos0 >= (rows <= 4 ? 262144 : 65536) && prepare_heads(pos0);
+            if (!split_window(rows, head, logits_, key, err, dma_prefix, share) || !check(err)) return false;
+            if (share) mirrored_ = pos0 + rows;
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -238,7 +251,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
@@ -277,7 +290,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree_pos;
-        p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
+        const bool paired = share && heads_->mirror[(size_t) l].k;
+        p.warm_keys = paired || (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         int used_buf = -1;
         if (m_.kv_host_vmm() && s.window == 0) {
@@ -317,7 +331,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
-        attn_rows(a, qd, rows, st);
+        if (paired) capture_heads(*share, a, l, rows, st);
+        else attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);

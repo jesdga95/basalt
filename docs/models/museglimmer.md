@@ -157,6 +157,15 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
+For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
+split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
+eligible window copies the missing history for the second group. Later windows send only new cells and queries
+and return the attention output. A rewind invalidates the affected part of the copy.
+
+The split keeps its layer placement and the full KV reservation. A second copy of one group costs 288 bytes
+per position per shared layer. Only layers whose copies fit in spare memory use both cards. The rest run on the
+card that owns the layer. This applies from position 65,536 for 5–16 rows and 262,144 for 2–4 rows.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that

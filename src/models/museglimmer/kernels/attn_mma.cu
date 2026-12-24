@@ -631,7 +631,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
             ++ngrp;
         }
     }
-    const dim3 grid((unsigned) ngrp, (unsigned) chunk_bound(keys), (unsigned) d.sh.n_kv);
+    const dim3 grid((unsigned) ngrp, (unsigned) chunk_bound(keys), d.first_group ? 1u : (unsigned) d.sh.n_kv);
     if (rg == kDecRows8) launch<kDecRows8>(a, rows, grid, st);
     else if (rg == kDecRows4) launch<kDecRows4>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);

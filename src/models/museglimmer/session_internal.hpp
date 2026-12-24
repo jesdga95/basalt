@@ -107,6 +107,22 @@ struct Shared {
     bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
 };
 
+// The second KV head of each shared layer lives on the opposite card. The original cache
+// stays complete and is the only one saved or restored.
+struct PeerHeads {
+    struct Side {
+        int device = -1;
+        void* data = nullptr;
+        unsigned* packet = nullptr;
+        cudaEvent_t done[2] = {};
+        ~Side();
+    } side[2];
+    std::vector<SegKv> mirror;
+    void* host = nullptr;
+    ~PeerHeads();
+    bool init(const MuseGlimmerModel& m);
+};
+
 class Session final : public model::BatchSession {
 public:
     explicit Session(MuseGlimmerModel& m) : m_(m), g_(m.geo()) {}
@@ -259,7 +275,8 @@ private:
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0);
+    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
+                SplitGraph* share = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -277,9 +294,17 @@ private:
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0);
-    void split_card_body(int card, int rows, int64_t dma_prefix = 0);
-    void split_main_body(int rows, int64_t dma_prefix = 0);
+    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0,
+                      bool share = false);
+    void split_card_body(int card, int rows, int64_t dma_prefix, SplitGraph* share);
+    void split_main_body(int rows, int64_t dma_prefix, SplitGraph* share);
+    // split_heads.cpp
+    bool prepare_heads(int64_t pos);
+    void capture_heads(SplitGraph& graph, const Attn& a, int layer, int rows, cudaStream_t stream);
+    bool run_heads(const SplitGraph& graph, int card, std::string& err);
+    std::unique_ptr<PeerHeads> heads_;
+    bool tried_heads_ = false;
+    int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
@@ -300,7 +325,7 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
-    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
+    std::map<uint64_t, std::vector<SplitGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
