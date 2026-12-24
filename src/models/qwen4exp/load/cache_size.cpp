@@ -246,7 +246,8 @@ int cache_size(Context& context) {
             basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;
         // page-locked host memory takes device memory for its mapping (pin_mapping_bytes), for what a server locks after
-        // this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
+        // this (pin_plan.hpp): the RAM copy of the experts, the checkpoint pool and what the KV's RAM pool has not
+        // committed yet (--kv-ram-pool-mib)
         int64_t extra_pin_b = 0;
         if (o.serve) {
             const bool integrated = basalt::core::current_device_integrated();
@@ -307,7 +308,7 @@ int cache_size(Context& context) {
                 pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, lb.checkpoint, limit, o.prompt_cache, o.batch);
             }
             const PinBytes pb_plan = pinned_after_cache(pf);
-            la.pinned = pb_plan.total();
+            la.pinned = pb_plan.total() + basalt::platform::ram_claim();
             lb = late_bytes(la, rows, (uint64_t) o.window_graph_bytes, false);
             context.pin_map_bytes = lb.pin_map;
             if (integrated) {

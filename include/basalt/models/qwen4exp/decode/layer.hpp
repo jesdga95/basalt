@@ -277,6 +277,7 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    KvArena* kv_host = nullptr;      ///< the RAM pool (qsa_set_kv_host_pool): `host` in an arena, its first cells() backed
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
     int kv_disk_layer = -1;
 };
@@ -298,6 +299,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// The page-locked host memory such a state takes, in the format set now: every cell's K/V when the state streams it or
 /// keeps a ring, else 0.
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
+/// With the RAM pool (qsa_set_kv_host_pool): the pinned RAM a streamed state's host copy backs for its first `cells`
+/// cells, in granules of `gran` (vmm::host_granularity), in the format set now; 0 when the state does not stream.
+uint64_t qsa_state_host_pool_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, uint64_t gran);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// An explicit `ring_cells` to qsa_state_bytes/init instead takes precedence (-1 forces a fully resident state).
@@ -317,6 +321,9 @@ int64_t qsa_kv_resident_min_for_rows(int rows);
 /// 0 restores main's 8). qsa_kv_resident_min() and --kv-disk's staging follow it.
 void qsa_set_kv_window_rows(int rows);
 int qsa_kv_window_rows();
+/// While set, a streamed state reserves addresses for its whole host copy and backs none of it: session_kv_host_map commits
+/// the cells a conversation reaches, so sessions share a RAM budget instead of each pinning its whole context.
+void qsa_set_kv_host_pool(bool enabled);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their

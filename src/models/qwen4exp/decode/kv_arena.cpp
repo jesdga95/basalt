@@ -48,9 +48,14 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         err = "KvArena: empty layout";
         return false;
     }
-    flat_ = !vmm::supported() || vmm::granularity() == 0;
-    gran_ = map_granularity();
-    reservoir_ = current_card_reservoir();
+    if (host_ && (gran_ = vmm::host_granularity()) == 0) {
+        err = "this driver has no virtual memory management for pinned RAM";
+        return false;
+    }
+    flat_ = !host_ && (!vmm::supported() || vmm::granularity() == 0);
+    if (!host_) gran_ = map_granularity();
+    // a card's reservoir holds VRAM pages: an arena in RAM never takes them
+    reservoir_ = host_ ? nullptr : current_card_reservoir();
     pages_ = pages;
     page_cells_ = page_cells;
     for (size_t i = 0; i < page_bytes.size(); ++i) {
@@ -62,7 +67,8 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
         a.range = std::make_unique<ElasticArray>();
         std::string why;
         // a range the driver would not reserve is not allocated whole instead: the arena is elastic or it is not
-        if (!a.range->open(a.reserved, why, 1, /*shareable=*/true) || a.range->plain() != flat_) {
+        if (!a.range->open(a.reserved, why, 1, /*shareable=*/!host_, host_) || a.range->plain() != flat_ ||
+            a.range->host_vmm() != host_) {
             err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
                               std::to_string(a.reserved >> 20) + " MiB)"
                         : "KvArena: cannot reserve the address range of a KV pool";
@@ -80,6 +86,10 @@ bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint
     if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size() ||
         std::find(page_bytes.begin(), page_bytes.end(), 0ull) != page_bytes.end()) {
         err = "KvArena: empty layout";
+        return false;
+    }
+    if (host_) {
+        err = "KvArena: an arena in RAM does not borrow a range";
         return false;
     }
     flat_ = false;
@@ -180,6 +190,10 @@ bool KvArena::map(int64_t cells, std::string& err) {
             if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
                 (void) cudaGetLastError();
                 recount();
+                if (host_ && a.range->usable()) {   // nothing was mapped: the request can wait for room
+                    err = std::string(kKvNoRam) + " (" + std::to_string((end - at) >> 20) + " MiB wanted)";
+                    return false;
+                }
                 if (!a.range->out_of_memory()) {
                     err = "backing new KV pages failed: " + why;
                     return false;
@@ -191,6 +205,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 return false;
             }
             a.extents.push_back({at, end - at});
+            if (host_) continue;   // no contents to load: an arena in RAM holds K/V alone
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if ((flat_ && cudaMemset(base + at, 0, (size_t) (end - at)) != cudaSuccess) ||
                 (have > 0 && basalt::core::device_copy(base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {

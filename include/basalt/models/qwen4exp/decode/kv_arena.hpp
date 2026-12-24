@@ -25,9 +25,14 @@ namespace basalt::core {
 /// What a failed map says first when the driver has no VRAM left (the engine then treats the request as short of room, not as an error).
 inline constexpr const char* kKvNoVram = "the driver has no VRAM for the KV pools";
 
+/// The same for an arena in pinned RAM.
+inline constexpr const char* kKvNoRam = "the driver pins no more RAM for the KV pools";
+
 class KvArena {
 public:
-    KvArena() = default;
+    /// `host`: the arrays are backed by pinned, device-mapped system memory instead of VRAM (a streamed layer's
+    /// authoritative K/V), at addresses the CPU and the GPU share.
+    explicit KvArena(bool host = false) : host_(host) {}
     ~KvArena();
     KvArena(const KvArena&) = delete;
     KvArena& operator=(const KvArena&) = delete;
@@ -138,6 +143,7 @@ private:
     int64_t cells_ = 0;
     int64_t extent_cells_ = 0;
     bool ring_ = false;
+    bool host_ = false;
     int64_t margin_ = 0;
     uint64_t gran_ = 0;
     bool flat_ = false;   // no virtual memory management: every range is one allocation, backed from the start

@@ -292,10 +292,32 @@ HostMemory sample_memory(LoadMemorySample* sample = nullptr) {
 }
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> g_ram_claim{0};
+}  // namespace
+
+uint64_t ram_claim() { return g_ram_claim.load(); }
+
+void set_ram_claim(uint64_t bytes) { g_ram_claim = bytes; }
+
+void take_ram_claim(HostMemory& m, uint64_t claim) {
+    // every reading a sizing may take its room from: ram_usable and the admissions read the host's and the cgroups' own
+    for (uint64_t* room : {&m.available, &m.pinnable, &m.host_available, &m.host_pinnable, &m.cgroup_available,
+                           &m.ancestor_available})
+        if (*room != ~uint64_t{0}) *room -= std::min(*room, claim);   // ~0: no such limit
+    // the two readings a commit-limited OS gives beside them; a physical 0 says there is no such limit
+    if (m.physical_available != 0) m.physical_available = std::max<uint64_t>(m.physical_available - std::min(m.physical_available, claim), 1);
+    if (m.commit_available != ~uint64_t{0}) m.commit_available -= std::min(m.commit_available, claim);
+}
+
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg) {
-    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg);
+    if (!read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg)) return false;
+    take_ram_claim(m, ram_claim());
+    return true;
 }
+
+bool unclaimed_host_memory(HostMemory& m) { return read_host_available_memory(m, "", "", ""); }
 
 uint64_t available_memory() { return sample_memory().available; }
 

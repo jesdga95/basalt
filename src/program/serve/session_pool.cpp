@@ -236,14 +236,15 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     }
     if (failed) *failed = beside_failed;
     const bool on_disk = stored || written || to_disk;
+    const char* home = sessions_[0]->cells_in_ram() ? "the pool's RAM" : "VRAM";
     if (yield && keep && !to_ram && !on_disk && !idle_expired(b)) {
         set_active(active);
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
         if (noted != since) {
             const uint64_t shown_floor = ram_why.floor > 0 ? ram_why.floor : floor.host;
-            basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: neither RAM (%zu MiB "
-                              "above the %llu MiB floor) nor the disk tier keeps it; %s", who.c_str(), (long long) tokens,
+            basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in %s: neither RAM (%zu MiB "
+                              "above the %llu MiB floor) nor the disk tier keeps it; %s", who.c_str(), (long long) tokens, home,
                               est >> 20, (unsigned long long) (shown_floor >> 20), sessions_[0]->kv_pool_line().c_str());
         }
         noted = since;
@@ -264,8 +265,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
     else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
     else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
-    basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
-                      (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+    basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left %s %s in %.0f ms; %s", who.c_str(),
+                      (long long) tokens, home, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                       sessions_[0]->kv_pool_line().c_str());
     if (to_ram || written || to_disk) report_conversations();
     return true;

@@ -198,7 +198,8 @@ bool FileExpertSource::plan_cache_complement(
         }
         const uint64_t room_avail = ram_tier_room(budget_hm, ram_res, pin, extra_headroom);
         uint64_t room = room_avail;
-        if (!what_fits && !pin) {
+        const bool may_force = !what_fits && !pin && basalt::platform::ram_claim() == 0;   // (a claim is RAM a pool will take)
+        if (may_force) {
             // A forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free
             // now: the page cache the load drops is not free RAM, and the budget is what the copy will hold.
             const basalt::platform::HostMemory total_hm = total_host_memory(budget_hm, physical);
@@ -208,7 +209,7 @@ bool FileExpertSource::plan_cache_complement(
         if (synthesized_budget) budget_room = std::min(budget_room, budget_bytes);   // the derived roof caps the whole arena, swap places included
         const uint64_t eff_headroom = platform::effective_ram_reserve(budget_hm, ram_res, pin) + extra_headroom;
         if (budget_bytes > room) {
-            if (what_fits || pin) {
+            if (!may_force) {
                 basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
                                      "minus %.0f GiB reserve and the page tracking)",
                              (double) room / 1073741824.0, (double) physical / 1073741824.0,
@@ -222,7 +223,7 @@ bool FileExpertSource::plan_cache_complement(
                              (double) physical / 1073741824.0, (double) eff_headroom / 1073741824.0);
                 forced_budget = true;
             }
-        } else if (!pin && budget_bytes > room_avail && !what_fits) {
+        } else if (may_force && budget_bytes > room_avail) {
             forced_budget = true;
         }
     }

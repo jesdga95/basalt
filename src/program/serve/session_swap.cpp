@@ -12,6 +12,22 @@ namespace basalt::program::serve {
 bool SessionRuntime::swap_out(int b) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    if (s.cells_in_ram()) {
+        const uint64_t copy = s.cells_bytes(sl.p) + s.running_bytes();
+        const auto floor = basalt::core::ConversationFloor::from_reserve(std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()));
+        // parked conversations go only when their RAM would make the room: a slot that stays keeps them too
+        const uint64_t parked = conversations ? conversations->bytes() : 0;
+        const auto ram = basalt::core::conversation_memory_reading(floor);
+        const bool possible = ram && ram->available + parked >= copy + ram->floor;
+        if (!(possible ? capture_admit_shedding(copy, floor) : capture_admit(copy, floor))) {
+            if (!swap_short_)
+                basalt::log::warn("basalt serve", "KV pool: slot %d is not preempted: RAM has no room for a copy of its cells (%llu MiB)",
+                                  b, (unsigned long long) (copy >> 20));
+            swap_short_ = true;
+            return false;
+        }
+        swap_short_ = false;
+    }
     basalt::core::RunningState rs;
     basalt::model::Result r = s.running_state(sl.p, true, rs);
     if (r.ok()) r = s.save_cells(sl.swap, sl.p);

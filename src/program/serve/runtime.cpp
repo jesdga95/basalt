@@ -251,7 +251,7 @@ void Runtime::start_guard() {
     bool below_start = false;
     if (guard_floor > 0) {
         basalt::platform::HostMemory hm;
-        if (basalt::platform::host_available_memory(hm)) {
+        if (basalt::platform::unclaimed_host_memory(hm)) {
             const basalt::platform::RamGuardReading r = basalt::platform::ram_guard_reading(hm, guard_floor);
             below_start = r.available < r.floor;
         } else {
@@ -286,7 +286,7 @@ void Runtime::start_guard() {
     }
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     basalt::platform::HostMemory ready_hm;
-    if (basalt::platform::host_available_memory(ready_hm)) {
+    if (basalt::platform::unclaimed_host_memory(ready_hm)) {
         ready_avail = ready_hm.physical().shared_room(false);
         ready_cgroup_avail = ready_hm.cgroup_available != ~uint64_t{0} ? ready_hm.cgroup_available : ready_avail;
     } else {
@@ -688,7 +688,7 @@ int Runtime::run_requests() {
             // free) ends the engine here, with its cause in the log and on the protocol, not as an unhandled C++
             // exception that the process reports as a crash.
             basalt::platform::HostMemory hm;
-            (void) basalt::platform::host_available_memory(hm);
+            (void) basalt::platform::unclaimed_host_memory(hm);
             basalt::log::error("basalt serve", "out of memory: the host refused an allocation (%llu MiB free of RAM%s); "
                                "the engine stops", (unsigned long long) (hm.physical().available >> 20),
                                basalt::platform::commit_headroom_note().c_str());

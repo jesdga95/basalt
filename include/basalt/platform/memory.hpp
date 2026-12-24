@@ -283,6 +283,15 @@ uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 
+/// RAM a pool may still commit up to its budget: host_available_memory and pinnable_memory leave it out, so nothing sized
+/// from them takes it. available_memory and unclaimed_host_memory (and the RAM guard and load watchdog) read the RAM as it is.
+uint64_t ram_claim();
+/// `m` without `claim` bytes, in every reading that has a limit.
+void take_ram_claim(HostMemory& m, uint64_t claim);
+void set_ram_claim(uint64_t bytes);
+/// host_available_memory of the system's own files with no claim taken out, to compare with what the RAM guard reads.
+bool unclaimed_host_memory(HostMemory& m);
+
 /// Below this much available RAM a running request stops whatever the stall reading says: what a request still
 /// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
 inline constexpr uint64_t kRamHardFloor = 1ull << 30;

@@ -686,7 +686,8 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv
 
 uint64_t Session::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
 
-uint64_t Session::prompt_room_wanted(int64_t tokens) { return e_.read_room_wanted(tokens); }
+// with the RAM pool an idle conversation that leaves frees no VRAM for the read
+uint64_t Session::prompt_room_wanted(int64_t tokens) { return cells_in_ram() ? 0 : e_.read_room_wanted(tokens); }
 
 void Session::kv_room_take() { e_.room_take(); }
 
@@ -839,6 +840,8 @@ Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positio
 
 // a layer split's later stages or TP=2 rank 1 hold cells these do not reach
 bool Session::streams_cells() const { return e_.n_stages <= 1 && !e_.tp.active; }
+
+bool Session::cells_in_ram() const { return e_.o.kv_ram_pool_mib > 0; }
 
 Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
     std::string err;

@@ -34,6 +34,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -580,9 +581,27 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // Streamed target K/V and the MTP ring's backing are page-locked in RAM. What one card's start has
     // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
     // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
+    // With the RAM pool (--kv-ram-pool-mib) the start pins only the solo session's first cells; the rest of the budget is
+    // claimed (platform::ram_claim): the experts' RAM copy and the checkpoints are sized beside it, and cache_size counts
+    // its mapping with what is pinned after the cache (sessions.cpp).
+    // The pool runs where the start's options take it (options.cpp): serving, one card, a context past --kv-resident, not
+    // K8V5; the start refuses the rest, and below the context that streams it is not counted.
+    const bool kv_ram_pool = o.kv_ram_pool_mib > 0 && o.serve && o.kv_resident > 0 && ask.kv != "k8v5" &&
+                             want > std::max<int64_t>(o.kv_resident, core::qsa_kv_resident_min());
+    const uint64_t kv_ram_budget = kv_ram_pool && !split && !peer ? (uint64_t) o.kv_ram_pool_mib * kMiB : 0;
+    uint64_t kv_ram_claim = 0, kv_ram_held = 0;
     if (mtp_on) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0));
     if (!split) {
-        p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
+        uint64_t kv_host = (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
+        if (kv_ram_budget > 0) {
+            // the solo session's first cells, backed for the start's warm passes (sessions.cpp)
+            kv_ram_held = (uint64_t) g.n_qsa_layers() *
+                          core::qsa_state_host_pool_bytes(g, want, std::min<int64_t>(core::kElasticKvBaseBatch, want),
+                                                          core::vmm::host_granularity());
+            kv_host = std::min(kv_ram_held, kv_ram_budget);
+            kv_ram_claim = kv_ram_budget - kv_host;
+        }
+        p.host.pinned += kv_host;
         // The kv-disk tier's shared backing store is one allocation per start when streaming is active
         // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
         if (!o.kv_disk.empty() && ask.kv == "int8" && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
@@ -667,9 +686,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.kv_tail_bytes = (c.kv_full - c.kv) * (uint64_t) sessions;
         pf.resident_budget = r.resident_budget;
         pf.ram_known = true;
-        pf.pinnable = ask.host_available;
+        pf.pinnable = ask.host_available - std::min(ask.host_available, kv_ram_budget);
         pf.checkpoints = checkpoints;
-        la.pinned = generate::pinned_after_cache(pf).total();
+        la.pinned = generate::pinned_after_cache(pf).total() + kv_ram_claim;
     }
     const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);   // what the cache is sized beside
     const generate::LateBytes held = generate::late_bytes(la, rows, graph_budget, true);    // what is out when the floor is held
@@ -743,7 +762,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // adaptive swaps' spares); the start refuses a machine whose RAM cannot hold every expert (weights)
     p.host.experts = n_experts - on_gpus_full;
     p.host.expert_bytes = experts_bytes;
-    p.host.pinned += checkpoints + peer_prompt.host;
+    p.host.pinned += checkpoints + peer_prompt.host + kv_ram_claim;   // kv_ram_claim: the RAM pool's whole budget once its conversations have grown
     if (const uint64_t ple = tensor_bytes(tensors, "per_layer_token_embd.weight"); ple > 0) {
         p.host.ple_mode = ask.req.ple_io;
         if (ask.req.ple_io == "ram") p.host.ple = ple;
@@ -753,6 +772,27 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (p.why.empty() && !r.mmap_experts && experts_bytes > ask.host_available) {
         p.why = "the experts need " + std::to_string(experts_bytes >> 30) + " GiB of RAM, " +
                 std::to_string(ask.host_available >> 30) + " GiB is available";
+    }
+    // the RAM pool's refusals, in the start's order (options.cpp, then sessions.cpp after the experts' RAM)
+    if (p.why.empty() && o.kv_ram_pool_mib > 0 && o.serve && o.kv_resident > 0) {
+        platform::HostMemory hm;
+        const uint64_t reserve = platform::ram_reserve(), keep = core::plan_reserve(reserve);
+        if (ask.kv == "k8v5") {
+            p.why = "--kv-ram-pool-mib does not support --kv k8v5";
+        } else if (kv_ram_pool) {   // a context --kv-resident holds whole streams nothing: the pool is not counted there
+            if (split || peer)
+                p.why = "--kv-ram-pool-mib runs on one GPU";
+            else if (core::vmm::host_granularity() == 0)
+                p.why = "--kv-ram-pool-mib needs a driver that maps pinned RAM piece by piece (host VMM)";
+            else if (platform::host_available_memory(hm) &&
+                     platform::ram_usable(hm, reserve) < kv_ram_budget + (keep - reserve))
+                p.why = "--kv-ram-pool-mib " + std::to_string(o.kv_ram_pool_mib) + ": " + std::to_string(hm.pinnable >> 20) +
+                        " MiB of RAM can be pinned and " + std::to_string(keep >> 20) + " MiB stay free; lower the pool";
+            else if (kv_ram_held > kv_ram_budget)
+                p.why = "--kv-ram-pool-mib " + std::to_string(o.kv_ram_pool_mib) + ": the first " +
+                        std::to_string(std::min<int64_t>(core::kElasticKvBaseBatch, want)) + " cells alone take " +
+                        std::to_string(kv_ram_held >> 20) + " MiB; raise the pool";
+        }
     }
 }
 

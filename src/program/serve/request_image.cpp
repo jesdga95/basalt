@@ -55,7 +55,9 @@ Flow Request::prepare_prompt() {
     // An empty idle batch slot on a model that copies slot checkpoints defers KV backing until restore() checks for a
     // live slot prefix, so COW prefix sharing maps shared granules first without allocating and unmapping private VRAM.
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
+    // Cells in the RAM pool are never shared: their slot takes its room first, parking others, or the copy would be refused.
     const bool defer_admit = runtime_.admit_slot > 0 && runtime_.slots_copy_checkpoints() &&
+                             !runtime_.slot_session(b).cells_in_ram() &&
                              (size_t) b < runtime_.bs.size() && !runtime_.bs[(size_t) b].cached &&
                              !runtime_.bs[(size_t) b].active;
     if (defer_admit) {

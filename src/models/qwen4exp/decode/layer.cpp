@@ -61,6 +61,7 @@ int64_t g_kv_resident = 0;
 // The widest single-sequence window the run resolves KV for; main sized the streaming minimum for 8 (qsa_kv_resident_min).
 int g_kv_window_rows = 8;
 uint64_t g_kv_host_bytes = 0;
+bool g_kv_host_pool = false;
 std::string g_kv_disk_dir;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
@@ -157,6 +158,7 @@ int64_t qsa_kv_resident_min_for_rows(int rows) {
 }
 int64_t qsa_kv_resident_min() { return qsa_kv_resident_min_for_rows(g_kv_window_rows); }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+void qsa_set_kv_host_pool(bool enabled) { g_kv_host_pool = enabled; }
 
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
                             bool draft, int64_t ring_cells) {
@@ -211,6 +213,25 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
                4 * 256;
     }
     return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256;
+}
+
+uint64_t qsa_state_host_pool_bytes(const ModelGeometry& g, int64_t max_cells, int64_t cells, uint64_t gran) {
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, 0);
+    if (p.mode != 1 || gran == 0) return 0;
+    // the host copy's arrays as qsa_state_init opens them in the RAM pool, each backed up to `cells` (KvArena::need)
+    const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
+    const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
+    const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    std::vector<uint64_t> page_bytes;
+    if (g_kv_k8v5) page_bytes = {pr * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim),
+                                 pr * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim)};
+    else if (g_kv_q4) page_bytes = {pr * q4_row, pr * q4_row};
+    else if (g_kv_int8) page_bytes = {code, code, scale, scale};
+    else page_bytes = {code * 2, code * 2};
+    uint64_t b = 0;
+    for (const uint64_t pb : page_bytes) b += KvArena::array_bytes(pb, 0, p.pages, s.page_size, 0, gran, cells);
+    return b;
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
@@ -501,7 +522,30 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host = basalt::kernels::KvHostPools{};
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
-    if (p.mode != 0) {
+    if (p.mode == 1 && g_kv_host_pool) {
+        const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
+        const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
+        std::vector<uint64_t> page_bytes;
+        if (st.kv_k8v5) page_bytes = {pr * k80_row, pr * q51_row};
+        else if (st.kv_q4) page_bytes = {pr * q4_row, pr * q4_row};
+        else if (st.kv_int8) page_bytes = {code, code, scale, scale};
+        else page_bytes = {code * 2, code * 2};
+        st.kv_host = new KvArena(true);
+        std::string err;
+        if (!st.kv_host->open(page_bytes, pages, s.page_size, err)) {
+            basalt::log::error("basalt", "KV streaming: no address range for a layer's KV copy in RAM: %s", err.c_str());
+            qsa_state_release(st);
+            return 0;
+        }
+        st.kv_host->set_extent_cells(16384);   // what a trim can give back in steps of
+        const auto at = [&](size_t i) { return st.kv_host->array(i); };
+        if (st.kv_k8v5) { st.host.k_q80 = at(0); st.host.v_q51 = at(1); }
+        else if (st.kv_q4) { st.host.k_q4 = at(0); st.host.v_q4 = at(1); }
+        else if (st.kv_int8) {
+            st.host.k_q = (int8_t*) at(0); st.host.v_q = (int8_t*) at(1);
+            st.host.k_scale = (uint16_t*) at(2); st.host.v_scale = (uint16_t*) at(3);
+        } else { st.host.k_pool = (uint16_t*) at(0); st.host.v_pool = (uint16_t*) at(1); }
+    } else if (p.mode != 0) {
         const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
@@ -593,6 +637,11 @@ void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
     st.kv_arena = nullptr;
+    if (st.kv_host != nullptr) {
+        delete st.kv_host;
+        st.kv_host = nullptr;
+        st.host = basalt::kernels::KvHostPools{};
+    }
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {

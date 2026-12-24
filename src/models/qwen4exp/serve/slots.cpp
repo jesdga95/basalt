@@ -2,7 +2,9 @@
 // and the facts the shared server reports.
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
@@ -230,6 +232,7 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
     trims_due_apply();
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
+    if (o.kv_ram_pool_mib > 0) return slot_ram_back(b, positions);
     if (kv_floor <= 0) return {};
     const int n_sides = (int) stages.size() + 1;   // side 0 is CUDA0, k >= 1 the stages
     if (stages.empty()) {   // one card: no side to agree with, so no vectors unless a grow is due
@@ -281,9 +284,70 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
     return {};
 }
 
+// ---- the RAM pool: the slots' streamed cells, pinned RAM out of one budget (--kv-ram-pool-mib)
+
+uint64_t Engine::kv_ram_mapped() {
+    uint64_t n = 0;
+    for (int b = 0; b < std::max(o.batch, 1); ++b) n += basalt::core::session_kv_host_mapped_bytes(slot_state(b));
+    return n;
+}
+
+uint64_t Engine::kv_ram_room() {
+    const uint64_t budget = (uint64_t) o.kv_ram_pool_mib << 20, held = kv_ram_mapped();
+    // the RAM as it is: what the pool may still take is its own claim
+    basalt::platform::HostMemory hm;
+    const uint64_t avail = basalt::platform::available_memory(), keep = basalt::platform::ram_reserve();
+    const uint64_t room = basalt::platform::unclaimed_host_memory(hm) ? basalt::platform::ram_usable(hm, keep, false)
+                                                                      : avail - std::min(avail, keep);
+    return std::min(budget - std::min(budget, held), room);
+}
+
+void Engine::kv_ram_claim_note() {
+    const uint64_t budget = (uint64_t) o.kv_ram_pool_mib << 20;
+    basalt::platform::set_ram_claim(budget - std::min(budget, kv_ram_mapped()));
+}
+
+Result Engine::slot_ram_back(int b, int64_t positions) {
+    basalt::core::SessionState& u = slot_state(b);
+    const int64_t need = cells_needed(u, positions), held = basalt::core::session_kv_host_cells(u);
+    kv_short = false;
+    if (need <= held) return {};
+    const uint64_t room = kv_ram_room();
+    int64_t cells = std::min<int64_t>(need + kKvGrowCells, u.max_cells);
+    if (basalt::core::session_kv_host_grow_bytes(u, cells) > room) cells = need;
+    const uint64_t add = basalt::core::session_kv_host_grow_bytes(u, cells);
+    if (add > room) {
+        const uint64_t budget = (uint64_t) o.kv_ram_pool_mib << 20, left = budget - std::min(budget, kv_ram_mapped());
+        const std::string what = add > left ? "the KV pool in RAM has " + std::to_string(left >> 20) + " MiB of its " +
+                                                  std::to_string(o.kv_ram_pool_mib) + " MiB left"
+                                            : "the system has " + std::to_string(room >> 20) + " MiB of RAM left for the KV pool";
+        kv_short = true;
+        return {Status::Refused, what + " and " + std::to_string(positions) + " positions need " + std::to_string(add >> 20) +
+                                     " MiB more"};
+    }
+    std::string e;
+    if (!basalt::core::session_kv_host_map(u, cells, e)) {
+        if (std::string ue; !basalt::core::session_kv_host_unmap(u, held, ue))
+            basalt::log::warn("basalt serve", "KV pool in RAM: %s", ue.c_str());
+        kv_ram_claim_note();
+        kv_short = e.rfind(basalt::core::kKvNoRam, 0) == 0;
+        return {kv_short ? Status::Refused : Status::Error, e};
+    }
+    kv_ram_claim_note();
+    return {};
+}
+
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    if (o.kv_ram_pool_mib > 0) {
+        basalt::core::SessionState& u = slot_state(b);
+        // slot 0 is the solo session: its first cells stay
+        const int64_t keep = positions > 0 ? cells_needed(u, positions) : b > 0 ? 0 : basalt::core::kElasticKvBaseBatch;
+        if (!basalt::core::session_kv_host_unmap(u, keep, e)) basalt::log::warn("basalt serve", "KV pool in RAM: %s", e.c_str());
+        kv_ram_claim_note();
+        return;
+    }
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
     // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
@@ -412,6 +476,9 @@ std::vector<basalt::model::ModelSession::CardKv> Engine::slot_kv_by_card(int b) 
 }
 
 std::string Engine::kv_line(int b) {
+    if (o.kv_ram_pool_mib > 0)
+        return "slot " + std::to_string(b) + " holds " + std::to_string(basalt::core::session_kv_host_cells(slot_state(b))) +
+               " cells; KV pool in RAM: " + std::to_string(kv_ram_mapped() >> 20) + " of " + std::to_string(o.kv_ram_pool_mib) + " MiB";
     if (kv_floor <= 0) return "KV: whole";
     // the cells the slot backs on every side: the least over the sides
     int64_t cells = -1;

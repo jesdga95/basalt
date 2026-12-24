@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -222,6 +223,40 @@ int main() {
         }
         if (e.unmap_bytes(2 * kGrid + 1) != 0) return fail("unmap_bytes after the cuts");
     }
+    // in pinned RAM: one copy each way runs across mappings, and a trim gives back to the grid and keeps the rest
+    if (basalt::core::vmm::host_granularity() > 0) {
+        constexpr int64_t kGrid = 128 * kPage;
+        basalt::core::KvArena h(true);
+        if (!h.open(page_bytes, kPages, kPage, err)) return fail("open in RAM", err);
+        h.set_extent_cells(kGrid);
+        if (!h.map(kGrid, err) || !h.map(6 * kGrid, err) || h.cells() < 6 * kGrid) return fail("map in RAM", err);
+        const size_t n = (size_t) (6 * kGrid / kPage * page_bytes[0]);
+        for (size_t i = 0; i < n; ++i) h.array(0)[i] = (uint8_t) (i * 31 + (i >> 12));
+        void* dev = nullptr;
+        if (cudaMalloc(&dev, n) != cudaSuccess) return fail("VRAM for the RAM copy");
+        std::vector<uint8_t> got(n);
+        if (cudaMemcpy(dev, h.array(0), n, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(got.data(), dev, n, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(got.data(), h.array(0), n) != 0)
+            return fail("RAM to VRAM across mappings");
+        if (cudaMemcpy(h.array(1), dev, n, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(h.array(1), got.data(), n) != 0)
+            return fail("VRAM to RAM across mappings");
+        cudaFree(dev);
+        // RAM is never shared between arenas: a copy-on-write prefix is VRAM's
+        basalt::core::KvArena to(true);
+        if (!to.open(page_bytes, kPages, kPage, err)) return fail("open a second arena in RAM", err);
+        to.set_extent_cells(kGrid);
+        if (to.share_prefix_from(h, 6 * kGrid, err) != 0 || !err.empty() || to.mapped_bytes() != 0 || h.has_read_only() ||
+            h.needs_privatize(0) || h.reclaimable_bytes(0) != h.mapped_bytes())
+            return fail("RAM is not shared", err);
+        const uint64_t held = h.mapped_bytes(), back = h.unmap_bytes(2 * kGrid + 1);
+        if (back == 0 || !h.unmap(2 * kGrid + 1, err) || held - h.mapped_bytes() != back || h.cells() < 2 * kGrid + 1)
+            return fail("trim in RAM", err);
+        if (std::memcmp(h.array(0), got.data(), (size_t) (2 * kGrid / kPage * page_bytes[0])) != 0) return fail("RAM kept below the cut");
+        if (!h.unmap(0, err) || h.mapped_bytes() != 0) return fail("RAM given back", err);
+        if (!h.map(kGrid, err)) return fail("map in RAM again", err);
+        for (size_t i = 0; i < (size_t) (kGrid / kPage * page_bytes[0]); ++i)
+            if (h.array(0)[i] != 0) return fail("RAM taken again is zero");
+    }
     // with the card's reservoir the arena takes its pages from it: the same cells, bytes and cuts as an arena without
     // one; the cells backed before the floor is held count toward it; inside the floor no device memory moves and a page
     // that comes back is zero when it is taken again; above it the pages go back to the driver
@@ -300,6 +335,16 @@ int main() {
         // the floor's pages again: they held 0x33, and read zero
         if (!r.map(4 * kGrid, err) || created != floor + add || released != add || !all(r.array(0), 4 * b1, 0) ||
             (check_free_vram && !near(free_beside(), held))) return fail("a page taken again is zero", err);
+        // an arena in RAM opened while the card's reservoir is set takes none of its VRAM pages
+        if (basalt::core::vmm::host_granularity() > 0) {
+            const uint64_t owned = res.owned_bytes(), spare = res.free_bytes();
+            basalt::core::KvArena h(true);
+            basalt::core::KvArena::set_card_reservoir(dev, &res);
+            const bool opened_h = h.open(page_bytes, kPages, kPage, err);
+            basalt::core::KvArena::set_card_reservoir(dev, nullptr);
+            if (!opened_h || !h.map(2 * kGrid, err) || h.cells() < 2 * kGrid) return fail("map in RAM beside a reservoir", err);
+            if (res.owned_bytes() != owned || res.free_bytes() != spare) return fail("an arena in RAM takes no reservoir pages");
+        }
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid, segments of a borrowed range, a floor's pages kept");

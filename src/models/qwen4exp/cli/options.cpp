@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace basalt::models::qwen4exp::cli {
 
@@ -149,12 +150,30 @@ std::optional<int> validate_kv_streaming(const Options& o) {
         basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }
+    constexpr int64_t kMaxPoolMib = std::numeric_limits<int64_t>::max() >> 20;
+    if (o.kv_ram_pool_mib < 0 || o.kv_ram_pool_mib > kMaxPoolMib) {
+        basalt::log::error("basalt generate", "--kv-ram-pool-mib must be from 0 to %lld", (long long) kMaxPoolMib);
+        return 2;
+    }
+    if (o.kv_ram_pool_mib > 0 && (!o.serve || o.max_context <= std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()) ||
+                                  o.kv_resident == 0)) {
+        basalt::log::error("basalt generate", "--kv-ram-pool-mib backs the K/V that --kv-resident streams while serving: it needs "
+                           "--kv-resident, and a --max-context above it and above the %lld cells this run's verify windows keep in VRAM",
+                           (long long) basalt::core::qsa_kv_resident_min());
+        return 2;
+    }
+    if (o.kv_ram_pool_mib > 0 && o.kv == "k8v5") {
+        basalt::log::error("basalt generate", "--kv-ram-pool-mib does not support --kv k8v5: its streamed cells have no copy that "
+                           "leaves a slot");
+        return 2;
+    }
     return std::nullopt;
 }
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
     if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv_ram_pool_mib > 0) return "--kv-disk keeps the streamed K/V on disk: it does not take --kv-ram-pool-mib";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
     const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));

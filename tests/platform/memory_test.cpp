@@ -62,6 +62,46 @@ int file_cache_keeps_cases() {
     }
     return fail;
 }
+// RAM a pool has claimed is left out of what other sizings read, and never takes a reading below zero
+int ram_claim_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    auto check = [&](const char* what, bool ok) {
+        std::printf("ram claim %s%s\n", what, ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    const std::string path = (std::filesystem::temp_directory_path() / "basalt_ram_claim_meminfo").string();
+    {
+        std::ofstream f(path);
+        f << "MemTotal: 33554432 kB\nMemFree: 16777216 kB\nMemAvailable: 16777216 kB\n";
+    }
+    const std::string none = path + ".none";   // no cgroup limit beside the figures above
+    auto read = [&](HostMemory& m) { return host_available_memory(m, path, none, none); };
+    HostMemory plain, claimed, over;
+    check("reads the figures", read(plain) && plain.available > gib(5));
+    set_ram_claim(gib(4));
+    check("4 GiB leave what is available and pinnable",
+          read(claimed) && claimed.available == plain.available - gib(4) &&
+              claimed.pinnable == plain.pinnable - std::min(plain.pinnable, gib(4)));
+    check("4 GiB leave what the sizings use",
+          ram_usable(claimed, gib(2), true) == ram_usable(plain, gib(2), true) - gib(4) &&
+              ram_usable(claimed, gib(2), false) == ram_usable(plain, gib(2), false) - gib(4) &&
+              ram_guard_reading(claimed, gib(2)).available == ram_guard_reading(plain, gib(2)).available - gib(4));
+    check("no cgroup limit stays none", claimed.cgroup_available == ~uint64_t{0} && claimed.ancestor_available == ~uint64_t{0});
+    set_ram_claim(gib(1000));
+    check("a claim past the RAM leaves nothing", read(over) && over.available == 0 && over.pinnable == 0);
+    set_ram_claim(0);
+    check("none changes nothing", read(over) && over.available == plain.available);
+    // an OS with a commit limit: the RAM and the commit charge lose the claim too, and used up is not "no limit"
+    HostMemory commit = commit_limited_memory(gib(40), gib(30));
+    take_ram_claim(commit, gib(20));
+    check("a commit-limited reading loses it once in each figure",
+          commit.available == gib(10) && commit.commit_available == gib(10) && commit.physical().available == gib(20) && commit.commit_short());
+    take_ram_claim(commit, gib(100));
+    check("a commit-limited reading used up stays a limit", commit.physical_available == 1 && commit.commit_available == 0);
+    std::filesystem::remove(path);
+    return fail;
+}
 // The reserve and the serve guard's decision, on injected MemAvailable readings
 int ram_reserve_cases() {
     using namespace basalt::platform;
@@ -157,6 +197,11 @@ int cgroup_reserve_cases() {
                    ram_usable(m.capacity(gib(128)), gib(32)) == gib(capacity);
         };
         check(v1 ? "v1 leaf" : "v2 leaf", probe(0, 72, 58, 2, 70));
+        // a pool's claim comes out of whichever limit binds; capacity ignores it as it ignores current usage
+        set_ram_claim(gib(4));
+        check(v1 ? "v1 leaf, 4 GiB claimed" : "v2 leaf, 4 GiB claimed", probe(0, 72, 54, 2, 70));
+        check(v1 ? "v1 ancestor, 4 GiB claimed" : "v2 ancestor, 4 GiB claimed", probe(72, 0, 24, 32, 40));
+        set_ram_claim(0);
         check(v1 ? "v1 parent" : "v2 parent", probe(72, 0, 28, 32, 40));
         // The leaf is tighter before the reserve, but the parent binds once the full reserve is deducted.
         check(v1 ? "v1 both" : "v2 both", probe(80, 72, 36, 32, 48));
@@ -876,7 +921,7 @@ int memlock_limit_cases() {
 using namespace memory_test;
 
 int main() {
-    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | cgroup_reserve_cases() | read_ahead_cases() | drop_view_cases() |
+    int fail_keeps = file_cache_keeps_cases() | ram_claim_cases() | ram_reserve_cases() | cgroup_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)
