@@ -80,6 +80,16 @@ class Hy4Flash(Arch):
                 return "Hy4.1-flash"
         return "Hy4-flash"
 
+    @classmethod
+    def is_hy41_bf16(cls, first, name):
+        """Keep already quantized GGUFs on the pass-through path."""
+        if first.metadata.get("general.architecture") != cls.gguf_architecture:
+            return False
+        family = cls.family_name(first.path, first.metadata)
+        if family != "Hy4.1-flash" and cls.family_name(name or "", {}) != "Hy4.1-flash":
+            return False
+        return {"BF16"} <= set(first.by_type()) <= {"BF16", "F32"}
+
     def default_name(self, first_gguf, kv, sections_from=False):
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", Path(first_gguf).stem)
         base = self.family_name(first_gguf, kv)

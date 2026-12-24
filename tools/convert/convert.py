@@ -4,8 +4,8 @@
         [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
-    python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
-        [--dense-q6k] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
+        [--nvfp4 [--dense-q6k]] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR [--drafter-hc-mean] --into QWEN4EXP_PACK.basalt --undo-dir DIR
@@ -29,14 +29,12 @@ Inputs
                      (the Engram table) whose shard stops after its header is copied from BASE's section of the same
                      tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
-  --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
-                     weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
-  --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
-                     to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
-                     E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
+  --hf-dir DIR       Hy4 checkpoint for metadata and any omitted BF16 expert and Engram tensors. Hy4.1-flash defaults
+                     to Q6_K routed experts, Q8_0 projections and E4M3 Engram tables. --dfly FILE adds the drafter.
+  --nvfp4            use NVFP4 experts for Hy4.1 or the original Hy4-flash BF16 conversion
   --verify PACK      read PACK back against its source --gguf (a mistral5 or museglimmer pack: its release, --checkpoint DIR): every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
-                     A pack made with --nvfp4 is checked by repeating its roundings
+                     A Hy4 BF16 conversion is checked by repeating its roundings
   --dspark FILE|DIR  deepseek41 only: the drafter GGUF or the matching release directory with its mtp.* shards
   --mtp-source DIR   the draft layer's BF16 tensors from `mtp_fetch.py fetch --out DIR`; without it there is no drafter
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
@@ -569,7 +567,6 @@ def convert(a) -> None:
 
 
 def convert_bf16(a) -> None:
-    """--nvfp4: the hy4flash release pack from the BF16 GGUF."""
     import hy4flash_bf16
     hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
 
@@ -607,7 +604,7 @@ def main():
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
                          "(the others keep PACK's experts)")
     ap.add_argument("--nvfp4", action="store_true",
-                    help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
+                    help="Hy4 BF16 GGUF: use NVFP4 routed experts (Hy4.1 defaults to Q6_K, needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
@@ -803,8 +800,8 @@ def main():
         return
     if a.dmtp:
         ap.error("--dmtp takes --into and --undo-dir")
-    if a.dfly and not a.nvfp4:
-        ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
+    if a.dfly and (not a.gguf or a.verify or a.checkpoint):
+        ap.error("--dfly takes --into and --undo-dir, or a Hy4 BF16 GGUF")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
@@ -948,16 +945,21 @@ def main():
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
-    if a.nvfp4:
+    from gguf_reader import GGUFFile
+    from arch.hy4flash import Hy4Flash
+    first = GGUFFile(Path(a.gguf[0]))
+    src_arch = first.metadata.get("general.architecture")
+    if a.nvfp4 or Hy4Flash.is_hy41_bf16(first, a.name):
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
-            ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
-        if source_architecture(Path(a.gguf[0])) != "hy_v4_flash" or not a.hf_dir:
-            ap.error("--nvfp4 takes a hy_v4_flash BF16 GGUF and --hf-dir")
+            ap.error("Hy4 BF16 conversion cannot reuse sections or attach MTP or DSpark")
+        if src_arch != Hy4Flash.gguf_architecture or not a.hf_dir:
+            ap.error("Hy4 BF16 conversion takes a hy_v4_flash BF16 GGUF and --hf-dir")
         if not a.mmproj and not a.no_vision:
             ap.error("--mmproj is required unless --no-vision")
         convert_bf16(a)
         return
-    src_arch = source_architecture(Path(a.gguf[0]))
+    if a.dfly:
+        ap.error("--dfly requires a Hy4.1-flash BF16 GGUF or --nvfp4")
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")
@@ -971,8 +973,7 @@ def main():
             ap.error("--mmproj is required unless --no-vision")
         warn_unofficial()
     else:
-        from gguf_reader import GGUFFile
-        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
+        a.name = a.name or arch.default_name(a.gguf[0], first.metadata)
     convert(a)
 
 

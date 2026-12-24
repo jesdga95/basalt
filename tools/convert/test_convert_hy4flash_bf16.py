@@ -1,4 +1,4 @@
-"""A tiny synthetic BF16 hy_v4_flash GGUF converted by `--nvfp4`: the experts' NVFP4 blobs decoded against the source, the Q8_0 and
+"""Synthetic BF16 hy_v4_flash conversions: Q6_K and NVFP4 routed experts, the Q8_0 and
 Q6_K projections, the head, the E4M3 Engram table and its error figures, the float tensors as stored, the sections and meta,
 the tokenizer check, and `--verify` on the result (it must catch a flipped byte in every rounded section)."""
 import json
@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -156,7 +157,7 @@ class Hy4FlashBf16Test(unittest.TestCase):
 
     def args(self, **kw):
         d = dict(gguf=[str(self.gguf)], mmproj=str(self.mmproj), out=str(self.t / "out.basalt"), name=None, no_vision=False,
-                 force=False, hf_dir=str(self.hf), dfly=str(self.dfly), dense_q6k=False, workers=2, dry_run=False)
+                 force=False, hf_dir=str(self.hf), dfly=str(self.dfly), nvfp4=True, dense_q6k=False, workers=2, dry_run=False)
         d.update(kw)
         return type("A", (), d)()
 
@@ -172,7 +173,7 @@ class Hy4FlashBf16Test(unittest.TestCase):
         cfg = self.hf / "config.json"
         conf = json.loads(cfg.read_text())
         conf["text_config"].update(n_routed_experts=N_EXPERT, num_hidden_layers=3,
-                                   moe_intermediate_size=128, routed_expert_hidden_size=64)
+                                   moe_intermediate_size=256, routed_expert_hidden_size=512)
         cfg.write_text(json.dumps(conf))
         g = self.writer
         g.tensors = [t for t in g.tensors if not S.is_expert(t.name) and t.name != H.ENGRAM_TENSOR]
@@ -184,13 +185,17 @@ class Hy4FlashBf16Test(unittest.TestCase):
             header = json.dumps({name: dict(dtype="BF16", shape=[TABLE_ROWS // 4, WIDTH], data_offsets=[0, size])}).encode()
             table = self.hf / f"model-{8 - i:05}-of-00008.safetensors"
             table.write_bytes(len(header).to_bytes(8, "little") + header + self.table[i * size:(i + 1) * size])
+        expected_q6 = bytearray()
         for layer in (1, 2):
             mats = []
             for role in H.ROLES:
-                shape = (N_EXPERT, 64, 128) if role == "down" else (N_EXPERT, 128, 64)
+                shape = (N_EXPERT, 512, 256) if role == "down" else (N_EXPERT, 256, 512)
                 data = np.frombuffer(bf16_bytes(self.rng.standard_normal(shape).astype(np.float32)), "<u2").reshape(shape)
                 mats.append(data)
                 g.add_raw(f"blk.{layer}.ffn_{role}_exps.weight", list(reversed(shape)), "BF16", data.tobytes())
+            for expert in range(N_EXPERT):
+                for matrix in mats:
+                    expected_q6.extend(S.q6_k(bf16_to_f32(matrix[expert].tobytes())))
             for i, (role, data) in enumerate((("gate_up", np.concatenate(mats[:2], axis=1)), ("down", mats[2]))):
                 name = f"model.layers.{layer}.mlp.experts.{role}_proj"
                 header = json.dumps({name: dict(dtype="BF16", shape=data.shape, data_offsets=[0, data.nbytes])}).encode()
@@ -204,6 +209,27 @@ class Hy4FlashBf16Test(unittest.TestCase):
         for section in ("experts", "experts.layout", "dense", "gguf", "engram"):
             self.assertEqual(pack.read(section), reference.read(section), section)
         self.assertTrue(verify_pack.verify(str(out), str(backbone), 2, hf_dir=self.hf))
+        # Hy4.1 chooses Q6_K without a quantization flag, for both checkpoint and full GGUF inputs.
+        for src in (backbone, full):
+            dest = self.t / (src.stem + ".basalt")
+            argv = ["convert.py", "--gguf", str(src), "--hf-dir", str(self.hf), "--mmproj", str(self.mmproj),
+                    "--out", str(dest), "--workers", "2", "--dfly", str(self.dfly)]
+            if src == full:
+                argv.extend(["--name", "Hy4.1-flash Q6_K"])
+            with mock.patch.object(sys, "argv", argv):
+                convert.main()
+            result = ModelFile(str(dest))
+            meta = json.loads(result.read("meta"))
+            self.assertEqual(meta["name"], "Hy4.1-flash Q6_K")
+            self.assertEqual(meta["quantized_from"]["expert_variant"], "Q6_K")
+            self.assertEqual(meta["quantized_from"]["dense_variant"], "Q8_0")
+            for section in ("gguf", "dense", "engram", "dfly"):
+                self.assertEqual(result.read(section), reference.read(section), section)
+            blob = 3 * 512 * 210
+            self.assertEqual(result.read("experts.layout").decode().splitlines()[1:],
+                             [f"1 14 14 0 {blob}", f"2 14 14 {N_EXPERT * blob} {blob}"])
+            self.assertEqual(result.read("experts"), expected_q6)
+            self.assertTrue(verify_pack.verify(str(dest), str(src), 2, hf_dir=self.hf))
         with self.assertRaisesRegex(S.ConvertError, "supply .*--hf-dir"):
             verify_pack.verify(str(out), str(backbone), 2)
         expected = table.read_bytes()
@@ -222,6 +248,8 @@ class Hy4FlashBf16Test(unittest.TestCase):
         conf.update(dfly_mtp_fusion="fuse012", dfly_enable_hidden_correction=False,
                     dfly_enable_logit_correction=True, dfly_block_size=8)
         cfg.write_text(json.dumps(conf))
+        with self.assertRaisesRegex(SystemExit, "whole 256-value blocks"):
+            self.build(nvfp4=False)
         with self.assertRaisesRegex(SystemExit, "DFly2.1"):
             self.build()
         m = self.build(dfly=None)
@@ -231,6 +259,11 @@ class Hy4FlashBf16Test(unittest.TestCase):
         self.assertEqual(meta["hf_config"], conf)
         self.assertIsNone(meta["dfly2"])
         self.assertNotIn("dfly", m.names())
+
+    def test_invalid_expert_variant(self):
+        source = S.SourceModel([self.gguf], frozenset())
+        with self.assertRaisesRegex(S.ConvertError, "unsupported Hy4 expert variant"):
+            H.Plan(source, False, expert_variant="Q4")
 
     def test_sections_and_meta(self):
         m = self.build()
