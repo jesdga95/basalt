@@ -92,8 +92,15 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
-    case Flag::resident_experts:
-        o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
+    case Flag::loop_adapter: o.loop_adapter = text; break;
+    case Flag::loop_passes: o.loop_passes = (int) value.number; break;
+    case Flag::loop_cd_omega: o.loop_cd_omega = (float) value.real; break;
+    case Flag::loop_cd_ref:
+        if (text == "prev") o.loop_cd_ref = 0;
+        else if (text == "first") o.loop_cd_ref = 1;
+        else { basalt::log::error("basalt", "--loop-cd-ref: prev or first, got '%s'", text.c_str()); { code = 2; return true; } }
+        break;
+    case Flag::resident_experts:        o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
         break;
     case Flag::stats: o.stats = true; break;

@@ -34,7 +34,9 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
             const size_t n = std::strlen(flag);
             return a.size() > n && a.compare(0, n, flag) == 0 && a[n] == '=' ? a.c_str() + n + 1 : nullptr;
         };
-        const bool takes_value = a == "--python" || a == "--model" || a == "--config";
+        const bool takes_value = a == "--python" || a == "--model" || a == "--config" ||
+                               a == "--loop-adapter" || a == "--loop-passes" ||
+                               a == "--loop-cd-omega" || a == "--loop-cd-ref";
         if (takes_value && i + 1 >= argc) {
             basalt::log::error(tag.c_str(), "%s needs a value", a.c_str());
             return false;
