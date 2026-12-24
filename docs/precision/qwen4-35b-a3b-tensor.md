@@ -39,3 +39,16 @@ positions, whole and cut at two thirds, and those positions scored through decod
 | one 16 GB card, part of the experts in RAM | 0.0692 ± 0.0037 | 93.91% |
 
 Paired, packed rows less the halves: KLD -0.0002 ± 0.0009, top-1 -0.04 ± 0.09 points.
+
+The whole quality suite (417 conversations, 205,459 assistant rows, the same reference), each conversation's prompt read by
+the prompt path and its assistant rows scored through decode, `--kv int8 --spec 0 --ple-io direct`, `--quality-max-context
+34000`, 2,000 conversation-bootstrap resamples, two RTX 5060 Ti 16 GB over P2P:
+
+| Exchange | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| packed rows | 0.06996 ± 0.00352 | 93.74 ± 0.25% | 1.04433 ± 0.00241 |
+| FP32 and BF16 halves | 0.07002 ± 0.00355 | 93.72 ± 0.25% | 1.04502 ± 0.00245 |
+
+Paired on the same rows, packed rows less the halves: KLD -0.00006 ± 0.00027, top-1 +0.016 ± 0.031 points. With either card
+listed first (`--gpu 0,1` and `--gpu 1,0`) each exchange gives bit-identical rows on this pair of identical cards; a pair of
+unlike cards was not measured with the packed rows.
