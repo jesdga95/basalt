@@ -245,7 +245,13 @@ class ConfigText:
     def __init__(self, editor: ConfigEditor):
         self.editor = editor
         self.started = self._settings()
+        self.reloader = None
         self._seen: tuple | None = None                 # what pending() last read: (the file's stat, its answer)
+
+    def mark_applied(self, settings: dict) -> None:
+        """Advance the applied baseline once live config reload has applied every change on disk."""
+        self.started = settings
+        self._seen = None
 
     def _settings(self):
         """What the file on disk sets, comments aside; None when it can't be read."""
@@ -257,6 +263,8 @@ class ConfigText:
     def pending(self) -> bool:
         """Whether the file sets other things than the server started with, so a restart would change them. Asked with every
         state frame: the file is read only when its stat is another one."""
+        if self.reloader is not None and self.reloader.needs_restart():
+            return True
         if self.started is None:
             return False
         try:
@@ -292,7 +300,10 @@ class ConfigText:
         if not self.editor.path:
             return {"why": "no-file"}
         text, now = self._disk()
-        out = {"revision": now, "restart": self.started is not None and self._settings() != self.started}
+        needs = (self.reloader is not None and self.reloader.needs_restart()) or (
+            self.started is not None and self._settings() != self.started
+        )
+        out = {"revision": now, "restart": needs}
         if revision == now:
             return out
         why = "" if local and self.editor.writable() else "read-only" if local else "remote"

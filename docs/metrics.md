@@ -16,6 +16,7 @@ Requests and slots:
 | `basalt_request_slots` | gauge | Requests the model can run at once (its batch slots, 1 without batching). |
 | `basalt_request_queue_time_seconds` | histogram | Time from a request's arrival to the start of its prompt read. Buckets from 10 ms to 10 min. A request sent back to wait for KV room keeps waiting until it is read; a request that never started (cancelled while it waited) has no sample. Same meaning as vLLM's `request_queue_time_seconds`. |
 | `basalt_queue_refused_total{reason}` | counter | Requests the queue limits answered: `full` (429, `--max-queue`) or `timeout` (503, `--queue-timeout`). |
+| `basalt_config_reload_pending{reason}` | gauge | With `--config-reload`, whether a changed config file needs a server restart (`restart`), has models waiting for idle (`waiting`), or kept previous settings after an error (`error`). |
 
 KV cache:
 

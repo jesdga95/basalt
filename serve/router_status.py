@@ -92,6 +92,10 @@ class RouterStatus:
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
+        reloader = getattr(getattr(self, "shared", None), "config_reloader", None)
+        pending = reloader.pending_config() if reloader is not None else None
+        if pending is not None:
+            startup["pending_config"] = pending
         return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields(),
                 "build": self.build()}
 

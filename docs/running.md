@@ -485,3 +485,21 @@ refuses decodes on the CPU, with the same pixels. Qwen3.8-27B's frames always de
 reply is running; beside a running reply the video decodes on the CPU, and the reply keeps going
 until the frames are encoded. Another question about the same video, in the same chat or a new one, starts from the video
 already read.
+
+## Live config reload: `--config-reload`
+
+With `--config FILE --config-reload` (or `"config-reload": true` under `"server"`), the server watches the config file
+and applies safe edits without restarting the server process (off by default). Command-line flags still override the file.
+
+- **Live settings** (idle unload/sleep timers, sampling defaults, reasoning budget/effort/wrap-up, answer room,
+  thinking-loop limits, grammar, `fit-max-tokens`, pricing, `min-free-vram-mib`, `video-max-tokens`, `vision-cache-mib`):
+  applied at once, without interrupting running requests.
+- **Engine settings** (`kv`, `max-context`, `max-running`, `spec`, `gpu`, reserves, `vision`, `more-samplers`, adapters):
+  queued per model until that model is idle (no running or queued request and no active swap). Parked models in the model
+  cache are updated without waking them, and unloaded models stay unloaded until their next request. Reloading a loaded
+  model drops conversations held only in RAM (disk-cached ones survive). If the new configuration fails to load, the server
+  rolls back to the last working settings and reports the error in the log, on the stats page and in `/metrics`
+  (`pending_config`).
+- **Server-level or structural changes** (`host`, `port`, `web-port`, `allowed-host`, `cors-origin`, router limits, or
+  adding, removing or renaming models): never restart the server process; reported as needing a restart in the log, on
+  the stats page and in `/metrics`. Invalid JSON or rejected flags are logged and ignored while the running settings stay.
