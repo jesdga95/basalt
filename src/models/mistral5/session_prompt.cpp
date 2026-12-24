@@ -1,6 +1,7 @@
 // src/models/mistral5/session_prompt.cpp - a Mistral 5 session's prompt: its chunks, a picture's encoding and its rows.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -218,12 +219,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
         }
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
-            cudaStreamSynchronize(stream_);
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) {
+                head_rows_ = 0;
+                return {model::Status::Error, "mistral5: the prompt failed before reporting progress: " + core::cuda_error_text(e)};
+            }
             r.progress(t0);
         }
     }
     head_rows_ = 0;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+    if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+        return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
     if (done == r.n_tokens) {
         stale_ = false;
         cells_valid_ = r.pos + done;
