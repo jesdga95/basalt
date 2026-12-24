@@ -147,18 +147,21 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return draw(v.reqs[i], 0, v.head[i], v.stream, err);
 }
 
-// Slot i's sampler settings, for every slot of the window, when all of them can draw in one call: each has one row and one
-// head row, a request that samples (no history, no bias or mask of its own, nothing drawn, no xtc), a list past the narrow path,
-// and the same settings as slot 0 but for its seed and draw index. Each slot's pick is then the one its own call makes.
+// Slot i's sampler settings, for every slot of the window, when all of them can draw in one call: each has a contiguous
+// segment whose rows all take the head, a request that samples (no history, no bias or mask of its own, nothing drawn, no xtc),
+// a list past the narrow path, and the same settings as slot 0 but for its seed and draw index. Each row's pick is then the
+// one its own call makes.
 bool Session::batch_draw_rows(const model::BatchView& v) {
     bk::SamplerParams* own = m_.batch().rows_p;
     const model::BatchWindow::Seg& s0 = v.w.segs[0];
+    int total = 0;
     for (int i = 0; i < v.n; ++i) {
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-        if (v.head[i] != 1 || sg.rows != 1 || sg.row0 != s0.row0 + i || r.sampling == nullptr ||
-            (r.history != nullptr && r.history_len > 0))
+        if (sg.rows < 1 || v.head[i] != sg.rows || sg.row0 != s0.row0 + total || total + sg.rows > kBatchCap ||
+            r.sampling == nullptr || (r.history != nullptr && r.history_len > 0))
             return false;
+        total += sg.rows;
         own[i] = *r.sampling;
         own[i].logit_bias = static_cast<Session*>(v.ss[i])->draws_.bias();
         if (!bk::sampler_rows_batchable(own[i]) || bk::sampler_list_len(own[i].top_k, g_.n_vocab) <= bk::kSamplerNarrowMax ||
@@ -170,15 +173,27 @@ bool Session::batch_draw_rows(const model::BatchView& v) {
 
 bool Session::batch_draw_together(const model::BatchView& v) { return v.n >= 2 && batch_draw_rows(v); }
 
-// Every slot's pick in one wide sampler call over the window's rows (each slot's logits are still copied to its own too).
+// Every slot's picks in one sampler call over the window's contiguous head rows (each slot's logits are still copied to its own too).
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
     BatchScratch& bs = m_.batch();
     const bk::SamplerParams* own = bs.rows_p;   // as batch_draw_together left them
     uint64_t ids[2 * kBatchCap] = {};
+    int off[kBatchCap] = {};
+    uint8_t slot_of[kBatchCap] = {};
+    uint8_t local_row[kBatchCap] = {};
+    int total = 0;
     for (int i = 0; i < v.n; ++i) {
         Session& s = *static_cast<Session*>(v.ss[i]);
-        ids[i] = own[i].seed;
-        ids[kBatchCap + i] = own[i].counter;
+        const int h = v.head[i];
+        off[i] = total;
+        for (int j = 0; j < h; ++j) {
+            const int t = total + j;
+            ids[t] = own[i].seed;
+            ids[kBatchCap + t] = own[i].counter + (uint64_t) j;
+            slot_of[t] = (uint8_t) i;
+            local_row[t] = (uint8_t) j;
+        }
+        total += h;
         s.history_len_ = 0;   // as draw() leaves them
         s.sampling_ = own[i];
     }
@@ -192,31 +207,33 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     float* const logits = bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab;
     const size_t cs_bytes = (size_t) bs.w.R * g_.n_embd * sizeof(float);
     const bool compact = !(shared.greedy || shared.temperature <= 0.0f) &&
-                         bk::try_sample_compact(logits, v.n, g_.n_vocab, shared, bs.picks, bs.w.xa, cs_bytes, v.stream);
+                         bk::try_sample_compact(logits, total, g_.n_vocab, shared, bs.picks, bs.w.xa, cs_bytes, v.stream);
     if (compact) {
-        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess ||
+        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess ||
             core::window_sync::host_sync(v.stream) != cudaSuccess) {
             err = "the pick failed";
             return false;
         }
         int bad = 0;
-        for (int i = 0; i < v.n; ++i)
-            if (bs.picks_h[i] < 0) ++bad;
+        for (int t = 0; t < total; ++t)
+            if (bs.picks_h[t] < 0) ++bad;
         if (bad > 0) {
             if (bad <= 4) {
-                for (int i = 0; i < v.n; ++i) {
-                    if (bs.picks_h[i] >= 0) continue;
-                    bk::sample_tokens(logits + (size_t) i * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, own[i], bs.picks + i,
+                for (int t = 0; t < total; ++t) {
+                    if (bs.picks_h[t] >= 0) continue;
+                    bk::SamplerParams row_sp = own[slot_of[t]];
+                    row_sp.counter += (uint64_t) local_row[t];
+                    bk::sample_tokens(logits + (size_t) t * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, row_sp, bs.picks + t,
                                       v.stream);
-                    if (cudaMemcpyAsync(bs.picks_h + i, bs.picks + i, sizeof(int32_t), cudaMemcpyDeviceToHost,
+                    if (cudaMemcpyAsync(bs.picks_h + t, bs.picks + t, sizeof(int32_t), cudaMemcpyDeviceToHost,
                                         v.stream) != cudaSuccess) {
                         err = "the pick failed";
                         return false;
                     }
                 }
             } else {
-                bk::sample_tokens(logits, v.n, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-                if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) !=
+                bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
+                if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) !=
                     cudaSuccess) {
                     err = "the pick failed";
                     return false;
@@ -228,13 +245,13 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
             }
         }
     } else {
-        bk::sample_tokens(logits, v.n, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+        bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
+        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
             err = "the pick failed";
             return false;
         }
     }
-    for (int i = 0; i < v.n; ++i) picks[i] = bs.picks_h + i;
+    for (int i = 0; i < v.n; ++i) picks[i] = bs.picks_h + off[i];
     return true;
 }
 
