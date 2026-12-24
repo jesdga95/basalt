@@ -41,7 +41,6 @@ gpu 0,1: GPU 0 is listed twice
 gpu-mode "auto": expected peer, split or tensor
 gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more
 gpu-share: gpu names one card (gpu "0"); shares need two or more
-gpu-mode split: Hy4-flash does not run it; it runs peer
 gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
 gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
 gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: ...; use gpu 0
@@ -182,7 +181,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
 | DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
-| Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
+| Hy4-flash and Hy4.1-flash | 4 cards: experts by layer block | 2 cards | refused |
 | ERNIE-5.5-Flash | 6 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
