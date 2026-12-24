@@ -21,7 +21,8 @@ void reclaim(CardRoom& r, uint64_t bytes) {
 }
 
 bool MemoryPlan::fits_full() const {
-    if (!why.empty()) return false;
+    // A peer can hold copies of experts on another card while others still run on the CPU.
+    if (!why.empty() || host.experts > 0) return false;
     int64_t held = 0;
     for (const CardMemory& c : cards) held += c.experts_full;
     return held >= experts_total;
@@ -86,16 +87,20 @@ TierFit plan_tier(const TierAsk& a) {
     avail_hm.available = avail_hm.pinnable = std::min(a.host_available, a.cgroup_available);
     const uint64_t plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve;
     const uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
+    platform::HostMemory phys_hm = avail_hm;   // the same room without the commit bound, for the file cache's keep
+    if (a.host_physical > a.host_available) phys_hm.host_available = phys_hm.host_pinnable = a.host_physical;
+    phys_hm.available = phys_hm.pinnable = std::min(phys_hm.host_available, a.cgroup_available);
+    const uint64_t usable_phys = platform::ram_usable(phys_hm, a.ram_reserve, true);
     uint64_t tier_extra = 0;
     const uint64_t effective = platform::effective_ram_reserve(avail_hm, a.ram_reserve, true);
     const bool ram_given = a.resident_budget > 0 || a.diag_tier_ram >= 0;
     const uint64_t gpu_reserve = a.homes + (a.vram_floor > effective ? a.vram_floor - effective : 0);
-    const auto available = [&] {
-        return a.unified ? core::policy::unified_ram_available(usable, main_homes, f.one_each, gpu_reserve)
-                         : usable;
+    const auto available = [&](uint64_t room) {
+        return a.unified ? core::policy::unified_ram_available(room, main_homes, f.one_each, gpu_reserve)
+                         : room;
     };
     const auto ram_slots = [&] {
-        const uint64_t places = core::ram_tier_room(available(), plan_extra + tier_extra, true) / f.one_each_ram;
+        const uint64_t places = core::ram_tier_room(available(usable), plan_extra + tier_extra, true) / f.one_each_ram;
         const int slots = (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
         return core::policy::ram_slots(slots, a.n_expert, f.one_each_ram, a.resident_budget, a.diag_tier_ram);
     };
@@ -106,12 +111,13 @@ TierFit plan_tier(const TierAsk& a) {
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
-    const int ram_cap = (a.unified || a.keep_homes) ? 0 : ram_given ? -1 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    const int ram_cap = a.keep_homes ? 0 : a.diag_tier_ram >= 0 ? -1 : a.unified ? 0 : ram_given ? -1
+                        : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
-    if (h.file > 0 && !ram_given) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
+    if (h.file > 0 && a.diag_tier_ram < 0 && (!a.unified || !ram_given)) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
-        const uint64_t keep = core::file_cache_keep(available(), plan_extra, true,
+        const uint64_t keep = core::file_cache_keep(available(usable), available(usable_phys), plan_extra, true,
                                                      (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
         tier_extra = a.unified ? keep - std::min(keep, a.homes) : keep;
     }
@@ -148,6 +154,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     const uint64_t before = c.weights + c.kv + c.workspace + c.runtime + c.vision;
     if (t.unified) {
         t.host_available -= std::min(t.host_available, before);
+        t.host_physical -= std::min(t.host_physical, before);
         if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, before);
     }
     t.free = c.free > before ? c.free - before : 0;

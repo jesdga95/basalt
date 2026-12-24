@@ -384,7 +384,7 @@ class Budget(unittest.TestCase):
 
 
 class Vocabulary(unittest.TestCase):
-    ACCEPTED = ("low", "medium", "high", "xhigh", "max", "maximum", "none", "off", "minimal", "disabled")
+    ACCEPTED = ("low", "medium", "high", "xhigh", "max", "maximum", "extreme", "none", "off", "minimal", "disabled")
 
     def render(self, svc, effort):
         msgs, tools, kw = openai_to_messages({"messages": HISTORY[:1], "reasoning_effort": effort})
@@ -405,7 +405,7 @@ class Vocabulary(unittest.TestCase):
 
     def test_qwen_levels(self):
         svc = qwen_service()
-        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh")):
+        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"), ("extreme", "xhigh")):
             self.assertIn(f"Reasoning effort is set to {word}", self.render(svc, effort), effort)
         self.assertNotIn("Reasoning effort is set to", self.render(svc, "medium"))     # medium is the model's own
 

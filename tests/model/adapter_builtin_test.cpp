@@ -65,6 +65,9 @@ int main(int argc, char** argv) {
     expect("qwen35moe", true);
 #else
     expect("qwen35moe", false);
+    const std::string omitted = model::unavailable_architecture("qwen35moe");
+    check(omitted.find("deprecated") != std::string::npos && omitted.find("Qwen4-35B-A3B") != std::string::npos,
+          "the omitted deprecated model names its successor");
 #endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
@@ -295,7 +298,8 @@ int main(int argc, char** argv) {
             check(accepts("nested", R"(["éêë"])") && !accepts("nested", R"(["è"])"), "Unicode class range");
             check(accepts("time", "12:34:56Z") && !accepts("time", "12:34:56.123Z") &&
                   !accepts("time", "99:34:56Z"), "bounded time");
-            check(accepts("limited", "ab") && !accepts("limited", "abc"), "fallback retains length constraint");
+            check(accepts("limited", "12") && !accepts("limited", "ab") && !accepts("limited", "123"),
+                  "digit shorthand and length constraint");
             check(accepts("literal", "<![CDATA[]]]]><![CDATA[>]]>") && !accepts("literal", "]]>") &&
                   !accepts("literal", "abc"), "escaped delimiter matches literal pattern");
             check(accepts("fallback", "abc") && accepts("fallback", "<![CDATA[<&]]>") &&

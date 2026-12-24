@@ -2,6 +2,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/experts_learn.hpp"
 
+#include "basalt/core/doorbell_nap.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -16,7 +17,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -26,15 +26,10 @@ namespace basalt::models::mistral5 {
 namespace cpu = kernels::cpu;
 
 namespace {
-// The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
-constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
-// A new window wakes the thread. Keep polling for device writes, but less often after a quiet second.
-constexpr std::chrono::milliseconds kIdleAfter{1000}, kIdleNap{20};
 // Step-0 RAM fallback pays off when the drafter has most experts off-card and the card's attention and shared MLP hide
 // most of the host round-trip. Larger cards finish the GPU side sooner and expose the CPU wait.
 constexpr int kDraftRamMaxSms = 96;
 }  // namespace
-
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
@@ -86,21 +81,14 @@ struct TierExperts::Impl {
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
-    std::atomic<bool> stop{false}, napping{false};
-    std::atomic<uint32_t> wakes{0};
-    std::mutex nap_mu;
-    std::condition_variable nap_cv;
+    core::DoorbellNap nap;
     mutable std::mutex err_mu;
     std::string error;
 
     ~Impl() {
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
-            stop.store(true, std::memory_order_seq_cst);
-            {
-                std::lock_guard<std::mutex> lk(nap_mu);
-                nap_cv.notify_all();
-            }
+            nap.request_stop();
             server.join();
         }
         for (cudaEvent_t e : done_ev)
@@ -189,7 +177,7 @@ struct TierExperts::Impl {
         }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done);
         auto busy = std::chrono::steady_clock::now();
-        uint32_t seen = wakes.load(std::memory_order_relaxed), spins = 0;
+        uint32_t seen = nap.wakes_relaxed(), spins = 0;
         for (;;) {
             if (const uint32_t w = ring.load(std::memory_order_acquire)) {
                 const uint32_t visit = ticket.load(std::memory_order_relaxed);
@@ -199,31 +187,11 @@ struct TierExperts::Impl {
                 busy = std::chrono::steady_clock::now();
                 continue;
             }
-            if (stop.load(std::memory_order_relaxed)) return;
+            if (nap.stopped()) return;
             basalt::platform::cpu_relax();
             if ((++spins & 63u) != 0) continue;
-            const auto now = std::chrono::steady_clock::now();
-            if (const uint32_t wk = wakes.load(std::memory_order_acquire); wk != seen) {
-                seen = wk;
-                busy = now;
-            }
-            if (now - busy < kSpin) continue;
-            std::unique_lock<std::mutex> lk(nap_mu);
-            napping.store(true, std::memory_order_seq_cst);
-            const auto nap = now - busy < kIdleAfter ? kNap : kIdleNap;
-            nap_cv.wait_for(lk, nap, [&] {
-                return wakes.load(std::memory_order_seq_cst) != seen || stop.load(std::memory_order_relaxed) ||
-                       ring.load(std::memory_order_acquire) != 0;
-            });
-            napping.store(false, std::memory_order_relaxed);
-        }
-    }
-
-    void wake() {
-        wakes.fetch_add(1, std::memory_order_seq_cst);
-        if (napping.load(std::memory_order_seq_cst)) {
-            std::lock_guard<std::mutex> lk(nap_mu);
-            nap_cv.notify_one();
+            nap.wait_idle(seen, busy, std::chrono::steady_clock::now(),
+                          [&] { return ring.load(std::memory_order_acquire) != 0; });
         }
     }
 
@@ -449,7 +417,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     tier.settle();
     if (!tier.peers().empty()) {
         std::string why;
-        p.pd = PeerDirect::make(tier, g, why);
+        p.pd = PeerDirect::make(tier, g, m.batch_rows(), why);
         if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
     }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
@@ -487,7 +455,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    p.wake();
+    p.nap.wake();
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.
     if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
@@ -502,7 +470,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
 
 bool TierExperts::launch_peers(int rows, std::string& err) {
     Impl& p = *impl_;
-    if (!p.pd || rows > kPeerRows) return true;
+    if (!p.pd || rows > p.pd->rows()) return true;
     if (failed(err) || !p.pd->post(rows, err)) return false;   // queued by a thread of its own while this one launches the window
     p.direct_on = true;
     return true;
@@ -599,6 +567,11 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
         return false;
     }
     return true;
+}
+
+void TierExperts::set_parked(bool parked) {
+    if (!impl_->off) return;
+    impl_->nap.set_parked(parked);
 }
 
 bool TierExperts::failed(std::string& err) const {

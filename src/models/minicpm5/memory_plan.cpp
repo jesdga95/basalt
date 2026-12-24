@@ -101,6 +101,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     // On a shared pool the card runtime already includes the pinned allocation.
     t.host_buffers = (plan.unified ? 0 : p.host.pinned) + core::pin_tracking_bytes(p.host.pinned);
     t.host_available = available > t.host_buffers ? available - t.host_buffers : 0;
+    if (have_host) {
+        const auto physical = hm.physical().shared_room(true);
+        t.host_physical = physical - std::min(physical, t.host_buffers);
+    }
     if (hm.cgroup_available != ~uint64_t{0})
         t.cgroup_available = hm.cgroup_available - std::min(hm.cgroup_available, t.host_buffers);
     t.ram_reserve = reserve;

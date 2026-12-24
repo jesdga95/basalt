@@ -82,13 +82,17 @@ Flow Request::read_prompt() {
     }
     // Keep the pinned root and the normal turn checkpoint. The extra stop uses an ordinary slot.
     document_at = -1;
-    if (read_from >= 256 && !from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
+    if (!from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
         runtime_.o.prompt_cache >= 4 && runtime_.check_pool >= 4 &&
         runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
-        runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints() &&
-        read_from == system_root(turn_at))
-        document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
+        runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints()) {
+        if (read_from == 0 && runtime_.o.reply_role_token < 0)
+            document_at = document_question(ids32, turn_at, runtime_.o.turn_token,
+                                            [this](int32_t id) { return runtime_.token_bytes(id); });
+        else if (read_from >= 256 && read_from == system_root(turn_at))
+            document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
+    }
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.
@@ -148,6 +152,22 @@ Flow Request::read_prompt() {
     mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);
+    if (!cancelled && req_decode_only) {
+        if (runtime_.o.prompt_cache > 0 && n > 1) {
+            runtime_.ckd_finish();
+            const ConvCheckpoint* existing = nullptr;
+            for (const ConvCheckpoint& c : runtime_.checks)
+                if ((int64_t) c.ids.size() == n - 1 && starts_with(c.ids, c.imgs)) { existing = &c; break; }
+            if (existing != nullptr) {
+                neutral_snap = *existing;
+            } else {
+                ConvCheckpoint snap;
+                if (capture_neutral_snap(n - 1, snap)) neutral_snap = std::move(snap);
+            }
+        }
+        set_adapter(req_adapter);
+        decode_adapter_on = true;
+    }
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here

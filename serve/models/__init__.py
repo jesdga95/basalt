@@ -45,6 +45,7 @@ class Dialect:
     closes_message_for_call = False         # a reply of messages: a forced call after an open text message first closes it
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
+    terse_block = False                     # the template has the Qwen Sharp terse block switch (`terse`)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
     capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output
@@ -73,6 +74,11 @@ class Dialect:
         """Template kwargs for a request's JSON response format (the chat path's shape; None for text): none, unless
         the model's prompt states the schema."""
         return {}
+
+    def session_date(self) -> tuple[str, str] | None:
+        """(template kwarg name, today's formatted date), or None when the template writes no clock-dependent text.
+        The handler pins today's date per session for the named kwarg, so a conversation's prefix survives midnight."""
+        return None
 
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""

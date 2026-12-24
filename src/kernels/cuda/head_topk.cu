@@ -421,9 +421,13 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
         // the staged group's planes (i8p.cuh: a 128-value tile keeps its 128 bytes) decoded in place into int8 codes: a
         // thread a 32-value block, the 16 threads of a row in one warp, a row's reads before its writes
         const auto decode_codes = [&]() {
-            static_assert(kRows * (kBlockK / 32) % (kWarps * 32) == 0, "blocks a thread");
+            // Each warp decodes just the rows it staged. A warp sync after the async wait
+            // publishes the planes to the decoder. All warps still meet before MMA reads them.
+            constexpr int per_warp = kRowsPerLoaderWarp * (kBlockK / 32);
+            static_assert(per_warp % 32 == 0 && kRowsPerLoaderWarp * kWarps == kRows);
 #pragma unroll
-            for (int item = tid; item < kRows * (kBlockK / 32); item += kWarps * 32) {
+            for (int local = lane; local < per_warp; local += 32) {
+            const int item = warp * per_warp + local;
             const int local_row = item / (kBlockK / 32), b = item % (kBlockK / 32), tile = b / 4, j = b % 4;
             const auto at = [&](int logical) {
                 return &code_shared[local_row][(((logical >> 4) ^ (local_row & 7)) << 4) + (logical & 15)];
@@ -444,7 +448,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
         stage_activation(0);
         cp_commit();
         cp_wait_all();
-        __syncthreads();
+        __syncwarp();
         decode_codes();
         __syncthreads();
 #pragma unroll
@@ -479,7 +483,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
                 stage_activation(next_k0);
                 cp_commit();
                 cp_wait_all();
-                __syncthreads();
+                __syncwarp();
                 decode_codes();
                 __syncthreads();
             }
