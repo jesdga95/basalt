@@ -127,6 +127,10 @@ void test_logit_correction_record() {
     CHECK(parse(meta_text(tensors, extra), p, err));
     CHECK(dfly_check_shapes(p.tensors, p.dims, err));
     CHECK(p.dims.max_drafts() == 7 && p.dims.query_rows(7) == 7 && dfly_specs(p.dims).size() == 91);
+    for (const auto& s : dfly_specs(p.dims)) {
+        CHECK(!s.q4);
+        if (s.name == "0.mlp.down_proj.weight" || s.name == "0.self_attn.o_proj.weight") CHECK(s.q8);
+    }
     CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":64,\"vocab_size\":120832,"), p, err));
     CHECK(parse(meta_text(tensors), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
     for (const char* name : {"mtp_fusion.gate2", "logit_correction.slot_scale", "confidence_head.proj.weight",
@@ -153,6 +157,9 @@ void test_pack_record() {
     uint64_t bytes = 0;
     for (const DflySpec& s : dfly_specs(p.dims)) bytes += s.elems() * 2;
     CHECK(dfly_specs(p.dims).size() == 87);
+    int q4_count = 0;
+    for (const auto& s : dfly_specs(p.dims)) q4_count += s.q4;
+    CHECK(q4_count == 5 * p.dims.layers);
     CHECK(bytes > 1'680'000'000ull && bytes < 1'700'000'000ull);
 
     // absent, a wrong shape, a missing tensor, a window of the context, a layer count that disagrees: refused or not present

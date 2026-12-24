@@ -169,8 +169,9 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
         it.conv = s.f32 ? core::Conv::Bf16ToF32 : s.q4 ? core::Conv::Bf16ToQ4_0 : s.q8 ? core::Conv::Bf16ToQ8_0 : core::Conv::Copy;
         reads.add(it);
     }
-    basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (Q8_0 and Q4_0 projections)", d.layers,
-                      d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30));
+    basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (%s projections)", d.layers,
+                      d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30),
+                      d.q4_projections() ? "Q8_0 and Q4_0" : "Q8_0");
     out = std::move(w);
     return {};
 }
@@ -505,17 +506,17 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             rs.counts = p.meta_d + i * 16 + 8;
             mla_attend(p.qcur, p.ctx, rs, R, L.sink, a, 0, p.env.sel_cap + kDflyMaxDrafts, p.attw, p.olat, st);
             dfly_expand_v(L.kv_b, p.olat, R, H, p.vout, st);
-            p.mmq(L.gate, p.in_q8, p.gate, E, H * kDflyV, R, st, true);
+            p.mmq(L.gate, p.in_q8, p.gate, E, H * kDflyV, R, st, d.q4_projections());
             mul_sigmoid(p.gate, p.vout, R * H * kDflyV, st);
-            p.mm(L.o, p.vout, H * kDflyV, p.o, E, H * kDflyV, E, R, st, true);
+            p.mm(L.o, p.vout, H * kDflyV, p.o, E, H * kDflyV, E, R, st, d.q4_projections());
             bk::rms_norm_rows(p.o, L.post_proj_ln, p.o2, R, E, d.rms_eps, st);
             add_vectors(p.X, p.o2, p.X1, R * E, st);
             bk::rms_norm_rows(p.X1, L.post_attn_ln, p.xn, R, E, d.rms_eps, st);
             bk::native_quantize_q8_1(p.xn, p.in_q8, E, R, st);   // the MLP's gate and up read it
-            p.mmq(L.mlp_gate, p.in_q8, p.g, E, d.ffn, R, st, true);
-            p.mmq(L.mlp_up, p.in_q8, p.u, E, d.ffn, R, st, true);
+            p.mmq(L.mlp_gate, p.in_q8, p.g, E, d.ffn, R, st, d.q4_projections());
+            p.mmq(L.mlp_up, p.in_q8, p.u, E, d.ffn, R, st, d.q4_projections());
             bk::swiglu_scaled(p.g, p.u, nullptr, nullptr, p.h, R, d.ffn, d.ffn, st);
-            p.mm(L.mlp_down, p.h, d.ffn, p.mlp, E, d.ffn, E, R, st, true);
+            p.mm(L.mlp_down, p.h, d.ffn, p.mlp, E, d.ffn, E, R, st, d.q4_projections());
             add_vectors(p.X1, p.mlp, p.X, R * E, st);
             }
         }

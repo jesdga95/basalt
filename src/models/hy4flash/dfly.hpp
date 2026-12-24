@@ -70,6 +70,7 @@ struct DflyDims {
     int vocab = 0, mask_id = 0;
     int lc_rank = 0;   ///< zero for DFly2 hidden correction
     int max_drafts() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
+    bool q4_projections() const { return lc_rank == 0; }
     int query_rows(int n) const { return lc_rank ? n : n + 1; }
     std::string correction_prefix() const { return lc_rank ? "logit_correction." : "hidden_correction."; }
     int topk = 2048;                  ///< the target's selection width (dfly_target_index_topk)
@@ -111,14 +112,13 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
 
 struct DflyLayer {
     const void *q_a, *q_b, *kv_a;                        // Q8_0
-    const void *gate, *o, *mlp_gate, *mlp_up, *mlp_down;  // Q4_0
+    const void *gate, *o, *mlp_gate, *mlp_up, *mlp_down;  // Q4_0 for DFly2, Q8_0 for DFly2.1
     const uint16_t* kv_b;                                                    // BF16: the per-head kernels read it
     const float *in_ln, *q_a_ln, *kv_a_ln, *post_proj_ln, *post_attn_ln, *sink;
 };
 
-/// The drafter's weights on the main card: its projections rounded as they load (so the expert tier is sized after the
-/// smaller drafter), the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0, kv_b in BF16 as stored, FP32
-/// vectors, and the 2-bit copy of the target's head that screens the drafts.
+/// Projections are rounded on load to Q8_0 except for the Q4_0 subset above. Both versions keep kv_b in BF16
+/// and vectors in FP32. Only DFly2 allocates the 2-bit screening copy of the target head.
 class DflyWeights {
 public:
     ~DflyWeights();
