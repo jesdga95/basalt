@@ -214,6 +214,7 @@ public:
     // graph's capture and instantiation cost more than the launches it saves
     bool batch_captured() const override { return false; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
