@@ -29,6 +29,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <semaphore>
 #include <thread>
@@ -121,7 +122,11 @@ public:
     /// (ExpertTierSpec::shared_pool, the split's two cards) has its drivers block until the other's batch is done -
     /// which is what one worker budget for both cards means: all workers serve whichever card has CPU work.
     /// `decode`: the layer is a decode window's CPU share, which the tuning counts (start/finish pairs always count).
-    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode = false);
+    /// `after`: called on the caller's thread for every job and token of it once their outputs stand, with the down
+    /// product's FP32 input (not for the EXL3 family's formats, which keep none).
+    using AfterDown = std::function<void(const ExpertJobMulti& job, int token, const float* h)>;
+    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode = false,
+                                const AfterDown* after = nullptr);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
     /// experts runs whole in start. Returns true iff the batch was left running and the caller owns the pool gate until
@@ -271,7 +276,7 @@ private:
     /// on the joiner).  A pool shared by two tiers (ExpertTierSpec::shared_pool) has its drivers take turns.
     std::binary_semaphore batch_gate_{1};
     std::atomic<bool> batch_held_{false};   // a start/finish pair holds the gate
-    void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n);   // the caller holds the gate
+    void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n, const AfterDown* after = nullptr);   // the caller holds the gate
     int n_ = 0;
     /// Workers with id < active_ take work, the others block in `active_.wait`; written only while every worker is
     /// parked, before the next publish, and notified.

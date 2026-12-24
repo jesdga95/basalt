@@ -12,6 +12,7 @@ import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+from serve.adapted import base_of, on_replica
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
@@ -252,13 +253,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
             prefix = ""
-            if live is not None and not live.session and self.svc in router.pools:
+            if live is not None and not live.session and base_of(self.svc) in router.pools:
                 if messages is None:
                     prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
                 else:
                     # Each message has its own boundary so adding turns preserves the earlier prefix.
-                    chunks = ["chat\n"]
-                    remaining = POOL_PREFIX_CHARS - len(chunks[0])
+                    chunks, remaining = ["chat\n"], POOL_PREFIX_CHARS - len("chat\n")
                     for message in messages:
                         chunk = json.dumps(message, sort_keys=True, ensure_ascii=False)[:remaining] + "\n"
                         chunks.append(chunk)
@@ -282,7 +282,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             self.wfile.flush()
                         except OSError:
                             raise ClientGone from None
-            self.svc = self.turn.replica
+            self.svc = on_replica(self.svc, self.turn.replica)
 
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
@@ -677,7 +677,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if target is None:
                         self._json(404, {"error": {"message": "model not found"}})
                         return
-                    self.svc = target
+                    self.svc = target = base_of(target)
                     if path in ("/v1/unload", "/models/unload"):
                         result = router.unload(target)
                         if result == "busy":
@@ -788,7 +788,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
-                if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
+                if self.svc is None and router.one_name and isinstance(requested, str) and requested.strip():
                     # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
                     # as Strata and llama.cpp's single-model servers do (#456). The reply names the served model, never
                     # the requested one (below). A missing or blank name stays a 404: a conversation must name its model.
