@@ -651,6 +651,12 @@ if(BUILD_TESTING)
   target_link_libraries(doorbell_abort_test PRIVATE kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME doorbell_abort_test COMMAND doorbell_abort_test)
   set_tests_properties(doorbell_abort_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the hand-off of the experts off the card (moe_ring, moe_merge) with a host thread in the CPU's place: the choices and
+  # inputs it reads and the rows the card takes back, bitwise (synthetic, GPU, no model; --bench adds the microbench)
+  add_executable(expert_bell_parity tests/kernels/expert_bell_parity.cpp)
+  target_link_libraries(expert_bell_parity PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME expert_bell_parity COMMAND expert_bell_parity)
+  set_tests_properties(expert_bell_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 # The red-control of the compute-sanitizer tail check: it plants a one-byte over-read past a 17-byte allocation, so a
