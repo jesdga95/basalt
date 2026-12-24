@@ -189,7 +189,11 @@ no drafter (the first round back is the policy's warm-up). Plain rounds must cle
 drafting is turned off; a retry run after the policy backed off is judged on its own fresh mean, so a recovered arm is not
 locked out by an old estimate. Graph-capture and uncaptured-first-run rounds are left out of the measured rates.
 `--reproducible` keeps the fixed rules, and an adaptive model outside the `measured_rounds()` bandit path leaves a round
-that reads prompt rows on the fixed rule.
+that reads prompt rows on the fixed rule. The engine logs the policy's measured tokens/ms and diagnostic counters under
+`basalt batch`: per slot class and arm (drafted/plain) the rounds, windows, warm-up rounds and draft tokens
+accepted/offered, plus retry runs, retry rounds, retry windows, fresh retry observations, discarded warm-up observations,
+retry draft tokens and fresh retry milliseconds (every 256 multi-slot rounds, when the last active slot ends, and at
+shutdown).
 While a round drafts, a `measured_rounds()` model with non-zero `routed_experts()` has `DraftCost` fit
 `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts across `R` rows, and `R` the batch window's rows) plus
 the drafter pass time and pick draft rows across slots in descending order of acceptance probability while expected tokens

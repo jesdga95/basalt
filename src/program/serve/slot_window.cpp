@@ -550,6 +550,11 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
+    bool any_active = false;
+    for (const BSlot& other : bs) any_active = any_active || other.active;
+    if (!any_active && spolicy.used())
+        basalt::log::info("basalt batch", "draft policy (last slot done): tokens a ms by slot class with drafts and "
+                          "without, round/window/draft counts and retry costs:%s", spolicy.describe().c_str());
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
     if (!sl.cached) drop_slot(b);

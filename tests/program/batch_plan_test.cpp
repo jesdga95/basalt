@@ -667,6 +667,52 @@ int run_batch_plan_test() {
         check(drafted < 640 / 4, "adaptive drafting: an adaptive model stops drafting at eight slots where plain rounds win");
     }
 
+    {   // SpecPolicy diagnostics: per-class round/window/draft counters and retry cost accounting
+        using basalt::program::serve::SpecPolicy;
+        SpecPolicy fresh;
+        check(!fresh.used(), "SpecPolicy diagnostics: unused policy reports no counters");
+        fresh.draft(1);
+        fresh.observe(100, 250.0, 0, 0);
+        check(!fresh.used(), "SpecPolicy diagnostics: a lone slot does not use a measured slot class");
+        // Two arm-0 runs at four slots: 8 rounds (32 windows), 2 warm-up rounds and 6 measured observations
+        SpecPolicy p;
+        for (int i = 0; i < 8; ++i) {
+            const bool d = p.draft(4);
+            p.observe(100, 100.0 / (d ? 0.40 : 0.30), d ? 3 : 0, d ? 2 : 0);
+        }
+        const std::string s = p.describe();
+        check(p.used() && s.find(" [2: ") != std::string::npos && s.find("rounds=8/0") != std::string::npos &&
+                  s.find("obs=6/0") != std::string::npos && s.find("warm=2/0") != std::string::npos &&
+                  s.find("win=32/0") != std::string::npos && s.find("acc=16/0") != std::string::npos &&
+                  s.find("off=24/0") != std::string::npos && s.find("retry=0/0/0/0/0/0/0/") != std::string::npos,
+              "SpecPolicy diagnostics: counts rounds, windows, warm-ups and drafts per slot class and arm");
+        // Plain rounds clearly faster; the first retry run (drafted arm) lasts kRun rounds: 3 fresh observations and
+        // its warm-up observation discarded, replacing the stale mean
+        SpecPolicy r;
+        bool retry_seen = false;
+        for (int i = 0; i < 1000 && !retry_seen; ++i) {
+            const bool d = r.draft(4);
+            r.observe(100, 100.0 / (d ? 0.28 : 0.35), d ? 3 : 0, d ? 2 : 0);
+            retry_seen = r.describe().find("retry=1/4/16/3/1/8/12/") != std::string::npos;
+        }
+        check(retry_seen, "SpecPolicy diagnostics: retry cost counts rounds, windows, fresh observations, discarded warm-up and drafts");
+        // A second slot class keeps its own counters and retry accounting
+        SpecPolicy classes;
+        for (int i = 0; i < 8; ++i) {
+            classes.draft(4);
+            classes.observe(100, 250.0, 3, 2);
+        }
+        for (int i = 0; i < 8; ++i) {
+            classes.draft(8);
+            classes.observe(100, 250.0, 3, 2);
+        }
+        const std::string cs = classes.describe();
+        check(cs.find(" [0: ") == std::string::npos && cs.find(" [2: ") != std::string::npos &&
+                  cs.find(" [6: ") != std::string::npos && cs.find("win=32/0") != std::string::npos &&
+                  cs.find("win=64/0") != std::string::npos,
+              "SpecPolicy diagnostics: each slot class keeps its own window counts");
+    }
+
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
         basalt::program::serve::DraftCost dc;
         dc.set_experts(384, 8);

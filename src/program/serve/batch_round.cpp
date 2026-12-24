@@ -660,7 +660,7 @@ bool Runtime::batch_round() {
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
-    int round_tokens = 0, round_fin = 0;
+    int round_tokens = 0, round_fin = 0, round_offered = 0, round_accepted = 0;
     const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     double round_capture_ms = 0.0;
@@ -735,7 +735,11 @@ bool Runtime::batch_round() {
             wins[i].solo = group.size() == 1;
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
-            if (!wins[i].reading) round_tokens += wins[i].kept;
+            if (!wins[i].reading) {
+                round_tokens += wins[i].kept;
+                round_offered += wins[i].T - 1;
+                round_accepted += std::max(0, wins[i].a);
+            }
             if (wins[i].fin != nullptr) ++round_fin;
         }
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
@@ -791,7 +795,8 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (adaptive_spec && !round_cold && round_capture_ms <= 0.0) spolicy.observe(round_tokens, round_ms);
+    if (adaptive_spec && !round_cold && round_capture_ms <= 0.0)
+        spolicy.observe(round_tokens, round_ms, round_offered, round_accepted);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

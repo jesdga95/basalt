@@ -355,15 +355,35 @@ public:
             ++runs_[key];
             arm_ = pick(key);
         }
+        ++rounds_all_[key_][arm_];
+        windows_all_[key_][arm_] += slots;
+        if (retry_) {
+            ++retry_rounds_all_[key_];
+            retry_windows_all_[key_] += slots;
+        }
         return arm_ == 0;
     }
-    /// The round gave `tokens` tokens in `ms`.
-    void observe(int tokens, double ms) {
-        if (key_ < 0 || run_ == 0 || tokens < 1 || ms <= 0.0) return;
-        if (retry_) {   // a retry run is judged on its own rounds, so a stale mean cannot keep a recovered arm out
+    /// The round gave `tokens` tokens in `ms`, with `offered` draft tokens verified and `accepted` kept. Diagnostics
+    /// only; the decision math is unchanged.
+    void observe(int tokens, double ms) { observe(tokens, ms, 0, 0); }
+    void observe(int tokens, double ms, int offered, int accepted) {
+        if (key_ < 0 || tokens < 1 || ms <= 0.0) return;
+        acc_all_[key_][arm_] += accepted;
+        off_all_[key_][arm_] += offered;
+        if (retry_) {
+            retry_acc_all_[key_] += accepted;
+            retry_off_all_[key_] += offered;
+            if (run_ == 0) {   // the retry run's warm-up round: its observation is discarded
+                ++retry_dropped_[key_];
+                return;
+            }
             retry_tok_ += (double) tokens;
             retry_ms_ += ms;
             ++retry_obs_;
+            return;
+        }
+        if (run_ == 0) {   // a run's first round: its windows verify the drafts the round before made
+            ++warm_rounds_[key_][arm_];
             return;
         }
         const double v = (double) tokens / ms;
@@ -373,14 +393,32 @@ public:
         const double a = std::max(kRate, 1.0 / (double) (n + 1));
         val = n == 0 ? v : val + std::min(1.0, a) * (v - val);
         if (n < 1 << 20) ++n;
+        ++obs_rounds_[key_][arm_];
     }
-    /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured; empty before any.
+    /// True once any multi-slot round has used the policy.
+    bool used() const {
+        for (int k = 0; k < GroupPolicy::kClasses; ++k)
+            if (rounds_all_[k][0] + rounds_all_[k][1] > 0 || retries_[k] > 0) return true;
+        return false;
+    }
+    /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured, and per class the round, window and draft
+    /// counts (drafted/plain arms), plus retry costs: retries/rounds/windows/fresh observations/discarded warm-ups/
+    /// accepted/offered drafts/fresh ms; empty before any round.
     std::string describe() const {
         std::string out;
-        char b[64];
+        char b[320];
         for (int k = 0; k < GroupPolicy::kClasses; ++k) {
-            if (n_[k][0] + n_[k][1] == 0) continue;
-            std::snprintf(b, sizeof b, " [%d: %.3f %.3f]", k, value_[k][0], value_[k][1]);
+            if (n_[k][0] + n_[k][1] == 0 && rounds_all_[k][0] + rounds_all_[k][1] == 0 && retries_[k] == 0) continue;
+            std::snprintf(b, sizeof b,
+                          " [%d: %.3f %.3f rounds=%lld/%lld obs=%lld/%lld warm=%lld/%lld win=%lld/%lld acc=%lld/%lld "
+                          "off=%lld/%lld | retry=%lld/%lld/%lld/%lld/%lld/%lld/%lld/%.1fms]",
+                          k, value_[k][0], value_[k][1], (long long) rounds_all_[k][0], (long long) rounds_all_[k][1],
+                          (long long) obs_rounds_[k][0], (long long) obs_rounds_[k][1], (long long) warm_rounds_[k][0],
+                          (long long) warm_rounds_[k][1], (long long) windows_all_[k][0], (long long) windows_all_[k][1],
+                          (long long) acc_all_[k][0], (long long) acc_all_[k][1], (long long) off_all_[k][0],
+                          (long long) off_all_[k][1], (long long) retries_[k], (long long) retry_rounds_all_[k],
+                          (long long) retry_windows_all_[k], (long long) retry_obs_total_[k], (long long) retry_dropped_[k],
+                          (long long) retry_acc_all_[k], (long long) retry_off_all_[k], retry_ms_total_[k]);
             out += b;
         }
         return out;
@@ -393,6 +431,8 @@ private:
             const double fresh = retry_tok_ / retry_ms_;
             const double best = value_[key_][1 - arm_];
             value_[key_][arm_] = fresh;   // the retried arm's fresh mean replaces its old one
+            retry_obs_total_[key_] += retry_obs_;
+            retry_ms_total_[key_] += retry_ms_;
             // clearly behind, the next retry waits longer; otherwise it has recovered and is judged afresh
             wait_[key_] = best > 0.0 && fresh < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
                                                                        : kRefreshRuns;
@@ -409,6 +449,7 @@ private:
         const int best = value_[key][1] > value_[key][0] * (1.0 + kPlainMargin) ? 1 : 0;
         if (runs_[key] < due_[key]) return best;
         retry_ = true;
+        ++retries_[key];
         retry_tok_ = retry_ms_ = 0.0;
         retry_obs_ = 0;
         return 1 - best;
@@ -421,6 +462,14 @@ private:
     bool retry_ = false;
     double retry_tok_ = 0.0, retry_ms_ = 0.0;
     int retry_obs_ = 0;
+    int64_t rounds_all_[GroupPolicy::kClasses][2] = {}, windows_all_[GroupPolicy::kClasses][2] = {};
+    int64_t obs_rounds_[GroupPolicy::kClasses][2] = {}, warm_rounds_[GroupPolicy::kClasses][2] = {};
+    int64_t acc_all_[GroupPolicy::kClasses][2] = {}, off_all_[GroupPolicy::kClasses][2] = {};
+    int64_t retries_[GroupPolicy::kClasses] = {}, retry_rounds_all_[GroupPolicy::kClasses] = {};
+    int64_t retry_windows_all_[GroupPolicy::kClasses] = {}, retry_obs_total_[GroupPolicy::kClasses] = {};
+    int64_t retry_dropped_[GroupPolicy::kClasses] = {}, retry_acc_all_[GroupPolicy::kClasses] = {};
+    int64_t retry_off_all_[GroupPolicy::kClasses] = {};
+    double retry_ms_total_[GroupPolicy::kClasses] = {};
 };
 
 /// Whether a round's slots draft (arm 0) or run one row a slot (arm 1): a draft row's cost against what it returns depends on
