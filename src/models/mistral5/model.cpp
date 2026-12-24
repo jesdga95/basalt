@@ -50,6 +50,11 @@ constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
+bool automatic_copies(const model::LoadRequest& req) {
+    return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
+           !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
+}
+
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
@@ -69,8 +74,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
-        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+    if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     z.pool = z.cells + (uint64_t) z.slots * state;
@@ -711,7 +715,8 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tp2_) return attach_tp2(sessions);
     std::string err;
-    if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+    const bool decode_copies = automatic_copies(req) && !req.reproducible;
+    if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
@@ -732,7 +737,6 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
-    (void) req;
     if (dmap_[0]) {   // the head's rows are on the card now
         kernels::gather_rows(head_[0].w, (int64_t) mx8_bytes(1, head_[0].K), dmap_[0], dhead_[0].rows,
                              const_cast<uint8_t*>(dhead_[0].w), nullptr);

@@ -31,7 +31,13 @@ class TierExperts {
 public:
     ~TierExperts();
     /// `rows`: mapped host rows [m.window_rows() * n_used][n_latent] the host's pairs land in.
-    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err);
+    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic, std::string& err);
+
+    /// Decode-only copies. Their source tier still accounts for the permanent homes.
+    uint64_t copy_bytes() const;
+    void report_copies(int64_t& slots, uint64_t& bytes) const;
+    int64_t copy_hits() const;
+    void new_request();
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;

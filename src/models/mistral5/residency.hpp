@@ -2,11 +2,69 @@
 // sessions (kept free of CUDA headers so CPU tests can exercise the full -> partial -> full transitions).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <vector>
 
 namespace basalt::models::mistral5 {
+
+// Single-slot Nano. Finish the drafter first, then the early layers most often
+// waiting for the CPU. A layer must fit in full, including its read-ahead pad.
+struct DecodePlan {
+    static constexpr int kExperts = 512, kDraft = 28;
+    static constexpr int kDelay = 8;
+    struct Source {
+        bool resident;
+        const uint8_t* pinned;
+    };
+    struct Copy {
+        int layer, expert;
+        const uint8_t* src;
+        uint64_t offset;
+    };
+    std::vector<Copy> copies;
+    uint64_t size = 0;
+    uint32_t reserved = 0, ready = 0;
+    int age = 0;
+
+    bool due() { return age < kDelay && ++age == kDelay; }
+    static bool has(uint32_t mask, int l) { return (unsigned) l < 32 && (mask & (1u << l)); }
+
+    template<class Locate>
+    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate) {
+        for (int l : {kDraft, 1, 2, 4, 0}) {
+            const size_t first = copies.size();
+            uint64_t end = size;
+            bool fits = true;
+            for (int e = 0; e < kExperts; ++e) {
+                const Source src = locate(l, e);
+                if (src.resident) continue;
+                if (!src.pinned || room - end < bytes) { fits = false; break; }
+                copies.push_back({l, e, src.pinned, end});
+                end += bytes;
+            }
+            if (copies.size() == first && fits) continue;
+            if (!fits || room - end < pad) {
+                copies.resize(first);
+                if (l == kDraft) return;
+                continue;
+            }
+            reserved |= 1u << l;
+            size = end + pad;
+        }
+    }
+
+    bool end_layer(size_t sent) const {
+        return sent && sent <= copies.size() &&
+               (sent == copies.size() || copies[sent].layer != copies[sent - 1].layer);
+    }
+
+    void publish(size_t sent) {
+        if (end_layer(sent)) ready |= 1u << copies[sent - 1].layer;
+    }
+};
 
 struct ResidencyState {
     size_t on_card_count = 0;
@@ -36,6 +94,13 @@ struct ResidencyState {
     void commit(size_t total, size_t next_on_card) {
         on_card_count = next_on_card;
         all_on_card = total > 0 && next_on_card == total;
+    }
+
+    // The allocation includes padding and transfers in flight. Only the published table can raise the slot count.
+    void report_copies(int64_t& slots, uint64_t& bytes, uint64_t allocated, bool tables) const {
+        if (!allocated) return;
+        bytes += allocated;
+        if (tables) slots = std::max(slots, (int64_t) on_card_count);
     }
 
     void fail() {
