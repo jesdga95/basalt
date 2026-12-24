@@ -9,6 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -174,28 +175,31 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                 q.rows = 0;
             }
         } collect(b.hist, std::min(kHistoryRows, b.w.R));
-        model::Result bad;
-        for (int i = 0; i < count; ++i) {
-            Session* s = static_cast<Session*>(peers[i]);
-            int k = n[i];
-            if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) {
-                bad = r;
-                break;
-            }
-            if (k == 0) continue;
-            m_.draft_ctx(nullptr, 0, anchors[i], stream_);
-            s->ds_.pending = k;
-            on.push_back(s), at.push_back(i);
-            most = std::max(most, k);
-        }
-        std::string herr;
-        b.hist.on = false;
-        const bool flushed = history_flush(herr);   // the settled slots' rows, also when a later slot failed
-        if (!bad.ok()) return bad;
-        if (!flushed) {
-            for (Session* s : on) s->ds_.pending = 0;
-            return {model::Status::Error, "mistral5: the drafter: " + herr};
-        }
+        const model::Result r = collect_draft_batch<model::Result>(
+            count,
+            [&](int i) -> model::Result {
+                Session* s = static_cast<Session*>(peers[i]);
+                int k = n[i];
+                if (model::Result dr = s->draft_ready(pos[i], k); !dr.ok()) return dr;
+                if (k == 0) return {};
+                m_.draft_ctx(nullptr, 0, anchors[i], stream_);
+                on.push_back(s), at.push_back(i);
+                s->ds_.pending = k;
+                most = std::max(most, k);
+                return {};
+            },
+            [&](std::string& herr) {
+                b.hist.on = false;
+                return history_flush(herr);   // the settled slots' rows, also when a later slot failed
+            },
+            [&] {
+                for (Session* s : on) s->ds_.pending = 0;
+                on.clear(), at.clear();
+            },
+            [](const std::string& herr) {
+                return model::Result{model::Status::Error, "mistral5: the drafter: " + herr};
+            });
+        if (!r.ok()) return r;
     }
     // a row of fewer drafts runs the chain's later steps too, its keys at positions its cells must back
     for (size_t r = 0; r < on.size();) {
