@@ -569,5 +569,86 @@ void test_self_loop_subtree_parity() {
             CHECK((m_nc[id] != 0) == s2.allows(clvoc.bytes((int32_t) id), (int32_t) id));
         }
     }
+
+    // 5. Lazy pattern-trigger literal prefix cache matches brute-force allows() bit-for-bit across all tokens and states.
+    {
+        auto check_all_tokens = [&](const GrammarState& st, const Vocab& v, const char* tag) {
+            std::vector<uint32_t> scratch;
+            const uint32_t* mask = st.fill_bitmask_view(v, scratch, true);
+            for (size_t id = 0; id < v.size(); ++id) {
+                const bool got = ((mask[id >> 5] >> (unsigned) (id & 31u)) & 1u) != 0u;
+                const std::string& b = v.bytes((int32_t) id);
+                const bool want = b.empty() || st.allows(b, (int32_t) id);
+                if (got != want) {
+                    std::fprintf(stderr, "pattern_cache mismatch (%s) id=%zu got=%d want=%d\n", tag, id, (int) got, (int) want);
+                    CHECK(got == want);
+                    return;
+                }
+            }
+        };
+        std::vector<std::string> ptoks = {
+            "<|message|>", "<|message|>\n", "<|", "|message|>", "message|>", ">", "\n",
+            "<atem:function_calls>\n", "<atem:invoke name=\"fact\">\n", "</atem:invoke>\n",
+            "</atem:function_calls>", " to=user<|message|>", " to=user", " to=", "user",
+            "hello", "world", "foo", "bar", "bad", "endtok", "<|m|>", "<|m|>a", "<|m|><", ""
+        };
+        const int32_t peos = (int32_t) ptoks.size() - 6;   // non-empty end_id ("bad")
+        const int32_t ptrig = (int32_t) ptoks.size() - 5;  // trigger token ("endtok")
+        Vocab pvoc(ptoks, {peos});
+
+        // (a) Muse Glimmer style pattern: literal prefix "<|message|>", optional "\n", capture group
+        {
+            auto g = parse("root ::= \"<atem:function_calls>\\n<atem:invoke name=\\\"fact\\\">\\n</atem:invoke>\\n</atem:function_calls>\"");
+            Triggers tr;
+            tr.patterns = {"<\\|message\\|>\\n?(<atem:function_calls>)"};
+            tr.tokens = {ptrig};
+            GrammarState s(g, tr);
+            check_all_tokens(s, pvoc, "mg_empty");
+            CHECK(s.accept(" to=self") && !s.active());
+            check_all_tokens(s, pvoc, "mg_after_self");
+            CHECK(s.accept("<|") && !s.active());
+            check_all_tokens(s, pvoc, "mg_partial_prefix");
+            CHECK(s.accept("|message|>") && !s.active());
+            check_all_tokens(s, pvoc, "mg_after_message");
+            CHECK(s.accept("hello world hello world hello world") && !s.active());
+            check_all_tokens(s, pvoc, "mg_past_bound");
+        }
+        // (b) Combined word + pattern triggers (json_schema + tools style)
+        {
+            auto g = parse("root ::= \"<atem:function_calls>\\nok\" | \" to=user<|message|>\" \"{\" \"}\"");
+            Triggers tr;
+            tr.words = {" to=user<|message|>"};
+            tr.patterns = {"<\\|message\\|>\\n?(<atem:function_calls>)"};
+            tr.once = true;
+            GrammarState s(g, tr);
+            check_all_tokens(s, pvoc, "both_empty");
+            CHECK(s.accept(" to=user") && !s.active());
+            check_all_tokens(s, pvoc, "both_partial_word");
+            CHECK(s.accept("hello") && !s.active());
+            check_all_tokens(s, pvoc, "both_plain");
+        }
+        // (c) Patterns without a guaranteed literal prefix fall back cleanly
+        for (const char* pat : {"foo|bar", "a?bc", "\\s+hello"}) {
+            auto g = parse("root ::= \"foo\" | \"bar\" | \"bc\" | \"hello\"");
+            Triggers tr;
+            tr.patterns = {pat};
+            GrammarState s(g, tr);
+            check_all_tokens(s, pvoc, pat);
+            CHECK(s.accept(" ") && !s.active());
+            check_all_tokens(s, pvoc, pat);
+        }
+        // (d) Inkling-style negated class after literal prefix
+        {
+            auto g = parse("root ::= \"a\"");
+            Triggers tr;
+            tr.patterns = {"<\\|m\\|>[^<]"};
+            GrammarState s(g, tr);
+            check_all_tokens(s, pvoc, "ink_empty");
+            CHECK(s.accept("<|m|>") && !s.active());
+            check_all_tokens(s, pvoc, "ink_after_hdr");
+            CHECK(s.accept("<<") && !s.active());
+            check_all_tokens(s, pvoc, "ink_after_lt");
+        }
+    }
 }
 }  // namespace grammar_test

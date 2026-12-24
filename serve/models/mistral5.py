@@ -225,6 +225,7 @@ class Mistral5Parser:
         self.stream_tools = stream_tools
         self.call: ToolCall | None = None
         self.name_done = False
+        self.call_retry_prompt: str | None = None
         self._args: list[str] = []
         self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
         self._esc = False
@@ -251,13 +252,20 @@ class Mistral5Parser:
             args = None
         # A missing quote can swallow another call header and accidentally form valid JSON.
         # Leave the whole span as text rather than executing either fragment.
-        if isinstance(args, dict) and not _EMBEDDED_CALL.search(marked):
+        embedded = _EMBEDDED_CALL.search(marked)
+        if isinstance(args, dict) and not embedded:
+            self.call_retry_prompt = None
             # A client cannot retract a streamed call if the arguments later turn out to be plain text.
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
                 out.append(Event("tool_args", raw, call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
         elif not cut:                     # arguments that do not parse: the text as the model wrote it
+            if embedded:
+                # The server may ask for a fresh call at a normal stop. Neither fragment is a tool result.
+                self.call_retry_prompt = (EOS + INST + "Your last tool call contained another call inside its arguments. "
+                                          "Nothing ran. Write the call again with one JSON object per call, "
+                                          "or answer directly if no tool is needed." + INST_END)
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []
         self._in_str = self._esc = False
