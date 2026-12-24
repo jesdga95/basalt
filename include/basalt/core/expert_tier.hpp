@@ -804,6 +804,8 @@ private:
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;
+    uint8_t* ram_range_ = nullptr;          ///< the addresses reserved for all of them, under host VMM
+    uint64_t ram_range_bytes_ = 0;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
     /// [layer] where each RAM place starts, and the end: a v8 layer with nothing in the file, and every layer of a

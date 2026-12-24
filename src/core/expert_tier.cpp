@@ -70,6 +70,7 @@ ExpertTier::~ExpertTier() {
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
+    (void) core::vmm::release_range(ram_range_, ram_range_bytes_);
     platform::free_aligned(act_);
     if (held_ev_) {
         cudaEventSynchronize(held_ev_);

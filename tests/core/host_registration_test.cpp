@@ -217,6 +217,21 @@ int main() {
                 require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
                         "card-local RamAllocation host access");
             }
+            // Two spans in one range of the caller's: each is mapped and freed by itself, and its place can be taken again.
+            uint8_t* range = vmm::reserve(2 * chunk);
+            require(range != nullptr, "reserve a range for two spans");
+            {
+                RamAllocation spans[2];
+                for (int round = 0; round < 2; ++round)
+                    for (int i = 0; i < 2; ++i) {
+                        require(spans[i].allocate(chunk, true, true, /*all_devices=*/false, nullptr, 0, range + i * chunk) &&
+                                    spans[i].allocation_pinned() && spans[i].data() == range + i * chunk,
+                                "a span is mapped at its place in the range");
+                        std::memset(spans[i].data(), 0x21 + i, chunk);
+                        roundtrip(spans[i].data(), chunk, 1);
+                    }
+            }
+            require(vmm::release_range(range, 2 * chunk), "the range is empty after its spans");
             uint64_t mapped = 0;
             uint8_t* p = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/false);
             require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "single-device host mapping");

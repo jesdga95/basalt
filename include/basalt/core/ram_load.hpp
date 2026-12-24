@@ -55,9 +55,10 @@ public:
     /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).  `host_devices`: the
     /// cards that may read the arena (the model's cards); null with `all_devices` = every visible host-mappable card.
     /// `card_slots`: what the caller's own expert slots hold of the current card.  WDDM's limit on host VMM follows the
-    /// VRAM that the rest of the model leaves, so it counts them as free.
+    /// VRAM that the rest of the model leaves, so it counts them as free.  `at`: where host VMM goes in a range the caller
+    /// reserved for several spans (vmm::reserve) and releases after them.
     bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true,
-                  const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0);
+                  const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0, uint8_t* at = nullptr);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -70,6 +71,7 @@ private:
     bool allocation_pinned_ = false;
     bool vmm_capped_ = false;
     bool vmm_shared_ = false;
+    bool vmm_placed_ = false;   ///< in the caller's range
     int vmm_device_ = -1;
 };
 

@@ -6,6 +6,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/region_copy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -198,13 +199,26 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     const bool all_devices = scoped ? host_devices.size() > 1 : !peers_.empty();
     const std::vector<int>* scope = scoped ? &host_devices : nullptr;
     const uint64_t card_slots = (uint64_t) cache_.mapped_bytes();
+    // One range of addresses for all layers.  On Windows a reservation takes longer the more pinned memory lies below the
+    // place it finds: 5 s in all when each layer of a 46 GiB tier reserved its own.  The range goes above a stretch that is
+    // free again right after, where later reservations (the KV arrays) find theirs without passing the tier.
+    if (platform::kPreferHostVmm && ram_total > 0) {
+        constexpr uint64_t kBelow = 64ull << 30;
+        uint8_t* below = core::vmm::reserve(kBelow);
+        ram_range_ = core::vmm::reserve(ram_total);
+        ram_range_bytes_ = ram_total;
+        (void) core::vmm::release_range(below, kBelow);
+    }
+    uint8_t* at = ram_range_;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
-        if (!ram_allocations_[(size_t) l].allocate(ram_span(l), true, huge, all_devices, scope, card_slots)) {
+        const uint64_t span = ram_span(l);
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots, at)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        if (at != nullptr) at += core::ram_padded(span);
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
