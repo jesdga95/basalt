@@ -367,6 +367,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
     const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
+    const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     bool shrunk = false;
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
@@ -395,8 +396,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                                               : free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         // above the tier's floor, with one block (the loan or the free memory beside it) as large as the staging
         const uint64_t staging = banks_ * (uint64_t) most * slot;
-        const uint64_t need = staging_need(own + extra + staging, avail, lent_b, tier->free_floor(),
-                                           most > 0 ? staging + kStageRoom : 0);
+        const uint64_t sav = savings();
+        const uint64_t need = prompt_need(own, sav, extra, staging, most > 0 ? staging + kStageRoom : 0, avail, lent_b,
+                                          tier->free_floor(), direct_staging);
         if (avail >= need) break;
         if (boundary_ < 0 && m_.reclaim_idle_kv(nullptr, 0, idle_kv_prompt_need_vram(need, lent_b), tier->free_floor(), false)) {
             round = -1;
@@ -417,7 +419,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
         const bool lent = round < 8 && tier->partial_lend() &&
-                          (boundary_ >= 0 ? tier->lend_bytes(short_b) : tier->lend(need, true, savings() + kMargin, staged_layers));
+                          (boundary_ >= 0 ? tier->lend_bytes(short_b) : tier->lend(need, true, sav + kMargin, staged_layers));
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -471,11 +473,21 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
-    // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
+    // If sharing saves the entire loan (and, with direct peer staging, outside VRAM holds staging, work, and pass
+    // streams above the floor), the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
-    const bool protect = loan && loan <= savings();
-    bufs_.left = protect ? 0 : loan;
+    const uint64_t sav = savings();
     stage_n_ = most;
+    uint64_t free_out_b = 0, need_outside = 1;
+    if (direct_staging && loan > 0 && loan <= sav) {
+        size_t free_out = 0, total_out = 0;
+        const uint64_t pass_est = ((uint64_t) (pass - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g);
+        need_outside = tier->free_floor() + (stage_n_ > 0 ? staging_bytes() : 0) + (own > sav ? own - sav : 0) + pass_est;
+        if (core::gpu_mem_info(&free_out, &total_out) == cudaSuccess) free_out_b = free_out;
+        else (void) cudaGetLastError();
+    }
+    const bool protect = protect_loan(loan, sav, free_out_b, need_outside, direct_staging);
+    bufs_.left = protect ? 0 : loan;
     const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
         cudaGetLastError();
