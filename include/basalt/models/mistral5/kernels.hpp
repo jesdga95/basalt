@@ -24,6 +24,7 @@ constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
 constexpr int kSdsaMaxHeads = 16;    ///< its query heads
 constexpr int kIdxDim = 128;         ///< the indexer's head width
+constexpr int kIdxTopkMergeFan = 8;  ///< candidate lists merged per block before the row's final select
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
 constexpr int kGdpV = 64;            ///< its value width
@@ -303,6 +304,17 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
+/// Score a 32-aligned subrange against one key-panel slice [k_offset, k_offset + k_count), writing columns [0, k_count).
+void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
+                             const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream);
+/// Row group width (multiple of 32, capped to max_pass) for K-chunked prompt indexer passes.
+int idx_kchunk_rows(int max_pass, void* stream);
+/// Select top_k candidates for K-chunk index `kc` from scores [rows][ld] holding keys [kc*k_chunk, (kc+1)*k_chunk).
+void idx_topk_kchunk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int k_chunk, int kc,
+                     int chunks, void* scratch, void* stream);
+/// Merge K-chunk candidate lists into sel [rows][top_k] in ascending position order (bit-identical to idx_topk).
+void idx_topk_kchunk_merge(const int32_t* pos, int rows, int top_k, int k_chunk, int chunks, int32_t* sel,
+                           void* scratch, void* stream);
 /// Select 2,048 positions per four-head query in ascending order. The rows are consecutive and end at live - 1.
 /// Screen 128 rows in the 512K and 1M buckets or 32 rows in 1M. Requires 32 * ld score floats, rows * 2048
 /// selected positions and idx_topk_scratch_bytes(32, 2048, ld) bytes of scratch. False requests ordinary selection.

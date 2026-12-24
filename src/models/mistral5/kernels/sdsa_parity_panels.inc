@@ -181,6 +181,68 @@ void test_idx_panels_parity(cudaStream_t st) {
         expect(cmp.diffs == 0 && cmp.oob_diffs == 0, msg);
     }
 
+    // K-chunked score + top-k + merge parity against full idx_scores + idx_topk (including partial tail & 2-level merge).
+    {
+        struct KCase {
+            int rows;
+            int keys;
+            int k_chunk;
+            int cs_mode;
+            int non_mono;
+        };
+        const std::vector<KCase> kcases = {
+            {160, 65000, 16384, 0, 1},
+            {160, 65536, 16384, 1, 0},
+            {64, 65536, 7680, 0, 1},
+        };
+        constexpr int kTop = 2048;
+        int32_t* d_sel_ref = zeros<int32_t>(160 * kTop);
+        int32_t* d_sel_got = zeros<int32_t>(160 * kTop);
+        const size_t kc_scr_max = (size_t) 160 * 10 * ((size_t) kTop * sizeof(uint64_t) + sizeof(int)) + 4096;
+        uint8_t* d_kc_scr = zeros<uint8_t>(kc_scr_max);
+        uint8_t* d_ref_scr = zeros<uint8_t>(idx_topk_scratch_bytes(160, kTop, kMaxKeys) + 512);
+        for (const KCase& kc : kcases) {
+            const SdsaCache& c = kc.cs_mode == 0 ? packed : strided;
+            std::vector<int32_t> pos_h((size_t) kc.rows);
+            for (int r = 0; r < kc.rows; ++r) {
+                if (kc.non_mono && r % 17 == 0) pos_h[(size_t) r] = 100 + r;
+                else if (kc.non_mono && r % 13 == 0) pos_h[(size_t) r] = kTop;
+                else pos_h[(size_t) r] = std::min(kc.keys - 1, 40000 + r * 150);
+            }
+            ck(cudaMemcpyAsync(d_pos, pos_h.data(), (size_t) kc.rows * 4, cudaMemcpyHostToDevice, st), "kchunk pos");
+            idx_scores(d_qf, d_qw, d_pos, kc.rows, kH, kTop, c, kc.keys, d_ref, kc.keys, st);
+            idx_topk(d_ref, kc.keys, d_pos, kc.rows, kTop, kc.keys, d_sel_ref, d_ref_scr, st);
+            idx_panels(c, kc.keys, d_qf, kc.rows, d_kpan, d_qpan, st);
+            const int nkc = (kc.keys + kc.k_chunk - 1) / kc.k_chunk;
+            for (int i = 0; i < nkc; ++i) {
+                const int k0 = i * kc.k_chunk;
+                const int kcnt = std::min(kc.k_chunk, kc.keys - k0);
+                idx_panel_scores_kchunk(d_qpan, d_qw, d_pos, kc.rows, kTop, d_kpan, k0, kcnt, d_got, kc.k_chunk, st);
+                idx_topk_kchunk(d_got, kc.k_chunk, d_pos, kc.rows, kTop, kc.k_chunk, i, nkc, d_kc_scr, st);
+            }
+            idx_topk_kchunk_merge(d_pos, kc.rows, kTop, kc.k_chunk, nkc, d_sel_got, d_kc_scr, st);
+            ck(cudaStreamSynchronize(st), "kchunk run");
+            const auto h_ref = host(d_sel_ref, (size_t) kc.rows * kTop);
+            const auto h_got = host(d_sel_got, (size_t) kc.rows * kTop);
+            size_t diffs = 0;
+            for (int r = 0; r < kc.rows; ++r) {
+                const int n = pos_h[(size_t) r] + 1;
+                if (n <= kTop) continue;
+                for (int j = 0; j < kTop; ++j)
+                    if (h_ref[(size_t) r * kTop + j] != h_got[(size_t) r * kTop + j]) ++diffs;
+            }
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "idx_kchunk R=%d keys=%d k_chunk=%d nkc=%d strided=%d (sel_diffs=%zu)",
+                          kc.rows, kc.keys, kc.k_chunk, nkc, kc.cs_mode, diffs);
+            std::printf("%s\n", msg);
+            expect(diffs == 0, msg);
+        }
+        cudaFree(d_sel_ref);
+        cudaFree(d_sel_got);
+        cudaFree(d_kc_scr);
+        cudaFree(d_ref_scr);
+    }
+
     for (void* p : {(void*) packed.idx, (void*) strided.idx, (void*) d_kw, (void*) d_kn, (void*) d_kb,
                     (void*) d_kpos, (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_ref, (void*) d_got,
                     (void*) d_kpan, (void*) d_qpan, (void*) d_pos})
