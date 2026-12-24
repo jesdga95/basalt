@@ -77,7 +77,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
 | `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
 | `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. With `--kv-pool full` or a count of tokens (and `--max-running` slots) the start holds the floor up front, so `kv.bytes` is that floor on each card, laid out as the start lays it out: `full` is every slot at the whole context (`kv.full` for one slot), a count is whole conversations of the context and the rest in one. The experts, the verdict and `largest_context` are counted after it, and a floor the card cannot hold is verdict `no` with the start's own refusal and the count of tokens that does fit. |
-| `workspace` | The prompt and decode-window buffers held beside the caches. |
+| `workspace` | The prompt and decode-window buffers held beside the caches. With Muse Glimmer and `--kv-resident host`, each of the two alternating decode buffers on a single GPU holds one window per slot. If they do not fit, one buffer holds one window and excess segments read host memory directly. |
 | `runtime` | What the start allocates after it sizes the expert cache: graphs, the CUDA runtime's own memory, the mapping of page-locked RAM, what the first requests add. |
 | `vision` | The image encoder on the card. |
 | `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
@@ -93,7 +93,8 @@ The dry run covers:
 
 - Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
   of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
-  start picks, each card's layers, weights, KV and expert cache of its own layers.
+  start picks, each card's layers, weights, KV and expert cache of its own layers. On one card or in peer mode, the plan
+  sizes the main card's automatic expert cache in profile order, using each expert's padded size from `experts.layout`.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
@@ -226,7 +227,6 @@ main card that holds every expert a peer holds copies only.
     chunk short enough to be read routed-only on a slower peer, and a prompt that arrives while other slots decode stay on the main
     card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
-  - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)). The head share prices its two crossings
   at the peer card measured host link rate and the solo window width, so a peer on a narrow link takes no head share.
@@ -304,7 +304,8 @@ expert's rows on each, summed across the cards after each half layer. Every expe
   (RTX 5060 Ti)`. Either card may be listed first; the first card plans the window products' splits for both.
 - **Link:** with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`) each card writes its sums straight into
   the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
-  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one.
+  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one. In every mode the start copies test
+  data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory.
 - **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
   the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
 - **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the

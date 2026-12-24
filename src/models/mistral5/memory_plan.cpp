@@ -191,8 +191,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    const int vr = sz.verify_rows;
+    const int vr = verify_window_rows(req, drafts);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
@@ -313,10 +312,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     if (tensor) {
+        if (!req.adapters.empty()) {
+            p.why = kNoAdapters;
+            return;
+        }
         plan_tensor(ask, read.pack, p);
         return;
     }
-    const Geometry& g = read.pack.geo;
+    Geometry g = read.pack.geo;
+    adapter::Cost adapters;
+    if (std::string why; !req.adapters.empty()) {
+        if (!adapter::cost(adapter_places(g), req.adapters, adapters, why)) {
+            p.why = "--adapter: " + why;
+            return;
+        }
+        g.adapter_rank = std::max(1, adapters.rank);
+    }
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
     const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
@@ -393,11 +404,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.host.pinned += ImageEncoder::staged_bytes(g);
         }
     }
-    c.weights = d.bytes;
+    c.weights = d.bytes + adapters.dense;
 
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    const uint64_t slot = expert_slot(experts);
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
+    c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
+    const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
@@ -406,15 +418,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
-    } else if (sz.need + c.reserve > free_b) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
+    } else if (sz.need + c.reserve > available) {
+        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(available >> 20) +
                 " MiB available; lower --max-context or use --kv int8";
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
     c.kv_per_token = cell_bytes(g, kv, mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
@@ -428,9 +440,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
+    t.resident_budget = req.resident_budget;
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);
+        t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
         t.cgroup_limit = hm.cgroup_limit;
     } else {

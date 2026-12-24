@@ -402,6 +402,14 @@ int run_batch_plan_test() {
     check(batch_fair_shares(Rows(20, 3), 16) == Rows(20, 16), "more slots than rows: each may take the cap");
 
     check(batch_groups({8, 8}, 16) == Groups{{0, 1}}, "two halves run as one batch");
+    {
+        Groups g{{0, 1, 2}, {3}, {4, 5}};
+        basalt::program::serve::part_adapted_groups(g, {false, true, false, true, true, true});
+        check(g == Groups{{0, 2}, {1}, {3}, {4, 5}}, "the base model's windows and adapters' never share a group");
+        Groups base{{0, 1}, {2}};
+        basalt::program::serve::part_adapted_groups(base, {false, false, false});
+        check(base == Groups{{0, 1}, {2}}, "without an adapter the groups stay as they are");
+    }
     check(batch_groups({6, 5, 5}, 16) == Groups{{0, 1, 2}}, "three shares run as one batch");
     check(batch_groups({16, 16}, 16) == Groups{{0}, {1}}, "two full windows run one after the other");
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");
