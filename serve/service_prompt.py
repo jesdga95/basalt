@@ -249,8 +249,6 @@ class ServicePrompt:
         for item in items:
             if item["role"] == "system":
                 _refuse_images("a system prompt cannot hold a video")
-            if item["role"] == "tool":
-                _refuse_images("a tool result cannot hold a video")
             if not item.get("source"):
                 _refuse_images(VIDEO_KIND.usage)
             fps, frames = item.get("fps"), item.get("max_frames")

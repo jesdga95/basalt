@@ -155,7 +155,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 | [Muse Glimmer 1.5](../models/museglimmer.md#several-cards) | refused | up to 8 cards: layers in order, the main card filled first | 2 cards |
 
-A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
+A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: GLM-5.3-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
 ## Request pooling
