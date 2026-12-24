@@ -154,6 +154,23 @@ diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` 
 tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
 prose `5.813 → 4.362`.
 
+### Experts in RAM on the card
+
+On one RTX 5090 at 402 W, the same 417 conversations were scored with 3,360 GPU expert copies across 28 layers, int8 KV,
+`--spec 0` and a 34,000-token context, with the same reference, top 256 and bootstrap. In the first row the CPU computes
+every expert that has no copy, and in the second the card takes part of them. The third is the first with 7,336 copies.
+
+| Experts in RAM | Computed on the card | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 66.7% | 0.005458 ± 0.000147 | 97.439% ± 0.059% | 1.004615 ± 0.000182 |
+| Card and CPU | 86.4% | 0.005494 ± 0.000145 | 97.445% ± 0.056% | 1.004868 ± 0.000187 |
+| CPU, 7,336 copies | 92.1% | 0.005489 ± 0.000147 | 97.446% ± 0.057% | 1.004624 ± 0.000188 |
+
+Against the first row, the paired changes were +0.000036 ± 0.000019 KLD and +0.006 ± 0.016 percentage points of top-1
+agreement for the second, and +0.000031 ± 0.000019 and +0.007 ± 0.018 for the third. The second and the third differ by
+0.000005 ± 0.000017 KLD. The card rounds the down projection's input to q8_1 where the sparse CPU kernel reads FP32, so
+what an expert loses follows where it is computed.
+
 ## Reproduce
 
 ```sh
