@@ -377,7 +377,7 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 // sum formed before the K loop is one more value held through it.  The offset into y is an int with the K step's
 // added (y holds fewer than 2^31 ints, 8 GiB of activations a launch).
 template <ggml_type type, int J, bool fallback>
-static constexpr bool mmq_pair_y = !fallback && J == 128 && type == GGML_TYPE_IQ1_S;
+static constexpr bool mmq_pair_y = !fallback && J == 128 && (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_Q6_K);
 
 template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
@@ -403,8 +403,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback);
     constexpr int blocks_per_iter = ITER_K / qk;
 
-    // A 128-column tile has 4,608 words, nine pairs per thread. The stride and
-    // every row offset are multiples of 36 words, so alignment holds for every step.
+    // A 128-column tile has 4,608 words, nine pairs per thread. Each row and K step
+    // advances by a multiple of 36 words. The launch checks the plane alignment.
     const auto copy_y = [&](const int * src) {
         const int tid = threadIdx.y*warp_size + threadIdx.x;
         constexpr int nt = nwarps * warp_size;
@@ -959,7 +959,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // specialization for the same tile. Select it once, outside the K loop.
     if constexpr (mmq_pair_y<type, J, fallback>) {
         static_assert(ggml_cuda_mmq_get_I(type, J, true) == ggml_cuda_mmq_get_I(type, J, false));
-        if ((reinterpret_cast<uintptr_t>(args.y) & (alignof(int2) - 1)) != 0) {
+        const bool odd_stride = !args.ids_dst && ((args.nchannels_y > 1 && (args.stride_channel_y & 1)) ||
+                                                 (args.nsamples_y > 1 && (args.stride_sample_y & 1)));
+        if (odd_stride || (reinterpret_cast<uintptr_t>(args.y) & (alignof(int2) - 1)) != 0) {
             launch_mul_mat_q<type, J, true>(ctx, args, stream);
             return;
         }

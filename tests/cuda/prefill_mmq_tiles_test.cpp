@@ -194,7 +194,8 @@ struct Rig {
         const int rows = b[(size_t) n];
         if (rows + skip > rows_max) throw std::runtime_error("a launch of more rows than the rig holds");
         ck(cudaMemcpyAsync(bounds.p, b.data(), b.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
-        const bool compare_words = opt == 128 && (w.t == GGML_TYPE_Q8_0 || w.t == GGML_TYPE_IQ1_S);
+        const bool compare_words = opt == 128 &&
+                                   (w.t == GGML_TYPE_Q8_0 || w.t == GGML_TYPE_IQ1_S || w.t == GGML_TYPE_Q6_K);
         std::vector<float> out[3];
         for (int ptr = 0; ptr < (compare_words ? 3 : 2); ++ptr) {
             ck(cudaMemsetAsync(dst.p, 0xFF, (size_t) rows_max * LD * 4, s), "dst");   // every float a NaN nothing computes
