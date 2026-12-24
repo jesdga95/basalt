@@ -217,6 +217,8 @@ void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
     impl_->set_excluded_string_tag(tag);
 }
 
+void SchemaConverter::set_max_permute(size_t n) { impl_->max_permute = n; }
+
 void SchemaConverter::check_errors() {
     if (!impl_->errors.empty()) {
         throw std::invalid_argument("JSON schema conversion failed:\n" + join(impl_->errors, "\n"));
