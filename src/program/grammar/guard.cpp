@@ -326,6 +326,13 @@ bool Guard::is_framing(int32_t token) const {
     return std::find(pv_.framing.begin(), pv_.framing.end(), token) != pv_.framing.end();
 }
 
+// JSON calls without a message header still have control tokens. Once the grammar
+// starts, keep those tokens out of strings just as for calls held from a header.
+bool Guard::guard_call_tokens(const State& s) const {
+    return hold_calls_ || (pv_.block_header < 0 && !call_names_.empty() && tool_form().json_args &&
+                           !pv_.framing.empty() && s.st.active());
+}
+
 Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) const {
     const ToolForm& form = tool_form();
     const bool framing = is_framing(token);
@@ -483,7 +490,7 @@ bool Guard::feed_state(State& s, int32_t token) const {
         s.st.reset();
         return accept_ok();
     }
-    if (hold_calls_) {
+    if (guard_call_tokens(s)) {
         const Hold held = hold_call(s, token, b);
         if (held == Hold::refused) return false;
         if (held == Hold::started) {
@@ -731,7 +738,7 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         bits = mask_bits_.data();
     }
 
-    if (hold_calls_) forbid_held(n_words, bits);
+    if (guard_call_tokens(state_)) forbid_held(n_words, bits);
 
     if (unique_keys_ && has_grammar_ && !state_.thinking &&
         (!state_.blocks || (state_.phase != Phase::between && state_.phase != Phase::done))) {

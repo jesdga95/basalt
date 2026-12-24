@@ -3,6 +3,58 @@
 
 namespace grammar_guard_test {
 void guard_forms_cases(const std::string& jo, std::string& err) {
+    {   // A JSON tool form with separate name and argument markers, no call_start.
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "[TOOL_CALLS]";
+        tf.fn_mid = "[ARGS]";
+        tf.json_args = true;
+        tf.trigger = tf.call_open;
+        set_tool_form(tf);
+        ReplyForm rf;
+        rf.think_open = "[THINK]";
+        rf.think_close = "[/THINK]";
+        rf.reply_opens_think = true;
+        set_reply_form(rf);
+        const char* vocab = R"({"[TOOL_CALLS]":0,"[ARGS]":1,"run":2,"{":3,"\"wait\"":4,":":5,"\"":6,"300":7,"}":8,"[END]":9,"[TOOL":10,"_CALLS]":11,"[THINK]":12,"[/THINK]":13})";
+        PackVocab pv;
+        CHECK(vocab_from_pack(vocab, "[3, 3, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 3, 3]", 14, {9}, pv, err));
+        CHECK(pv.framing.size() == 2);
+        const char* tools = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"wait":{"type":"string"}},"required":["wait"]}}}],"tool_choice":"auto"})";
+        // [TOOL_CALLS]run[ARGS]{"wait":"300} followed by another control ID instead of the closing quote.
+        const int32_t broken[] = {0, 2, 1, 3, 4, 5, 6, 7, 8, 0, 2, 1, 3, 6, 8, 9};
+        Guard g(pv);
+        CHECK(g.begin(tools, nullptr, 0, err) && g.on());
+        CHECK(g.scan(broken, 16, 0) == 9);   // second call opener before the closing quote
+        for (int32_t id : {0, 1}) {
+            Guard h(pv);
+            CHECK(h.begin(tools, nullptr, 0, err));
+            CHECK(h.scan(broken, 9, 0) == -1);
+            int32_t drafts[] = {id, 6};
+            CHECK(h.refine_drafts(drafts, 2, 2, false).kept == 0);
+            CHECK(h.scan(&id, 1, 0) == 0);
+            int32_t tok = -1;
+            Draws d{{6}, {}, {}};
+            CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 6);
+            CHECK(!d.allows(0) && !d.allows(1) && d.allows(6));
+        }
+        for (const std::vector<int32_t>& seq : std::vector<std::vector<int32_t>>{
+            {0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 9},
+            {0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 9},
+            {0, 2, 1, 3, 4, 5, 6, 10, 11, 6, 8, 9}}) {
+            Guard good(pv);
+            CHECK(good.begin(tools, nullptr, 0, err));
+            CHECK(good.scan(seq.data(), (int) seq.size(), 0) == -1);
+        }
+        // A standalone schema has no calls. Its string rules stay unchanged.
+        Guard plain(pv);
+        CHECK(plain.begin(jo, nullptr, 0, err));
+        const int32_t object[] = {3, 4, 5, 6, 0, 1, 6, 8, 9};
+        CHECK(plain.scan(object, 9, 0) == -1);
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
     {   // ERNIE reply_form (<ernie:think> / </ernie:think>) and compact shared-block tool_form
         // ids: 0 { 1 } 2 <ernie:think> 3 </ernie:think> 4 <ernie:tool_call> 5 </ernie:tool_call>
         //      6 <|ernie:im_end|> 7 "\n" 8 <invoke 9 " name=\"f\">" 10 <parameter
