@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
         model::LoadRequest one;
         one.sessions = 1, one.spec = mg::kRows, one.draft = true;
         const int wide = mg::verify_rows(synthetic, one, false);
-        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "only a single card expands lookup");
+        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "one card expands lookup, a split needs a device pair");
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
         one.sessions = 2;
