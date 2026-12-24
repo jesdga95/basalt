@@ -176,14 +176,18 @@ void permanent_blockers_after_open(const std::string& dir, uint64_t id) {
                             std::chrono::steady_clock::now() - t0).count();
         CHECK(ms < 2000);
         stored(st);
+        const std::string writer_path = dir + "/.shared/writer";
+        const std::u8string writer_u8(writer_path.begin(), writer_path.end());
         std::error_code ec;
-        std::filesystem::remove(std::filesystem::path(std::u8string((dir + "/.shared/writer").begin(),
-                                                                     (dir + "/.shared/writer").end())), ec);
-        CHECK(!ec);
+        const bool removed = std::filesystem::remove(std::filesystem::path(writer_u8), ec);
+        CHECK(removed && !ec);
         CHECK(st.enabled());   // the store stays usable: only the job failed
-        CHECK(st.put(SavedConversation(img), 1ull << 30));
+        // a distinguishable snapshot: a different conversation proves the recovery write actually landed
+        SavedConversation fresh = img;
+        fresh.live.ids[0] ^= 0x5eed;   // a plain-vector copy: a distinct conversation, same shape
+        CHECK(st.put(SavedConversation(fresh), 1ull << 30));
         st.flush();
-        stored(st);   // and the next write lands again
+        CHECK(st.stats().files == 2 && st.holds(fresh.live.ids, {}, 0));
     }
     remove_dir(dir);
     // the directory lock: .shared/lock unlinked and replaced by a directory after the store opened
