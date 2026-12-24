@@ -154,6 +154,19 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
     return s;
 }
 
+bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
+                    uint64_t free_b) {
+    // plan()'s sum, then the pool attach() budgets: what a session keeps beside it comes off first
+    const uint64_t need = workspace + reserve + conv, held = workspace + reserve + kSessionOwn;
+    const uint64_t one = dev.plan.conv(dev.plan.context);
+    if (need > free_b || held + one + kSessionGraphs > free_b) return false;
+    if (kv_floor == 0) return true;
+    const uint64_t budget = free_b - held;
+    std::vector<model::KvFloorLaid> laid;
+    return model::plan_kv_floor(kv_floor, {{dev, free_b - need, UINT64_MAX, 0, one}}, laid).empty() &&
+           model::plan_kv_floor(kv_floor, {{dev, budget, budget, (uint64_t) dev.plan.slots * kSessionGraphs, 0}}, laid).empty();
+}
+
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
                            uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
@@ -168,9 +181,19 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
         if (!g.swa[(size_t) l]) ++total_globals;
 
     const uint64_t base_conv = floor_shape.plan.conv(want);
+    // attach()'s own check of a KV floor: every slot's cells and window graphs in what the first conversation leaves
+    const auto attach_takes = [&](const core::KvFloorShape& s) {
+        const uint64_t held = one_conv - std::min(one_conv, base_conv) + kAutoUncounted;
+        const uint64_t room = free_b > held ? free_b - held : 0;
+        std::vector<model::KvFloorLaid> laid;
+        return model::plan_kv_floor(kv_floor, {{s, room, room, (uint64_t) s.plan.slots * kSessionGraphs, 0}}, laid).empty();
+    };
     int vram_globals = 0;
     if (kv_host_vmm_auto) {
-        constexpr uint64_t kKeepMargin = 512ull << 20;
+        // The card's spare is already in one_conv. This margin is for what the start does not count: the slots' window
+        // graphs, page rounding, and the prompt path's prefetch planes (prompt.cpp), which take what is left and give
+        // way to direct staging when they do not fit.
+        constexpr uint64_t kKeepMargin = 256ull << 20;
         const uint64_t budget = free_b > one_conv + kKeepMargin ? free_b - one_conv - kKeepMargin : 0;
         const uint64_t sess = (uint64_t) std::max(n_sess, 1);
         for (int k = 1; k <= total_globals; ++k) {
@@ -182,6 +205,7 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
             std::vector<model::KvFloorLaid> laid;
             if (!model::plan_kv_floor(kv_floor, {{cand, free_b - one_conv - one_delta, UINT64_MAX, 0, full_k}}, laid).empty())
                 break;
+            if (kv_floor != 0 && !attach_takes(cand)) break;
             vram_globals = k;
         }
     }
@@ -206,10 +230,6 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
         floor_shape = mixed;
         floor_shapes = {floor_shape};
         floor_extra = laid[0].extra;
-    }
-    if (kv_host_vmm_auto) {
-        basalt::log::info("basalt museglimmer", "host-VMM auto: %d of %d global layers in VRAM, %d in host NUMA VMM",
-                          vram_globals, total_globals, total_globals - vram_globals);
     }
     return vram_globals;
 }
