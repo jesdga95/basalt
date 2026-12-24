@@ -45,6 +45,9 @@ public:
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
     /// The physical device bytes trim(bytes) would release (0 for a plain, unusable, or still-shared extent).
     uint64_t reclaimable(uint64_t bytes = 0) const;
+    /// Best-effort unmap of all recorded VMM extents (including after the array becomes unusable) so physical
+    /// pages return to the reservoir/driver immediately; preserves `unusable_`.
+    void release_mappings();
     /// Maps all complete physical granules of `src` strictly inside `[0, prefix_bytes)` read-only at the same offsets in
     /// this array (zero new physical VRAM and zero copy). Both arrays must be shareable and VMM-backed on the same device with matching
     /// granularity, and the device must be idle before calling. Returns the byte length `[0, returned)` now shared
