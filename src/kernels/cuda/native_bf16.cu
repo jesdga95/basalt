@@ -264,14 +264,14 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float
 // pairs t, t + BS, .., are its whole chain of the single-row kernel): the tile's eight activation rows stay in registers while
 // the block walks RB weight rows four at a time, and a group's 32 (row, token) sums leave the warps as one reduce-scatter. The
 // BS / 32 warps' totals meet in the single-row kernel's second warp sum, whose lanes past the warps hold zeros.
-template <int BS, int PPT, int RB, int MINB>
-__global__ void __launch_bounds__(BS, MINB) bf16_f32_mmvf_xwide_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w,
-                                                                    float* __restrict__ y, int64_t ldy, int n_tok, int n_out) {
+template <int BS, int PPT, int RB>
+__device__ __forceinline__ void bf16_f32_mmvf_xwide_stage(const float* x, int64_t ldx, const uint16_t* __restrict__ w,
+                                                          float* __restrict__ y, int64_t ldy, int n_tok, int n_out,
+                                                          int bx, int by, float (*partials)[32][9]) {
     constexpr int NT = 8, NW = BS / 32, N_IN = 2 * BS * PPT;
     static_assert(BS % 32 == 0 && NW <= 8 && RB % 4 == 0, "whole warps, at most eight, weight rows in groups of four");
-    pdl_wait();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int k0 = blockIdx.y * NT;
+    const int k0 = by * NT;
     x += (size_t) k0 * ldx;
     y += (size_t) k0 * ldy;
     n_tok = min(n_tok - k0, NT);
@@ -281,8 +281,7 @@ __global__ void __launch_bounds__(BS, MINB) bf16_f32_mmvf_xwide_kernel(const flo
 #pragma unroll
         for (int k = 0; k < NT; ++k)
             in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * BS] : make_float2(0.f, 0.f);
-    __shared__ float partials[2][32][9];   // [group parity][item][warp], a row of nine: no bank conflicts either way
-    const int rbase = blockIdx.x * RB;
+    const int rbase = bx * RB;
 #pragma unroll 1
     for (int g = 0; g < RB / 4; ++g) {
         const int r0 = rbase + g * 4;
@@ -319,6 +318,14 @@ __global__ void __launch_bounds__(BS, MINB) bf16_f32_mmvf_xwide_kernel(const flo
             if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
         }
     }
+}
+
+template <int BS, int PPT, int RB, int MINB>
+__global__ void __launch_bounds__(BS, MINB) bf16_f32_mmvf_xwide_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w,
+                                                                       float* __restrict__ y, int64_t ldy, int n_tok, int n_out) {
+    pdl_wait();
+    __shared__ float partials[2][32][9];   // [group parity][item][warp], a row of nine: no bank conflicts either way
+    bf16_f32_mmvf_xwide_stage<BS, PPT, RB>(x, ldx, w, y, ldy, n_tok, n_out, (int) blockIdx.x, (int) blockIdx.y, partials);
 }
 
 // Same x-stationary 2048-column tile as bf16_f32_mmvf_x2048_kernel for two weights sharing x:
