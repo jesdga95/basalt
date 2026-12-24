@@ -151,7 +151,20 @@ endfunction()
 # ggml dot products pick their VNNI form by __AVX512VNNI__), so they are defined to match what the GNU flags give:
 # without it a file compiles down its no-VNNI path and runs slower than the same build on Linux. __BMI2__ is left
 # alone because -mavx2 and -mavx512* do not enable BMI2 either, so that branch is out on both platforms.
+#
+# With clang-cl at hand these files are its work (cmake/clang_kernels.cmake), with the GNU flags.
 if(MSVC)
+  find_program(BASALT_CLANG_CL clang-cl HINTS "$ENV{VCINSTALLDIR}Tools/Llvm/x64/bin" "$ENV{ProgramFiles}/LLVM/bin"
+               DOC "clang-cl, for the CPU kernels")
+  if(BASALT_CLANG_CL AND NOT BASALT_ARM64)
+    message(STATUS "CPU kernels: ${BASALT_CLANG_CL}")
+    include(${CMAKE_CURRENT_LIST_DIR}/cmake/clang_kernels.cmake)
+    set(BASALT_KERNELS_BY_CLANG ON)
+  else()
+    message(STATUS "CPU kernels: MSVC. Experts computed on the CPU run up to 2.6 times faster from clang-cl: install LLVM or set BASALT_CLANG_CL")
+  endif()
+endif()
+if(MSVC AND NOT BASALT_KERNELS_BY_CLANG)
   # /arch:AVX512 also permits conflict detection instructions in the dispatched objects.
   set_property(SOURCE src/kernels/cpu/expert_layout.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_REQUIRE_AVX512CD)
   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")

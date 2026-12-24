@@ -87,14 +87,22 @@ target_compile_options(ggml_quants PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-ffp-con
 # ggml_cpu_dispatch.cpp picks one at run time (cpu_avx512_ok / cpu_avx2_ok).
 set(_ggml_dots_avx2_flags ${_isa_avx2_flags})
 set(_ggml_dots_avx512_flags ${_isa_avx512_flags})
+set(_ggml_dots)
 foreach(_isa avx2 avx512)
+  set(_names ggml_get_type_traits_cpu=ggml_get_type_traits_cpu_${_isa}
+             ggml_vec_dot_mxfp8_q8_0_scalar=ggml_vec_dot_mxfp8_q8_0_scalar_${_isa}
+             ggml_mxfp8_q8_0_prep=ggml_mxfp8_q8_0_prep_${_isa}
+             ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_${_isa})
+  if(BASALT_KERNELS_BY_CLANG)
+    basalt_clang_object(_object src/kernels/cpu/ggml/ggml_cpu_dots.c ggml_dots_${_isa} "${_ggml_dots_${_isa}_flags}" "${_names}")
+    list(APPEND _ggml_dots ${_object})
+    continue()
+  endif()
+  list(APPEND _ggml_dots $<TARGET_OBJECTS:ggml_dots_${_isa}>)
   add_library(ggml_dots_${_isa} OBJECT src/kernels/cpu/ggml/ggml_cpu_dots.c)
   target_include_directories(ggml_dots_${_isa} PRIVATE include src/kernels/cpu/ggml)
   target_compile_options(ggml_dots_${_isa} PRIVATE ${_ggml_dots_${_isa}_flags})
-  target_compile_definitions(ggml_dots_${_isa} PRIVATE ggml_get_type_traits_cpu=ggml_get_type_traits_cpu_${_isa}
-                             ggml_vec_dot_mxfp8_q8_0_scalar=ggml_vec_dot_mxfp8_q8_0_scalar_${_isa}
-                             ggml_mxfp8_q8_0_prep=ggml_mxfp8_q8_0_prep_${_isa}
-                             ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_${_isa})
+  target_compile_definitions(ggml_dots_${_isa} PRIVATE ${_names})
   set_target_properties(ggml_dots_${_isa} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
 endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
@@ -115,10 +123,10 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/exl3_avx2_vnni.cpp src/kernels/cpu/exl3_avx512.cpp
                                          src/kernels/cpu/stq_pair_cpu.cpp src/kernels/cpu/stq_pair_avx2.cpp
                                          src/kernels/cpu/stq_pair_avx2_vnni.cpp src/kernels/cpu/stq_pair_avx512.cpp
-                                         $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+                                         ${_ggml_dots})
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
-if(MSVC)
+if(MSVC AND NOT BASALT_KERNELS_BY_CLANG)
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
   set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1")
@@ -155,6 +163,9 @@ set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_O
 set_source_files_properties(src/kernels/cpu/stq_pair_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/stq_pair_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/stq_pair_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_novbmi_flags}")
+if(BASALT_KERNELS_BY_CLANG)
+  basalt_clang_kernels(kernels_cpu)
+endif()
 target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
