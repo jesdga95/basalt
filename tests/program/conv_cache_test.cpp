@@ -92,7 +92,7 @@ int run_conv_cache_test() {
         check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() &&
               bytes == copied.bytes() && bytes == cache.bytes(),
               "the park fits the copy budget despite spare live chain capacity");
-        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, true);
+        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, 0);
         check(!match.live && match.tokens == 2, "a parked turn still matches its continuation");
         if (cache.size()) {
             auto image = cache.take(0);

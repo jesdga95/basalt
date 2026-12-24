@@ -360,7 +360,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             continue;
         }
         if (!lent && tiled_prefill_enabled() && rows_ == want && most &&
-            tiles::eligible(banks_, !tier->peers().empty(), tier->main_card_homes())) {
+            tiles::eligible(banks_, !tier->peers().empty(), tier->main_card_homes(), m_.adapters() != nullptr)) {
             const auto& ram = tier->ram_table();
             const uint64_t full = work_bytes(kMinChunk) + kMargin + 2ull * most * slot;
             allow_tiles = full > avail + tier->slots() * slot + kMargin &&
@@ -733,7 +733,7 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
-void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes) {
     if (tile_) {
         const int batch = (int) std::min<size_t>(kProjectionRows, input_bytes(m_.geo(), rows_, true) / latent_q8_bytes(1, m.K));
         if (!batch) throw std::logic_error("no prompt projection scratch");
@@ -744,7 +744,7 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
         }
         return;
     }
-    void* planes = y == w_->upd ? out_act_ : act_;
+    if (!planes) planes = y == w_->upd ? out_act_ : act_;
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
     mx8_planes(m, planes, rows, y, st);
 }

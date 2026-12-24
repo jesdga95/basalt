@@ -1,4 +1,5 @@
 // CPU checks for the bounded prompt staging planner.
+#include "basalt/core/tier_policy.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_tiles.hpp"
 
@@ -17,10 +18,15 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-    check(tiles::eligible(2, false, 0), "two banks of replaceable copies");
-    check(!tiles::eligible(1, false, 0), "no tiled pass while VRAM is on loan");
-    check(!tiles::eligible(2, true, 0), "no peer staging through RAM tiles");
-    check(!tiles::eligible(2, false, 1), "do not displace a permanent expert home");
+    // Below the full staging floor the tier can still place a permanent home.
+    // One extra RAM place lets it retain a copy of the same expert instead.
+    const auto fixed = basalt::core::policy::plan_homes(512, 1, 0, 512, 512);
+    const auto copies = basalt::core::policy::plan_homes(512, 1, 0, 512, 513);
+    check(!tiles::eligible(2, false, fixed.main, false), "do not displace a permanent expert home");
+    check(tiles::eligible(2, false, copies.main, false), "two banks of replaceable copies");
+    check(!tiles::eligible(2, false, 0, true), "models with adapters keep the ordinary projection path");
+    check(!tiles::eligible(1, false, 0, false), "no tiled pass while VRAM is on loan");
+    check(!tiles::eligible(2, true, 0, false), "no peer staging through RAM tiles");
     constexpr uint64_t slot = 3ull << 20;
     constexpr int rows = 8192;
     const auto bytes = [](int chunks, uint64_t activation) {

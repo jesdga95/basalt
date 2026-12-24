@@ -297,6 +297,41 @@ int main() {
         CHECK(state.landed == 0 && state.published == 0 && failed.queries == 2 && failed.joins == 1);
         CHECK(!state.finish(true, failed, residency, upload) && uploads == 1);
 
+        // The multi-slot window entry waits on its first finish: a failure in the second batch
+        // still joins the worker and publishes only the landed prefix (the engine then fails the turn).
+        begin();
+        FakeLoanEvents failed_wait{{LoanEvent::Landed, LoanEvent::Failed, LoanEvent::Pending}};
+        CHECK(state.finish(true, failed_wait, residency, upload) == kLoanReturnBatch);
+        check_prefix(kLoanReturnBatch);
+        CHECK(!state.active() && state.protected_experts.empty() && uploads == 1);
+        CHECK(failed_wait.joins >= 1);
+
+        // Same instance, second finish: the failure is latched in place — no value, no re-upload,
+        // no re-join, and the published prefix does not move. (Engine::finish_loan_return re-reports
+        // job.failed from exactly this state on every later full wait.) A fresh instance then
+        // recovers and publishes the whole return.
+        const int joins_after_first = failed_wait.joins;
+        const size_t queries_after_first = failed_wait.queries;
+        CHECK(!state.finish(true, failed_wait, residency, upload));
+        check_prefix(kLoanReturnBatch);
+        CHECK(uploads == 1 && failed_wait.joins == joins_after_first &&
+              failed_wait.queries == queries_after_first && !state.active());
+        begin();
+        FakeLoanEvents recovered{{LoanEvent::Landed, LoanEvent::Landed, LoanEvent::Landed}};
+        CHECK(state.finish(true, recovered, residency, upload) == lent.size());
+        check_prefix(lent.size());
+        CHECK(uploads == 1 && !state.active() && state.protected_experts.empty());
+
+        // The engine-boundary latch itself: a full multi-slot wait re-reports the kept failure
+        // verbatim; every other combination proceeds. Deleting the guard the engine calls this
+        // through fails the first check.
+        CHECK(latched_loan_return_error(true, true, "injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)") ==
+              std::optional<std::string>(
+                  "expert loan return failed: injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)"));
+        CHECK(!latched_loan_return_error(false, true, "boom"));
+        CHECK(!latched_loan_return_error(true, false, "boom"));
+        CHECK(!latched_loan_return_error(true, true, ""));
+
         begin();
         FakeLoanEvents partial_submit{{LoanEvent::Pending}, true};
         CHECK(state.finish(false, partial_submit, residency, upload) == kLoanReturnBatch);

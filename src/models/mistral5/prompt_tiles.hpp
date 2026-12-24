@@ -12,8 +12,9 @@ constexpr int kMaxChunks = 10;
 
 // Tiling alternates two banks and borrows only replaceable copies.
 // An external VRAM loan leaves a single bank and its own restore boundary.
-inline bool eligible(int banks, bool has_peers, int card_homes) {
-    return banks == 2 && !has_peers && card_homes == 0;
+// Adapter projections need the layer context that the tiled routing prepass runs outside.
+inline bool eligible(int banks, bool has_peers, int card_homes, bool has_adapters) {
+    return banks == 2 && !has_peers && card_homes == 0 && !has_adapters;
 }
 
 // Extra chunks keep independent routing maps. The caller supplies the latent
