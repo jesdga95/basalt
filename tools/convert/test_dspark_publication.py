@@ -25,11 +25,9 @@ class DSparkPublicationTest(unittest.TestCase):
     def test_force_preserves_a_recoverable_split_and_a_complete_numbered_pack(self):
         base = self.fixture.multipart_dspark_pack()
         draft = self.fixture.drafter(name="replacement.gguf", fill=29)
-        out = self.t / "new.basalt"
-        out.write_bytes((self.t / "base.basalt").read_bytes())
+        original = (self.t / "base.basalt").read_bytes()
         limit = 4 * SECTION_ALIGN
         read_back = model_file._chunk_read_back
-        reads = 0
 
         def interrupt(*args):
             nonlocal reads
@@ -38,20 +36,28 @@ class DSparkPublicationTest(unittest.TestCase):
                 raise OSError("second read-back failed")
             return read_back(*args)
 
-        with patch.object(model_file, "_chunk_read_back", interrupt), self.assertRaisesRegex(OSError, "second read-back"):
-            model_file.split_in_place(str(out), limit, chunk=SECTION_ALIGN)
         for recoverable in (True, False):
-            with self.subTest(recoverable=recoverable):
-                previous = {path: path.read_bytes() for path in self.t.glob("new*")}
-                for flags in ((), ("--max-part-gb", SPLIT_GB)):
+            for flags in ((), ("--max-part-gb", SPLIT_GB)):
+                with self.subTest(recoverable=recoverable, flags=flags):
+                    folder = Path(tempfile.mkdtemp(dir=self.t))
+                    out = folder / "new.basalt"
+                    out.write_bytes(original)
+                    if recoverable:
+                        reads = 0
+                        with (patch.object(model_file, "_chunk_read_back", interrupt),
+                              self.assertRaisesRegex(OSError, "second read-back")):
+                            model_file.split_in_place(str(out), limit, chunk=SECTION_ALIGN)
+                    else:
+                        out = Path(model_file.split_in_place(str(out), limit, chunk=SECTION_ALIGN)[0])
+                    previous = {path: path.read_bytes() for path in folder.iterdir()}
                     result = self.fixture._splice_with_tiny_dspark(base, draft, out, "--force", *flags)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn("split journal" if recoverable else "fresh --out", result.stderr)
-                    self.assertEqual({path: path.read_bytes() for path in self.t.glob("new*")}, previous)
-                if recoverable:
-                    out = Path(model_file.split_in_place(str(out), limit, chunk=SECTION_ALIGN)[0])
-                pack = ModelFile(str(out))
-                self.assertTrue(all(pack.verify(name) for name in pack.names()))
+                    self.assertEqual({path: path.read_bytes() for path in folder.iterdir()}, previous)
+                    if recoverable:
+                        out = Path(model_file.split_in_place(str(out), limit, chunk=SECTION_ALIGN)[0])
+                    pack = ModelFile(str(out))
+                    self.assertTrue(all(pack.verify(name) for name in pack.names()))
 
     def test_splice_refuses_independent_journals_before_copy(self):
         base = self.fixture.multipart_dspark_pack()
@@ -182,13 +188,14 @@ class DSparkPublicationTest(unittest.TestCase):
     def test_splice_verifies_every_staged_section_before_publication(self):
         base = self.fixture.multipart_dspark_pack()
         draft = self.fixture.drafter(name="replacement.gguf")
-        out = self.t / "new.basalt"
         previous = (self.t / "base.basalt").read_bytes()
-        out.write_bytes(previous)
         split = model_file.split_in_place
-        before = set(self.t.iterdir())
-        for section in ("gguf", "experts", "vision/mmproj"):
+        for section, part in (("dense", 0), ("experts", 1), ("vision/mmproj", 2), ("dspark/gguf", 3)):
             with self.subTest(section=section):
+                folder = Path(tempfile.mkdtemp(dir=self.t))
+                out = folder / "new.basalt"
+                out.write_bytes(previous)
+
                 def corrupt(path, limit):
                     off, size = ModelFile(path).section(section)
                     self.assertGreater(size, 0)
@@ -199,7 +206,7 @@ class DSparkPublicationTest(unittest.TestCase):
                         f.write(bytes([byte[0] ^ 1]))
                     files = split(path, limit, chunk=SECTION_ALIGN)
                     pack = ModelFile(files[0])
-                    self.assertEqual(pack.part_of[section] == 0, section == "gguf")
+                    self.assertEqual(pack.part_of[section], part)
                     return files
 
                 with patch.object(convert_splice, "split_in_place", corrupt):
@@ -207,7 +214,7 @@ class DSparkPublicationTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"section {section} did not read back", result.stderr)
                 self.assertEqual(out.read_bytes(), previous)
-                self.assertEqual(set(self.t.iterdir()), before)
+                self.assertEqual(list(folder.iterdir()), [out])
 
     def test_splice_refuses_an_invalid_parent_before_hashing_the_drafter(self):
         base = self.fixture.multipart_dspark_pack()
@@ -228,6 +235,7 @@ class DSparkPublicationTest(unittest.TestCase):
         append = model_file.append_section
         for routed in (False, True):
             with self.subTest(different_size=routed):
+                pack.write_bytes(initial)
                 replacement = self.fixture.drafter(name="other.gguf", fill=18, routed=routed)
                 draft.write_bytes(original)
 
