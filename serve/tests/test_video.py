@@ -18,6 +18,7 @@ from serve.engine.process import ProcessEngine
 from serve.engine.vision import VideoRows, video_rows
 from serve.frontend import ChatTemplate, anthropic_to_messages, media_of, openai_to_messages
 from serve.models.deepseek41 import DeepSeek41
+from serve.models.qwen4 import Qwen4
 from serve.service import Service
 from serve.tool_calls import forced_call
 from serve.util.text import ByteTokenizer
@@ -156,6 +157,57 @@ class Prompt(unittest.TestCase):
             self.assertEqual(vision.jobs[0][2], {"max_tokens": 2048})
 
 
+class ToolResults(unittest.TestCase):
+    """A video a tool returns is read in the tool's own turn, as a picture a tool returns is, on every API."""
+
+    URL = "https://x/a.mp4"
+
+    def conversations(self):
+        text, part = {"type": "text", "text": "the clip: "}, {"type": "input_video", "video_url": self.URL}
+        call = {"type": "function_call", "call_id": "c1", "name": "clip", "arguments": "{}"}
+        ask = {"role": "user", "content": "what happens?"}
+
+        def responses(output):
+            return input_messages({"input": [ask, call, {"type": "function_call_output", "call_id": "c1", "output": output}]})
+        return {
+            "chat": openai_to_messages({"messages": [ask, {"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "clip", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": [text, {"type": "video_url", "video_url": {"url": self.URL}}]}]})[0],
+            "messages": anthropic_to_messages({"messages": [ask, {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "c1", "name": "clip", "input": {}}]}, {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": [
+                        text, {"type": "video", "source": {"type": "url", "url": self.URL}}]}]}]})[0],
+            "responses": responses([{"type": "input_text", "text": "the clip: "}, part]),
+            "responses, the part alone": responses(part)}
+
+    def test_every_api(self):
+        for dialect, opening in ((None, "<tool_response>\n"), (Qwen4(), "<|im_start|>tool\n")):
+            for api, messages in self.conversations().items():
+                with tempfile.TemporaryDirectory() as d, self.subTest(dialect=dialect and dialect.name, api=api):
+                    vision = FakeVision(d)
+                    tok, svc = service(vision, dialect)
+                    if dialect is not None:
+                        svc.template = dialect.template("")
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        ids, _, _ = svc.prepare(messages, None, {})
+                        count = svc.count_media_tokens(messages, None, {}, None, None, media_of(messages))
+                    said = "" if "alone" in api else "the clip: "
+                    # as the model's video in a user turn
+                    self.assertIn(opening + said + svc.dialect.video_text([0.25, 1.375], 3), tok.decode(ids))
+                    self.assertEqual(count, len(ids))
+                    self.assertEqual([(k, b) for k, b, _ in vision.jobs], [("video", self.URL.encode())])
+
+    def test_media_of_user_and_tool_turns_share_one_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d)
+            _, svc = service(vision)
+            picture = {"type": "image", "source": "a.png"}
+            with contextlib.redirect_stdout(io.StringIO()):
+                svc.prepare([{"role": "user", "content": [picture]}, {"role": "tool", "content": [VIDEO]},
+                             {"role": "tool", "content": [picture]}, {"role": "user", "content": [VIDEO]}], None, {})
+            self.assertEqual([k for k, _, _ in vision.jobs], ["image", "video", "image", "video"])
+
+
 class Refusals(unittest.TestCase):
     def refused(self, svc, messages, words):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, words):
@@ -169,7 +221,6 @@ class Refusals(unittest.TestCase):
             self.refused(service(FakeVision(d, state="off no FFmpeg libraries found (tried libavformat.so.62)"))[1],
                          user(VIDEO), "cannot read video: no FFmpeg libraries found")
             self.refused(svc, [{"role": "system", "content": [VIDEO]}, {"role": "user", "content": "hi"}], "system prompt")
-            self.refused(svc, [{"role": "user", "content": "hi"}, {"role": "tool", "content": [VIDEO]}], "tool result")
             self.refused(svc, user({"type": "video", "source": ""}), "a video must be")
             for bad in ({"fps": 0}, {"fps": 61}, {"fps": "2"}, {"max_frames": 3}, {"max_frames": 769}, {"max_frames": 8.5}):
                 with self.subTest(bad=bad):
@@ -244,7 +295,7 @@ print("READY 4096 stop", flush=True)
 for raw in sys.stdin:
     if raw.startswith("ENCV "):
         w = raw.split()
-        if "bad" in w[1]:
+        if "bad.mp4" in w[1]:
             print("ENC ERR FFmpeg cannot open the video: Invalid data found when processing input", flush=True)
         else:
             open(w[2], "wb").write(b"rows")

@@ -107,6 +107,8 @@ int main() {
     req.paths = {path};
     req.spec = 2;
     req.draft = true;   // the drafted window is what this section is about (--spec is what asks for one)
+    // The session-copy checks compare draft confidence bits. Keep expert placement fixed across the two calls.
+    req.diag_tier_frozen = true;
     const auto pr = model.plan(req, reads, sessions);
     if (!pr.ok()) {
         std::printf("FAIL: plan: %s\n", pr.message.c_str());
@@ -480,6 +482,7 @@ int main() {
         basalt::core::LoadPlan split_reads;
         std::vector<std::unique_ptr<basalt::model::ModelSession>> split_sessions;
         basalt::model::LoadRequest split_req = req;
+        split_req.diag_tier_frozen = false;
         split_req.diag_tier_vram = model.geo().n_used;   // the fewest slots the tier accepts; the rest live in RAM
         const auto sr = split_model.plan(split_req, split_reads, split_sessions);
         check(sr.ok(), "a start with a capped card plans");
