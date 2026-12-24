@@ -7,6 +7,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -414,10 +415,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
     if (o.serve && !o.expert_profile_save.empty()) {
-        if (o.expert_profile_save == o.model || o.expert_profile_save + ".tmp" == o.model) {
-            err = "--expert-profile-save must not overwrite the model";
-            return false;
-        }
+        if (!basalt::core::check_profile_save_path(o.expert_profile_save, o.model, err)) return false;
         lreq.expert_profile_save = o.expert_profile_save;
         lreq.expert_profile_save_min = o.expert_profile_save_min;
         uint64_t bytes = 0;

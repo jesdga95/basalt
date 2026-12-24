@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,11 +60,35 @@ int main() {
     check(r0.size() == 12 && r0[0] == Pair(0, 2) && r0[1] == Pair(1, 1) && r0[2] == Pair(2, 0) &&
           r0[3] == Pair(1, 3) && r0[4] == Pair(0, 1) && r0[5] == Pair(0, 0), "without heat: resident, then prior");
 
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "profile_save_test";
-    std::filesystem::create_directories(dir);
+    namespace fs = std::filesystem;
+    const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path dir = "profile_save_test_" + std::to_string(id);
+    if (!fs::create_directory(dir)) return 1;
+    const auto model = fs::absolute(dir / "model.tmp").string();
+    const std::string sentinel = "disposable model bytes";
+    std::ofstream(model, std::ios::binary) << sentinel;
+    auto unchanged = [&] {
+        std::ifstream in(model, std::ios::binary);
+        check(std::string(std::istreambuf_iterator<char>(in), {}) == sentinel, "model bytes unchanged");
+    };
     const std::string path = (dir / "learned.bin").string();
     std::string err;
-    check(basalt::core::write_expert_profile(path, L, E, r, err), "written");
+    auto refuse = [&](const std::string& output) {
+        check(!basalt::core::check_profile_save_path(output, model, err), "load refuses model alias");
+        check(!basalt::core::write_expert_profile(output, model, L, E, r, err), "save refuses model alias");
+        unchanged();
+    };
+    refuse((dir / "model.tmp").string());
+    refuse((dir / "model").string());
+    check(basalt::core::check_profile_save_path(path, model, err), "absent output and temporary file allowed");
+    for (const auto& alias : {path, path + ".tmp"}) {
+        fs::create_hard_link(model, alias);
+        refuse(path);
+        check(fs::equivalent(model, alias), "refused save preserves hard link");
+        fs::remove(alias);
+    }
+    check(!basalt::core::check_profile_save_path(path, model + ".missing", err), "missing model refused");
+    check(basalt::core::write_expert_profile(path, model, L, E, r, err), "written");
     check(!std::filesystem::exists(path + ".tmp"), "no temporary file left");
     // the profile format's bytes for the same ranking
     std::vector<uint8_t> want;
@@ -84,10 +110,12 @@ int main() {
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r && slots == 12,
           "read back by the loader");
     // a second save replaces the first (the rename over an existing file)
-    check(basalt::core::write_expert_profile(path, L, E, r0, err), "written again");
+    std::ofstream(path + ".tmp") << "stale";
+    check(basalt::core::write_expert_profile(path, model, L, E, r0, err), "distinct existing paths allowed");
+    unchanged();
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0, "replaced");
-    check(!basalt::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
-    check(!basalt::core::write_expert_profile(path, L, E, {{1, 2}, {1, 2}}, err), "a duplicate pair is refused");
+    check(!basalt::core::write_expert_profile(path, model, L, E, {{3, 0}}, err), "a pair out of range is refused");
+    check(!basalt::core::write_expert_profile(path, model, L, E, {{1, 2}, {1, 2}}, err), "a duplicate pair is refused");
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
     // Corrupt profiles: duplicate pairs, n_ranked > n_layers * n_expert, and invalid geometry are refused without clobbering `back`.
