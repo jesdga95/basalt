@@ -98,6 +98,8 @@ struct DecodeTiming {
     basalt::core::DecodeHostTiming::AdaptStats adapt0;
     int64_t rows{}, first_tokens{};
     double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+    double kv_park_ms{};
+    int kv_parks{};
 };
 
 // The stay-awake sync's steps over the Runtime's own state (stay_awake_sync.hpp): the predicate's flag, the asleep

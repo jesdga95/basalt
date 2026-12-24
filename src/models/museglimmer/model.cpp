@@ -16,6 +16,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -274,6 +275,7 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
         stq.rows = rows;
         stq.K = K;
         stq.rate_n = rate_n;
+        stq.window = basalt::kernels::cpu::stq_pair_window(t->type);
         stq.bytes = t->bytes;
         weight_bytes_ += t->bytes;
         return true;
