@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
@@ -227,7 +228,44 @@ void decode(int rows, int window, int pos0) {
         cudaFree(t);
 }
 
-// ---- the prompt attention over an NVFP4 global cache against a double reference over the decoded values
+// The prompt attention against a double reference over the decoded values.
+void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const std::vector<float>& gate,
+                      const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label) {
+    double max_err = 0, max_rel = 0, sum_sq = 0, ref_sq = 0;
+    std::vector<double> s;
+    for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
+        const int64_t p = pos0 + r;
+        for (int h = 0; h < H; ++h) {
+            const int kh = h / G;
+            s.assign((size_t) (p + 1), 0.0);
+            double mx = -1e300;
+            for (int64_t j = 0; j <= p; ++j) {
+                double d = 0;
+                for (int i = 0; i < HD; ++i)
+                    d += (double) __half2float(__float2half_rn(q[((size_t) r * H + h) * HD + i])) * kd[(size_t) ((j * KV + kh) * HD + i)];
+                s[(size_t) j] = d;
+                mx = std::max(mx, d);
+            }
+            double l = 0;
+            for (double& t : s) l += (t = std::exp(t - mx));
+            for (int i = 0; i < HD; ++i) {
+                double o = 0;
+                for (int64_t j = 0; j <= p; ++j) o += s[(size_t) j] * vd[(size_t) ((j * KV + kh) * HD + i)];
+                const size_t at = ((size_t) r * H + h) * HD + i;
+                o = o / l / (1.0 + std::exp(-(double) gate[at]));
+                const double e = std::fabs(o - out[at]);
+                max_err = std::max(max_err, e);
+                if (o != 0) max_rel = std::max(max_rel, e / std::fabs(o));
+                sum_sq += e * e, ref_sq += o * o;
+            }
+        }
+        if (r == rows - 1) break;
+    }
+    const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
+    std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, max rel %.3g, relative rms %.3g\n", (long long) pos0, rows, max_err, max_rel, rel);
+    check(rel < 2e-3 && max_err < 2e-2, label);
+}
+
 void prompt(int64_t pos0, int rows) {
     const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD);
     std::mt19937 g(77 + (unsigned) pos0);
@@ -256,44 +294,192 @@ void prompt(int64_t pos0, int rows) {
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     const std::vector<float> out = down(dout, q.size());
-    double max_err = 0, sum_sq = 0, ref_sq = 0;
-    std::vector<double> s;
-    for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
-        const int64_t p = pos0 + r;
-        for (int h = 0; h < H; ++h) {
-            const int kh = h / G;
-            s.assign((size_t) (p + 1), 0.0);
-            double mx = -1e300;
-            for (int64_t j = 0; j <= p; ++j) {
-                double d = 0;
-                for (int i = 0; i < HD; ++i)
-                    d += (double) __half2float(__float2half_rn(q[((size_t) r * H + h) * HD + i])) * kd[(size_t) ((j * KV + kh) * HD + i)];
-                s[(size_t) j] = d;
-                mx = std::max(mx, d);
-            }
-            double l = 0;
-            for (double& t : s) l += (t = std::exp(t - mx));
-            for (int i = 0; i < HD; ++i) {
-                double o = 0;
-                for (int64_t j = 0; j <= p; ++j) o += s[(size_t) j] * vd[(size_t) ((j * KV + kh) * HD + i)];
-                const size_t at = ((size_t) r * H + h) * HD + i;
-                o = o / l / (1.0 + std::exp(-(double) gate[at]));
-                const double e = std::fabs(o - out[at]);
-                max_err = std::max(max_err, e);
-                sum_sq += e * e, ref_sq += o * o;
+    prompt_reference(pos0, rows, q, gate, kd, vd, out, "prompt NVFP4 against the double reference");
+    for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
+}
+
+
+// ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
+enum class Stage { Expanded, Inline, HostRaw, HostStrided };
+void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0, int64_t rows,
+                           const char* kind, Stage stage, int64_t stage_cells = 0) {
+    const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
+    const bool raw = stage == Stage::HostRaw;
+    const int64_t stride = raw ? cb : cb * 26;   // contiguous or interleaved K+V across 13 global layers
+    std::mt19937 g(313 + (unsigned) kt + (unsigned) window + (unsigned) pos0);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    std::uniform_int_distribution<int> bd(1, 254);
+    std::vector<float> q((size_t) rows * H * HD), gate(q.size());
+    for (float& t : q) t = nd(g);
+    for (float& t : gate) t = nd(g);
+    std::vector<uint8_t> kc((size_t) cap * stride, 0xA5), vc((size_t) cap * stride, 0x5A);
+    for (int64_t c = 0; c < cap; ++c) {
+        uint8_t* kp = kc.data() + (size_t) c * stride;
+        uint8_t* vp = vc.data() + (size_t) c * stride;
+        for (int64_t i = 0; i < cb; ++i) {
+            kp[i] = (uint8_t) bd(g), vp[i] = (uint8_t) bd(g);
+            if (kt == mg::KvType::F8) {   // keep the E4M3 inputs finite
+                if (kp[i] == 0x7f) kp[i] = 0;
+                if (vp[i] == 0x7f) vp[i] = 0;
             }
         }
-        if (r == rows - 1) break;
+        if (kt == mg::KvType::I8) {
+            const uint16_t sc = __half_as_ushort(__float2half(0.02f));
+            auto* sk = reinterpret_cast<uint16_t*>(kp + KV * HD);
+            auto* sv = reinterpret_cast<uint16_t*>(vp + KV * HD);
+            for (int i = 0; i < KV * (HD / mg::kKvGroup); ++i) sk[i] = sv[i] = sc;
+        } else if (kt == mg::KvType::N4) {
+            uint8_t* sk = kp + KV * (HD / 2);
+            uint8_t* sv = vp + KV * (HD / 2);
+            for (int i = 0; i < KV * (HD / mg::kKvGroup4); ++i) sk[i] = sv[i] = 0x20;
+        }
     }
-    const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
-    std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, relative rms %.3g\n", (long long) pos0, rows, max_err, rel);
-    check(rel < 2e-3 && max_err < 2e-2, "prompt NVFP4 against the double reference");
-    for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
+    float *dq = up(q), *dg = up(gate), *dout_s = nullptr, *dout_i = nullptr;
+    uint8_t *dk = up(kc), *dv = up(vc);
+    ck(cudaMalloc(&dout_s, q.size() * 4));
+    ck(cudaMalloc(&dout_i, q.size() * 4));
+    mg::AttnPrompt a;
+    a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout_s;
+    a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = window;
+    a.kv_type = kt;
+    a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap, a.kv.cs = a.kv.vcs = stride;
+    const int64_t cells = std::min<int64_t>(cap, pos0 + rows);
+    // Exercise the host dispatch on device allocations. A strided cache cannot take the packed copy.
+    a.host_vmm = raw || stage == Stage::HostStrided;
+    const size_t stage_bytes = raw ? (size_t) cells * cb : (size_t) (stage_cells ? stage_cells : cells) * KV * HD * sizeof(__half);
+    const size_t state_bytes = (size_t) rows * H * 4 * 2 * sizeof(float);
+    void *sk = nullptr, *sv = nullptr, *state = nullptr;
+    ck(cudaMalloc(&sk, stage_bytes));
+    ck(cudaMalloc(&sv, stage_bytes));
+    if (stage_cells) ck(cudaMalloc(&state, state_bytes));
+    // One byte short forces inline conversion, even for the packed host path.
+    const auto untouched = [&](const void* plane) {
+        const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
+        return std::all_of(bytes.begin(), bytes.end(), [](uint8_t x) { return x == 0x7f; });
+    };
+    ck(cudaMemset(sk, 0x7f, stage_bytes));
+    ck(cudaMemset(sv, 0x7f, stage_bytes));
+    a.out = dout_i, a.stage_k = sk, a.stage_v = sv, a.stage_bytes = stage_bytes - 1;
+    mg::attn_prompt(a, (int) rows, nullptr);
+    const bool fallback_ok = untouched(sk) && untouched(sv);
+    bool state_fallback_ok = true;
+    std::vector<float> state_fallback;
+    if (stage_cells) {
+        ck(cudaMemset(sk, 0x7f, stage_bytes));
+        ck(cudaMemset(sv, 0x7f, stage_bytes));
+        a.out = dout_s, a.stage_bytes = stage_bytes, a.stage_state = state, a.stage_state_bytes = state_bytes - 1;
+        mg::attn_prompt(a, (int) rows, nullptr);
+        state_fallback_ok = untouched(sk) && untouched(sv);
+        state_fallback = down(dout_s, q.size());
+    }
+    // At exact capacity, check the chosen path as well as its output.
+    ck(cudaMemset(sk, 0x7f, stage_bytes));
+    ck(cudaMemset(sv, 0x7f, stage_bytes));
+    a.out = dout_s, a.stage_bytes = stage_bytes, a.stage_state = state, a.stage_state_bytes = state_bytes;
+    mg::attn_prompt(a, (int) rows, nullptr);
+    uint32_t k_used = 0, v_used = 0;
+    ck(cudaMemcpy(&k_used, sk, 4, cudaMemcpyDeviceToHost));
+    ck(cudaMemcpy(&v_used, sv, 4, cudaMemcpyDeviceToHost));
+    ck(cudaDeviceSynchronize());
+    const std::vector<float> os = down(dout_s, q.size()), oi = down(dout_i, q.size());
+    const bool eq = std::memcmp(os.data(), oi.data(), q.size() * sizeof(float)) == 0;
+    state_fallback_ok = state_fallback_ok &&
+                        (state_fallback.empty() || std::memcmp(state_fallback.data(), oi.data(), q.size() * sizeof(float)) == 0);
+    bool planes_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
+    if (stage == Stage::Inline) planes_ok = untouched(sk) && untouched(sv);
+    if (raw) {
+        const auto copied = [&](const void* plane, const std::vector<uint8_t>& cache) {
+            const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
+            return std::equal(bytes.begin(), bytes.end(), cache.begin());
+        };
+        planes_ok = copied(sk, kc) && copied(sv, vc);
+    }
+    char what[128];
+    std::snprintf(what, sizeof what, "prompt bits, staging and fallback (%s, %s)", label, kind);
+    const bool finite = std::all_of(os.begin(), os.end(), [](float x) { return std::isfinite(x); });
+    check(eq && fallback_ok && state_fallback_ok && planes_ok && finite, what);
+    if (stage_cells && kt == mg::KvType::I8 && cells <= 4096) {
+        const auto decoded = [&](const std::vector<uint8_t>& cache) {
+            std::vector<float> values((size_t) cells * KV * HD);
+            for (int64_t c = 0; c < cells; ++c) {
+                const auto* cell = cache.data() + (size_t) c * stride;
+                const auto* scales = reinterpret_cast<const uint16_t*>(cell + KV * HD);
+                for (int i = 0; i < KV * HD; ++i) {
+                    const float scale = __half2float(__ushort_as_half(scales[i / mg::kKvGroup]));
+                    const int code = cell[i] < 128 ? cell[i] : cell[i] - 256;
+                    values[(size_t) c * KV * HD + i] = code * scale;
+                }
+            }
+            return values;
+        };
+        prompt_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, "multi-stage INT8 against the double reference");
+    }
+    if (window == 0) {   // the chunk in two parts
+        const int64_t cut = rows * 3 / 8, row_f = H * HD;
+        a.stage_bytes = stage_bytes;
+        mg::attn_prompt(a, (int) cut, nullptr);
+        mg::AttnPrompt b = a;
+        b.q = dq + cut * row_f, b.gate = dg + cut * row_f, b.out = dout_s + cut * row_f, b.pos0 = pos0 + cut;
+        mg::attn_prompt(b, (int) (rows - cut), nullptr);
+        ck(cudaDeviceSynchronize());
+        const std::vector<float> op = down(dout_s, q.size());
+        std::snprintf(what, sizeof what, "prompt in two parts == whole bitwise (%s, %s)", label, kind);
+        check(std::memcmp(op.data(), oi.data(), q.size() * sizeof(float)) == 0, what);
+    }
+    for (void* t : {(void*) dq, (void*) dg, (void*) dout_s, (void*) dout_i, (void*) dk, (void*) dv, sk, sv, state})
+        if (t) cudaFree(t);
+}
+
+// ---- --bench: one global layer's staged prompt attention, a chunk of 2,048 rows
+void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells = 0) {
+    constexpr int rows = 2048;
+    const int kIter = keys > 131072 ? 5 : 20;
+    const int64_t stride = mg::kv_cell_bytes(kt, KV, HD) * 26;
+    const bool staged = stage_cells >= 0;
+    const int64_t staged_cells = stage_cells > 0 ? stage_cells : keys;
+    const size_t stage_bytes = staged ? (size_t) staged_cells * KV * HD * sizeof(__half) : 0;
+    const size_t state_bytes = (size_t) rows * H * 4 * 2 * sizeof(float);
+    const std::vector<float> x((size_t) rows * H * HD, 0.1f);
+    float *dq = up(x), *dg = up(x), *out = nullptr;
+    void *k = nullptr, *v = nullptr, *sk = nullptr, *sv = nullptr, *state = nullptr;
+    ck(cudaMalloc(&out, x.size() * 4));
+    for (void** t : {&k, &v}) ck(cudaMalloc(t, (size_t) (keys * stride))), ck(cudaMemset(*t, 0, (size_t) (keys * stride)));
+    if (staged)
+        for (void** t : {&sk, &sv}) ck(cudaMalloc(t, stage_bytes));
+    if (stage_cells > 0) ck(cudaMalloc(&state, state_bytes));
+    mg::AttnPrompt a;
+    a.q = dq, a.pos0 = keys - rows, a.gate = dg, a.ld_gate = H * HD, a.out = out;
+    a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
+    a.kv_type = kt;
+    a.kv.k = k, a.kv.v = v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = stride;
+    a.stage_k = sk, a.stage_v = sv, a.stage_bytes = stage_bytes;
+    a.stage_state = state, a.stage_state_bytes = state_bytes;
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0));
+    ck(cudaEventCreate(&e1));
+    for (int i = 0; i < 3; ++i) mg::attn_prompt(a, rows, nullptr);
+    ck(cudaEventRecord(e0));
+    for (int i = 0; i < kIter; ++i) mg::attn_prompt(a, rows, nullptr);
+    ck(cudaEventRecord(e1));
+    ck(cudaEventSynchronize(e1));
+    float ms = 0;
+    ck(cudaEventElapsedTime(&ms, e0, e1));
+    const double us = ms * 1000.0 / kIter, flop = 4.0 * rows * H * HD * ((double) keys - rows / 2);   // scores and values
+    if (staged)
+        std::printf("  bench %s, %lld keys, %lld staged cells: %.1f us a call, %.1f TFLOP/s\n", label, (long long) keys,
+                    (long long) staged_cells, us, flop / us * 1e-6);
+    else
+        std::printf("  bench %s, %lld keys, inline: %.1f us a call, %.1f TFLOP/s\n", label, (long long) keys, us,
+                    flop / us * 1e-6);
+    ck(cudaEventDestroy(e0));
+    ck(cudaEventDestroy(e1));
+    for (void* t : {(void*) dq, (void*) dg, (void*) out, k, v, sk, sv, state})
+        if (t) cudaFree(t);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no GPU: skipped\n");
@@ -306,6 +492,28 @@ int main() {
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);
+    struct Case { mg::KvType kt; const char* label; };
+    for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
+        prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 0, 6144, 4096, 2048, "global, a whole chunk", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 99, "short ring wrap", Stage::Inline);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 0, 129, "short ring partial tile", Stage::Inline);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 128, "expanded ring wrap", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 3971, 128, "expanded ring partial tile", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short global", Stage::Inline);
+        prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short packed host", Stage::HostRaw);
+    }
+    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
+    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "strided host, partial block", Stage::HostStrided, 256);
+    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);
+    if (argc > 1 && std::string(argv[1]) == "--bench")
+        for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);
+    if (argc > 1 && std::string(argv[1]) == "--bench-slabs") {
+        for (const int64_t keys : {106496, 131072, 524288}) {
+            bench(mg::KvType::I8, "int8", keys, -1);
+            bench(mg::KvType::I8, "int8 staged", keys, 106496);
+        }
+    }
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);
     return fails ? 1 : 0;
 }

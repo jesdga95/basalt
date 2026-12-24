@@ -51,6 +51,7 @@ class Media(NamedTuple):
     name: str
     rows: object
     blob: bytes | None
+    fit: tuple[int, int] | None = None   # debug canvas survives when only the name remains
 
 
 class ReadMedia:

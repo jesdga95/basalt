@@ -16,6 +16,7 @@
 // holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
 #pragma once
 
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -60,6 +61,9 @@ public:
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
     /// and mapped too. A null `rows`: the card writes into the `out` of each launch, never into an armed share's rows.
     bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
+    /// Whether the activations this card quantizes take the instructions of the main card's quantizer
+    /// (kernels::quantize_q8_1_rows' `lead_fm`), so a pair gives the same rows on either card. Set before the first share.
+    void set_lead_quantizer(bool on) { lead_fm_ = on; }
     /// The device bytes free for expert slots.
     uint64_t room() const;
     /// Slots of the given sizes; `admit` says which expert each holds and the loader writes it at `slot_ptr`.
@@ -86,6 +90,8 @@ public:
     /// counts on the card.  `raise` writes the plan, entry t * k + j computing ids[t * k + j] of `layer` over row t
     /// where kind says so (kind null: nothing to do), then the word.  An armed share is raised before the card is
     /// waited for (finish, close).
+    /// Sets the target peer expert share used to size armed grouped-kernel grid width (0 keeps legacy `2 * T + 1`).
+    void set_group_share(double share) { group_share_ = share; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
@@ -170,6 +176,15 @@ public:
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
                        int64_t k, const int32_t* kind, std::string& err, float* out);
+    /// What `launch` adds to its rows after the down product: the layer's column of the table on this card, and each token's adapter
+    /// (host; -1: none). Holds until the next call; needs open_adapters. For native formats with the plain SwiGLU.
+    struct RowAdapters {
+        const kernels::adapter::Factors* slots = nullptr;
+        int stride = 0;
+        const int32_t* tokens = nullptr;
+    };
+    void adapt(const RowAdapters& a) { adapters_ = a; }
+    bool open_adapters(std::string& err);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
@@ -263,6 +278,10 @@ private:
     size_t d_scratch_bytes_ = 0;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
+    RowAdapters adapters_;
+    int32_t *h_ad_ = nullptr, *m_ad_ = nullptr;       ///< [kMetaMax] each compact row's expert, then its adapter (mapped)
+    bool add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
+                      std::string& err);
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
@@ -273,6 +292,7 @@ private:
     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
+    bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
@@ -314,6 +334,7 @@ private:
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
     bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,
               std::string& err);
+    double group_share_ = 0.0;                        ///< target peer share from ExpertTier for armed grid_groups sizing
 };
 
 }  // namespace basalt::core

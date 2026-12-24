@@ -24,11 +24,13 @@ bool embed_type_supported(int ggml_type) noexcept;
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
+/// `lead_fm`: with the instructions native_quantize_q8_1 compiles to (it is built with fast math, this is not), so the blocks are
+/// the bits that quantizer writes: a second card that computes a pair for the main card's activations uses it.
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool lead_fm = false);
 /// quantize_q8_1_rows that also copies `n_words` 32-bit words from `src` to `dst` in the same launch.  Every pointer
 /// may be mapped host memory: the card's SMs read it, so a copy queued on the card's copy engines does not delay it.
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream);
+                             int n_words, void* stream, bool lead_fm = false);
 
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -74,6 +76,7 @@ struct NativeExpertLayout {
     /// cpu::mxfp4_permute_down_colmajor (the same bytes at down_off), and native_expert_grouped reads only the columns
     /// some entry's squared-ReLU value needs (n_embd a multiple of 64; not with the v1 or old kernels).
     bool colmajor_down = false;
+    bool down_sectors = false;          ///< resident MXFP4 down, 64 rows per tile, mutually exclusive with colmajor_down
 };
 /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
 /// relu(cap tanh(u / cap))^2.
@@ -139,6 +142,10 @@ void native_grouped_set_mma_hint(bool on);
 /// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);
+/// The FP32 rows a native_expert_grouped or dec_moe_glue call of `cap_entries` gave its down product (row e entry e's,
+/// n_ff wide), made again from the gate and up rows it left in `scratch`: after it, before the scratch's next use. The plain
+/// SwiGLU only; null for a layout of another activation or of the EXL3 family.
+const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream);
 /// This thread's grouped calls launch SwiGLU/down plain (no programmatic dependents) while off; the bits are the
 /// same. The peer stream turns it off: there, a dependent launch never completes while the main graph runs.
 bool native_grouped_set_dependents(bool on);   // returns the previous value, for save/restore

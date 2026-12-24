@@ -1,6 +1,6 @@
 // tests/kernels/stq_pair1_parity.cpp - the STQ-Trellis (PAIR1) codec and rows: the shipped fixture tiles at every even
-// rate (Sushi's exl3_pair1_tiles.safetensors, decoded checksums), exhaustive codebook overflow-bound check across all
-// 21 rates, SIMD ISA parity (AVX2 / AVX2-VNNI / AVX-512 / NEON bit-exact with scalar),
+// rate in 24..64 (Sushi's exl3_pair1_tiles.safetensors, decoded checksums), exhaustive codebook overflow-bound check
+// across all 25 rates, SIMD ISA parity (AVX2 / AVX2-VNNI / AVX-512 / NEON bit-exact with scalar),
 // the expert against a double-precision reference, and every token position of every group size.
 #include "exl3_reference.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -389,7 +389,7 @@ int dequant_checks() {
             std::memcpy(w.data() + 2 * i, &v, 2);
         }
         std::vector<float> inner((size_t) 16 * 16);
-        cpu::stq_dequant_inner(cpu::kStqPairTypeBase + (r.n - 24) / 2, w.data(), 16, 16, inner.data());
+        cpu::stq_dequant_inner(cpu::stq_pair_type_from_n(r.n), w.data(), 16, 16, inner.data());
         // the reference: each pair's two fp16 weights at (in, out) and (in + 1, out), out-major
         uint16_t cw[128];
         cpu::stq_tile_codewords(w.data(), r.n, cw);
@@ -407,6 +407,39 @@ int dequant_checks() {
         at += (size_t) 3 * r.n;
     }
     std::printf("stq_dequant_inner at 21 even rates: %s\n", failures ? "DIFFER" : "equal");
+    return failures;
+}
+
+// Sub-24 rates have no shipped fixture tiles: a deterministic synthetic tile through the type id (213..216) must
+// decode exactly as the manual pair decode of stq_pair_row(n).
+int sub24_dequant_checks() {
+    int failures = 0;
+    for (const int n : {16, 18, 20, 22}) {
+        std::vector<uint8_t> w((size_t) 2 * n);
+        uint32_t s = 0x9e3779b9u ^ (uint32_t) n;
+        for (uint8_t& b : w) { s = s * 1664525u + 1013904223u; b = (uint8_t) (s >> 24); }
+        std::vector<float> inner((size_t) 16 * 16);
+        cpu::stq_dequant_inner(cpu::stq_pair_type_from_n(n), w.data(), 16, 16, inner.data());
+        uint16_t cw[128];
+        cpu::stq_tile_codewords(w.data(), n, cw);
+        const cpu::StqPair& p = cpu::stq_pair_row(n);
+        for (int j = 0; j < 128; ++j) {
+            uint16_t w0, w1;
+            cpu::stq_decode_pair(cw[j], p, w0, w1);
+            const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
+            if (k::f16_from_f32(inner[(size_t) out * 16 + in]) != w0 ||
+                k::f16_from_f32(inner[(size_t) out * 16 + in + 1]) != w1) {
+                std::printf("  sub24 dequant n %d pair %d: DIFFER\n", n, j);
+                ++failures;
+            }
+        }
+        if (cpu::stq_pair_row(n).mult != 0x58F41BF3u || cpu::stq_pair_row(n).rot != 3u ||
+            cpu::stq_pair_row(n).mask0 != 0x8ED78C13u || cpu::stq_pair_row(n).mask1 != 0x8EEE8C03u) {
+            std::printf("  sub24 n %d: codebook row does not reuse the n24/n26 row\n", n);
+            ++failures;
+        }
+    }
+    std::printf("stq_dequant_inner at sub-24 rates 16,18,20,22 (types 213..216): %s\n", failures ? "DIFFER" : "equal");
     return failures;
 }
 
@@ -432,11 +465,27 @@ int fmt_checks() {
     refuses("a zero n_ff", !cpu::native_fmt(t, t, H, 0, f, err));
     refuses("a negative n_embd", !cpu::native_fmt(t, t, -128, FF, f, err));
     refuses("an odd rate type", !cpu::stq_pair_supported(cpu::kStqPairTypeBase - 1) &&
-                                    !cpu::stq_pair_supported(cpu::kStqPairTypeBase + 21) && cpu::stq_pair_supported(t));
+                                    !cpu::stq_pair_supported(cpu::kStqPairExtTypeBase + cpu::kStqPairExtCount) &&
+                                    cpu::stq_pair_supported(cpu::kStqPairExtTypeBase) && cpu::stq_pair_supported(t));
+    // 192..212 keep their n >= 24 meaning; 213..216 are appended for n = 16, 18, 20, 22.
+    const bool map_ok = cpu::stq_pair_n(192) == 24 && cpu::stq_pair_n(212) == 64 && cpu::stq_pair_n(213) == 16 &&
+                        cpu::stq_pair_n(214) == 18 && cpu::stq_pair_n(215) == 20 && cpu::stq_pair_n(216) == 22 &&
+                        cpu::stq_pair_type_from_n(16) == 213 && cpu::stq_pair_type_from_n(22) == 216 &&
+                        cpu::stq_pair_type_from_n(24) == 192 && cpu::stq_pair_type_from_n(64) == 212 &&
+                        cpu::stq_pair_type_from_n(17) == 0 && cpu::stq_pair_type_from_n(66) == 0 &&
+                        cpu::stq_pair_supported(213) && cpu::stq_pair_supported(214) && cpu::stq_pair_supported(215) &&
+                        cpu::stq_pair_supported(216);
+    if (!map_ok) { std::printf("  PAIR1 type<->n mapping for 192..212 / 213..216: FAIL\n"); ++failures; }
+    // Hand-computed: 5120 * 2304 * n / 128 (n16: *1/8, n18: *9/64, n20: *5/32, n22: *11/64).
+    const bool bytes_ok = cpu::stq_pair_matrix_bytes(213, 5120, 2304) == (size_t) 1474560 &&
+                          cpu::stq_pair_matrix_bytes(214, 5120, 2304) == (size_t) 1658880 &&
+                          cpu::stq_pair_matrix_bytes(215, 5120, 2304) == (size_t) 1843200 &&
+                          cpu::stq_pair_matrix_bytes(216, 5120, 2304) == (size_t) 2027520;
+    if (!bytes_ok) { std::printf("  PAIR1 sub-24 matrix_bytes literals at 5120x2304: FAIL\n"); ++failures; }
     const bool ok = cpu::native_fmt(t, t, H, FF, f, err) && f.gu_act == cpu::kNativeActF32 && f.d_act == cpu::kNativeActF32 &&
                     f.act_bytes == 4 * (size_t) H && f.h_bytes == 4 * (size_t) FF &&
                     f.gu_row == cpu::stq_pair_matrix_bytes(t, H, 1) && f.d_row == cpu::stq_pair_matrix_bytes(t, FF, 1) &&
-                    cpu::stq_pair_matrix_bytes(cpu::kStqPairTypeBase + (40 - 24) / 2, 5120, 2304) ==
+                    cpu::stq_pair_matrix_bytes(cpu::stq_pair_type_from_n(40), 5120, 2304) ==
                         (size_t) 72 * 320 * 2 * 40 * 2;
     if (!ok) { std::printf("  native_fmt of a PAIR1 layer: %s\n", err.c_str()); ++failures; }
     std::printf("native_fmt PAIR1 refusals and the F32 activation form: %s\n", failures ? "FAIL" : "ok");
@@ -445,7 +494,7 @@ int fmt_checks() {
 
 // the whole expert: every ISA bit for bit the scalar one, against a double reference, and every token position
 int parity(int n) {
-    const int type = cpu::kStqPairTypeBase + (n - 24) / 2;
+    const int type = cpu::stq_pair_type_from_n(n);
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(type, type, H, FF, f, err)) {
@@ -536,8 +585,8 @@ int parity(int n) {
 
 // Clamped SwiGLU on PAIR1 (DeepSeek-V4.1 uses limit = 10.0f; test tight limit = 0.5f so clamping actually triggers)
 int clamp_checks() {
-    const int t40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
-    const int t26 = cpu::kStqPairTypeBase + (26 - 24) / 2;
+    const int t40 = cpu::stq_pair_type_from_n(40);
+    const int t26 = cpu::stq_pair_type_from_n(26);
     constexpr float kLim = 0.5f;
     cpu::NativeFmt f_clamp, f_plain;
     std::string err;
@@ -683,8 +732,8 @@ int vnni_bit_exact_check() {
         ap[t] = &acts[t];
     }
     int failures = 0;
-    for (const int n : {26, 40, 48, 60}) {
-        const int type = cpu::kStqPairTypeBase + (n - 24) / 2;
+    for (const int n : {16, 18, 20, 22, 26, 40, 48, 60}) {
+        const int type = cpu::stq_pair_type_from_n(n);
         std::vector<uint8_t> w(cpu::stq_pair_matrix_bytes(type, H, FF));
         for (uint8_t& b : w) b = (uint8_t) (rng() & 0xffu);
         for (const int nt : {1, 6}) {
@@ -703,7 +752,8 @@ int vnni_bit_exact_check() {
             }
         }
     }
-    std::printf("stq_rows_avx2 vs stq_rows_avx2_vnni (n=26,40,48,60; nt=1,6): %s\n", failures ? "FAIL" : "BIT-EXACT ok");
+    std::printf("stq_rows_avx2 vs stq_rows_avx2_vnni (n=16,18,20,22,26,40,48,60; nt=1,6): %s\n",
+                failures ? "FAIL" : "BIT-EXACT ok");
     return failures;
 }
 
@@ -715,11 +765,11 @@ int codebook_bound_check() {
     static_assert(8LL * kMaxWeightQ * kMaxActQ15 < (int64_t) INT32_MAX, "PAIR1 quarter accumulator must fit int32");
     int failures = 0;
     int64_t worst_q = 0;
-    for (const Rate& r : kPairRates) {
-        const cpu::StqPair& p = cpu::stq_pair_row(r.n);
+    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) {
+        const cpu::StqPair& p = cpu::stq_pair_row(n);
         if ((p.mask0 & 0xf000f000u) != 0x80008000u || (p.mask1 & 0xf000f000u) != 0x80008000u ||
             (p.rot != 3u && p.rot != 19u)) {
-            std::printf("  codebook_bound_check: n=%d violates pure-int mask/rot invariant\n", r.n);
+            std::printf("  codebook_bound_check: n=%d violates pure-int mask/rot invariant\n", n);
             ++failures;
             continue;
         }
@@ -738,7 +788,7 @@ int codebook_bound_check() {
             const int64_t q0 = (int64_t) std::llround(f0);
             const int64_t q1 = (int64_t) std::llround(f1);
             if (std::fabs(f0 - (double) q0) > 1e-6 || std::fabs(f1 - (double) q1) > 1e-6) {
-                std::printf("  codebook_bound_check: n=%d cw=%u non-exact integer weight\n", r.n, cw);
+                std::printf("  codebook_bound_check: n=%d cw=%u non-exact integer weight\n", n, cw);
                 ++failures;
                 break;
             }
@@ -752,12 +802,12 @@ int codebook_bound_check() {
         }
         worst_q = std::max(worst_q, rate_max);
         if (rate_max > kMaxWeightQ) {
-            std::printf("  codebook_bound_check: n=%d max |w*4096| = %lld > %lld\n", r.n, (long long) rate_max,
+            std::printf("  codebook_bound_check: n=%d max |w*4096| = %lld > %lld\n", n, (long long) rate_max,
                         (long long) kMaxWeightQ);
             ++failures;
         }
     }
-    std::printf("PAIR1 codebook bound check (21 rates x 65536 cw): max |w*4096| = %lld <= %lld (8*max*16384 = %lld < INT32_MAX) %s\n",
+    std::printf("PAIR1 codebook bound check (25 rates x 65536 cw): max |w*4096| = %lld <= %lld (8*max*16384 = %lld < INT32_MAX) %s\n",
                 (long long) worst_q, (long long) kMaxWeightQ, (long long) (8LL * worst_q * kMaxActQ15),
                 failures ? "FAIL" : "ok");
     return failures;
@@ -784,7 +834,7 @@ static double median_us(Fn&& fn, int runs = 15) {
 // NT >= 5 quarter split. Off the normal test path.
 static int bench_stq_rows() {
     constexpr int BH = 5120, BF = 2304, kExperts = 16, kN = 28;
-    const int type = cpu::kStqPairTypeBase + (kN - 24) / 2;
+    const int type = cpu::stq_pair_type_from_n(kN);
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(type, type, BH, BF, f, err)) {
@@ -836,9 +886,9 @@ static int bench_stq_rows() {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") return bench_stq_rows();
-    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + softcap_checks() +
-                   vnni_bit_exact_check() + codebook_bound_check();
-    for (const Rate& r : kPairRates) failures += parity(r.n);
+    int failures = fixture_checks() + dequant_checks() + sub24_dequant_checks() + fmt_checks() + clamp_checks() +
+                   softcap_checks() + vnni_bit_exact_check() + codebook_bound_check();
+    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) failures += parity(n);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

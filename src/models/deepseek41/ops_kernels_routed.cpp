@@ -86,13 +86,33 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         join.tier = tier_.get();
     }
 
-    // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
+    // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed.
+    // Pack only active words: [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne)]. ptr starts at offset 0 (8-byte
+    // aligned by dev_plan's 256-byte alignment).
     const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
                                  int ne) {
-        put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), stream);
-        WindowPlan* dp = (WindowPlan*) dev_plan;
-        kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
-                                               dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
+        constexpr size_t kMaxCompactWords = 3 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;
+        static_assert(kMaxCompactWords * 4 <= kPlanSlotBytes, "packed window plan fits plan slot");
+        uint32_t words[kMaxCompactWords];
+        const int off_start = 2 * ng;
+        const int off_ng = off_start + ng + 1;
+        const int off_dst = off_ng + 1;
+        const int off_tok = off_dst + ne;
+        const int total_words = off_tok + ne;
+        std::memcpy(words, pl.ptr, (size_t) ng * sizeof(unsigned long long));
+        std::memcpy(words + off_start, pl.start, (size_t) (ng + 1) * sizeof(int32_t));
+        words[off_ng] = (uint32_t) ng;
+        std::memcpy(words + off_dst, pl.dst, (size_t) ne * sizeof(int32_t));
+        std::memcpy(words + off_tok, pl.tok, (size_t) ne * sizeof(int32_t));
+        put_words(words, dev_plan, total_words, stream);
+        auto* dp = static_cast<uint32_t*>(dev_plan);
+        kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il],
+                                               reinterpret_cast<const unsigned long long*>(dp),
+                                               reinterpret_cast<const int32_t*>(dp + off_start),
+                                               reinterpret_cast<const int32_t*>(dp + off_ng),
+                                               reinterpret_cast<const int32_t*>(dp + off_dst),
+                                               reinterpret_cast<const int32_t*>(dp + off_tok), ng, ne, act_buf, ex_scr_,
+                                               ex_rows_, stream);
     };
     // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
     const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
@@ -284,10 +304,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the CPU's share ran while the GPU works; its rows land in their rows
     if (cpu) join.now();
     if (reading) {
-        if (!tier_->await_reads(err)) return false;
-        tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_, /*reading=*/true);
-        join.tier = tier_.get();
-        join.now();
+        if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
     if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
@@ -578,10 +595,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     if (cpu) join.now();
     if (reading) {
-        if (!tier_->await_reads(err)) return false;
-        tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/true);
-        join.tier = tier_.get();
-        join.now();
+        if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
     if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
@@ -608,9 +622,14 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
         kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
     }
-    kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
-    kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
+    adapt(il, {{At::Gate, sh_g_}, {At::Up, sh_u_}}, x, T, 0, stream);
+    kernels::swiglu_clamped_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, (int64_t) nf * T, stream);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    if (touched(il, At::Down)) {
+        kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, T, nf, nf, stream);
+        adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);
+    }
+    adapt(il, {{At::DownAfter, out}}, out, T, 0, stream);
     return true;
 }
 

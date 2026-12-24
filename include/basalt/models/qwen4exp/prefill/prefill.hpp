@@ -134,20 +134,42 @@ public:
     /// Share Rank 0's gathered PLE host rows with Rank 1 so TP=2 never double-reads the PLE table from SSD.
     void set_tp_ple_share(TpPleShare* share);
 
+    /// Host-to-device copy rate in GB/s for pricing streamed KV history staging. When unset (or <= 0), `init` uses
+    /// the card's fixed driver link estimate (`device_rates`).
+    void set_link_gbps(double gbps);
+
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
     static void set_pinned_share(double share);
 
     /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
-    /// computes the rows of its own); before init, which sizes the buffers by it.  One card: every expert is routed
-    /// from a few hundred tokens on, so streaming them all costs the same as staging the routed ones and spares each
-    /// layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it keep the peer's share.
+    /// computes the rows of its own); before init, which sizes the buffers by it.
+    ///
+    /// Choosing it.  The two modes cost, for a chunk of T tokens:
+    ///   streamed:  t_s(T) = max(B / P, g * T + f)
+    ///              every expert not resident in VRAM crosses the link once per layer whatever T is (B bytes over a
+    ///              link of P bytes/s), and the fused v2 kernels compute them at g per token beside the copies
+    ///   staged:    t_r(T) ~= t_r(T0) + s * (T - T0)
+    ///              only the routed experts are copied and the CPU computes a share of them (cpu_share_now); the GPU
+    ///              runs MMQ on the rest.  At a few thousand tokens nearly every expert of a layer is routed
+    ///              anyway, so this saves link bytes only through the CPU's share, and its cost grows with T at a slope
+    ///              s set by the CPU, its RAM and MMQ - not by the link.
+    /// Streaming pays from the T where the staged cost reaches the streamed floor B / P:
+    ///   T* ~= T0 + (B / P - t_r(T0)) / s
+    /// B / P follows from the resident set and the link's probed speed; s and t_r(T0) must be measured.  The default is
+    /// the first measured chunk size past T*.  T* moves with B and P: a larger expert cache lowers B and T*, a slower
+    /// link raises B / P and T*, and a faster CPU or GPU MMQ lowers s and raises T*.
+    /// One card: every expert is routed from a few hundred tokens on, so streaming them all costs the same as staging
+    /// the routed ones and spares each layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it
+    /// keep the peer's share.
     static constexpr int64_t kStreamAllMinDefault = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
     /// One card on a slow link raises the size with the link's time per pass (load/helpers' stream_all_min_for_gbps),
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
+    static void set_adapted_experts(bool on);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
@@ -205,6 +227,9 @@ public:
     /// Off: the peer card's share (set_peer) is skipped, every expert of a chunk stays on this card - while the peer
     /// card runs a stage of the same prompt.
     void set_peer_share(bool on);
+    /// The adapter the next runs' tokens are read with (an index into the geometry's bank), -1: the base model.
+    void set_adapter(int adapter) { adapter_ = adapter; }
+    bool adapted_experts() const;
     /// The longest routed-only chunk whose rows of its experts the peer computes (0: no peer share).
     int64_t peer_routed_rows_max() const;
 
@@ -268,6 +293,7 @@ public:
 private:
     struct Run;
     friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
+    friend struct PrefillCancelStreamSyncTest;   // inspects history_copy directly for deterministic drain tests
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
@@ -275,6 +301,7 @@ private:
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    int adapter_ = -1;
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     std::vector<float*> df_taps_ring_;

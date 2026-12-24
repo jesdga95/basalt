@@ -35,7 +35,10 @@ struct X81 {
 };
 
 // The level (0..3) of weight w at quantization step sh.
-__device__ __forceinline__ int level(float w, float sh) { return min(3, max(0, (int) floorf(w / sh + 2.0f))); }
+__device__ __forceinline__ int level(float w, float sh) {
+    if (sh == 0.0f) return 2;   // A rounded-zero step reconstructs every level as zero.
+    return min(3, max(0, (int) floorf(w / sh + 2.0f)));
+}
 
 // One 32-weight group's scale: four levels with the scale (of a few candidates) that leaves the least squared error.
 // `sh` gets the step the levels are taken at; the result is the stored scale.  UNSHRINK: the stored scale is then
@@ -210,6 +213,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
         if (tid < 256) f.hist[tid] = 0;
         __syncthreads();
         const unsigned long long want = f.want;
+        const int need = f.need;   // snapshot before the histogram barrier and winning lane's update
         for (int i = tid; i < nc; i += 512) {
             const float2 c = __ldcg(&cand[i]);
             if (!(c.x > ninf && c.x >= m - kDelta)) continue;
@@ -227,7 +231,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
                 const int v = __shfl_up_sync(0xffffffffu, incl, o);
                 if (lane >= o) incl += v;
             }
-            const int need = f.need, excl = incl - s;
+            const int excl = incl - s;
             if (excl < need && incl >= need) {
                 int acc = excl, j = 0;
                 while (acc + b[j] < need) acc += b[j++];
@@ -354,6 +358,49 @@ __device__ __forceinline__ void pick(const Final& f, int n, int n_tiles, const i
         }
         *out_prob = bi < 0x7fffffff && sum > 0.0f ? 1.0f / sum : 1.0f;
     }
+}
+
+// pick<MAPPED, true> on one shard of a vocab-sharded head (warp 0, after f.ex holds the n listed rows' exact scores): the
+// same pick and the same sum, which stays relative to the shard's own best (with the pick's own term at least 1), as
+// the four 32-bit words of an MxScreenPartial {token, best exact score, the sum's reference (that score), the sum}.  No
+// valid pick (every listed exact score -inf or NaN): {0, -inf, -inf, 0}, an empty shard.
+template <bool MAPPED>
+__device__ __forceinline__ void pick_partial(const Final& f, int n, int n_tiles, const int32_t* __restrict__ map,
+                                             const float2* __restrict__ part, int4* __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    const float ninf = __int_as_float(0xff800000);
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    for (int c = lane; c < n; c += 32)
+        if (f.ex[c] > bv || (f.ex[c] == bv && f.list[c] < bi)) { bv = f.ex[c]; bi = f.list[c]; }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    float sum = 0.0f;
+    for (int t = lane; t < n_tiles; t += 32) {
+        const float2 p = __ldcg(&part[t]);
+        if (p.y > 0.0f) sum += p.y * __expf(p.x - bv);
+    }
+    for (int c = lane; c < n; c += 32) sum += __expf(f.ex[c] - bv) - __expf(f.lp[c] - bv);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane != 0) return;
+    if (bi == 0x7fffffff) {
+        *out = make_int4(0, __float_as_int(ninf), __float_as_int(ninf), 0);
+        return;
+    }
+    float one = 0.0f;   // the pick's own term is exactly 1
+    for (int c = 0; c < n; ++c) if (f.list[c] == bi) one = 1.0f;
+    sum = fmaxf(sum, one);
+    int32_t id = bi;
+    if constexpr (MAPPED) {
+        id = map[bi];
+        id = id < 0 ? 0 : id;
+    }
+    *out = make_int4(id, __float_as_int(bv), __float_as_int(bv), __float_as_int(sum));
 }
 
 // pick<MAPPED, true> on the whole block (every thread calls it, after f.ex holds the n listed rows' exact scores): the same

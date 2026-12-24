@@ -259,4 +259,58 @@ void test_select_long() {
     }
 }
 
+// The selection where the top bin with the k-th score holds more pools than the candidate buffer: rows of one repeated score
+// and rows of distinct scores, which have a single pool at the cut. The block scans of this path share their warp sums, and a
+// race between them depends on the warps' timing, so the same rows are launched many times, each time into cleared cells.
+void test_select_crowded_bin() {
+    const int rows = 512, NP = 16384, K = 511, P = 4, tail_n = 2, launches = 200;
+    const int cs = NP * P + 8;                // a wrong slot stays within its own row
+    const int seen = K * P + tail_n + 1;      // a row's cells, and the one behind them that stays clear
+    std::vector<float> s((size_t) rows * NP);
+    std::vector<int32_t> meta, ref((size_t) rows * seen, -1);
+    std::mt19937 gen(5);   // its own, so the tests after this one keep their inputs
+    std::uniform_real_distribution<float> in_bin(1.f, 1.2f);
+    for (int r = 0; r < rows; ++r) {
+        float* row = s.data() + (size_t) r * NP;
+        for (int p = 0; p < NP; ++p) row[p] = r % 2 ? in_bin(gen) : 1.f;
+        meta.insert(meta.end(), {NP, NP * P, tail_n});
+        std::vector<int> pick(NP);
+        for (int p = 0; p < NP; ++p) pick[(size_t) p] = p;
+        std::stable_sort(pick.begin(), pick.end(), [&](int x, int y) { return row[x] > row[y]; });
+        std::sort(pick.begin(), pick.begin() + K);
+        int32_t* want = ref.data() + (size_t) r * seen;
+        for (int i = 0; i < K * P; ++i) want[i] = pick[(size_t) (i / P)] * P + i % P;
+        for (int j = 0; j < tail_n; ++j) want[K * P + j] = NP * P + j;
+    }
+    float* ds = dev(s);
+    int32_t *dm = dev(meta), *dc = nullptr;
+    cudaMalloc(&dc, (size_t) rows * cs * 4);
+    std::vector<int32_t> got(ref.size());
+    int wrong = 0;
+    for (int it = 0; it < launches; ++it) {
+        cudaMemset(dc, 0xff, (size_t) rows * cs * 4);
+        idx_select_rows(ds, NP, dm, rows, K, P, dc, cs, nullptr);
+        cudaMemcpy2D(got.data(), (size_t) seen * 4, dc, (size_t) cs * 4, (size_t) seen * 4, rows, cudaMemcpyDeviceToHost);
+        wrong += got != ref;
+    }
+    cudaStream_t st;   // the microbench: launches back to back
+    cudaStreamCreate(&st);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    cudaEventRecord(e0, st);
+    for (int it = 0; it < launches; ++it) idx_select_rows(ds, NP, dm, rows, K, P, dc, cs, st);
+    cudaEventRecord(e1, st);
+    cudaEventSynchronize(e1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, e0, e1);
+    std::printf("%-30s %d of %d launches differ, %.1f us per %d rows x %d pools  %s\n", "idx_select crowded top bin", wrong, launches,
+                ms * 1000.f / launches, rows, NP, wrong ? "FAIL" : "equal");
+    failures += wrong > 0;
+    cudaFree(ds); cudaFree(dm); cudaFree(dc);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(st);
+}
+
 }  // namespace hy4flash_kernels_parity_detail

@@ -207,8 +207,10 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
     const NativeExpertLayout L = exl3_expert_layout(gu_type, d_type, n_embd, n_ff);
     const int gn = cpu::stq_pair_n(gu_type);
     const int dn = cpu::stq_pair_n(d_type);
-    const PairRow gpr = kPairRows[(gn - 24) / 2];
-    const PairRow dpr = kPairRows[(dn - 24) / 2];
+    // Direct host index, not pair_row(): pair_row() is __host__ __device__, and with a runtime rate its device
+    // form cannot read this internal-linkage table (nvcc: undefined in device code).
+    const PairRow gpr = kPairRows[(gn - cpu::kStqPairMinN) / 2];
+    const PairRow dpr = kPairRows[(dn - cpu::kStqPairMinN) / 2];
     Exl3ExpertDesc d{};
     d.vec_off = (uint32_t) (L.bytes - cpu::exl3_vec_bytes(n_embd, n_ff));
     d.up_off = (uint32_t) L.up_off;

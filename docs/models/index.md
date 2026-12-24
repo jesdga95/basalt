@@ -1,8 +1,12 @@
 # Models
 
+**Qwen3.6-35B-A3B is deprecated.** Default builds include its successor [Qwen4-35B-A3B](qwen4-35b-a3b.md).
+To run an existing Qwen3.6-35B-A3B pack, [build from source](../building.md#building-only-some-models) with `-DBASALT_MODELS=qwen35moe`.
+
 A model is one `.basalt` file, mixture-of-experts or dense. The server reads the architecture from the
 file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)).
-[models.json](models.json) lists the same models for programs to read. Each entry with a pack also has `recommend`, suggested
+[models.json](models.json) lists the same models for programs to read. Each entry with a pack lists in `packs` the file names
+of the packs published at `pack` (one per quantization, smallest first), and has `recommend`, suggested
 defaults for programs that write a config: `kv` is the `--kv` values to try in order, and `context` the `--max-context` the guide's
 setups use (never above `maxContext`; a card that holds less takes less). An entry may name a `successor`, the newer model that replaces this one; tools that suggest a model should prefer the successor when it runs. What each model supports:
 

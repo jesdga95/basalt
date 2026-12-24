@@ -43,7 +43,21 @@ struct Prefill::Impl {
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
-    cudaStream_t cs = nullptr, copy = nullptr;
+    cudaStream_t cs = nullptr, copy = nullptr, history_copy = nullptr;
+    cudaEvent_t stage_available = nullptr, stage_append_done = nullptr, history_done = nullptr;
+    bool history_busy = false;
+    double link_gbps = 0.0;                           // host-to-device rate (GB/s) from startup plan or device_rates
+    double card_bw_gbps = 0.0;                        // device memory bandwidth (GB/s) from device_rates
+    bool sync_history_copy(std::string& err) {
+        if (history_copy == nullptr) return true;
+        const cudaError_t st = cudaStreamSynchronize(history_copy);
+        history_busy = false;
+        if (st != cudaSuccess) {
+            err = std::string("prefill: history copy stream: ") + cudaGetErrorString(st);
+            return false;
+        }
+        return true;
+    }
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
@@ -64,7 +78,8 @@ struct Prefill::Impl {
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* gated = nullptr;
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
-    uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
+    uint16_t* yn = nullptr;   // the GDN norm's FP16 rows for a native out projection, or an adapter's step beside one
+    float* ad_z = nullptr;    // the adapter kernels' scratch; null without adapters
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm

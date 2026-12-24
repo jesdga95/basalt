@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -337,7 +338,7 @@ void full_session(int fmt, int mode, int experts) {
     }
     checkpoint.used = 17;
     checkpoints.push_back(std::move(checkpoint));
-    const ConversationView view{ids,images,checkpoints,true};
+    const ConversationView view{ids,images,checkpoints,0};
     SavedConversation a,b,restored;
     check(conversation_snapshot_save(a,view,ss,g,draft.state,err),"capture complete A");
     check(a.checkpoints[0].used == 17,"upstream checkpoint LRU stamp survives capture");
@@ -361,7 +362,7 @@ void full_session(int fmt, int mode, int experts) {
         const std::vector<ConversationCheckpoint> none;   // no checkpoint: the live state is stored
         auto disk_checks=checkpoints;
         disk_checks.push_back(a.live);
-        const ConversationView flat{ids,images,with_checks?disk_checks:none,true};
+        const ConversationView flat{ids,images,with_checks?disk_checks:none,0};
         SavedConversation whole;
         check(conversation_snapshot_save(whole,flat,ss,g,draft.state,err),"capture A for the disk tier");
         const std::string base=basalt::platform::temp_dir()+"/basalt-snapshot-disk-"+
@@ -382,7 +383,7 @@ void full_session(int fmt, int mode, int experts) {
             check(src.bytes()>0 && direct.write(src,err),"write from the session");
             check(direct.queued_bytes()==0,"a write from the session queues no image");
             std::vector<int32_t> p=ids; p.push_back(1);
-            const auto m=direct.best(p.data(),p.size(),images,true);
+            const auto m=direct.best(p.data(),p.size(),images, 0);
             check(m.tokens==(int64_t)ids.size(),"the written conversation matches");
             SavedConversation loaded;
             check(direct.load(m,loaded,err),"whole-image read of the session's write");
@@ -550,12 +551,16 @@ int main() {
             f.fill(13);
             ConversationKv a,b,restored;
             cuda_check(cudaDeviceSynchronize());
+            auto beats = progress().beats.load();
             check(conversation_kv_save(a,f.state,f.g,upto,index,err),"save A");
+            check(!upto || progress().beats.load() > beats + 1,"save reports progress across KV buffers");
             check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"size estimate equals snapshot payload");
             f.fill(177);
             check(conversation_kv_save(b,f.state,f.g,upto,index,err),"save B");
             check(upto==0 || !equal(a,b),"fixture changes state");
+            beats = progress().beats.load();
             check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"restore A over B");
+            check(!upto || progress().beats.load() > beats + 1,"restore reports progress across KV buffers");
             cuda_check(cudaDeviceSynchronize());
             check(conversation_kv_save(restored,f.state,f.g,upto,index,err),"read back restored A");
             check(equal(a,restored),"A/B/A byte-exact K/V and indexer state");

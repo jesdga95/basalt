@@ -78,6 +78,8 @@ void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32
             void* qr_q8_1, float* qr, float* q, void* stream);
 /// The two halves of q_path: the normed latent qr and its q8_1 rows, then the heads q from them.
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
+/// q_latent behind its product: qr's norm in place, and its q8_1 rows.
+void q_latent_norm(const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream);
 
@@ -109,7 +111,8 @@ struct MqaArgs {
     float scale = 0.044194174f;                        ///< 512^-0.5
     const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
-    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
+    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied (may be null if xq_out set)
+    void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
 };
 
 /// Floats of workspace sparse_mqa needs.
@@ -141,7 +144,8 @@ struct MqaBatchArgs {
     const float* sinks = nullptr;                      ///< [64]
     const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (inverse RoPE)
     RopeTable rope;
-    float* out = nullptr;                              ///< [n_rows][64][512]
+    float* out = nullptr;                              ///< [n_rows][64][512] (may be null if xq_out set)
+    void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
     MqaBatchSeg seg[kAttnMaxRows];
     uint8_t row_seg[kAttnMaxRows] = {};
     uint8_t row_local[kAttnMaxRows] = {};
@@ -167,5 +171,8 @@ size_t attn_out_scratch_floats(int n_tokens);
 /// `oa_scratch`: attn_out_scratch_floats.
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream);
+/// Same as attn_out when `attn_q8` already holds the Q8_1 rows of `attn` (may alias `xq_scratch`).
+void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+                 float* out, void* stream);
 
 }  // namespace basalt::models::deepseek41
