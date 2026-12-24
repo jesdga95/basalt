@@ -2,6 +2,7 @@
 // drafter's geometry (5120 -> 2304 -> 5120 MXFP4 or IQ2_XXS experts, 512-wide latents, a 129280-row rank-256 Markov table), with
 // a microbench line for the expert kernels; and a drafter that keeps some experts computes what the whole one does on them.
 #include "dspark_parity_util.hpp"
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/ggml/ggml.h"
@@ -67,28 +68,12 @@ std::vector<uint8_t> random_mxfp4(std::mt19937& rng, size_t rows, int n_in) {
     return w;
 }
 
-// fp16 bits as a float (normal and zero values).
-float half_bits(uint16_t h) {
-    const uint32_t e = (h >> 10) & 31, m = h & 1023, sign = (uint32_t) (h >> 15) << 31;
-    uint32_t bits = sign;
-    if (e) bits |= ((e + 112) << 23) | (m << 13);
-    else if (m) {   // subnormal
-        int k = 0;
-        uint32_t mm = m;
-        while (!(mm & 1024)) { mm <<= 1; ++k; }
-        bits |= ((uint32_t) (113 - k) << 23) | ((mm & 1023) << 13);
-    }
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
 // The values q8_1 blocks (fp16 scale and sum, 32 int8) stand for.
 std::vector<float> q8_1_values(const std::vector<uint8_t>& q, size_t n) {
     std::vector<float> v(n);
     for (size_t b = 0; b < n / 32; ++b) {
         const uint8_t* blk = &q[b * 36];
-        const float d = half_bits((uint16_t) (blk[0] | blk[1] << 8));
+        const float d = basalt::fp16_to_fp32(basalt::read_u16(blk));
         for (int i = 0; i < 32; ++i) v[b * 32 + i] = d * (float) (int8_t) blk[4 + i];
     }
     return v;
