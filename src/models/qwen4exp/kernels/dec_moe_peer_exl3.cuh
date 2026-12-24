@@ -18,9 +18,13 @@ namespace {
 
 // The EXL3 and STQ-PAIR1 types a layer's experts can have (one codebook per layer, uniform rates).
 __device__ __forceinline__ bool dm_exl3_pair_type(int t) {
-    return t >= cpu::kStqPairTypeBase && t <= cpu::kStqPairTypeBase + (cpu::kStqPairMaxN - cpu::kStqPairMinN) / 2;
+    return (t >= cpu::kStqPairTypeBase && t <= cpu::kStqPairTypeBase + (cpu::kStqPairMaxN - 24) / 2) ||
+           (t >= cpu::kStqPairExtTypeBase && t < cpu::kStqPairExtTypeBase + cpu::kStqPairExtCount);
 }
-__device__ __forceinline__ int dm_exl3_pair_n(int t) { return cpu::kStqPairMinN + 2 * (t - cpu::kStqPairTypeBase); }
+__device__ __forceinline__ int dm_exl3_pair_n(int t) {
+    if (t >= cpu::kStqPairExtTypeBase) return cpu::kStqPairMinN + 2 * (t - cpu::kStqPairExtTypeBase);
+    return 24 + 2 * (t - cpu::kStqPairTypeBase);
+}
 __device__ __forceinline__ int dm_exl3_k2(int t) {
     if (t < cpu::kExl3TypeBase + 2 || t > cpu::kExl3TypeBase + 16) return 0;
     const int k2 = t - cpu::kExl3TypeBase;

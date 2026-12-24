@@ -392,7 +392,7 @@ void exl3_peer_checks(bool bench) {
     std::printf("EXL3 peer parity: %d device(s)\n", ndev);
     std::mt19937 rng(0xE713);
     const auto exl3_type = [](int k2) { return cpu::kExl3TypeBase + k2; };
-    const auto pair_type = [](int n) { return cpu::kStqPairTypeBase + (n - cpu::kStqPairMinN) / 2; };
+    const auto pair_type = [](int n) { return cpu::stq_pair_type_from_n(n); };
 
     const int dev = 0;   // the peer kernel runs on the card it is given; device 0 is always present
     // A3B geometry (2048 x 512): the packed EXL3 6-bit rate, a narrow and a wide pair rate, and the other mul1 rates
@@ -409,7 +409,7 @@ void exl3_peer_checks(bool bench) {
             std::snprintf(lab, sizeof lab, "EXL3 k2=%d 2048x512", k2);
             one_case(dev, lab, H, FF, exl3_type(k2), exl3_type(k2), 3, 8, spec3(), 4, rng);
         }
-        for (int n : {24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64}) {
+        for (int n : {16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64}) {
             char lab[64];
             std::snprintf(lab, sizeof lab, "PAIR1 n=%d 2048x512", n);
             one_case(dev, lab, H, FF, pair_type(n), pair_type(n), 3, 8, spec3(), 4, rng);
