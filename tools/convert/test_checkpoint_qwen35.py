@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_qwen35 as Q  # noqa: E402
+import checkpoint_qwen35moe as M  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelFile  # noqa: E402
@@ -69,7 +70,7 @@ def q8_values(blob: bytes, rows: int, cols: int):
 class Fixture:
     """Writes the checkpoint and keeps the values it holds."""
 
-    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False):
+    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False, v_heads: int = S.GDN_V_HEADS):
         self.ct = ct                            # compressed-tensors: every projection NVFP4, the head BF16
         self.rng = np.random.default_rng(7)
         self.v: dict[str, np.ndarray] = {}      # BF16 / F32 tensors as float32
@@ -78,6 +79,8 @@ class Fixture:
         self.tens: dict = {}
         r = self.rng
         HD = 128 if ct else globals()["HD"]      # NVFP4 planes need the k / v rows in 128s
+        value = v_heads * S.GDN_HEAD
+        qkv = S.GDN_QK_ROWS + value
         P = "model.language_model."
         L0, L1, M = P + "layers.0.", P + "layers.1.", "mtp.layers.0."
         self.bf(P + "embed_tokens.weight", (VOCAB, H))
@@ -88,17 +91,17 @@ class Fixture:
             self.fp4w("lm_head.weight", VOCAB, H)
         self.bf(L0 + "input_layernorm.weight", (H,))
         self.bf(L0 + "post_attention_layernorm.weight", (H,))
-        self.proj(L0 + "linear_attn.in_proj_qkv.weight", (QKV, H))
-        self.proj(L0 + "linear_attn.in_proj_z.weight", (VALUE, H))
-        self.proj(L0 + "linear_attn.out_proj.weight", (H, VALUE))
+        self.proj(L0 + "linear_attn.in_proj_qkv.weight", (qkv, H))
+        self.proj(L0 + "linear_attn.in_proj_z.weight", (value, H))
+        self.proj(L0 + "linear_attn.out_proj.weight", (H, value))
         for n in ("in_proj_a", "in_proj_b"):
             if ct:
-                self.fp4w(L0 + f"linear_attn.{n}.weight", 48, H)
+                self.fp4w(L0 + f"linear_attn.{n}.weight", v_heads, H)
             else:
-                self.bf(L0 + f"linear_attn.{n}.weight", (48, H))
-        self.bf(L0 + "linear_attn.A_log", (48,))
-        self.bf(L0 + "linear_attn.dt_bias", (48,))
-        self.bf(L0 + "linear_attn.conv1d.weight", (QKV, 1, 4))
+                self.bf(L0 + f"linear_attn.{n}.weight", (v_heads, H))
+        self.bf(L0 + "linear_attn.A_log", (v_heads,))
+        self.bf(L0 + "linear_attn.dt_bias", (v_heads,))
+        self.bf(L0 + "linear_attn.conv1d.weight", (qkv, 1, 4))
         self.bf(L0 + "linear_attn.norm.weight", (128,))
         for n, rows, cols in (("gate_proj", FF, H), ("up_proj", FF, H), ("down_proj", H, FF)):
             self.fp4w(L0 + f"mlp.{n}.weight", rows, cols)
@@ -153,7 +156,8 @@ class Fixture:
             self.tens[k] = v
         write_safetensors(d / "model-00001-of-00001.safetensors", self.tens)
         cfg = {"architectures": ["Qwen3_5ForConditionalGeneration"], "image_token_id": 11, "video_token_id": 10,
-               "vision_start_token_id": 15, "text_config": dict(TEXT_CONFIG, head_dim=HD), "vision_config": VISION_CONFIG}
+               "vision_start_token_id": 15, "text_config": dict(TEXT_CONFIG, head_dim=HD, linear_num_value_heads=v_heads),
+               "vision_config": VISION_CONFIG}
         (d / "config.json").write_text(json.dumps(cfg))
         (d / "generation_config.json").write_text(json.dumps({"top_k": 20, "top_p": 0.95, "temperature": 0.6}))
         (d / "README.md").write_text("---\nlicense: apache-2.0\nbase_model:\n- Qwen/Qwen3.8-27B\n---\n# card\n")
@@ -576,17 +580,25 @@ def nvfp4_dequant(codes: np.ndarray, sc: np.ndarray) -> np.ndarray:
     return v * np.repeat(E4M3[sc], 16, axis=1)
 
 
+def gdn_order(v_heads: int):
+    """The checkpoint index of each GGUF qkv row and of each value channel."""
+    value = v_heads * S.GDN_HEAD
+    return S.gdn_index(S.GDN_QK_ROWS + value, S.GDN_QK_ROWS, v_heads), S.gdn_index(value, 0, v_heads)
+
+
 @needs_regex
 class Qwen35CompressedTensorsTest(unittest.TestCase):
     """The compressed-tensors checkpoint: GDN, attention and MLP projections move as planes with 1 / weight_global_scale,
     the a / b projections become BF16 of their values, the BF16 head is rounded to NVFP4 (--head nvfp4)."""
+
+    V_HEADS = 48
 
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         t = Path(cls.tmp.name)
         (t / "ck").mkdir()
-        cls.fx = Fixture(t / "ck", ct=True)
+        cls.fx = Fixture(t / "ck", ct=True, v_heads=cls.V_HEADS)
         out = t / "x.basalt"
         r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--out", str(out),
                             "--head", "nvfp4", "--workers", "2"], capture_output=True, text=True)
@@ -614,9 +626,10 @@ class Qwen35CompressedTensorsTest(unittest.TestCase):
 
     def test_projections_as_planes(self):
         L0, L1 = "model.language_model.layers.0.", "model.language_model.layers.1."
-        self.check_planes("blk.0.attn_qkv.weight", L0 + "linear_attn.in_proj_qkv.weight", rows=S.gdn_index(QKV, S.GDN_QK_ROWS))
-        self.check_planes("blk.0.attn_gate.weight", L0 + "linear_attn.in_proj_z.weight", rows=S.gdn_index(VALUE, 0))
-        self.check_planes("blk.0.ssm_out.weight", L0 + "linear_attn.out_proj.weight", cols=S.gdn_index(VALUE, 0))
+        qkv, value = gdn_order(self.V_HEADS)
+        self.check_planes("blk.0.attn_qkv.weight", L0 + "linear_attn.in_proj_qkv.weight", rows=qkv)
+        self.check_planes("blk.0.attn_gate.weight", L0 + "linear_attn.in_proj_z.weight", rows=value)
+        self.check_planes("blk.0.ssm_out.weight", L0 + "linear_attn.out_proj.weight", cols=value)
         for hf, g in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
             self.check_planes(f"blk.1.{g}.weight", L1 + f"self_attn.{hf}.weight")
         for l in (0, 1):
@@ -628,7 +641,7 @@ class Qwen35CompressedTensorsTest(unittest.TestCase):
         L = "model.language_model.layers.0.linear_attn."
         for hf, g in (("in_proj_a", "ssm_alpha"), ("in_proj_b", "ssm_beta")):
             codes, sc, gs = self.fx.fp4[L + hf + ".weight"]
-            x = (nvfp4_dequant(codes, sc) / np.float64(gs))[S.gdn_block_source()]
+            x = (nvfp4_dequant(codes, sc) / np.float64(gs))[S.gdn_block_source(self.V_HEADS)]
             got = self.p.bf16(f"blk.0.{g}.weight").astype(np.float64)
             self.assertEqual(self.p.meta["tensors"][f"blk.0.{g}.weight"]["type"], "BF16")
             # to nearest: within half a BF16 step (8 significant bits)
@@ -741,8 +754,24 @@ class Qwen35RefusalTest(unittest.TestCase):
             self.plan(edit=lambda c: c["text_config"].update(num_experts=8))
 
     def test_other_gdn_geometry(self):
-        with self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
-            self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=32))
+        for key, n in (("linear_num_value_heads", 16), ("linear_num_value_heads", 64), ("linear_num_key_heads", 8)):
+            with self.subTest(key=key, n=n), self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
+                self.plan(edit=lambda c: c["text_config"].update({key: n}))
+
+    def test_moe_checkpoint_with_48_value_heads(self):
+        # the qwen35moe plan takes 32 value heads only
+        shapes = {k: s for k, s in zip(M.EXPERT_KEYS, ((4, 2 * FF, H), (4, H, FF)))}
+        extra = {prefix + k: ("BF16", s, bytes(2 * int(np.prod(s))))
+                 for prefix in (f"{M.LAYER_PREFIX}0.", f"{M.LAYER_PREFIX}1.", M.MTP_PREFIX) for k, s in shapes.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            Fixture(d, extra)
+            cfg = json.loads((d / "config.json").read_text())
+            cfg["text_config"].update(model_type=M.MoePlan.TEXT_TYPE, num_experts=4, num_experts_per_tok=1,
+                                      moe_intermediate_size=FF, shared_expert_intermediate_size=FF)
+            (d / "config.json").write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
+                M.MoePlan(C.Checkpoint(d))
 
     def test_wrong_model_type(self):
         with self.assertRaisesRegex(S.ConvertError, "qwen3_5_text"):

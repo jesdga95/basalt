@@ -67,7 +67,7 @@ class MoePlan(Q.Plan):
     ARCH = ARCH
     TEXT_TYPE = "qwen3_5_moe_text"
     RULES = MOE_RULES
-    V_HEADS = 32
+    ALLOWED_V_HEADS = (32,)
     DENSE = False
 
     def keys(self, ck):
