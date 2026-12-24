@@ -53,6 +53,11 @@ int dense_tc_pair_mask();
 bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream);
+struct DenseSkMmaPlan {
+    int bm = 0, bn = 0, st = 0;   // zero when falling back to dense_sk<1..8>
+};
+/// The wide MMA tile (BM, BN, ST) dense_sk picks for this shape, alignment, and SM count.
+DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms) noexcept;
 
 /// Wide-window Q8_0 projections (dense_sk_q8.cu; past eight tokens on tensor cores): matches dense_tc's layout tree
 /// bit for bit.  w1 null: one matrix.
