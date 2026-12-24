@@ -263,11 +263,11 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan)
     int most_early = 0;
     wg::plan_device(plan);
     for (const int64_t K : {(int64_t) 2048, (int64_t) 9984}) {   // the attention's output, the MLP's down
-        uint8_t* w[2];
-        void* act[2];
-        float *y[2], *x[2], *nw[2], *next[2];
-        uint16_t* out[2];
-        uint32_t* ready[2];
+        uint8_t* w[2] = {};
+        void* act[2] = {};
+        float *y[2] = {}, *x[2] = {}, *nw[2] = {}, *next[2] = {};
+        uint16_t* out[2] = {};
+        uint32_t* ready[2] = {};
         wg::Workspace ws[2];
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> h_x((size_t) kMost * kWidth), h_a((size_t) kMost * K), h_w(kWidth);
