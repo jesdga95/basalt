@@ -188,9 +188,11 @@ void dfly_finish_flags(program::CommonOptions& o) {
     // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
     // prompt lookup (suffix_draft) can fill up to kDflyMaxWindow rows even when the pack carries no drafter
     if (!o.spec_given) {
-        const Json* meta = drafter ? file.meta().get("dfly2") : nullptr;
-        const int block = meta && meta->get("logit_correction_rank") ? kDflyMaxDrafts + 1 : kDflyBlock;
-        o.spec = o.suffix_draft > 0 ? kDflyMaxWindow : (drafter ? block : 0);
+        o.spec = o.suffix_draft > 0 ? kDflyMaxWindow : 0;
+        if (drafter && o.suffix_draft <= 0) {
+            const Json* meta = file.load_meta(err) ? file.meta().get("dfly2") : nullptr;
+            o.spec = meta && meta->get("logit_correction_rank") ? kDflyMaxDrafts + 1 : kDflyBlock;
+        }
         if (opened && !drafter)
             basalt::log::info("basalt hy4flash", "no dfly section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
     }

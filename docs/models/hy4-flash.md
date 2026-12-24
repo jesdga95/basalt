@@ -166,7 +166,10 @@ refused with the modes it runs.
 ## Drafting
 
 Hy4.1-flash uses DFly2.1. It drafts up to seven tokens starting at the anchor, with an eight-token verification
-window. Three gates mix the same projection into the first three rows. At each step a rank-128 correction,
+window. With `--suffix-draft 0`, the default window is still eight rows for DFly2.1 and six for DFly2.
+Use `--spec 6` to cap DFly2.1 at five drafts plus the anchor.
+
+Three gates mix the same projection into the first three rows. At each step a rank-128 correction,
 scaled for that slot, changes the vocabulary scores before greedy selection. Confidence uses both the hidden
 row and the scaled correction. Once the first slot passes the confidence check, DFly2.1 scores the full
 vocabulary for all requested rows together. It applies corrections in order because each one uses the
