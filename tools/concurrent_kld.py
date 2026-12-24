@@ -12,7 +12,8 @@ tool owns the suite and the numbers so arms stay comparable.
     python3 tools/concurrent_kld.py report --base DIR --arm NAME=DIR [--arm NAME=DIR ...]
 
 rows.tsv columns follow tools/ppl_gate.py: chunk, pos, token, nll, base nll, kld,
-same-top1, top1, -, |dlogp|.
+same-top1, top1, base top1, |dlogp|. Repeated passes pair in order, and a pair whose
+token, base nll or base top1 differs stops the report.
 """
 
 import argparse
@@ -20,6 +21,8 @@ import json
 import random
 import sys
 from pathlib import Path
+
+from ppl_gate import paired_keys, read_rows
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -75,17 +78,6 @@ def build_suite(window, seed, per_kind=4):
     return suite
 
 
-def read_rows(path):
-    rows = {}
-    with open(path) as fh:
-        for line in fh:
-            f = line.rstrip("\n").split("\t")
-            if len(f) < 10:
-                continue
-            rows[(int(f[0]), int(f[1]))] = f
-    return rows
-
-
 def stats(rows):
     klds = sorted(float(f[5]) for f in rows.values())
     n = len(klds)
@@ -107,7 +99,7 @@ def report(base_dir, arms):
     for name, directory in arms:
         rows = read_rows(Path(directory) / "rows.tsv")
         entry = stats(rows)
-        common = sorted(set(base) & set(rows))
+        common = paired_keys(base, rows)
         if entry is not None and common:
             entry["paired_rows"] = len(common)
             entry["paired_dkld_mean"] = sum(

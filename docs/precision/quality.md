@@ -104,7 +104,8 @@ for quick checks and reproducing those numbers.
 - **Paired report:** `tools/concurrent_kld.py suite OUT.json` writes the fixed-window manifest (the bench fixtures plus
   degenerate controls, deterministic by seed), and `concurrent_kld.py report --base DIR --arm NAME=DIR` summarises each arm's
   `rows.tsv` paired against the base run on their common rows (the paired row count, the mean paired |ΔKLD| and the identical-row
-  percentage beside each arm's own summary).
+  percentage beside each arm's own summary). Repeated passes pair in order. The report and `ppl_gate.py --diff` stop when a
+  pair has another target token or another reference.
 
 ### The BF16 reference
 

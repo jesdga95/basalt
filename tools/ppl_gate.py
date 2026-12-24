@@ -189,12 +189,35 @@ def carryover(rows_path: str, repeat: int) -> str:
             f"previous one's caches")
 
 
+def read_rows(path) -> dict[tuple[int, int, int], list[str]]:
+    """Rows by (chunk, pos, pass). The file is append-written, so a repeated (chunk, pos) is the next pass."""
+    rows, seen = {}, Counter()
+    with open(path) as fh:
+        for line in fh:
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 10:
+                continue
+            key = int(f[0]), int(f[1])
+            rows[(*key, seen[key])] = f
+            seen[key] += 1
+    return rows
+
+
+def paired_keys(a: dict, b: dict) -> list[tuple[int, int, int]]:
+    """The rows two runs share. Refuses runs that scored another target or used another reference."""
+    keys = sorted(set(a) & set(b))
+    for k in keys:
+        x, y = a[k], b[k]
+        # the reference NLL is quantised far more coarsely than 1e-5, which only allows for float rounding
+        if x[2] != y[2] or x[8] != y[8] or not math.isclose(float(x[4]), float(y[4]), rel_tol=0, abs_tol=1e-5):
+            sys.exit(f"chunk {k[0]} pos {k[1]} pass {k[2] + 1}: the runs differ in target or reference "
+                     f"(target {x[2]} / {y[2]}, reference nll {x[4]} / {y[4]}, reference top-1 {x[8]} / {y[8]})")
+    return keys
+
+
 def diff(pa: str, pb: str) -> str:
-    def load(p):
-        with open(p) as fh:
-            return {(f[0], f[1]): f for f in (l.rstrip("\n").split("\t") for l in fh) if len(f) >= 10}
-    a, b = load(pa), load(pb)
-    keys = sorted(set(a) & set(b), key=lambda k: (int(k[0]), int(k[1])))
+    a, b = read_rows(pa), read_rows(pb)
+    keys = paired_keys(a, b)
     if not keys:
         return "no common rows"
     def row_same(k):
@@ -206,7 +229,7 @@ def diff(pa: str, pb: str) -> str:
     first = next((k for k in keys if not row_same(k)), None)
     return (f"rows {len(keys)}: identical {same} ({100.0 * same / len(keys):.2f}%), same top-1 {top}, "
             f"max |dNLL| {dn:.6f}, max |dKLD| {dk:.6f}, first difference "
-            f"{'none' if first is None else 'chunk %s pos %s' % first}")
+            f"{'none' if first is None else 'chunk %d pos %d pass %d' % (*first[:2], first[2] + 1)}")
 
 
 def gpu_count() -> int:
