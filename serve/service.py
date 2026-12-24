@@ -86,6 +86,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                 if 1 < len(seq) <= 4:
                     sampling["think_close_seq"] = ",".join(str(i) for i in seq)
         parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
+        if force and hasattr(parser, "set_forced_opening"):
+            parser.set_forced_opening(force)
         declared = [t.get("name") for t in tools or [] if t.get("name")]
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
