@@ -357,9 +357,9 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        const unsigned prior = atomicAdd(&done[t], 1u);
-        last = prior == (unsigned) (n_blocks - 1);
-        if (last) done[t] = 0u;              // every block of the row has counted: ready for the next launch
+        // Wrap in the arrival itself. The winner fences before reading the lists.
+        const unsigned limit = (unsigned) n_blocks - 1;
+        last = atomicInc(&done[t], limit) == limit;
     }
     __syncthreads();
     if (!last) return;

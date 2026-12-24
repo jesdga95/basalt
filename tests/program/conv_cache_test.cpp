@@ -92,7 +92,7 @@ int run_conv_cache_test() {
         check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() &&
               bytes == copied.bytes() && bytes == cache.bytes(),
               "the park fits the copy budget despite spare live chain capacity");
-        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, true);
+        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, 0);
         check(!match.live && match.tokens == 2, "a parked turn still matches its continuation");
         if (cache.size()) {
             auto image = cache.take(0);
@@ -168,6 +168,18 @@ int run_conv_cache_test() {
         check(r.first == 2 && r.second == 0, "only roots left: the least recently used root");
         const auto e = pool_victim({{}, {}});
         check(e.first == 2, "every chain empty: none");
+    }
+    {
+        const uint64_t stamps[]{3, 1, 2, 4};
+        check(eviction_victim(stamps, 4, 3, 1, 0) == 2,
+              "the system root and an earlier anchor survive while turn ends rotate");
+        check(eviction_victim(stamps, 4, 2, 1, 0) == 2,
+              "a two-checkpoint budget still protects the declared system root");
+        const uint64_t two[]{1, 2, 3};
+        check(eviction_victim(two, 3, 2, 1, 0) == 0,
+              "a two-checkpoint budget gives the system root priority over the early anchor");
+        check(pool_victim({{1, 0, 3}, {2}}, {1, 0}) == std::pair<size_t, size_t>{0, 0},
+              "global pool pressure evicts an early anchor before a declared system root");
     }
     {
         const uint64_t mib = 1ull << 20;

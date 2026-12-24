@@ -64,6 +64,22 @@ def qwen_kv_bytes(basalt, model, env, resident, slots=1):
     return sum(c["kv"]["bytes"] for c in p["memory"]["cards"])
 
 
+def check_qwen_cache(basalt, model, env):
+    # Asking for the automatic count should cost the same bytes, including on a mixed-size pack.
+    args = ("--gpu", "0", "--kv", "int8", "--spec", "0", "--max-context", "4096")
+    auto, _ = plan(basalt, model, env, *args)
+    expected = auto["memory"]["cards"][0]["experts"]
+    if not expected["count"]:
+        return
+    exact, _ = plan(basalt, model, env, *args, "--expert-cache", str(expected["count"]))
+    card = exact["memory"]["cards"][0]
+    actual = card["experts"]
+    # Free memory and the verify workspace can change between the two probes.
+    room = card["free"] - card["reserve"] - card["used"] + actual["bytes"]
+    if room >= expected["bytes"] and any(actual[k] != expected[k] for k in ("count", "bytes")):
+        raise SystemExit(f"FAIL {model}: explicit cache {actual} differs from automatic cache {expected}")
+
+
 def main():
     if len(sys.argv) < 4:
         print("no pack given", file=sys.stderr)
@@ -107,6 +123,7 @@ def main():
             else:
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
                 if sparse["arch"] == "qwen4exp":
+                    check_qwen_cache(basalt, copy, env)
                     args = ("--gpu", "0", "--kv", "k8v4", "--spec", "0", "--max-context", "262144", "--kv-resident")
                     unstreamed, _ = plan(basalt, copy, env, *args, "0")
                     if unstreamed["memory"] is None:
