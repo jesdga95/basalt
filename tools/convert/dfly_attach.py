@@ -2,8 +2,8 @@
 
 FILE holds the drafter's BF16 tensors (`model.dfly_layers.*`, 87 for DFly2 or 91 for DFly2.1) in the last shard of
 Hy4-flash or Hy4.1-flash, or an extracted side file. It is stored whole; meta.dfly2 records where each tensor
-lies (offsets from the start of the section), the drafter's settings from the pack's own meta.hf_config (config.json
-`dfly_*` keys) and the shapes the engine checks. Tensors of the file that are not the drafter's are left unread.
+lies (offsets from the start of the section), the drafter's settings and the shapes the engine checks. With
+--hf-dir the matching BF16 shard's config supplies the head settings. The target's meta.hf_config stays intact.
 Like --dspark: no other section moves, and --roll-back restores the pack bit for bit.
 """
 from __future__ import annotations
@@ -134,6 +134,27 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
     }
 
 
+def shared_head_config(path: Path, target: dict) -> dict:
+    """An INT4 target may describe its own FP8 drafter head. Check the BF16 donor before using its shared head."""
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        die(f"{path}: {e}")
+    for config in (cfg, target):
+        if not isinstance(config, dict) or not isinstance(config.get("text_config", {}), dict):
+            die("DFly2.1 needs a target and donor config with text settings")
+    donor = {**cfg.get("text_config", {}), **cfg}
+    base = {**target.get("text_config", {}), **target}
+    if donor.get("dfly_enable_logit_correction") is not True or donor.get("dfly_has_own_lm_head") is not False:
+        die(f"{path}: --dfly --into with --hf-dir needs the shared-head DFly2.1 checkpoint")
+    keys = {k for k in donor.keys() | base.keys() if k.startswith("dfly_")}
+    keys -= {"dfly_has_own_lm_head", "dfly_lm_head_provenance"}
+    for key in sorted(keys | {"hidden_size", "vocab_size", "tie_word_embeddings"}):
+        if type(donor.get(key)) is not type(base.get(key)) or donor.get(key) != base.get(key):
+            die(f"{path}: drafter and target disagree on {key}")
+    return cfg
+
+
 def add_dfly(a, source_record=None) -> None:
     """--dfly with --into: the drafter joins a pack that exists, whose other sections stay where and as they are."""
     from model_file import ModelFile, append_section
@@ -149,7 +170,13 @@ def add_dfly(a, source_record=None) -> None:
         die(f"{pack} is no hy4flash pack")
     if SECTION in m.names() or meta.get("dfly2"):
         die(f"{pack} has a drafter already")
-    meta["dfly2"] = dfly_record(src, meta.get("hf_config"))
+    config = meta.get("hf_config")
+    if getattr(a, "hf_dir", None):
+        path = Path(a.hf_dir) / "config.json"
+        config = shared_head_config(path, config)
+        if source_record is not None:
+            meta.setdefault("sources", []).append({**source_record(path), "path": "dfly/config.json"})
+    meta["dfly2"] = dfly_record(src, config)
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     try:

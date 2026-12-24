@@ -110,6 +110,29 @@ class DflyAttachTest(unittest.TestCase):
         write()
         rec = dfly_attach.dfly_record(self.st, cfg)
         self.assertEqual((rec["logit_correction_rank"], rec["vocab_size"], len(rec["tensors"])), (128, 120832, 91))
+        # The INT4 target's original drafter has a separate head. An explicit matching
+        # BF16 config lets the replacement use the target head without rewriting hf_config.
+        target = dict(cfg, dfly_has_own_lm_head=True, dfly_lm_head_provenance={"mode": "fp8"})
+        self.pack = self.t / "int4.basalt"
+        writer = ModelWriter(str(self.pack))
+        writer.add_bytes("meta", json.dumps({"arch": "hy4flash", "hf_config": target}).encode())
+        writer.close()
+        with self.assertRaisesRegex(SystemExit, "dfly_has_own_lm_head"):
+            dfly_attach.add_dfly(self.args())
+        path = self.t / "config.json"
+        args = self.args(hf_dir=str(self.t))
+        for key, value in (("dfly_target_kv_layers", [1, 2, 3, 4, 5]), ("dfly_mask_token_id", 0),
+                           ("vocab_size", 42), ("dfly_has_own_lm_head", True)):
+            path.write_text(json.dumps({**cfg, key: value}))
+            with self.assertRaisesRegex(SystemExit, "disagree|shared-head"):
+                dfly_attach.add_dfly(args)
+        self.assertFalse((self.t / "undo").exists())
+        path.write_text(json.dumps(cfg))
+        dfly_attach.add_dfly(args, convert.source_record)
+        meta = json.loads(ModelFile(str(self.pack)).read("meta"))
+        self.assertEqual(meta["hf_config"], target)
+        self.assertEqual(meta["dfly2"], rec)
+        self.assertEqual([s["path"] for s in meta["sources"]], ["dfly/config.json", self.st.name])
         fallback = dict(cfg, dfly_use_mtp_fuse012=True)
         for key in ("dfly_mtp_fusion", "dfly_enable_hidden_correction", "dfly_confidence_head_with_lc"):
             del fallback[key]

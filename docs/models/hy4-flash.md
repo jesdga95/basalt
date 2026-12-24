@@ -10,7 +10,19 @@ and matching `--hf-dir`. To include DFly2.1, pass `--dfly` the last shard of
 [Tencent's checkpoint](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff),
 `model-00132-of-00132.safetensors`. Omit it for a target-only pack. The converter recognizes a `Hy4.1-flash`
 prefix in the GGUF name or filename. For generic names set `--name` explicitly. Full-model inference and image
-processing have yet to be validated.
+processing with the native NVFP4 pack have yet to be validated.
+
+For a target-only Hy4.1 INT4 pack whose config describes a separate FP8 drafter head, use the BF16
+checkpoint's shared-head drafter instead. Set `HF` to the BF16 checkpoint directory. This changes the
+pack in place, so use a working copy. Keep the undo directory for rollback.
+
+```sh
+python3 tools/convert/convert.py --into Hy4.1-INT4-copy.basalt --undo-dir undo-dfly21 \
+  --dfly "$HF/model-00132-of-00132.safetensors" --hf-dir "$HF"
+```
+
+The converter compares the target and donor drafter settings, allowing the head and its provenance
+to differ. It preserves the original target config. The standalone FP8 drafter head remains unsupported.
 
 To save intermediate disk space during `--nvfp4` conversion, the BF16 GGUF can omit **all** routed expert
 matrices. Keep the routers and shared experts. Pass the original BF16 checkpoint as `--hf-dir` for both
