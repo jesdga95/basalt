@@ -467,12 +467,11 @@ void bench_mla() {
         }
         cudaFree(cache);
     }
-    // attention: SWA (64 heads, 512 cells) and sparse (32 heads, 2,048 cells; and 100 at a short context), BF16 rows
+    // SWA uses an FP16 ring. Sparse attention visits the same n cells in a permuted order for each query.
     for (auto [heads, n, ring] : {std::tuple<int, int, int>{64, 512, 520}, {32, 2048, 0}, {32, 100, 0}}) {
         MlaArgs a;
         a.heads = heads;
-        const int W = a.rank + a.rope, cap = 20000, stride = 2056;
-        const int ncopies = (int) (pool / ((size_t) cap * W * 2));
+        const int W = a.rank + a.rope, cap = ring ? ring : n, stride = 2056;
         float *qc = dev(randn((size_t) 8 * heads * W, 0.3f)), *sk = dev(randn(heads)), *lat = devf((size_t) 8 * heads * a.rank);
         std::vector<int32_t> firsts(8), counts(8, n), cl((size_t) 8 * stride);
         for (int t = 0; t < 8; ++t) {
@@ -491,16 +490,28 @@ void bench_mla() {
             rs.cells = dl;
             rs.cells_stride = stride;
         }
-        for (int T : {1, 2, 6}) {
-            const double u = timed(200, [&](int i) {
-                mla_attend(qc, (const uint16_t*) (wp + (size_t) (i % ncopies) * cap * W * 2), rs, T, sk, a, ring, maxc, work, lat, st);
-            });
-            const double bytes = (double) n * W * 2;   // a row's cells, read once for all heads (the rows of a window overlap)
-            std::printf("bench: attend %d heads, %d cells, %d rows: %.1f us (%.0f GB/s of the cells)\n", heads, n, T, u, bytes / u / 1e3);
+        for (auto row : {KvRow::Fp16, KvRow::Fp8, KvRow::Int8, KvRow::Nvfp4}) {
+            if (ring && kv_packed(row)) continue;
+            a.row = row;
+            const size_t span = (size_t) cap * kv_row_bytes(row);
+            const size_t ncopies = pool / span;
+            for (int T : {1, 2, 6}) {
+                const double u = timed(200, [&](int i) {
+                    const uint8_t* cache = wp + (i % ncopies) * span;
+                    if (kv_packed(row)) mla_attend(qc, cache, rs, T, sk, a, ring, maxc, work, lat, st);
+                    else mla_attend(qc, (const uint16_t*) cache, rs, T, sk, a, ring, maxc, work, lat, st);
+                });
+                // Count unique cache bytes once across all heads and rows, excluding indices and workspace.
+                const double bytes = (double) n * kv_row_bytes(row);
+                std::printf("bench: attend %s %d heads, %d cells, %d rows: %.2f us (%.0f GB/s of the cells)\n",
+                            kv_row_name(row), heads, n, T, u, bytes / u / 1e3);
+            }
         }
         cudaFree(work);
     }
     cudaFree(wp);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
     cudaStreamDestroy(st);
 }
 
