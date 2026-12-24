@@ -574,11 +574,6 @@ int main(int argc, char** argv) {
         Dev<float> dfy((size_t) kDsparkHead1BitMaxCols * kFullV), dfcol((size_t) kDsparkMaxBatchSlots * kFullV);
         Dev<int32_t> dftok(std::vector<int32_t>(kDsparkMaxBatchSlots * 6, 5));
         dspark_head_1bit_pack(dfw.p, kN, kFullV, dfp.p, qs);
-
-        // Read-only L2 flush buffer (128 MiB)
-        constexpr size_t kFlushBytes = 128ull << 20;
-        Dev<uint8_t> d_flush(kFlushBytes);
-        check(cudaMemset(d_flush.p, 1, kFlushBytes), "flush init");
         check(cudaStreamSynchronize(qs), "bench setup");
 
         cudaEvent_t e0, e1;

@@ -73,3 +73,6 @@ basalt::models::mistral5::gdp_gate_norm_kernel p+24                             
 # never written in the chain; the residual x and the attention output y are read after the wait
 basalt::models::museglimmer::add_norm_kernel p+16
 basalt::models::museglimmer::add_norm_pack_kernel p+16,p+32
+# DeepSeek-V4.1 DSpark 1-bit screening head: bits (p+0, packed constant weights) and n_vocab (p+32) are read before the
+# wait; quantized activations x (p+16) are read after pdl_wait()
+basalt::models::deepseek41::k_score_1bit_narrow p+0,p+32
