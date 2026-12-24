@@ -24,10 +24,12 @@ drafter was loaded. Scoring used one teacher-forced token per step across 100 ch
 | Routed experts | Engine | Loaded weights | Top-1 | Mean KLD | Median | p99 | PPL |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **41 Q6_K** | `f1b3a4c4e` | 122.1 GiB | **89.39%** | **0.14432** | 0.01294 | 2.7655 | 32.4719 |
+| 33 Q6_K, 8 NVFP4 | `f1b3a4c4e` | 115.1 GiB | 88.86% | 0.17103 | 0.01499 | 3.3309 | 32.4654 |
 | 25 Q6_K, 16 NVFP4 | `f1b3a4c4e` | 108.2 GiB | 88.17% | 0.17364 | 0.01766 | 3.2073 | 32.4336 |
 | 41 NVFP4 | `3f3ba3da0` | 86.4 GiB | 85.97% | 0.22734 | 0.02861 | 3.8803 | 32.6976 |
 
-The standard matched 22,795 BF16 picks. The hybrid experiment used Q6_K on layers 1–8 and 17–33.
+The standard matched 22,795 BF16 picks. Using NVFP4 on layers 9–16 saved 7 GiB but lost 136 matches.
+The 25-layer experiment used Q6_K on layers 1–8 and 17–33.
 The standard kept 3,608 GPU copies on the 5090 and 697 experts on the peer, compared with 5,289
 and 1,107 for NVFP4. The conversion changed only routed expert precision.
 The reference PPL from the saved rows is 31.7396. The original BF16 run reported 32.7118 before
@@ -51,6 +53,10 @@ diff -u tokens-0.ids tokens-8.ids
 Check the per-layer copy counts in both logs. `--diag-tier-frozen` stops promotions after placement.
 The CLI's `--diag-logits` forces single-row decoding, so adding it to both commands would disable the
 drafted side of the test.
+
+With Q6_K at `f1b3a4c4eb`, the first 4,108 and 14,163 WikiText-2 tokens each gave 256 identical greedy
+picks with 3,526 frozen copies. A separate diagnostic build copied logits for each accepted row with
+drafting enabled. All 120,832 FP32 values matched bitwise on every emitted row at both lengths.
 
 On the NVFP4 variant at `f1b3a4c4eb`, both the 4,108- and 14,163-token WikiText-2 prefixes gave 256 identical picks with matched
 placement. With drafting disabled in both runs, raising capacity from 5,289 to 5,699 changed logits at
