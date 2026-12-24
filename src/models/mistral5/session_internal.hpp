@@ -263,9 +263,13 @@ public:
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
-    /// A tensor pair reads a prompt with no slot running in one part, as a single slot does (its passes take up to four
-    /// chunks); the grid holds only beside running slots.
-    int prefill_alone_rows() const override { return m_.tp2() ? 0 : prefill_window_rows(); }
+    /// With no slot running a tensor pair's read goes in parts of a whole pass (four chunks: a prompt from position 0 is
+    /// read in the passes a single slot reads it in), each part's end a point where a shorter request can go first
+    /// (BYIELD); a part shorter than a chunk is read with its neighbor.
+    int prefill_alone_rows() const override {
+        return m_.tp2() && m_.slots() > 1 ? 4 * TpPromptPath::kMaxChunk : prefill_window_rows();
+    }
+    int prefill_alone_min_rows() const override { return m_.tp2() && m_.slots() > 1 ? TpPromptPath::kMaxChunk : 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
