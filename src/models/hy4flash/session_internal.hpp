@@ -182,6 +182,7 @@ public:
     std::array<core::ExpertTier*, 2> tiers() const { return {tier_of(0), split_ ? tier_of(1) : nullptr}; }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
+    double off_card_expert_share() const override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;

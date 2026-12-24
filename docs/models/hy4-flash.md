@@ -260,6 +260,11 @@ Hy4.1-flash uses DFly2.1. It drafts up to seven tokens starting at the anchor, w
 window. With `--suffix-draft 0`, the default window is still eight rows for DFly2.1 and six for DFly2.
 Use `--spec 6` to cap DFly2.1 at five drafts plus the anchor.
 
+The draft policy estimates the cost of a verification window from the fraction of routed
+experts outside GPU memory. It counts expert slots across both cards in peer or split mode
+and excludes the dense layer. This gives wider windows a higher starting cost when experts
+spill to RAM. Measured window times refine the estimate unless `--reproducible` is set.
+
 Three gates mix the same projection into the first three rows. At each step a rank-128 correction,
 scaled for that slot, changes the vocabulary scores before greedy selection. Confidence uses both the hidden
 row and the scaled correction. Once the first slot passes the confidence check, DFly2.1 scores the full
