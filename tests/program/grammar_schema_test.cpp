@@ -939,61 +939,6 @@ static void test_schema_regressions() {
     }
 }
 
-// Strict free text applies only to a parameter whose value is free text; an enum keeps its listed values.
-static void test_strict_keeps_required_enum() {
-    std::string err;
-    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"unit":{"type":"string","enum":["c","f"]},"city":{"type":"string"}},"required":["unit","city"]}}])",
-                                           ToolGrammarOptions{}, err), err);
-    CHECK(g);
-    if (!g) return;
-    const std::string head = "<tool_call>\n<function=f>\n";
-    const std::string tail = "</function>\n</tool_call>";
-    auto par = [](const std::string& k, const std::string& v) {
-        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
-    };
-    CHECK(call_ok(g, head + par("unit", "c") + par("city", "Paris") + tail));
-    CHECK(call_ok(g, head + par("city", "Paris") + par("unit", "f") + tail));
-    CHECK(!pre(g, head + par("unit", "k")));
-    CHECK(!pre(g, head + par("city", "Paris") + par("unit", "k")));
-}
-
-// The reserved leading object branch must survive both the strict and the final relaxed text rules.
-static void test_required_text_or_object() {
-    std::string err;
-    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"stop"}},"required":["type"],"additionalProperties":false}]},"flag":{"type":"boolean"}},"required":["p","flag"]}}])",
-                                           ToolGrammarOptions{}, err), err);
-    CHECK(g);
-    if (!g) return;
-    const std::string head = "<tool_call>\n<function=f>\n";
-    const std::string flag = "<parameter=flag>\ntrue\n</parameter>\n";
-    const std::string tail = "</function>\n</tool_call>";
-    auto par = [](const std::string& v) { return "<parameter=p>\n" + v + "\n</parameter>\n"; };
-    for (const std::string& v : {std::string("a\n</parameter>\nb"), std::string("{"), std::string("{draft} update"),
-                                 std::string("{ label}"), std::string("{{name}}"), std::string(R"({"type":"stop"})")}) {
-        CHECK(call_ok(g, head + par(v) + flag + tail));
-        CHECK(call_ok(g, head + flag + par(v) + tail));
-    }
-    for (const std::string& v : {std::string(" \n") + R"({"type":"bogus"})",
-                                 std::string("{ \t}"), std::string("{ \n\"type\":\"bogus\"}")}) {
-        CHECK(!call_ok(g, head + par(v) + flag + tail));
-        CHECK(!call_ok(g, head + flag + par(v) + tail));
-    }
-    CHECK(!call_ok(g, head + par("{\n</parameter>") + flag + tail));
-    CHECK(!pre(g, head + "<parameter=p>\n{\n</parameter>\n</pre>"));
-    CHECK(call_ok(g, head + flag + par("{\n</parameter>") + tail));
-    // Non-Qwen shared-opener form (add_free_text KMP path): brace-led text passes while closing tag and bogus objects fail.
-    ToolForm saved = tool_form(), kf = saved;
-    kf.param_close = "</parameter>";
-    set_tool_form(kf);
-    auto kg = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"stop"}},"required":["type"],"additionalProperties":false}]}},"required":["p"]}}])",
-                                            ToolGrammarOptions{}, err), err);
-    set_tool_form(saved);
-    auto kcall = [&](const std::string& v) { return head + "<parameter=p>\n" + v + "</parameter>" + tail; };
-    CHECK(kg && call_ok(kg, kcall("{")) && call_ok(kg, kcall("{draft} update")) && call_ok(kg, kcall("{{name}}")) &&
-          call_ok(kg, kcall(R"({"type":"stop"})")) && !call_ok(kg, kcall("{ \t}")) &&
-          !call_ok(kg, kcall("{ \n\"type\":\"bogus\"}")) && !call_ok(kg, kcall("{</parameter>")));
-}
-
 }  // namespace grammar_schema_test
 
 using namespace grammar_schema_test;

@@ -42,7 +42,9 @@ struct Lcg {
     }
 };
 
-bool load_tier(core::ExpertTier& tier, core::LoadPlan& plan, std::string& err) {
+bool load_tier(core::ExpertTier& tier, float* rows, std::string& err, const core::ExpertTier::Reserve& reserve = {}) {
+    core::LoadPlan plan;
+    if (!tier.open(reserve, rows, plan, err)) return false;
     core::Loader loader;
     return loader.run(plan, err) && tier.attach(err);
 }
@@ -131,7 +133,7 @@ int main() {
     CHECK(fd >= 0);
     if (fd < 0) return 1;
 
-    for (int k : {1, 2, 3}) {
+    auto make_spec = [&] {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
         spec.name = "test";
@@ -145,10 +147,19 @@ int main() {
         spec.range = core::FileRange(path, 0, data.size());
         spec.diag_tier_ram = kExperts;   // RAM can hold all experts. UMA keeps the first kSlots on device.
         spec.diag_tier_vram = kSlots;
-        spec.admit_uses = k;
-        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        return spec;
+    };
+    auto allocate_rows = [] {
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        return h_rows;
+    };
+
+    for (int k : {1, 2, 3}) {
+        auto spec = make_spec();
+        spec.admit_uses = k;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        float* h_rows = allocate_rows();
         core::LoadPlan plan;
         std::string err;
         core::ExpertTier::Reserve reserve;
@@ -240,32 +251,13 @@ int main() {
 
     // a dense lead layer in the tier holds no routed pairs: the spill report counts the layers that do
     {
-        core::ExpertTierSpec spec;
-        spec.area = "basalt test";
+        auto spec = make_spec();
         spec.name = "test-dense0";
-        spec.n_layers = kLayers;
-        spec.n_expert = kExperts;
-        spec.top_k = 1;
-        spec.n_embd = kDim;
-        spec.n_ff = kDim;
-        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
         spec.layers[0].blob_bytes = 0;   // the lead layer is dense: no expert bytes
-        spec.path = path;
-        spec.fd = fd;
-        spec.range = core::FileRange(path, 0, data.size());
-        spec.diag_tier_ram = kExperts;   // every expert in RAM
-        spec.diag_tier_vram = kSlots;
         core::ExpertTier tier(spec);
-        float* h_rows = nullptr;
-        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
-        core::LoadPlan plan;
+        float* h_rows = allocate_rows();
         std::string err;
-        core::ExpertTier::Reserve reserve;
-        bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) {
-            core::Loader loader;
-            ok = loader.run(plan, err) && tier.attach(err);
-        }
+        bool ok = load_tier(tier, h_rows, err);
         if (!ok) std::fprintf(stderr, "dense0: %s\n", err.c_str());
         CHECK(ok);
         if (ok) {
@@ -279,31 +271,15 @@ int main() {
     // prefix of its slots in proportion to its share and its most recently used experts, every slot it says it holds has
     // the pack's bytes, and reclaim maps the slots again
     {
-        core::ExpertTierSpec spec;
-        spec.area = "basalt test";
-        spec.name = "test";
-        spec.n_layers = kLayers;
-        spec.n_expert = kExperts;
-        spec.top_k = 1;
-        spec.n_embd = kDim;
-        spec.n_ff = kDim;
-        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
-        spec.path = path;
-        spec.fd = fd;
-        spec.range = core::FileRange(path, 0, data.size());
-        spec.diag_tier_ram = kExperts;
+        auto spec = make_spec();
         spec.diag_tier_vram = 24;
         spec.admit_uses = 1;
         spec.layer_weights = {1.5f, 1.f, 0.5f};
         spec.lend_segment = 2ull << 20;
         auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
-        float* h_rows = nullptr;
-        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
-        core::LoadPlan plan;
+        float* h_rows = allocate_rows();
         std::string err;
-        const auto reserve = copies_only();
-        bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) ok = load_tier(tier, plan, err);
+        bool ok = load_tier(tier, h_rows, err, copies_only());
         if (!ok) std::fprintf(stderr, "bounded lend: %s\n", err.c_str());
         CHECK(ok);
         CHECK(tier.partial_lend());
@@ -459,20 +435,8 @@ int main() {
     }
     // a second card holding homes of its own: a lookup of one of them is a second card hit, and its slots hold the pack's bytes
     if (n_dev >= 2) {
-        core::ExpertTierSpec spec;
-        spec.area = "basalt test";
-        spec.name = "test";
-        spec.n_layers = kLayers;
-        spec.n_expert = kExperts;
+        auto spec = make_spec();
         spec.top_k = 6;
-        spec.n_embd = kDim;
-        spec.n_ff = kDim;
-        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
-        spec.path = path;
-        spec.fd = fd;
-        spec.range = core::FileRange(path, 0, data.size());
-        spec.diag_tier_ram = kExperts;
-        spec.diag_tier_vram = kSlots;
         spec.admit_uses = 2;
         spec.share_stride = blob;
         spec.share_max_tokens = 64;
@@ -487,13 +451,9 @@ int main() {
         const uint64_t keep = (uint64_t) 20 << 20;   // what the card leaves for homes above its own buffers: a few of the 48
         spec.peer_reserve_mib = (int) ((free1 - keep) >> 20);
         auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
-        float* h_rows = nullptr;
-        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
-        core::LoadPlan plan;
+        float* h_rows = allocate_rows();
         std::string err;
-        core::ExpertTier::Reserve reserve;
-        bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) ok = load_tier(tier, plan, err);
+        bool ok = load_tier(tier, h_rows, err);
         if (!ok) std::fprintf(stderr, "two cards: %s\n", err.c_str());
         CHECK(ok);
         if (ok) {
@@ -604,11 +564,8 @@ int main() {
             auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
             float* h_rows = nullptr;
             CHECK(cudaHostAlloc((void**) &h_rows, 32 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
-            core::LoadPlan plan;
             std::string err;
-            core::ExpertTier::Reserve reserve;
-            bool ok = tier.open(reserve, h_rows, plan, err);
-            if (ok) ok = load_tier(tier, plan, err);
+            bool ok = load_tier(tier, h_rows, err);
             if (!ok) std::fprintf(stderr, "v8 compact homes: %s\n", err.c_str());
             CHECK(ok);
             if (ok) {
@@ -675,10 +632,7 @@ int main() {
                 s2.victim_half_life = 64;
                 s2.lend_segment = 2ull << 20;
                 auto tier2_p = std::make_unique<core::ExpertTier>(s2); auto& tier2 = *tier2_p;
-                core::LoadPlan plan2;
-                const auto res2 = copies_only();
-                bool ok2 = tier2.open(res2, h_rows, plan2, err);
-                if (ok2) ok2 = load_tier(tier2, plan2, err);
+                bool ok2 = load_tier(tier2, h_rows, err, copies_only());
                 if (!ok2) std::fprintf(stderr, "v8 tiered copies: %s\n", err.c_str());
                 CHECK(ok2);
                 if (ok2) {
@@ -837,10 +791,7 @@ int main() {
                     s3.victim_half_life = 64;
                     s3.lend_segment = 2ull << 20;
                     auto tier3_p = std::make_unique<core::ExpertTier>(s3); auto& tier3 = *tier3_p;
-                    core::LoadPlan plan3;
-                    const auto res3 = copies_only();
-                    bool ok3 = tier3.open(res3, h_rows, plan3, err);
-                    if (ok3) ok3 = load_tier(tier3, plan3, err);
+                    bool ok3 = load_tier(tier3, h_rows, err, copies_only());
                     if (!ok3) std::fprintf(stderr, "v8 3-class: %s\n", err.c_str());
                     CHECK(ok3);
                     if (ok3) {

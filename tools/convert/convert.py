@@ -183,7 +183,6 @@ import argparse
 import gc
 import hashlib
 import json
-import math
 import re
 import sys
 import tempfile
@@ -202,17 +201,8 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
+from convert_sources import from_checkpoint, from_exl3, requant_dense, source_tensors  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
-
-
-def json_safe(v):
-    """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
-    if isinstance(v, float) and not math.isfinite(v):
-        return repr(v)
-    if isinstance(v, list):
-        return [json_safe(x) for x in v]
-    return v
 
 
 def load_vision_helper():
@@ -231,23 +221,6 @@ def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
     return GGUFFile(first_gguf).metadata.get("general.architecture")
-
-
-def source_tensors(model: S.SourceModel, own_sections=()):
-    """(kv, [(name, shard path, absolute offset, size, TensorInfo)]) over every shard, expert tensors and the tensors
-    that get a section of their own (`own_sections`) excluded."""
-    kv, tensors = {}, []
-    for p, g in zip(model.paths, model.files):
-        for k, v in g.metadata.items():
-            kv.setdefault(k, json_safe(v))
-    for name, (g, t, p) in model.where.items():
-        if S.is_expert(name) or name in own_sections:
-            continue
-        a, n = g.data_start + t.offset, t.expected_bytes()
-        tensors.append((name, p, a, n, t))
-    order = {p: i for i, p in enumerate(model.paths)}
-    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
-    return kv, tensors
 
 
 def source_paths(given) -> list[Path]:
