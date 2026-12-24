@@ -106,11 +106,21 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa,
                                        unsigned sfb, unsigned short bid) {
     constexpr unsigned short tid = 0;
+    #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+    #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(bid), "h"(tid), "r"(sfb),
                    "h"(bid), "h"(tid));
+#else
+    // sub-sm_120: block-scale mma absent; unreachable when run() refuses below sm_120.
+    asm volatile("trap;\n" ::: "memory");
+#endif
+#else
+    // sub-sm_120: block-scale mma absent; unreachable when run() refuses below sm_120.
+    asm volatile("trap;\n" ::: "memory");
+#endif
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
@@ -585,6 +595,14 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     // the group's activation codes a quarter of the L2, every token tile when they all fit
     p.group = (int) std::max<int64_t>(1, std::min<int64_t>(p.tok_tiles, (int64_t) l2_bytes() / 4 / ((int64_t) BT * cols)));
     const int grid = std::min(p.tiles, sm_count());
+        if ([&] { int maj = 0, min_ = 0; cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0); cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0); return maj * 10 + min_ < 120; }()) {
+            basalt::log::error("basalt", "prefill mxfp8 dense: block-scaled mma requires compute capability 12.0+");
+            std::exit(1);
+        }
+        if ([&] { int maj = 0, min_ = 0; cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0); cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0); return maj * 10 + min_ < 120; }()) {
+            basalt::log::error("basalt", "prefill mxfp8 dense: block-scaled mma requires compute capability 12.0+");
+            std::exit(1);
+        }
     dense_kernel<C, RELU2, PAIRS><<<(unsigned) grid, C::NT, C::SMEM, (cudaStream_t) stream>>>(p);
     ck(RELU2 ? "gemm_relu2_mxfp8" : (PAIRS ? "gemm_paired" : "gemm"));
 }

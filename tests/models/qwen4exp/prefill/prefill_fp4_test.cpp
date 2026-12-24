@@ -875,6 +875,13 @@ int parity(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    int maj = 0, min_ = 0;
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+    if (maj * 10 + min_ < 120) {
+        std::printf("prefill_fp4_test: sm_120+ required for block-scaled mma, skipped\n");
+        return 77;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

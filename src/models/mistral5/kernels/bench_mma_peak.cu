@@ -20,11 +20,16 @@ __device__ __forceinline__ void mma_w4a8(float* c, unsigned a0, unsigned a1, uns
                                          unsigned b1, unsigned sfa, unsigned sfb) {
     constexpr unsigned short kBid = 0;
     constexpr unsigned short kTid = 0;
+    #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb),
                    "h"(kBid), "h"(kTid));
+#else
+    // sub-sm_120: block-scale mma absent; unreachable when run() refuses below sm_120.
+    asm volatile("trap;\n" ::: "memory");
+#endif
 }
 
 __global__ void __launch_bounds__(kThreads) mma_peak_kernel(float* __restrict__ out, unsigned long long iters) {

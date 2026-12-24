@@ -80,17 +80,33 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
     if constexpr (BF4) {
         // Each lane supplies one scale in its low byte. The K step selects the lane within the group.
         constexpr unsigned short scale_byte = 0, scale_lane = KS;
+        #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+        #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
         asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
                      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(scale_byte), "h"(scale_lane));
+#else
+        asm volatile("trap;\n" ::: "memory");
+#endif
+#else
+        asm volatile("trap;\n" ::: "memory");
+#endif
     } else
+        #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+        #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
         asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#else
+        asm volatile("trap;\n" ::: "memory");
+#endif
+#else
+        asm volatile("trap;\n" ::: "memory");
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -811,9 +827,30 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 }
 
 void run(const Product& p, void* stream) {
+    if ([&] { int maj = 0, min_ = 0;
+             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+             cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+             return maj * 10 + min_ < 120; }()) {
+        basalt::log::error("basalt", "prefill mxfp8: block-scaled mma requires compute capability 12.0+");
+        std::exit(1);
+    }
     if (p.blocks <= 0 || p.n <= 0) return;
     if (p.down_sectors && (p.colmajor_w4 || !p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act ||
                            p.w_rows != 768 || p.w_cols != 4096)) {
+    if ([&] { int maj = 0, min_ = 0;
+             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+             cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+             return maj * 10 + min_ < 120; }()) {
+        basalt::log::error("basalt", "prefill mxfp8: block-scaled mma requires compute capability 12.0+");
+        std::exit(1);
+    }
+    if ([&] { int maj = 0, min_ = 0;
+             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+             cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+             return maj * 10 + min_ < 120; }()) {
+        basalt::log::error("basalt", "prefill mxfp8: block-scaled mma requires compute capability 12.0+");
+        std::exit(1);
+    }
         basalt::log::error("basalt", "prefill mxfp8: bad resident MXFP4 down product");
         std::exit(1);
     }

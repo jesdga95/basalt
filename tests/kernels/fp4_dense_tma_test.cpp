@@ -236,6 +236,13 @@ int bench();
 }  // namespace
 
 int main(int argc, char** argv) {
+    int maj = 0, min_ = 0;
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+    if (maj * 10 + min_ < 120) {
+        std::printf("fp4_dense_tma_test: sm_120+ required for block-scaled mma, skipped\n");
+        return 77;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();

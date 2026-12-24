@@ -101,6 +101,14 @@ float bf(uint16_t b) {
 }  // namespace
 
 int main() {
+    int maj = 0, min_ = 0;
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+    if (maj * 10 + min_ < 120) {
+        std::printf("moe_mxfp8_tile_parity: sm_120+ required for block-scaled mma, skipped\n");
+        return 77;
+    }
+
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

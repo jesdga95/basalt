@@ -157,7 +157,21 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
 }
 
 void run(const Product& p, void* stream) {
-    if (p.base || p.blobs) {   // a layer's experts in one launch
+    if (p.base || p.blobs) {
+    if ([&] { int maj = 0, min_ = 0;
+             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+             cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+             return maj * 10 + min_ < 120; }()) {
+        basalt::log::error("basalt", "prefill fp4: block-scaled mma requires compute capability 12.0+");
+        std::exit(1);
+    }
+    if ([&] { int maj = 0, min_ = 0;
+             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+             cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+             return maj * 10 + min_ < 120; }()) {
+        basalt::log::error("basalt", "prefill fp4: block-scaled mma requires compute capability 12.0+");
+        std::exit(1);
+    }   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return;
         if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
             basalt::log::error("basalt", "prefill fp4: a layer's experts need blk_off and token rows with the gate");

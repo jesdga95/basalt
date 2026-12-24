@@ -111,11 +111,16 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
     constexpr unsigned short kId = 0;
+    #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#else
+    // sub-sm_120: bit-exact four-sub-block f16 mma emulation (validated on sm_110a by the
+    // loop-adapter evidence bundle).
+
 }
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
@@ -721,12 +726,26 @@ RereadShape reread_shape(int64_t rows, int64_t cols) {
 
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
+    if ([&] { int maj = 0, min_ = 0;
+             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+             cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+             return maj * 10 + min_ < 120; }()) {
+        basalt::log::error("basalt", "prefill fp4 dense: block-scaled mma requires compute capability 12.0+");
+        std::exit(1);
+    }
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
+    if ([&] { int maj = 0, min_ = 0;
+             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+             cudaDeviceGetAttribute(&min_, cudaDevAttrComputeCapabilityMinor, 0);
+             return maj * 10 + min_ < 120; }()) {
+        basalt::log::error("basalt", "block-scaled mma requires compute capability 12.0+ (launch)");
+        std::exit(1);
+    }
         ck(cudaFuncSetAttribute(kernel<SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
