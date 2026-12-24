@@ -2,7 +2,6 @@
 import contextlib
 import io
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,14 +16,14 @@ import convert  # noqa: E402
 import convert_splice  # noqa: E402
 import model_file  # noqa: E402
 import verify_pack  # noqa: E402
-from deepseek41_dspark import check_dspark, check_dspark_tensors  # noqa: E402
+from arch import deepseek41  # noqa: E402
+from arch.deepseek41 import check_dspark, check_dspark_tensors  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import SECTION_ALIGN, ModelFile, resplit  # noqa: E402
+from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from model_sections import ConvertError  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
-# Leave room for gguf and engram at separate aligned offsets in one part.
-SPLIT_GB = str(4 * SECTION_ALIGN / 1e9)
 TOKENS = ["a", "b", "c", "d"]
 CHAT_TEMPLATE = "{{ messages }}"
 BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33}
@@ -245,48 +244,25 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(meta["vision"]["mmproj"], "vision/mmproj")
         self.assertEqual(meta["vision"]["mmproj_bytes"], proj.stat().st_size)
 
-    def drafter(self, name="dspark.gguf", fill=7, routed=False):
+    def drafter(self, fc="Q8_0"):
         g = GGUFWriter()
         g.add("general.architecture", "dflash")
         g.add("dflash.block_count", 3, "u32")
-        g.add_raw("fc.weight", [32, 2], "Q8_0", bytes([fill]) * 68)
-        if routed:
-            for role, index in (("gate", 1), ("up", 2), ("down", 3)):
-                g.add_raw(f"blk.0.ffn_{role}_exps.weight", [256, 1, 1], "IQ2_XXS",
-                          b"\x00\x3c" + bytes([index, 0]) * 32)
+        g.add_raw("fc.weight", [32, 2], fc, b"\7" * (68 if fc == "Q8_0" else 128))
         g.add_f32("enc.output_norm.weight", np.arange(64, dtype=np.float32))
-        return g.write(self.t / name)
+        return g.write(self.t / "dspark.gguf")
 
-    @contextlib.contextmanager
     def _tiny_dspark_preflight(self):
-        # These tests cover section writes, copies and publication with byte-sized fixtures.
-        with patch.object(convert, "check_dspark"), patch.object(convert_splice, "check_dspark"):
-            yield
+        # The small pack tests exercise section I/O. DSparkValidationTest uses the real tensor geometry.
+        return patch.object(deepseek41, "check_dspark")
 
     def _convert_with_tiny_dspark(self, args):
         with self._tiny_dspark_preflight():
             convert.convert(args)
 
-    def _splice_with_tiny_dspark(self, base, draft, out, *flags):
-        argv = [convert.__file__, "--splice", base.path, "--dspark", str(draft), "--out", str(out), *flags]
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with (self._tiny_dspark_preflight(), patch.object(sys, "argv", argv), patch.object(convert, "_PART_CUT", None),
-              patch.object(convert.ModelWriter, "section_limit", convert.ModelWriter.section_limit),
-              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
-            try:
-                convert.main()
-                convert.cut_into_parts()
-            except SystemExit as exc:
-                code = exc.code
-                if isinstance(code, str):
-                    print(code, file=stderr)
-                    code = 1
-            else:
-                code = 0
-        return subprocess.CompletedProcess(argv, code, stdout.getvalue(), stderr.getvalue())
-
     def test_dspark_becomes_its_own_section(self):
         d = self.drafter()
+        source = convert.source_record(d)
         self._convert_with_tiny_dspark(self.args(dspark=str(d)))
         m = ModelFile(str(self.t / "out.basalt"))
         self.assertIn("dspark/gguf", m.names())
@@ -295,7 +271,39 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(m.read("dspark/gguf"), d.read_bytes())
         meta = json.loads(m.read("meta"))
         self.assertEqual(meta["dspark"], {"section": "dspark/gguf", "bytes": d.stat().st_size, "architecture": "dflash"})
-        self.assertIn("dspark.gguf", [x["path"] for x in meta["sources"]])
+        self.assertIn(source, meta["sources"])
+
+    def test_dspark_swap_during_convert_preserves_previous_output(self):
+        draft = self.drafter()
+        other = self.t / "different.gguf"
+        changed = bytearray(draft.read_bytes())
+        changed[-1] ^= 1
+        other.write_bytes(changed)
+        out = self.t / "out.basalt"
+        out.write_bytes(b"previous output")
+        copy = convert.Job.file
+
+        def replace_before_copy(job, name, *args, **kwargs):
+            if name == "dspark/gguf":
+                other.replace(draft)
+            return copy(job, name, *args, **kwargs)
+
+        with patch.object(convert.Job, "file", replace_before_copy):
+            with self.assertRaisesRegex(SystemExit, "DSpark input changed while copying"):
+                self._convert_with_tiny_dspark(self.args(dspark=str(draft), force=True))
+        self.assertEqual(out.read_bytes(), b"previous output")
+        self.assertFalse(list(self.t.glob(f".{out.name}.*.partial")))
+
+    def test_dspark_dry_run_plans_the_section_without_hashing_the_full_input(self):
+        draft = self.drafter()
+        before = set(self.t.iterdir())
+        stdout = io.StringIO()
+        with (patch.object(convert_splice.hashlib, "file_digest", side_effect=AssertionError("unexpected full digest")),
+              patch.object(convert.S, "stage_pack", side_effect=AssertionError("unexpected staging")),
+              contextlib.redirect_stdout(stdout)):
+            self._convert_with_tiny_dspark(self.args(dspark=str(draft), dry_run=True))
+        self.assertRegex(stdout.getvalue(), rf"(?m)^ +dspark/gguf +\d+ +{draft.stat().st_size}$")
+        self.assertEqual(set(self.t.iterdir()), before)
 
     def test_no_dspark_means_no_section_and_no_meta(self):
         convert.convert(self.args())
@@ -303,9 +311,16 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark/gguf", m.names())
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
-    def test_foreign_dspark_is_refused(self):
-        with self.assertRaises(SystemExit):
+    def test_foreign_or_incomplete_dspark_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "architecture is not dflash"):
             convert.convert(self.args(dspark=str(self.gguf)))
+        draft = self.drafter()
+        with self.assertRaisesRegex(SystemExit, "dflash.embedding_length"):
+            convert.convert(self.args(dspark=str(draft)))
+        convert.convert(self.args())
+        with self.assertRaisesRegex(SystemExit, "dflash.embedding_length"):
+            convert.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertFalse((self.t / "undo").exists())
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -349,186 +364,89 @@ class DeepSeek41Test(unittest.TestCase):
             convert.add_dspark(self.into_args(dspark=str(d)))
         self.assertFalse((self.t / "undo").exists())
 
-    def multipart_dspark_pack(self):
-        old = self.drafter()
-        mmproj = self.t / "vision.gguf"
-        mmproj.write_bytes(b"GGUF" + b"\0" * 16 + b"deepseek41v" + b"\1\2\3" * 100)
-        pack = self.t / "base.basalt"
-        self._convert_with_tiny_dspark(self.args(dspark=str(old), mmproj=str(mmproj), out=str(pack)))
-        parts = self.t / "parts"
-        parts.mkdir()
-        paths = resplit(str(pack), str(parts), 4 * SECTION_ALIGN)
-        self.assertGreater(len(paths), 1)
-        return ModelFile(paths[0])
+    def test_append_detects_changed_drafter_before_committing(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        initial = pack.read_bytes()
+        original = draft.read_bytes()
+        append = model_file.append_section
+        for extra in (b"", b"more"):
+            with self.subTest(extra=extra):
+                pack.write_bytes(initial)
+                replacement = self.t / "other.gguf"
+                replacement.write_bytes(bytes(len(original)) + extra)
+                draft.write_bytes(original)
 
-    def splice_dspark_cli(self, base, draft, out, *flags):
-        return subprocess.run([sys.executable, "-B", convert.__file__, "--splice", base.path,
-                               "--dspark", str(draft), "--out", str(out), *flags],
-                              capture_output=True, text=True, timeout=60)
+                def change_input(*args, **kwargs):
+                    replacement.replace(draft)
+                    return append(*args, **kwargs)
 
-    def test_splicing_multipart_dspark_preserves_target_sections(self):
-        base = self.multipart_dspark_pack()
-        new = self.drafter(name="replacement.gguf", fill=29, routed=True)
-        originals = {Path(path): Path(path).read_bytes() for path in base.parts}
-        for size in (None, SPLIT_GB):
-            with self.subTest(max_part_gb=size):
-                out = self.t / ("new.basalt" if size is None else "split.basalt")
-                flags = () if size is None else ("--max-part-gb", size)
-                result = self._splice_with_tiny_dspark(base, new, out, *flags)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                first = out if size is None else out.with_name("split-01.basalt")
-                pack = ModelFile(str(first))
-                self.assertEqual(len(pack.parts) > 1, size is not None)
-                self.assertEqual(set(base.names()), set(pack.names()))
-                for name in pack.names():
-                    self.assertTrue(pack.verify(name), name)
-                    if name not in {"meta", "dspark/gguf"}:
-                        self.assertEqual(pack.read(name), base.read(name), name)
-                self.assertEqual(pack.read("dspark/gguf"), new.read_bytes())
-                old_meta, meta = (json.loads(m.read("meta")) for m in (base, pack))
-                self.assertEqual(meta["dspark"], {"section": "dspark/gguf", "bytes": new.stat().st_size,
-                                                  "architecture": "dflash"})
-                self.assertEqual({k: v for k, v in old_meta.items() if k not in {"sources", "dspark"}},
-                                 {k: v for k, v in meta.items() if k not in {"sources", "dspark"}})
-                self.assertIn(new.name, [record["path"] for record in meta["sources"]])
-                self.assertNotIn("dspark.gguf", [record["path"] for record in meta["sources"]])
-                for path, content in originals.items():
-                    self.assertEqual(path.read_bytes(), content, str(path))
+                options = self.into_args(dspark=str(draft), undo_dir=str(self.t / f"undo-{len(extra)}"))
+                with self._tiny_dspark_preflight(), patch.object(convert_splice, "append_section", change_input):
+                    with self.assertRaisesRegex(SystemExit, "changed"):
+                        convert_splice.add_dspark(options)
+                self.assertEqual(pack.read_bytes(), initial)
 
-    def test_splicing_dspark_rejects_input_aliases_and_preserves_existing_output(self):
-        base = self.multipart_dspark_pack()
-        new = self.drafter(name="replacement.gguf", fill=29)
-        originals = {Path(path): Path(path).read_bytes() for path in base.parts}
-        originals[new] = new.read_bytes()
-        alias = self.t / "hardlink.basalt"
-        alias.hardlink_to(base.parts[1])
-        for path in (Path(base.path), Path(base.parts[1]), new, alias):
-            with self.subTest(path=path.name):
-                result = self._splice_with_tiny_dspark(base, new, path, "--force")
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("input", result.stderr)
-        self.assertTrue(alias.samefile(base.parts[1]))
-        for path, content in originals.items():
-            self.assertEqual(path.read_bytes(), content, str(path))
+    def test_append_refuses_a_different_base_after_preflight(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        other = self.t / "other.basalt"
+        convert.convert(self.args(out=str(other), name="other"))
+        expected = other.read_bytes()
+        self.assertNotEqual(pack.read_bytes(), expected)
 
-        out = self.t / "occupied.basalt"
-        out.write_bytes(b"existing output")
-        result = self._splice_with_tiny_dspark(base, new, out)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(out.read_bytes(), b"existing output")
+        def replace_pack(*args, **kwargs):
+            other.replace(pack)
+            return model_file.append_section(*args, **kwargs)
 
-    def test_interrupted_split_keeps_previous_pack_and_can_retry(self):
-        base = self.multipart_dspark_pack()
-        draft = self.drafter(name="replacement.gguf", fill=29)
-        out = self.t / "new-01.basalt"
-        previous = (self.t / "base.basalt").read_bytes()
-        out.write_bytes(previous)
-        args = (base, draft, self.t / "parts" / ".." / out.name, "--max-part-gb", SPLIT_GB, "--force")
-        before = set(self.t.iterdir())
-        read_back = model_file._chunk_read_back
-        reads = 0
+        with self._tiny_dspark_preflight(), patch.object(convert_splice, "append_section", replace_pack):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), expected)
+        self.assertFalse((self.t / "undo").exists())
 
-        def interrupt(*args):
-            nonlocal reads
-            reads += 1
-            if reads == 2:
-                raise OSError("second read-back failed")
-            return read_back(*args)
+    def test_append_handles_missing_and_duplicate_source_records(self):
+        draft = self.drafter()
+        record = convert_splice.source_record(draft)
+        for key, sources in (("absent", None), ("duplicate", [record]), ("malformed", [True])):
+            with self.subTest(key=key):
+                path = self.t / f"{key}.basalt"
+                meta = {"arch": "deepseek41", "gguf_kv": {"tokenizer.ggml.tokens": TOKENS}}
+                if sources is not None:
+                    meta["sources"] = sources
+                writer = model_file.ModelWriter(str(path))
+                writer.add_bytes("meta", json.dumps(meta).encode())
+                writer.close()
+                options = self.into_args(into=str(path), dspark=str(draft), undo_dir=str(self.t / key))
+                with self._tiny_dspark_preflight():
+                    if key == "malformed":
+                        with self.assertRaisesRegex(SystemExit, "sources"):
+                            convert_splice.add_dspark(options)
+                        self.assertFalse((self.t / key).exists())
+                        continue
+                    convert_splice.add_dspark(options)
+                self.assertEqual(json.loads(ModelFile(str(path)).read("meta"))["sources"], [record])
 
-        with patch.object(model_file, "_chunk_read_back", interrupt):
-            failed = self._splice_with_tiny_dspark(*args)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("second read-back failed", failed.stderr)
-        self.assertNotIn("done:", failed.stdout)
-        self.assertEqual(set(self.t.iterdir()), before)
-        self.assertEqual(out.read_bytes(), previous)
-        retry = self._splice_with_tiny_dspark(*args)
-        self.assertEqual(retry.returncode, 0, retry.stderr)
-        pack = ModelFile(str(out))
-        self.assertGreater(len(pack.parts), 2)
-        self.assertTrue(all(pack.verify(name) for name in pack.names()))
-        self.assertEqual(pack.read("dspark/gguf"), draft.read_bytes())
+    def test_error_zeroing_the_old_meta_restores_the_original_pack(self):
+        draft = self.drafter()
+        pack = self.t / "out.basalt"
+        convert.convert(self.args())
+        before = pack.read_bytes()
+        old_meta = ModelFile(str(pack)).section("meta")
+        write_zeros = model_file._write_zeros
 
-    def test_late_collision_preserves_other_writer_and_removes_only_new_parts(self):
-        base = self.multipart_dspark_pack()
-        draft = self.drafter(name="replacement.gguf")
-        out = self.t / "new.basalt"
-        out.write_bytes(b"previous output")
-        other = self.t / "new-02.basalt"
-        before = set(self.t.iterdir())
-        split = model_file.split_in_place
+        def fail_zeroing(f, n):
+            if (f.tell(), n) == old_meta:
+                f.write(b"\0")
+                raise OSError("old metadata write failed")
+            write_zeros(f, n)
 
-        def concurrent_writer(*args):
-            files = split(*args)
-            self.assertGreater(len(files), 2)
-            other.write_bytes(b"another writer")
-            return files
-
-        with patch.object(convert_splice, "split_in_place", concurrent_writer):
-            result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", SPLIT_GB, "--force")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{other}", result.stderr)
-        self.assertIn("fresh --out", result.stderr)
-        self.assertNotIn("use --force", result.stderr)
-        self.assertEqual(other.read_bytes(), b"another writer")
-        self.assertEqual(out.read_bytes(), b"previous output")
-        self.assertEqual(set(self.t.iterdir()), before | {other})
-
-    def test_drafter_changed_during_copy_does_not_replace_output(self):
-        base = self.multipart_dspark_pack()
-        draft = self.drafter(name="replacement.gguf")
-        other = self.drafter(name="different.gguf", fill=11)
-        self.assertEqual(draft.stat().st_size, other.stat().st_size)
-        out = self.t / "new.basalt"
-        out.write_bytes(b"previous output")
-        copy = convert_splice.Job.file
-
-        def replace_before_copy(job, name, *args, **kwargs):
-            if name == "dspark/gguf":
-                other.replace(draft)
-            return copy(job, name, *args, **kwargs)
-
-        with patch.object(convert_splice.Job, "file", replace_before_copy):
-            result = self._splice_with_tiny_dspark(base, draft, out, "--force")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("changed", result.stderr)
-        self.assertEqual(out.read_bytes(), b"previous output")
-        self.assertFalse(list(self.t.glob(".dspark-splice-*")))
-
-    def test_splice_rejects_directory_or_reserved_paths_before_copy(self):
-        base = self.multipart_dspark_pack()
-        draft = self.drafter(name="replacement.gguf")
-        out = self.t / "new.basalt"
-        with patch.object(convert_splice.Job, "file", side_effect=AssertionError("unexpected copy")):
-            for flags in ((), ("--force",)):
-                result = self._splice_with_tiny_dspark(base, draft, self.t, *flags)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("directory", result.stderr)
-            for suffix in ("-02.basalt", ".split", ".split.tmp"):
-                with self.subTest(suffix=suffix):
-                    occupied = self.t / ("new" + suffix)
-                    occupied.hardlink_to(base.parts[1])
-                    result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", SPLIT_GB, "--force")
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("input", result.stderr)
-                    self.assertTrue(occupied.samefile(base.parts[1]))
-                    occupied.unlink()
-        self.assertFalse(out.exists())
-        self.assertFalse(list(self.t.glob(".dspark-splice-*")))
-
-    def test_splicing_refuses_an_incomplete_drafter_before_writing_output(self):
-        base = self.multipart_dspark_pack()
-        new = self.drafter(name="incomplete.gguf", fill=37)
-        out = self.t / "occupied.basalt"
-        out.write_bytes(b"existing output")
-        originals = {Path(path): Path(path).read_bytes() for path in base.parts}
-        result = self.splice_dspark_cli(base, new, out, "--force")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("dflash.embedding_length", result.stderr)
-        self.assertFalse(list(self.t.glob(".dspark-splice-*")))
-        self.assertEqual(out.read_bytes(), b"existing output")
-        for path, content in originals.items():
-            self.assertEqual(path.read_bytes(), content, str(path))
+        with self._tiny_dspark_preflight(), patch.object(model_file, "_write_zeros", fail_zeroing):
+            with self.assertRaisesRegex(SystemExit, "old metadata write failed"):
+                convert_splice.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertEqual(pack.read_bytes(), before)
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):
@@ -659,7 +577,6 @@ class DenseTypeValidationTest(unittest.TestCase):
         self.arch.check_tensors(tensors)
 
     def test_mismatched_native_tensors_raise(self):
-        from model_sections import ConvertError
         for name, tid, tname, want in (
             ("blk.0.hc_attn_fn.weight", 8, "Q8_0", "F32 (type 0)"),
             ("blk.1.hc_ffn_base.weight", 30, "BF16", "F32 (type 0)"),
@@ -749,7 +666,7 @@ class DSparkValidationTest(unittest.TestCase):
         for types in (("MXFP4",) * 3, ("IQ2_XXS",) * 3, ("MXFP4", "IQ2_XXS", "MXFP4")):
             with self.subTest(types=types):
                 g = self.write_header(types)
-                check_dspark_tensors(g, self.draft, {
+                check_dspark_tensors(g, {
                     "deepseek41.embedding_length": 5120, "deepseek41.block_count": 4,
                     "deepseek41.dspark.block_size": 5, "deepseek41.dspark.noise_token_id": 2,
                     "deepseek41.dspark.target_layers": [0, 3], "deepseek41.dspark.markov_rank": 256,
@@ -778,8 +695,8 @@ class DSparkValidationTest(unittest.TestCase):
         for field, value in cases:
             with self.subTest(field=field, value=value):
                 g = self.write_header(metadata={field: value})
-                with self.assertRaisesRegex(SystemExit, field):
-                    check_dspark_tensors(g, self.draft)
+                with self.assertRaisesRegex(ConvertError, field):
+                    check_dspark_tensors(g)
 
     def test_rejects_target_mismatch(self):
         g = self.write_header()
@@ -792,15 +709,15 @@ class DSparkValidationTest(unittest.TestCase):
             ("deepseek41.dspark.expert_count", 256, "deepseek41.dspark.expert_count"),
             ("tokenizer.ggml.tokens", TOKENS[:-1], "target vocabulary"),
         ):
-            with self.subTest(field=field), self.assertRaisesRegex(SystemExit, diagnostic):
-                check_dspark_tensors(g, self.draft, {field: value})
+            with self.subTest(field=field), self.assertRaisesRegex(ConvertError, diagnostic):
+                check_dspark_tensors(g, {field: value})
 
     def test_alignment_controls(self):
         for value in ((0, "u32"), (32, "i32")):
             with self.subTest(value=value):
                 g = self.write_header(metadata={"general.alignment": value})
                 self.assertEqual(g.alignment, 32)
-                check_dspark_tensors(g, self.draft)
+                check_dspark_tensors(g)
 
     def test_matches_ordered_string_vocabularies(self):
         key = "tokenizer.ggml.tokens"
@@ -809,7 +726,7 @@ class DSparkValidationTest(unittest.TestCase):
         for draft, target in ((TOKENS, TOKENS), (pad, reserved), (reserved, pad)):
             with self.subTest(draft=draft, target=target):
                 g = self.write_header(metadata={key: (draft, "array:string")})
-                check_dspark_tensors(g, self.draft, {key: target})
+                check_dspark_tensors(g, {key: target})
 
         for draft, target in (
             ([TOKENS[1], TOKENS[0], *TOKENS[2:]], TOKENS),
@@ -817,21 +734,28 @@ class DSparkValidationTest(unittest.TestCase):
         ):
             with self.subTest(draft=draft, target=target):
                 g = self.write_header(metadata={key: (draft, "array:string")})
-                with self.assertRaisesRegex(SystemExit, "drafter vocabulary.*target vocabulary"):
-                    check_dspark_tensors(g, self.draft, {key: target})
+                with self.assertRaisesRegex(ConvertError, "drafter vocabulary.*target vocabulary"):
+                    check_dspark_tensors(g, {key: target})
 
         g = self.write_header(metadata={key: ([0, 1, 2, 3], "array:u32")})
-        with self.assertRaisesRegex(SystemExit, "drafter vocabulary.*string"):
-            check_dspark_tensors(g, self.draft, {key: TOKENS})
+        with self.assertRaisesRegex(ConvertError, "drafter vocabulary.*string"):
+            check_dspark_tensors(g, {key: TOKENS})
 
     def test_pack_preflight_requires_a_target_vocabulary(self):
         key = "tokenizer.ggml.tokens"
         self.write_header()
         for kv in ({}, {key: []}, {key: [0, "b", "c", "d"]}, {key: "abcd"}):
-            with self.subTest(kv=kv), self.assertRaisesRegex(SystemExit, "target vocabulary"):
-                convert_splice._check_pack_drafter(self.draft, {"gguf_kv": kv})
-        with self.assertRaisesRegex(SystemExit, "truncated payload"):
-            convert_splice._check_pack_drafter(self.draft, {"gguf_kv": {key: TOKENS}})
+            with self.subTest(kv=kv), self.assertRaisesRegex(ConvertError, "target vocabulary"):
+                check_dspark(self.draft, deepseek41.dspark_target({"gguf_kv": kv}))
+        with self.assertRaisesRegex(ConvertError, "truncated payload"):
+            check_dspark(self.draft, deepseek41.dspark_target({"gguf_kv": {key: TOKENS}}))
+
+    def test_pack_geometry_takes_precedence_over_the_gguf_header(self):
+        kv = {"tokenizer.ggml.tokens": TOKENS, "deepseek41.block_count": 4, "deepseek41.embedding_length": 5120}
+        for key, value, reason in (("block_count", 3, "block count"), ("embedding_length", 2048, "embedding_length")):
+            target = deepseek41.dspark_target({"gguf_kv": kv, "geometry": {key: value}})
+            with self.subTest(key=key), self.assertRaisesRegex(ConvertError, reason):
+                check_dspark_tensors(self.write_header(), target)
 
     def test_rejects_missing_or_malformed_runtime_tensors(self):
         gate, up, down = (f"blk.1.ffn_{role}_exps.weight" for role in ("gate", "up", "down"))
@@ -861,15 +785,15 @@ class DSparkValidationTest(unittest.TestCase):
             ("unexpected.weight", ([8], "F8_E4M3_RAW"), "unsupported storage type"),
         )
         for name, value, diagnostic in cases:
-            with self.subTest(name=name, value=value), self.assertRaisesRegex(SystemExit, diagnostic):
-                check_dspark_tensors(self.write_header(changes={name: value}), self.draft)
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(ConvertError, diagnostic):
+                check_dspark_tensors(self.write_header(changes={name: value}))
 
     def test_rejects_duplicate_tensors_and_truncated_payload(self):
         g = self.write_header(duplicate="enc.output_norm.weight")
-        with self.assertRaisesRegex(SystemExit, "duplicate tensor enc.output_norm.weight"):
-            check_dspark_tensors(g, self.draft)
+        with self.assertRaisesRegex(ConvertError, "duplicate tensor enc.output_norm.weight"):
+            check_dspark_tensors(g)
         self.write_header()
-        with self.assertRaisesRegex(SystemExit, "truncated payload"):
+        with self.assertRaisesRegex(ConvertError, "truncated payload"):
             check_dspark(self.draft)
 
     def test_rejects_duplicate_gguf_metadata_keys(self):
@@ -877,7 +801,7 @@ class DSparkValidationTest(unittest.TestCase):
         self.write_header(metadata={duplicate: (4, "u32")})
         head = self.draft.read_bytes().replace(duplicate.encode(), b"dflash.block_count", 1)
         self.draft.write_bytes(head)
-        with self.assertRaisesRegex(SystemExit, "duplicate GGUF metadata key dflash.block_count"):
+        with self.assertRaisesRegex(ConvertError, "duplicate GGUF metadata key dflash.block_count"):
             check_dspark(self.draft)
 
 

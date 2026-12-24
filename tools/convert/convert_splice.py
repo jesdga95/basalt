@@ -1,7 +1,6 @@
 """The splicers: one section of an existing model file replaced or added (dense, head, PLE, experts, MTP, DSpark)."""
 from __future__ import annotations
 
-import argparse
 import contextlib
 import hashlib
 import json
@@ -18,39 +17,9 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-from model_file import (FIRST_SUFFIX, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, append_section,  # noqa: E402
-                        glue_names, part_path, plan_parts, split_in_place, stem_of, undo_append)
-from convert_job import Job, die, fingerprint, source_record  # noqa: E402
-from deepseek41_dspark import check_dspark  # noqa: E402
-
-
-DSPARK_SECTION = "dspark/gguf"
-_FINGERPRINT_KEY = "fingerprint_sha256_first_last_64mib_and_size"
-
-
-def dspark_splice_options() -> argparse.ArgumentParser:
-    """The subset of the converter's options that can accompany a DSpark splice."""
-    ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("--splice", metavar="PACK.basalt",
-                    help="copy PACK with selected sections added or replaced, e.g. --dspark FILE for "
-                         "DeepSeek or --dense-i8 only --checkpoint DIR for Qwen4")
-    ap.add_argument("--dspark", metavar="FILE|DIR",
-                    help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
-    ap.add_argument("--out", help="the .basalt file to write")
-    ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
-                    help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): "
-                         "a pack over it is cut at section boundaries into NAME-01.basalt, NAME-02.basalt, "
-                         "...; one section over it is an error")
-    ap.add_argument("--force", action="store_true", help="overwrite --out")
-    return ap
-
-
-def parse_dspark_splice(options: argparse.ArgumentParser, ap: argparse.ArgumentParser) -> argparse.Namespace:
-    """Reject options outside the splice subset, including explicitly supplied defaults."""
-    a = options.parse_args()
-    if not a.out:
-        ap.error("--splice with --dspark takes a drafter GGUF and --out")
-    return a
+from arch import deepseek41  # noqa: E402
+from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_append  # noqa: E402
+from convert_job import Job, die, source_record  # noqa: E402
 
 
 def add_dense_i8(a) -> None:
@@ -621,281 +590,28 @@ def splice_one_copy(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[dict, bytes | None]:
+    """Bind the source record and the digest used at write time to the drafter we inspected."""
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    if not path.is_file():
+        raise S.ConvertError(f"missing input: {path}")
+    try:
+        with path.open("rb") as f:
+            before = stamp(os.fstat(f.fileno()))
+            deepseek41.check_dspark(path, target_kv)
+            record = source_record(path)
+            digest = None if dry else hashlib.file_digest(f, "sha256").digest()
+            if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
+                raise S.ConvertError(f"{path}: DSpark input changed during preflight")
+    except OSError as e:
+        raise S.ConvertError(f"{path}: {e}") from e
+    return record, digest
+
+
 def dspark_record(size: int) -> dict:
-    return {"section": DSPARK_SECTION, "bytes": size, "architecture": "dflash"}
-
-
-def _dspark_pack_meta(pack: ModelFile) -> dict:
-    raw = pack.read("meta")
-    if hashlib.sha256(raw).digest() != pack.sections["meta"][2]:
-        die(f"{pack.path}: section meta does not match its SHA-256")
-    meta = json.loads(raw)
-    if not isinstance(meta, dict) or meta.get("arch") != "deepseek41":
-        die(f"{pack.path} is no deepseek41 pack")
-    return meta
-
-
-def _check_pack_drafter(path: Path, meta: dict) -> None:
-    # The engine takes the layer count and embedding width from geometry, and the vocabulary from gguf_kv.
-    target = dict(meta.get("gguf_kv") or {})
-    if "tokenizer.ggml.tokens" not in target:
-        die(f"{path}: DSpark target vocabulary is missing")
-    for key in ("block_count", "embedding_length"):
-        if key in meta.get("geometry", {}):
-            target["deepseek41." + key] = meta["geometry"][key]
-    check_dspark(path, target)
-
-
-def _dspark_source(path: Path, meta: dict) -> tuple[tuple[int, ...], dict]:
-    identity = _dspark_stamp(path.stat())
-    _check_pack_drafter(path, meta)
-    draft = source_record(path)
-    if _dspark_stamp(path.stat()) != identity:
-        die(f"{path}: DSpark input changed during preflight")
-    return identity, draft
-
-
-def _dspark_digest(path: Path, identity: tuple[int, ...]) -> bytes:
-    with path.open("rb") as f:
-        if _dspark_stamp(os.fstat(f.fileno())) != identity:
-            die(f"{path}: DSpark input changed during preflight")
-        digest = hashlib.file_digest(f, "sha256").digest()
-        if _dspark_stamp(os.fstat(f.fileno())) != identity:
-            die(f"{path}: DSpark input changed during preflight")
-    return digest
-
-
-def _set_dspark_meta(meta: dict, base: ModelFile, draft: dict) -> None:
-    """Keep provenance for the rest of the pack when adding or replacing a standalone drafter."""
-    sources = meta.get("sources", [])
-    if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
-        raise ValueError(f"{base.path}: invalid meta.sources")
-    if DSPARK_SECTION in base.sections:
-        path, off, size = base.at(DSPARK_SECTION)
-        if any(s.get("size") == size and _FINGERPRINT_KEY in s for s in sources):
-            old = fingerprint(Path(path), off, size)
-            sources = [s for s in sources if (s.get("size"), s.get(_FINGERPRINT_KEY)) != (size, old)]
-    meta["sources"] = sources if draft in sources else [*sources, draft]
-    meta["dspark"] = dspark_record(draft["size"])
-    if (origin := meta.get("sections_from")) and DSPARK_SECTION in origin.get("copied", []):
-        origin["copied"] = [name for name in origin["copied"] if name != DSPARK_SECTION]
-    if (conversions := meta.get("conversions")) and "tensors" in conversions:
-        conversions["tensors"] = [record for record in conversions["tensors"]
-                                  if not record["name"].startswith("dspark/")]
-
-
-def _dspark_lstat(path: Path) -> os.stat_result | None:
-    try:
-        return path.lstat()
-    except FileNotFoundError:
-        return None
-
-
-def _dspark_alias(path: Path, inputs: list[Path]) -> None:
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return
-    if any(os.path.samestat(info, p.stat()) for p in inputs):
-        raise ValueError(f"{path}: DSpark splice output aliases an input file")
-
-
-def _check_dspark_siblings(out: Path, parts: list[Path], inputs: list[Path],
-                           installed: dict[Path, os.stat_result]) -> None:
-    # Reserve the split namespace even if the new pack fits in one file.
-    stems = {out.with_name(stem_of(str(out)) + FIRST_SUFFIX)}
-    if re.search(r"-[0-9]{2}\.basalt$", out.name, re.IGNORECASE):
-        stems.add(out.with_name(out.name[:-len(FIRST_SUFFIX)] + FIRST_SUFFIX))
-    journals = {first.with_name(stem_of(str(first)) + suffix)
-                for first in stems for suffix in (".split", ".split.tmp")}
-    if out.name.lower().endswith((".split", ".split.tmp")):
-        journals.add(out)
-    for path in sorted(journals):
-        if _dspark_lstat(path) is not None:
-            _dspark_alias(path, inputs)
-            raise ValueError(f"{path}: existing split journal; choose a fresh --out")
-    siblings = (path for path in out.parent.iterdir()
-                if re.search(r"-[0-9]{2}\.basalt$", path.name, re.IGNORECASE)
-                and path.with_name(path.name[:-len(FIRST_SUFFIX)] + FIRST_SUFFIX) in stems)
-    for path in dict.fromkeys([*parts, *sorted(siblings)]):
-        if path == out:
-            continue
-        info = _dspark_lstat(path)
-        if path in installed:
-            if info is None or not os.path.samestat(info, installed[path]):
-                raise ValueError(f"{path}: published part changed during the DSpark splice; choose a fresh --out")
-        elif info is not None:
-            _dspark_alias(path, inputs)
-            raise ValueError(f"{path} exists; choose a fresh --out")
-
-
-def _dspark_output_plan(out: Path, inputs: list[Path], sizes: dict[str, int], meta: bytes,
-                        force: bool) -> tuple[list[str], list[Path], os.stat_result | None]:
-    """Plan the sections and final paths, with --force scoped to the explicit output."""
-    limit = ModelWriter.section_limit
-    plan = plan_parts(list(sizes.items()), limit, glue_names(meta, sizes)) if limit is not None else [list(sizes)]
-    parts = [out]
-    if len(plan) > 1:
-        first = out.with_name(stem_of(str(out)) + FIRST_SUFFIX)
-        parts = [Path(part_path(str(first), i)) for i in range(len(plan))]
-    _dspark_alias(out, inputs)
-    old_out = _dspark_lstat(out)
-    _check_dspark_siblings(out, parts, inputs, {})
-    if old_out is not None and not force:
-        raise ValueError(f"{out} exists (use --force to overwrite)")
-    order = [name for part in plan for name in part] if len(parts) > 1 else list(sizes)
-    return order, parts, old_out
-
-
-def _dspark_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def _check_dspark_predecessor(out: Path, inputs: list[Path], old_out: os.stat_result | None,
-                              parent: os.stat_result) -> None:
-    current_parent = _dspark_lstat(out.parent)
-    if current_parent is None or not os.path.samestat(current_parent, parent):
-        raise ValueError(f"{out.parent}: DSpark splice output parent changed")
-    info = _dspark_lstat(out)
-    if info is not None:
-        _dspark_alias(out, inputs)
-    if (None if info is None else _dspark_stamp(info)) != (None if old_out is None else _dspark_stamp(old_out)):
-        raise ValueError(f"{out}: output changed during the DSpark splice; choose a fresh --out")
-
-
-def _publish_dspark(staged: list[str], parts: list[Path], out: Path, inputs: list[Path],
-                    old_out: os.stat_result | None, parent: os.stat_result) -> None:
-    """Install complete parts without clobbering later destinations, exposing part 01 last."""
-    made = {}
-    retiring = False
-    try:
-        _check_dspark_predecessor(out, inputs, old_out, parent)
-        for src, dst in reversed(list(zip(staged, parts, strict=True))):
-            if dst == parts[0]:
-                _check_dspark_siblings(out, parts, inputs, made)
-                _check_dspark_predecessor(out, inputs, old_out, parent)
-            made[dst] = os.stat(src)
-            try:
-                S.publish_pack(Path(src), dst, dst == out and old_out is not None)
-            except SystemExit as e:
-                if e.__cause__ is None:
-                    _dspark_alias(dst, inputs)
-                    raise ValueError(f"{dst} exists; choose a fresh --out") from None
-                if isinstance(e.__cause__, OSError):
-                    raise ValueError(f"cannot publish {dst}: {e.__cause__}") from None
-                raise
-        if out != parts[0]:
-            _check_dspark_siblings(out, parts, inputs, made)
-            _check_dspark_predecessor(out, inputs, old_out, parent)
-            if old_out is not None:
-                retiring = True
-                try:
-                    out.unlink()
-                except OSError as e:
-                    raise ValueError(f"cannot retire {out}: {e}") from e
-    except BaseException:
-        # Inspect the actual names because an interrupt can follow a successful replace or unlink.
-        try:
-            preserve = False
-            if retiring:
-                current = _dspark_lstat(out)
-                preserve = current is None or not os.path.samestat(current, old_out)
-            elif old_out is not None and out in made:
-                current = _dspark_lstat(out)
-                preserve = current is not None and os.path.samestat(current, made[out])
-        except OSError as e:
-            print(f"convert: cannot check publication of {out}: {e}; keeping published files", file=sys.stderr)
-            preserve = True
-        if preserve:
-            raise
-        for dst, identity in reversed(made.items()):
-            try:
-                current = _dspark_lstat(dst)
-                if current is not None and os.path.samestat(current, identity):
-                    dst.unlink(missing_ok=True)
-            except OSError as e:
-                print(f"convert: cannot remove {dst} after failed DSpark publication: {e}", file=sys.stderr)
-        raise
-
-
-def splice_dspark(a) -> None:
-    """Copy a single-file or multipart DeepSeek pack with a standalone DSpark GGUF as its drafter."""
-    src, dspark, out = Path(a.splice), Path(a.dspark), Path(a.out)
-    if not src.is_file():
-        die(f"missing input: {src}")
-    operation = f"check DSpark output parent {out.parent}"
-    try:
-        out = out.parent.resolve() / out.name
-        if not out.parent.is_dir():
-            die(f"{out.parent}: DSpark splice output parent must be an existing directory")
-        parent = out.parent.stat()
-        if out.is_dir():
-            die(f"{out}: DSpark splice output is a directory")
-        if not dspark.is_file():
-            die(f"missing input: {dspark}")
-        operation = f"read input pack {src}"
-        base = ModelFile(str(src))
-        meta = _dspark_pack_meta(base)
-        operation = f"read drafter {dspark}"
-        identity, draft = _dspark_source(dspark, meta)
-        _set_dspark_meta(meta, base, draft)
-        raw_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        sizes = {name: base.section(name)[1] for name in base.names() if name != "meta"}
-        sizes.update({DSPARK_SECTION: draft["size"], "meta": len(raw_meta)})
-        inputs = [Path(p) for p in base.parts] + [dspark]
-        operation = f"plan DSpark output {out}"
-        order, parts, old_out = _dspark_output_plan(out, inputs, sizes, raw_meta, a.force)
-        operation = f"hash drafter {dspark}"
-        expected_digest = _dspark_digest(dspark, identity)
-
-        operation = f"stage DSpark output {out}"
-        with tempfile.TemporaryDirectory(prefix=".dspark-splice-", dir=out.parent, ignore_cleanup_errors=True) as tmp:
-            partial = Path(tmp) / out.name
-            w = ModelWriter(str(partial), exclusive=True)
-            job = Job(w)
-            try:
-                print("writing sections:", flush=True)
-                for name in order:
-                    if name == "meta":
-                        job.bytes(name, raw_meta)
-                    elif name == DSPARK_SECTION:
-                        job.file(name, dspark, size=draft["size"])
-                        if w.entries[-1][3] != expected_digest:
-                            die(f"{dspark}: DSpark input changed during the splice")
-                    else:
-                        job.file(name, *base.at(name))
-                        if w.entries[-1][3] != base.sections[name][2]:
-                            die(f"section {name}: the copy's SHA-256 differs from {src}'s")
-                w.close()
-            finally:
-                w.f.close()
-            files = [str(partial)]
-            if len(parts) > 1:
-                files = split_in_place(str(partial), ModelWriter.section_limit)
-            staged = ModelFile(files[0])
-            if staged.parts != files:
-                die(f"{out}: staged pack references different part paths")
-            if len(files) != len(parts):
-                die(f"{out}: staged pack has {len(staged.parts)} parts, expected {len(parts)}")
-            if set(staged.names()) != sizes.keys():
-                die(f"{out}: staged pack has different section names")
-            for name, _, size, digest in w.entries:
-                if staged.sections[name][1:] != (size, digest):
-                    die(f"{out}: section {name} has a different size or SHA-256 in the staged pack")
-                if not staged.verify(name):
-                    die(f"{out}: section {name} did not read back as written")
-            path, off, size = staged.at(DSPARK_SECTION)
-            if _dspark_stamp(dspark.stat()) != identity or fingerprint(Path(path), off, size) != draft[_FINGERPRINT_KEY]:
-                die(f"{dspark}: DSpark input changed during the splice")
-            operation = f"publish DSpark output {out}"
-            _publish_dspark(files, parts, out, inputs, old_out, parent)
-    except (ValueError, KeyError, OSError, struct.error) as e:
-        die(f"cannot {operation}: {e}")
-    if len(parts) > 1:
-        for part, size in zip(parts, staged.part_bytes):
-            print(f"part {part}  {size} bytes")
-    print(f"done: {len(job.rows)} sections, {staged.total_bytes / (1 << 30):.3f} GiB, "
-          f"{time.time() - job.t0:.1f} s -> {parts[0]}")
+    return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
 
 
 def add_dspark(a) -> None:
@@ -913,20 +629,27 @@ def add_dspark(a) -> None:
     dspark = Path(a.dspark)
     try:
         m = ModelFile(str(pack), one_file=True)
-        meta = _dspark_pack_meta(m)
-        if DSPARK_SECTION in m.sections:
-            die(f"{pack} already carries a drafter, use --splice to replace it")
-        identity, draft = _dspark_source(dspark, meta)
-        _set_dspark_meta(meta, m, draft)
-        raw_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        append_section(str(pack), DSPARK_SECTION, str(dspark), raw_meta, a.undo_dir,
-                       expected_source=(draft["size"], _dspark_digest(dspark, identity)),
-                       expected_meta=m.sections["meta"][2])
-    except (ValueError, KeyError, OSError, struct.error) as e:
+        raw = m.read("meta")
+        if hashlib.sha256(raw).digest() != m.sections["meta"][2]:
+            raise ValueError("section meta does not match its SHA-256")
+        meta = json.loads(raw)
+        if not isinstance(meta, dict) or meta.get("arch") != "deepseek41":
+            raise ValueError("expected a deepseek41 pack")
+        draft, digest = dspark_source(dspark, deepseek41.dspark_target(meta))
+        sources = meta.setdefault("sources", [])
+        if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
+            raise ValueError("invalid meta.sources")
+        if draft not in sources:
+            sources.append(draft)
+        meta["dspark"] = dspark_record(draft["size"])
+        new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
+                       expected_source=(draft["size"], digest), expected_meta=m.sections["meta"][2])
+    except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     try:
         m = ModelFile(str(pack))
-        if not m.verify(DSPARK_SECTION) or not m.verify("meta"):
+        if not m.verify("dspark/gguf") or not m.verify("meta"):
             raise ValueError("the new sections do not read back as written")
     except (ValueError, KeyError, OSError, struct.error) as e:
         die(f"{pack}: {e}; --roll-back puts the file back")

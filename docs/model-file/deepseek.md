@@ -6,39 +6,13 @@
 - `engram`: the Engram table alone (IQ4_NL rows of 144 bytes, Q5_K rows of 176, Q6_K rows of 210, MXFP4 rows of 136
   in the NVFP4 pack, or MXFP8 rows of 264: type 43, one E8M0 scale then 32 E4M3 codes per 32 values), 2 MiB aligned.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
-- `dspark/gguf`: DeepSeek's DSpark drafter. To attach it to a single file that has no drafter, without copying weights, run
+- `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
 
 ```sh
 python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR
 ```
 
-Use a new undo directory and keep it until you have checked the result. The converter checks the size and SHA-256
-of the bytes it appends against the drafter it inspected before it switches the section table. Keep the pack and
-drafter unchanged during the conversion. To undo the append, run
-
-```sh
-python3 tools/convert/convert.py --roll-back --into PACK.basalt --undo-dir DIR
-```
-
-To replace a drafter or add one to a multipart pack, write a separate pack. Pass the first part or the single input file.
-
-```sh
-python3 tools/convert/convert.py --splice BASE-01.basalt --dspark DRAFTER.gguf --out NEW.basalt
-```
-
-Allow space for a full copy on the output filesystem. The converter checks the drafter's geometry, projections, expert
-triples and token IDs against the target before copying. It updates the metadata and reads back every section of
-every output part, including the vision projector, to verify its SHA-256 before publishing. The input files stay intact.
-The [drafter formats](../models/deepseek41.md#drafting) can differ from the target's quantization.
-
-Use `--max-part-gb` to limit each output part. The converter splits and verifies the copy in a temporary directory
-before publishing the numbered files, with `NEW-01.basalt` last. Use a fresh output name for a new set of parts.
-`--force` permits replacing only the path given to `--out`. Existing sibling parts and split journals block the conversion
-even for a single-file result. Finish an interrupted split before reusing its name.
-
-An abrupt stop can leave a `.dspark-splice-*` directory or later parts without part 01. Retry with a fresh output name.
-An interruption just after replacement can also leave a complete new pack. Check all its sections before removing
-any leftover files.
+`--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
 
 ## DeepSeek native pack
 
