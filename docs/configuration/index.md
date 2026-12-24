@@ -77,7 +77,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `listen-fd` | server | integer | none | Serve on the listening TCP socket open on this descriptor (systemd socket activation passes `3`) instead of binding `host` and `port`. Anything else stops the start. `web-port` still binds its own port. Linux only. |
 | `web-host` | server | address | `127.0.0.1` | The page's listen address. Needs `web-port`. |
 | `web-port` | server | integer, not `port` | none (one port) | The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port) |
-| `tls` | server | `off`, `on`, `auto` | off | Serve HTTPS (`on` too when `tls-cert` and `tls-key` are given). `auto` makes and reuses a self-signed certificate in `~/.cache/basalt/tls`; `off` serves plain HTTP. [TLS](tls.md) |
+| `tls` | server | `off`, `on` | off | Serve HTTPS (`on` too when `tls-cert` and `tls-key` are given); `off` serves plain HTTP. [TLS](tls.md) |
 | `tls-cert` | server | path | none | PEM certificate chain file for HTTPS; needs `tls-key`. |
 | `tls-key` | server | path | none | PEM private key file for `tls-cert`. |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |

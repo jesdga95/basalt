@@ -19,7 +19,8 @@ from serve.frontend import ChatTemplate
 from serve.router import Router
 from serve.service import Service
 from serve.startup import Registry, Shared
-from serve.tls import generate_self_signed_cert, load_tls_context
+from serve.tests.test_cert import generate_self_signed_cert
+from serve.tls import load_tls_context
 from serve.util.text import ByteTokenizer
 import serve.server  # noqa: F401  # imported before a test captures stderr: it enables faulthandler on the real one
 
@@ -401,8 +402,7 @@ class JsonReport(Settings):
 
 
 class TlsSettings(unittest.TestCase):
-    """--tls* through the settings checks: auto, a pair that loads, and flags that cannot work. The interpreter's
-    own packages are not what this is about, so `run` sees no environment problems."""
+    """--tls* through the settings checks: a pair that loads, and flags that cannot work."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -420,42 +420,6 @@ class TlsSettings(unittest.TestCase):
     def settings(self, *more: str) -> list:
         return doctor.settings_checks(["--engine-bin", str(self.engine), "--model", str(self.model),
                                        "--port", str(free_port()), *more])
-
-    def test_auto_passes_and_writes_nothing(self):
-        cache = self.here / "cache"
-        with mock.patch("serve.tls.cache_root", return_value=cache), \
-                mock.patch.object(doctor, "environment_problems", return_value=[]):
-            checks = [c for c in self.settings("--tls", "auto") if c[0] == "tls"]
-            code, lines = run(self.args("--tls", "auto"))
-        self.assertEqual(checks, [("tls", True, f"tls: auto ({cache / 'tls'})")])
-        self.assertEqual(code, 0, lines)
-        self.assertIn(f"basalt doctor: tls: auto ({cache / 'tls'})", lines)
-        self.assertFalse(cache.exists())                                # neither the check nor a run made a folder
-        self.assertEqual(sorted(p.name for p in self.here.iterdir()), ["basalt", "m.basalt"])
-
-    def test_auto_fails_when_an_ancestor_of_the_cache_path_is_a_file(self):
-        blocker = self.here / "blocker"
-        blocker.write_text("not a folder")
-        deep = blocker / "deep"
-        with mock.patch("serve.tls.cache_root", return_value=deep), \
-                mock.patch.object(doctor, "environment_problems", return_value=[]):
-            checks = [c for c in self.settings("--tls", "auto") if c[0] == "tls"]
-            code, lines = run(self.args("--quiet", "--tls", "auto"))
-        self.assertEqual(checks, [("tls", False, f"--tls auto: cannot write to {deep / 'tls'}")])
-        self.assertEqual(code, doctor.PROBLEMS)
-        self.assertEqual(lines, [f"basalt doctor: error: --tls auto: cannot write to {deep / 'tls'}"])
-
-    def test_auto_fails_when_the_cached_cert_is_a_directory(self):
-        cache = self.here / "cache"
-        (cache / "tls").mkdir(parents=True)
-        (cache / "tls" / "cert.pem").mkdir()
-        with mock.patch("serve.tls.cache_root", return_value=cache), \
-                mock.patch.object(doctor, "environment_problems", return_value=[]):
-            checks = [c for c in self.settings("--tls", "auto") if c[0] == "tls"]
-            code, lines = run(self.args("--quiet", "--tls", "auto"))
-        self.assertEqual(checks, [("tls", False, f"--tls auto: {cache / 'tls' / 'cert.pem'} is a directory")])
-        self.assertEqual(code, doctor.PROBLEMS)
-        self.assertEqual(lines, [f"basalt doctor: error: --tls auto: {cache / 'tls' / 'cert.pem'} is a directory"])
 
     def test_a_pair_that_loads_passes(self):
         cert, key = generate_self_signed_cert()

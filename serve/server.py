@@ -57,7 +57,7 @@ from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
 from serve.service import Service  # noqa: E402
-from serve.tls import load_tls_context, resolve_tls, tls_mode                # noqa: E402
+from serve.tls import load_tls_context, tls_mode                       # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
@@ -674,11 +674,6 @@ def main() -> int:
     except ValueError as e:
         fail(str(e))
     split = a.web_port is not None
-    if tls_now == "auto":                               # resolved after the listeners: a failed start writes no cache
-        try:
-            tls_cfg = resolve_tls(a, web_host=web_host if split else None, allowed_hosts=shared.allowed_hosts)
-        except ValueError as e:
-            fail(str(e))
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
@@ -691,8 +686,7 @@ def main() -> int:
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
     if tls_cfg is not None:
-        print(tagged("tls", f"{'auto ' if tls_cfg.auto else ''}cert={tls_cfg.cert_path} sha256={tls_cfg.fingerprint}"),
-              flush=True)
+        print(tagged("tls", f"cert={tls_cfg.cert_path} sha256={tls_cfg.fingerprint}"), flush=True)
     registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
                           Path(m.model).name if m.model else "basalt",
                           configured_max_context(cli_engine, file_engine))

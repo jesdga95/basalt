@@ -110,8 +110,7 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(err.getvalue().splitlines(), [f'{path}: server.nope: not a server option (engine flags go under "engine")'])
 
     def test_tls_settings_the_server_accepts(self):
-        good = ({"tls": "auto"},
-                {"tls-cert": "c.pem", "tls-key": "k.pem"},
+        good = ({"tls-cert": "c.pem", "tls-key": "k.pem"},
                 {"tls": "on", "tls-cert": "c.pem", "tls-key": "k.pem"},
                 {"tls": "off", "tls-cert": "c.pem"})
         for server in good:
@@ -122,8 +121,7 @@ class ConfigCheck(unittest.TestCase):
     def test_tls_settings_the_server_refuses(self):
         bad = (({"tls": "on"}, "--tls on needs --tls-cert FILE and --tls-key FILE"),
                ({"tls-cert": "c.pem"}, "--tls-cert needs --tls-key FILE"),
-               ({"tls-key": "k.pem"}, "--tls-key needs --tls-cert FILE"),
-               ({"tls": "auto", "tls-cert": "c.pem"}, "not both"))
+               ({"tls-key": "k.pem"}, "--tls-key needs --tls-cert FILE"))
         for server, why in bad:
             with self.subTest(server=server):
                 errors = self.check({"version": 2, "server": server, "models": [{"model": "m.basalt"}]})

@@ -2,9 +2,7 @@
 mid-request-gone client costs."""
 from __future__ import annotations
 
-import base64
 import contextlib
-import hashlib
 import http.client
 import io
 import json
@@ -17,7 +15,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,7 +24,8 @@ from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
-from serve.tls import generate_self_signed_cert, load_tls_context, resolve_tls
+from serve.tests.test_cert import generate_self_signed_cert
+from serve.tls import load_tls_context
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -223,22 +221,6 @@ class TlsServer(unittest.TestCase):
                 stalled.close()
 
 
-class AutoModeLive(unittest.TestCase):
-    """`--tls auto` resolved in the process: the cached pair serves HTTPS the cache's cert trusts."""
-
-    def test_resolve_tls_serves_https_from_the_cache(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            here = Path(tmp)
-            a = types.SimpleNamespace(tls="auto", tls_cert="", tls_key="", host="127.0.0.1")
-            cfg = resolve_tls(a, cache_dir=here / "cache")
-            self.assertTrue(cfg.auto)
-            self.assertEqual(cfg.cert_path, here / "cache" / "cert.pem")
-            httpd = serve(service(), host="127.0.0.1", port=0, tls_context=cfg.context)
-            self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
-            status, _, raw = https_call(httpd.server_address[1], "/health", strict_client(cfg.cert_path))
-            self.assertEqual((status, json.loads(raw)["service"]), (200, "basalt"))
-
-
 class SettingsView(unittest.TestCase):
     """What the console's /api/salty/config sees of a TLS start: the key's path and the flag's value stay out."""
 
@@ -386,31 +368,6 @@ class ServerStarts(unittest.TestCase):
         return out
 
 
-class AutoCertStart(ServerStarts):
-    """`--tls auto` as a command line: the cache line, an HTTPS server the cached cert trusts, a clean stop."""
-
-    def test_tls_auto_starts_answers_https_and_stops(self):
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        port = free_port()
-        p = start_process("--port", str(port), "--tls", "auto",
-                          env={"HOME": str(home), "USERPROFILE": str(home)})
-        lines = read_until(p, "[server] ready")
-        out = "".join(lines)
-        ready = ready_line(lines)
-        cert = home / ".cache" / "basalt" / "tls" / "cert.pem"
-        self.assertTrue(cert.is_file(), out)
-        self.assertTrue((cert.parent / "key.pem").is_file(), out)
-        pem = "".join(l for l in cert.read_text(encoding="utf-8").splitlines()
-                      if l.strip() and not l.startswith("-----"))
-        fingerprint = hashlib.sha256(base64.b64decode(pem)).hexdigest()
-        self.assertRegex(out, rf"\[server\] tls\s+auto cert=\S+ sha256={fingerprint}")
-        self.assertRegex(ready, rf"https://127\.0\.0\.1:{port}/v1\s+openai\+anthropic\s+"
-                                rf"stats https://127\.0\.0\.1:{port}/")
-        status, body = health(port, strict_client(cert))
-        self.assertEqual((status, body["service"]), (200, "basalt"))
-        self.stopped(p)
-
-
 class ConfigStart(ServerStarts):
     """A --config file's relative --tls-cert/--tls-key, and --tls off on the command line over the file."""
 
@@ -430,8 +387,7 @@ class ConfigStart(ServerStarts):
         p = start_process("--config", str(self.cfg))
         lines = read_until(p, "[server] ready")
         out = "".join(lines)
-        self.assertRegex(out, r"\[server\] tls\s+cert=\S+ sha256=[0-9a-f]{64}")    # the file's pair, not auto
-        self.assertNotIn("auto cert=", out)
+        self.assertRegex(out, r"\[server\] tls\s+cert=\S+ sha256=[0-9a-f]{64}")    # the file's pair
         self.assertRegex(ready_line(lines), rf"https://127\.0\.0\.1:{self.port}/v1")
         status, body = health(self.port, strict_client(self.cert_path))
         self.assertEqual((status, body["service"]), (200, "basalt"))
@@ -444,17 +400,6 @@ class ConfigStart(ServerStarts):
         self.assertRegex(ready_line(lines), rf"http://127\.0\.0\.1:{other}/v1")
         self.assertNotIn("sha256=", out)
         status, body = health(other)
-        self.assertEqual((status, body["service"]), (200, "basalt"))
-        self.stopped(p)
-
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        auto_port = free_port()
-        p = start_process("--config", str(self.cfg), "--tls", "auto", "--port", str(auto_port),
-                          env={"HOME": str(home), "USERPROFILE": str(home)})
-        lines = read_until(p, "[server] ready")
-        self.assertRegex("".join(lines), r"\[server\] tls\s+auto cert=\S+ sha256=[0-9a-f]{64}")
-        auto_cert = home / ".cache" / "basalt" / "tls" / "cert.pem"
-        status, body = health(auto_port, strict_client(auto_cert))
         self.assertEqual((status, body["service"]), (200, "basalt"))
         self.stopped(p)
 
@@ -486,8 +431,7 @@ class RefusedStarts(unittest.TestCase):
     def test_what_cannot_be_asked_for_together(self):
         for argv, why in ((("--tls", "on"), "--tls on needs --tls-cert FILE and --tls-key FILE"),
                           (("--tls-cert", "c.pem"), "--tls-cert needs --tls-key FILE"),
-                          (("--tls-key", "k.pem"), "--tls-key needs --tls-cert FILE"),
-                          (("--tls", "auto", "--tls-cert", "c.pem"), "not both")):
+                          (("--tls-key", "k.pem"), "--tls-key needs --tls-cert FILE")):
             with self.subTest(argv=argv):
                 code, err = self.refused(*argv)
                 self.assertEqual(code, 2, err)
@@ -499,24 +443,6 @@ class RefusedStarts(unittest.TestCase):
         code, err = self.refused("--tls", "on", "--tls-cert", str(gone), "--tls-key", str(gone))
         self.assertEqual(code, 2, err)
         self.assertIn("[server] error: --tls-cert: file not found:", err)
-
-
-class BusyPortAuto(unittest.TestCase):
-    """A failed start writes no cache: --tls auto resolves only after its listeners are up."""
-
-    def test_a_busy_port_stops_an_auto_start_before_it_writes_a_cert(self):
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        with socket.socket() as taken:
-            taken.bind(("127.0.0.1", 0))
-            taken.listen()
-            port = taken.getsockname()[1]
-            r = subprocess.run([sys.executable, "-m", "serve.server", "--mock-engine", "--port", str(port),
-                                "--tls", "auto"], cwd=str(ROOT), capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=60,
-                               env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)})
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn(f"port {port} is in use (--port N)", r.stderr)
-        self.assertFalse((home / ".cache" / "basalt" / "tls" / "cert.pem").exists())
 
 
 if __name__ == "__main__":

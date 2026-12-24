@@ -1,40 +1,28 @@
 # TLS
 
-`--tls` chooses how the server serves: `off` (the default) serves plain HTTP, `on` serves HTTPS with the certificate of
-`--tls-cert` and `--tls-key`, and `auto` makes and reuses a self-signed one. Giving `--tls-cert` and `--tls-key` turns
-TLS on without `--tls`. The listeners require TLS 1.2 or newer; with `--web-port` both the API listener and the page
-listener serve HTTPS.
+`--tls` serves over HTTPS instead of HTTP. TLS 1.2 or newer is required, and with `--web-port` both the API listener
+and the page listener serve HTTPS.
+
+`--tls-cert FILE` and `--tls-key FILE` name your own PEM certificate chain (the leaf certificate first) and unencrypted
+private key. Giving both turns TLS on without `--tls`.
 
 ```sh
-bin/basalt serve MODEL.basalt --tls auto
 bin/basalt serve MODEL.basalt --tls-cert fullchain.pem --tls-key privkey.pem
 ```
 
-## `--tls auto`
+## Config file
 
-`auto` makes a self-signed certificate and reuses it: an ECDSA P-256 key pair, `cert.pem` and `key.pem`, cached under
-`~/.cache/basalt/tls`. The certificate names `localhost`, `127.0.0.1`, `::1`, the machine's hostname, the addresses of
-`--host`, `--web-host` and `--allowed-host`, and the machine's LAN addresses. It is made again when a needed name is
-missing or when it expires within 7 days, so the next start renews an expiring certificate.
-
-It is self-signed, so a client that does not trust it names the file itself:
-
-```sh
-curl --cacert ~/.cache/basalt/tls/cert.pem https://127.0.0.1:8080/health
-```
-
-## `--tls-cert FILE --tls-key FILE`
-
-A certificate of your own: `--tls-cert` is a PEM certificate chain, the leaf first, and `--tls-key` its private key,
-unencrypted. Both go on the command line or under `"server"` in `basalt_config.json`:
+Both paths work under `"server"` in `basalt_config.json`. Relative paths resolve against the directory of the command
+line or the config file.
 
 ```json
-{ "server": { "tls-cert": "fullchain.pem", "tls-key": "privkey.pem" } }
+{ "version": 2, "models": [{ "model": "model.basalt" }],
+  "server": { "tls-cert": "tls/fullchain.pem", "tls-key": "tls/privkey.pem" } }
 ```
 
-A relative path resolves against the directory of the command line for a flag given there, and against the directory
-of the config file for one given in it. Giving both turns TLS on without `--tls`; `--tls auto` or `--tls off` on the
-command line overrides whatever the config file says.
+`--tls off` on the command line overrides a config file's TLS settings back to plain HTTP.
 
-`basalt doctor` checks the TLS settings before the server starts: the certificate and key load, or the `auto` cache
-folder is writable. The check is left out when TLS is off.
+## Startup and validation
+
+`basalt doctor` checks that the certificate and key load and that the key matches the certificate before the server
+starts. The server reads both files at every start; keep the key file readable by the server's user alone.
