@@ -101,6 +101,9 @@ public:
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
+    bool kv_host_vmm() const { return kv_host_vmm_; }
+    int kv_stage_slots() const { return kv_stage_slots_; }
+    bool kv_alias_prompt() const { return kv_alias_prompt_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
     int device() const { return device_; }
@@ -133,8 +136,13 @@ public:
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
     uint64_t card_spare() const { return card_spare_; }
+    uint64_t pool_spare(int card = 0) const {
+        return card >= 0 && (size_t) card < pool_spares_.size() ? pool_spares_[(size_t) card] : card_spare_;
+    }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
+    /// Same, counted on host NUMA VMM when `--kv-resident host` backs the global layers (0 otherwise).
+    uint64_t host_position_bytes(int card = -1) const;
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
@@ -187,6 +195,9 @@ private:
     uint64_t weight_bytes_ = 0;
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
+    bool kv_host_vmm_ = false;
+    int kv_stage_slots_ = 0;                 ///< dedicated Shared kv_k/v staging slots (0 when aliased to PromptPath)
+    bool kv_alias_prompt_ = false;           ///< alone(): decode staging reuses PromptPath::tmp_/mlp_ (0 extra VRAM)
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     std::weak_ptr<void> shared_;
@@ -225,10 +236,17 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows);
+                      bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+/// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
+inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
+    if (kv != KvType::I8 || context <= 0) return 0;
+    const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
+    const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
+    return stride + (size_t) context * cell_b;
+}
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.
@@ -236,7 +254,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
                 int l0 = 0, int l1 = -1, int n_kv_override = 0);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
+                      bool kv_host_vmm = false, int kv_stage_slots = -1);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
@@ -245,10 +264,12 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true, int n_kv_override = 0);
+                                  int l0 = 0, int l1 = -1, bool main = true, bool kv_host_vmm = false,
+                                  int n_kv_override = 0);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false, int rows = kRows);
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false,
+                          int64_t stage_cells = 0, size_t kv_stage_bytes = 0, int kv_stage_slots = 2, int rows = kRows);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4

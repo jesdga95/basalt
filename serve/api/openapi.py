@@ -208,7 +208,7 @@ def _schemas() -> dict:
             "stream": {"type": "boolean", "description": "server-sent events of Anthropic's `message_*` events"},
             "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
             "tools": {"type": "array", "items": {"type": "object"}},
-            "tool_choice": {"type": "object"},
+            "tool_choice": {"type": "object", "description": "`disable_parallel_tool_use: true` limits a reply to one tool call, as `parallel_tool_calls: false` does on Chat Completions; both hold only where the reply has a grammar (the `grammar` setting on, or `strict: true`)"},
             "thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["enabled", "disabled"]},
                                                           "budget_tokens": {"type": "integer"}}},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},

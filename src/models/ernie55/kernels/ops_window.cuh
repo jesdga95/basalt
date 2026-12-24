@@ -147,7 +147,8 @@ __global__ void __launch_bounds__(kThreads) mhc_pre_norm_kernel(const float* x, 
             part[m] = dot;
             if (m == 0) part[kHcCoef] = ss;
             __threadfence();
-            last = atomicAdd(cnt + t, 1u) == (unsigned) (kHcSplits * kHcCoef - 1);
+            constexpr unsigned limit = kHcSplits * kHcCoef - 1;
+            last = atomicInc(cnt + t, limit) == limit;
         }
         __syncthreads();
         if (!last) return;
@@ -198,7 +199,6 @@ __global__ void __launch_bounds__(kThreads) mhc_pre_norm_kernel(const float* x, 
             v *= 1.0f / cs;
         }
         if (lane < 16) cf[8 + lane] = out[8 + lane] = v;
-        if (lane == 0) cnt[t] = 0;
     }
     __syncthreads();
     // mhc_pre_kernel's sums for the columns this thread normalizes

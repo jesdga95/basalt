@@ -12,6 +12,7 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -186,7 +187,7 @@ void split_read(model::ModelSession& s, const model::PrefillRequest& p, const mo
     compare();
 }
 
-void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
+void run(const std::string& pack, const char* kv, bool drafter, Mode mode, bool kv_host_vmm = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -194,8 +195,10 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
     req.max_context = kContext;
     req.sessions = 1;
     req.kv = kv;
+    req.kv_host_vmm = kv_host_vmm;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
     if (mode == Mode::Tensor) {
         req.gpus.mode = program::GpuMode::Tensor;
         for (int d = 0; d < 2; ++d) {
@@ -224,7 +227,11 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (") + (mode == Mode::Tensor ? "tensor, --kv " : mode == Mode::Split ? "split, --kv " : "--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (") +
+        (mode == Mode::Tensor ? "tensor, " : mode == Mode::Split ? "split, " : "") + "--kv " + kv +
+        (kv_host_vmm ? " --kv-resident host" : "") + ")";
+    check(s.prompt_checkpoint_rows() == (mode == Mode::Single ? req.prompt_cache_every : 0),
+          "periodic prompt checkpoints follow the requested interval only on a single card" + at_kv);
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
@@ -246,6 +253,10 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
     }
     const std::vector<uint8_t> state = save(s, at);
     check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
+    // the same number of bytes in another order over another cut: the disk tier tells the files apart by these words
+    std::string layout;
+    check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == "rings cut") == (mode != Mode::Split),
+          "the disk tier's words name how the cards hold the rings: \"" + layout + "\"" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
@@ -284,6 +295,23 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode) {
     }
     const std::vector<int32_t> last = greedy(s, prompt[0], end, 4);
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode" + at_kv);
+    // Capture a one-row window at the start of the context, then replay it after the ring wraps.
+    // Dropping the slot's backing clears its graphs, so the second read has a fresh window at the same position.
+    const auto tail = [&] {
+        need(s.prefill_chunk(p), "prefill for graph replay");
+        std::vector<float> logits((size_t) started.model->desc().n_vocab);
+        model::DecodeRequest r;
+        r.tokens = &prompt.back(), r.n_tokens = 1, r.pos = kPrompt - 1, r.logits = logits.data();
+        need(s.decode_window(r), "graph replay");
+        return logits;
+    };
+    s.kv_trim(0);
+    greedy(s, prompt[0], 0, 3);
+    const auto replay = tail();
+    s.kv_trim(0);
+    const auto fresh = tail();
+    check(std::memcmp(replay.data(), fresh.data(), fresh.size() * sizeof(float)) == 0,
+          "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
 }
 
 }  // namespace
@@ -330,6 +358,9 @@ int main(int argc, char** argv) {
     }
     if (tensor_only || (!split_run && devices >= 2)) {
         for (const char* kv : {"int8", "fp16", "fp8", "nvfp4"}) run(pack, kv, drafter, Mode::Tensor);
+    }
+    if (!tensor_only && !split_run && core::vmm::host_granularity() > 0) {
+        for (const char* kv : {"fp16", "nvfp4"}) run(pack, kv, drafter, Mode::Single, true);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

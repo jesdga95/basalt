@@ -610,6 +610,22 @@ void window_checks(LayerCase& c, int T) {
                                 "%.1f MB: %.0f vs %.0f GB/s)\n",
                                 T, ur, ug, ul, P.counts[0], mb, mb * 1e3 / ur, mb * 1e3 / ug);
                 }
+                // Many lanes repeat the same resident expert. Only the first column of each token survives.
+                int resident = 0;
+                while (resident < NE && !pt[resident]) ++resident;
+                if (resident < NE) {
+                    std::vector<int32_t> repeated(n, resident);
+                    ck(cudaMemcpy(d_ids, repeated.data(), n * 4, cudaMemcpyHostToDevice), "repeated ids");
+                    for (int rep = 0; rep < 3; ++rep)
+                        K::dec_moe_glue(L, ga, dv[0].scr, d_p4, n, s0);
+                    ck(cudaStreamSynchronize(s0), "repeated glue");
+                    K::DmPlan plan;
+                    ck(cudaMemcpy(&plan, d_plan, sizeof plan, cudaMemcpyDeviceToHost), "repeated plan");
+                    size_t errors = plan.counts[0] != 1 || plan.counts[1] != T || plan.ptr[0] != pt[resident];
+                    for (int t = 0; t < T; ++t) errors += plan.tok[t] != t || plan.dst[t] != t * KK;
+                    report("glue repeated expert", l, errors, (size_t) n);
+                    ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "restore ids");
+                }
                 cudaFree(d_pt); cudaFree(d_p4); cudaFree(d_pub);
             } else {
                 std::printf("  glue: skipped (DEC_GU2=2 not set or formats)\n");

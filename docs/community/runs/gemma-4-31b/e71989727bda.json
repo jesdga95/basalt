@@ -1,0 +1,38 @@
+{
+  "submitter": "goodbadwolf",
+  "date": "2026-12-23",
+  "commit": "f5c69f9bdd",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Gemma-4-31B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 25.3,
+      "sm_mhz": 2280,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 188,
+  "cpu": "13th Gen Intel Core i9-13900K, 24 cores",
+  "ram_gbps": 74.8,
+  "os": "Linux",
+  "quant": "FP8",
+  "kv": "fp16",
+  "prefill_16k_tps": 4385.9,
+  "prefill_64k_tps": 2551.5,
+  "decode_tps": 178.3,
+  "decode_conv_tps": 129.9,
+  "decode_struct_tps": 205.8,
+  "decode_prose_tps": 94.7,
+  "accept_conv_pct": 48.4,
+  "accept_struct_pct": 99.5,
+  "accept_prose_pct": 42.8,
+  "draft_len_conv": 5.4,
+  "draft_len_struct": 6.0,
+  "draft_len_prose": 3.5,
+  "engine_args": "--gpu 0 --max-context 65361"
+}
