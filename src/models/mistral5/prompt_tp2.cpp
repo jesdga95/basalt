@@ -403,8 +403,9 @@ bool TpPromptPath::end(std::string& err) {
     tp_->pass_rows.clear();
     TpExpertStore* ex = m_.tp_experts();
     if (!ex) return true;
-    if (!ex->reclaim(worker, err, true)) return false;
-    ex->grow(worker);
+    // The drafter layer's lent copies fill behind the first decode windows, which do not wait for them.
+    if (!ex->reclaim(worker, err, true, true)) return false;
+    ex->grow(worker, true);
     if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
     bool s0 = false, s1 = false;
     worker.run_pair([&] { s0 = cudaStreamSynchronize(m_.stream(0)) == cudaSuccess; },

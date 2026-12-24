@@ -92,6 +92,12 @@ struct TpExpertStore::Impl {
     bool shrunk[2] = {false, false}, inflight[2] = {false, false}, wait_copy[2] = {false, false};
     std::vector<std::pair<int, int>> evicted[2];   // (layer, expert) a lend took off each card
     std::vector<Copy> pending[2];
+    // the drafter layer's copies a prompt's lend took, copied back on refill_st behind the first windows and put in the
+    // tables once their copy has landed (the drafter skips an expert off the card meanwhile; the main layers do not read it)
+    struct Refill { int r; int32_t s; int l, e; };
+    std::vector<Refill> drafter_wait[2], drafter_todo[2];   // [r] the batch in flight, the copies still to send
+    cudaStream_t refill_st[2] = {};
+    cudaEvent_t refill_ev[2] = {};
     // device tables (each rank's on its card; the ring table on dev0) and their pinned staging
     unsigned long long *d_tab[2] = {}, *h_tab[2] = {}, *d_ring = nullptr, *h_ring = nullptr;
     uint8_t *d_mask[2] = {}, *h_mask[2] = {};
@@ -142,6 +148,8 @@ struct TpExpertStore::Impl {
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
+            if (refill_st[r]) cudaStreamSynchronize(refill_st[r]), cudaStreamDestroy(refill_st[r]);
+            if (refill_ev[r]) cudaEventDestroy(refill_ev[r]);
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
             for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
@@ -624,12 +632,19 @@ struct TpExpertStore::Impl {
         return -1;
     }
 
-    bool refill(TpWorker& worker, std::string& err) {
+    // `later`: the drafter layer's pinned copies wait in drafter_todo, empty in the tables, and feed_drafter() sends them
+    // behind the next windows, kDrafterBatch a card each. As one bulk copy they would hold every later host-to-card copy
+    // of the card (the windows' tables and inputs share its copy engine) until all had landed.
+    static constexpr size_t kDrafterBatch = 32;
+    bool refill(TpWorker& worker, std::string& err, bool later = false) {
         std::vector<int32_t> filled[2];
         auto put = [&](int r, int l, int e) {
             const int32_t s = empty_slot(r, l);
             if (s < 0) return false;
-            assign(l, e, r, s); filled[r].push_back(s); return true;
+            assign(l, e, r, s);
+            if (later && l >= NM && pinned[(size_t) l] && is_mtp_slot(r, s)) drafter_todo[r].push_back(Refill{r, s, l, e});
+            else filled[r].push_back(s);
+            return true;
         };
         for (int r = 0; r < 2; ++r) {
             std::vector<std::pair<int, int>> rem;
@@ -640,7 +655,52 @@ struct TpExpertStore::Impl {
         for (int l = 0; l < NL; ++l)
             for (int rr = 0; rr < NE; ++rr)
                 if (const int e = ranked(l, rr); owner[(size_t) l * NE + e] == kCpu && !put(snake(rr), l, e)) put(1 - snake(rr), l, e);
+        for (int r = 0; r < 2; ++r)
+            for (const Refill& f : drafter_todo[r]) evict(f.l, f.e);   // in the tables once its copy has landed
         return fill(worker, filled, err);
+    }
+
+    // The drafter layer's batch in flight once landed goes into the tables; then the next batch goes out (wait: the one
+    // in flight lands first and the rest is dropped, its slots stay empty for the next refill).
+    void feed_drafter(TpWorker& worker, bool wait) {
+        for (int r = 0; r < 2; ++r) {
+            if (drafter_wait[r].empty() && (wait || drafter_todo[r].empty())) {
+                if (wait) drafter_todo[r].clear();
+                continue;
+            }
+            cudaError_t ce = cudaSuccess;
+            on_rank(r, worker, [&] {
+                if (!drafter_wait[r].empty()) {
+                    ce = wait ? cudaEventSynchronize(refill_ev[r]) : cudaEventQuery(refill_ev[r]);
+                    if (ce == cudaErrorNotReady) return;
+                    if (ce != cudaSuccess) return;
+                    int64_t n = 0;
+                    for (const Refill& f : drafter_wait[r])
+                        if (owner[(size_t) f.l * NE + f.e] == kCpu && live(r, f.s) && slot_exp[r][(size_t) f.s] < 0)
+                            assign(f.l, f.e, r, f.s), ++n;
+                    if (n > 0) mtp_cache[r].note_filled(n);
+                    drafter_wait[r].clear();
+                }
+                if (wait) { drafter_todo[r].clear(); return; }
+                const size_t n = std::min(kDrafterBatch, drafter_todo[r].size());
+                if (n == 0) return;
+                std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
+                for (size_t i = 0; i < n; ++i) {
+                    const Refill& f = drafter_todo[r][i];
+                    dsts.push_back(slot_ptr(r, f.s)), srcs.push_back(host_blob(f.l, f.e)), lens.push_back((size_t) blob_bytes(f.l));
+                }
+                if (!core::memcpy_batch_async(dsts, srcs, lens, refill_st[r]))
+                    for (size_t i = 0; i < dsts.size() && ce == cudaSuccess; ++i)
+                        ce = cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, refill_st[r]);
+                if (ce == cudaSuccess) ce = cudaEventRecord(refill_ev[r], refill_st[r]);
+                drafter_wait[r].assign(drafter_todo[r].begin(), drafter_todo[r].begin() + (std::ptrdiff_t) n);
+                drafter_todo[r].erase(drafter_todo[r].begin(), drafter_todo[r].begin() + (std::ptrdiff_t) n);
+            });
+            if (ce != cudaSuccess && ce != cudaErrorNotReady) {
+                fail("GPU " + std::to_string(dev[r]) + " drafter refill: " + cudaGetErrorString(ce));
+                drafter_wait[r].clear(), drafter_todo[r].clear();
+            }
+        }
     }
 
     bool fill(TpWorker& worker, const std::vector<int32_t> slots[2], std::string& err) {
@@ -709,7 +769,9 @@ struct TpExpertStore::Impl {
                         cuda_ok(cudaMalloc(&d_mask[r], tab_n()), "mask", e[r]) &&
                         cuda_ok(cudaStreamCreateWithFlags(&copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&up_ev[r], cudaEventDisableTiming), "event", e[r]) &&
-                        cuda_ok(cudaEventCreateWithFlags(&copy_done_ev[r], cudaEventDisableTiming), "copy event", e[r]);
+                        cuda_ok(cudaEventCreateWithFlags(&copy_done_ev[r], cudaEventDisableTiming), "copy event", e[r]) &&
+                        cuda_ok(cudaStreamCreateWithFlags(&refill_st[r], cudaStreamNonBlocking), "refill stream", e[r]) &&
+                        cuda_ok(cudaEventCreateWithFlags(&refill_ev[r], cudaEventDisableTiming), "refill event", e[r]);
                 done_ev[r].assign((size_t) ((NM + 3) / 4), nullptr);   // 4-layer groups on the rank's own card
                 for (cudaEvent_t& ev : done_ev[r])
                     ok[r] = ok[r] && cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "layer event", e[r]);
