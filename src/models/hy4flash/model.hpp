@@ -4,6 +4,8 @@
 // card 0 runs the first layers, card 1 the rest with the output head and the drafter (cards(), card_of()).
 #pragma once
 
+#include "basalt/models/hy4flash/kv_row.hpp"
+
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -82,7 +84,7 @@ public:
     core::ExpertTierSpec tier_spec(int card = 0) const;
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
-    /// A session's sizes from the pack and the flags: a sparse layer's latent row (--kv fp8, f32 or fp16) and pooled key a
+    /// A session's sizes from the pack and the flags: a sparse layer's latent row (--kv format) and pooled key a
     /// position, a window layer's ring, the indexer's rows of the last positions.
     uint64_t cache_row_bytes() const;
     uint64_t pool_key_bytes() const { return (uint64_t) pack_.geo.idx_dim * 2 / (uint64_t) pack_.geo.idx_pool; }
@@ -148,10 +150,10 @@ public:
     int split_at() const { return cut_; }
     /// The card that runs the output head, the logits, the sampling and the drafter: the second one with a split.
     int head_card() const { return cut_ > 0 ? 1 : 0; }
-    /// --kv fp8: the sparse layers' latent rows as FP8 (default fp16).
-    bool cache_fp8() const { return fp8_; }
+    /// Sparse latent row format, shared by the target and drafter.
+    KvRow cache_format() const { return kv_row_; }
     /// --kv f32 (diagnostic): every latent row as fp32, the reference's own precision.
-    bool cache_f32() const { return f32_; }
+    bool cache_f32() const { return kv_row_ == KvRow::F32; }
     /// --diag-rows: the rows of one forward call of a prompt (0: the largest the session takes).
     int diag_rows() const { return diag_rows_; }
     /// DFLY HOOK: the drafter's weights (null: none in the pack, or no drafting) and the verify window --spec asked for.
@@ -194,7 +196,7 @@ private:
     mutable std::vector<uint64_t> split_room_;   ///< what each card had for the model at the cut
     mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
-    bool fp8_ = false, f32_ = false;
+    KvRow kv_row_ = KvRow::Fp16;
     int diag_rows_ = 0;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DflyWeights> dfly_;   // DFLY HOOK

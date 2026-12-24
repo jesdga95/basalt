@@ -285,7 +285,7 @@ struct DflyRunner::Impl {
     float *qa = nullptr, *qan = nullptr, *q = nullptr, *kvraw = nullptr, *qabs = nullptr, *qcur = nullptr, *olat = nullptr,
           *vout = nullptr, *gate = nullptr, *g = nullptr, *u = nullptr, *h = nullptr;
     uint16_t* ctx = nullptr;   ///< the rows a layer attends, fp16: the selected ones, then the block's own
-    uint8_t* blk8 = nullptr;   ///< with FP8 caches, the block's own rows as FP8 rows before they are decoded into ctx
+    uint8_t* packed = nullptr;   ///< block rows in the target's packed format before decoding into ctx
     int32_t *meta_d = nullptr, *meta_h = nullptr;   ///< per layer, the rows' first cells (0) and counts
     void* attw = nullptr;                           ///< the attention's workspace (zeroed once)
     float *cat = nullptr, *fused = nullptr, *emb0 = nullptr, *hg = nullptr, *hu = nullptr, *hh = nullptr,
@@ -372,7 +372,7 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.vout = p.dev(R * H * kDflyV, ok); p.gate = p.dev(R * H * kDflyV, ok);
     p.g = p.dev(R * d.ffn, ok); p.u = p.dev(R * d.ffn, ok); p.h = p.dev(R * d.ffn, ok);
     p.ctx = (uint16_t*) p.dev((size_t) (env.sel_cap + kDflyMaxDrafts) * kDflyRowWidth / 2 + 1, ok);
-    if (env.fp8) p.blk8 = (uint8_t*) p.dev((size_t) kDflyMaxDrafts * kFp8RowBytes / 4, ok);
+    if (kv_packed(env.row)) p.packed = (uint8_t*) p.dev((size_t) kDflyMaxDrafts * kv_row_bytes(env.row) / 4, ok);
     p.meta_d = (int32_t*) p.dev(kDflyMaxLayers * 16, ok);
     const size_t attw = mla_attend_work_bytes((int) H, env.sel_cap + kDflyMaxDrafts, kDflyMaxDrafts);
     p.attw = p.dev((attw + 3) / 4, ok);
@@ -453,6 +453,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
         }
 
         MlaArgs a;
+        a.row = p.env.row;
         a.heads = H;
         a.nope = kDflyNope;
         a.rope = kDflyRopeDim;
@@ -482,7 +483,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             // the target's rows this block reads: the cells its row selected (or every position before the anchor)
             const int cnt = tap.count(i, row), nctx = nctxs[i];
             const int32_t* cells = cnt < 0 ? nullptr : tap.cells(i, row);
-            if (p.env.fp8) dfly_gather_rows_fp8((const uint8_t*) cache[i], cells, nctx, p.ctx, st);
+            if (kv_packed(a.row)) dfly_gather_packed((const uint8_t*) cache[i], cells, nctx, a.row, p.ctx, st);
             else dfly_gather_rows((const uint16_t*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
 
             {
@@ -506,9 +507,9 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             // the block's rows land after the selected ones, turned by their rotary positions: position rp + r of this base is
             // row nctx + r of ctx
             const int64_t rp = rope_pos < 0 ? pos : rope_pos;
-            if (p.env.fp8) {   // the block's rows as the target stores them: FP8 rows at rp + r of blk8's base, decoded after the selected ones
-                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.blk8 - rp * kFp8RowBytes, st);
-                dfly_gather_rows_fp8(p.blk8, nullptr, R, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
+            if (kv_packed(a.row)) {
+                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.packed - rp * kv_row_bytes(a.row), st);
+                dfly_gather_packed(p.packed, nullptr, R, a.row, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
             } else {
                 mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.ctx + ((int64_t) nctx - rp) * kDflyRowWidth, st);
             }
@@ -668,9 +669,9 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
 DflyHook::~DflyHook() = default;
 
 bool DflyHook::init(const DflyWeights* w, int sel_cap, int64_t ctx, std::function<bool(int32_t, float*)> embed,
-                    const std::string& dump, bool fp8, std::string& err) {
+                    const std::string& dump, KvRow row, std::string& err) {
     if (!w) return true;
-    fp8_ = fp8;
+    row_ = row;
     dump_ = dump;
     embed_ = embed;
     w_ = w;
@@ -682,7 +683,7 @@ bool DflyHook::init(const DflyWeights* w, int sel_cap, int64_t ctx, std::functio
     cudaGetDevice(&env.device);
     env.embed = std::move(embed);
     env.sel_cap = sel_cap;
-    env.fp8 = fp8;
+    env.row = row;
     runner_ = DflyRunner::create(env, err);
     if (!runner_) {
         tap_.reset();
@@ -722,7 +723,7 @@ model::Result DflyHook::draft_begin(int32_t anchor, int64_t pos, int n, const st
         dump_n_ = n;
         put("hid.f32", tap_->hidden_row(row), (size_t) w_->dims.E * 4);
         for (int i = 0; i < w_->dims.layers; ++i)
-            if (tap_->count(i, row) < 0 && !fp8_) put("kv" + std::to_string(i) + ".f16", caches[i], (size_t) pos * kDflyRowWidth * 2);
+            if (tap_->count(i, row) < 0 && row_ == KvRow::Fp16) put("kv" + std::to_string(i) + ".f16", caches[i], (size_t) pos * kDflyRowWidth * 2);
     }
     return {};
 }

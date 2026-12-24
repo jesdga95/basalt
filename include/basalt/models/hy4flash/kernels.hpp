@@ -5,6 +5,8 @@
 // synchronises).
 #pragma once
 
+#include "basalt/models/hy4flash/kv_row.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -25,6 +27,7 @@ struct MlaArgs {
     /// axis otherwise; null: every pair turns by the cell index, as text does.
     const int32_t* cell_rope = nullptr;
     int sec_h = 0, sec_w = 0;
+    KvRow row = KvRow::Fp8;   ///< format of the byte-addressed cache overloads
 };
 
 /// A product per head over Q8_0 rows, for n_tok tokens: y[t][h][r] = w[h * rows + r] . x[t][h] for h < heads, r < rows, over `k`
@@ -46,7 +49,8 @@ void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const 
 
 /// The same with an FP8 cache: vLLM's fp8_ds_mla rows of kFp8RowBytes: 512 E4M3 codes of the BF16-rounded latent, four fp32 scales
 /// (one per 128 codes, 2^ceil(log2(max(amax / 448, 1e-4)))), then the 64 rope values as BF16.
-constexpr int kFp8RowBytes = 656;
+constexpr int kFp8RowBytes = kv_row_bytes(KvRow::Fp8);
+/// Byte overloads use a.row for the packed format and kv_row_bytes(a.row) for the cell stride.
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                  int n_tok, int ring, float* qcur, uint8_t* cache, void* stream);
 

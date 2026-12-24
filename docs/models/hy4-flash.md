@@ -208,14 +208,17 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Context:** `--max-context` from 1,024 up to 1,048,576, default 8,192. The 12 sparse layers keep a row of every position;
   the window layers' rings do not grow.
-- **Cache precision:** `--kv fp16` (default) keeps the rows in fp16; `--kv fp8` stores vLLM's 656-byte FP8 row
-  ([precision](../precision/hy4-flash.md#attention-caches)); `--kv f32` keeps the sparse layers' rows in fp32, twice `fp16`'s.
+- **Cache precision** defaults to `--kv fp16`. Choose `--kv fp8` or the experimental `--kv int8` and `--kv nvfp4`
+  to compress the sparse rows. The window rings and pooled keys stay in FP16. See the
+  [layouts](../precision/hy4-flash.md#attention-caches) and [Hy4.1 quality results](../precision/hy4-flash.md#hy41-q6_k-cache-precision).
   With the pooled indexer keys, a position takes:
 
   | | Per position | 128K | 256K | 1M |
   | --- | ---: | ---: | ---: | ---: |
   | `--kv fp16` | 14.6 KB | 1.8 GiB | 3.6 GiB | 14.3 GiB |
   | `--kv fp8` | 8.6 KB | 1.1 GiB | 2.1 GiB | 8.4 GiB |
+  | `--kv int8` | 9.2 KB | 1.1 GiB | 2.3 GiB | 9.0 GiB |
+  | `--kv nvfp4` | 5.8 KB | 0.7 GiB | 1.4 GiB | 5.6 GiB |
 
 - **KV pool:** every conversation backs its caches, and its slot's rings and logits, from each card's KV pool as it grows
   ([continuous batching](../architecture/continuous.md)). The pool holds one conversation of the whole `--max-context`; the
@@ -287,7 +290,7 @@ indexer selected, in that layer's cache, so its cost does not grow with the cont
 the target checks every draft: output is plain decoding's ([precision](../precision/hy4-flash.md#drafting)). Its projections
 are rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0. Its drafts pick from the
 target's own Q8_0 head through a 2-bit copy of every row (116 MB): the rows near the copy's best are scored exactly, as the
-target scores them. It works with either `--kv`. The start line:
+target scores them. DFly can read FP16, FP8, INT8 and NVFP4 sparse rows. The start line:
 
 ```
 basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the GPU (Q8_0 and Q4_0 projections)

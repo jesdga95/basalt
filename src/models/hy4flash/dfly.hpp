@@ -24,10 +24,10 @@
 //      nope + 64 rope; latent kv_a_ln(kv_a(y)[:512]), rope part kv_a(y)[512:]; interleaved-pair rope at the target sparse layers'
 //      base, position pos + r; kv_b rows per head are 192 key rows then 256 value rows, used absorbed; scale 1/sqrt(256);
 //      the sink adds exp(sink) to the softmax denominator; the output is gated by sigmoid(linear_gate(y)), then o_proj.
-//      KV Share: the keys and values are target layer kv_layers[i]'s cache rows (FP8 rows decoded exactly under --kv fp8).
+//      KV Share: the keys and values are target layer kv_layers[i]'s cache rows (packed rows decoded to fp16).
 //      Index Share: the rows are the cells target layer idx_layers[i] selected for row s (every position before pos while its
 //      indexer keeps them all), the same for every block row; block row r also attends the block's rows 0..r, whose K/V come
-//      from the drafter's own kv_a and live in scratch (rounded to FP8 rows first under --kv fp8). Nothing is written into
+//      from the drafter's own kv_a and live in scratch (rounded like the target's rows). Nothing is written into
 //      the target's cache.
 //   4. Hidden-Correction, in order, draft j = 0..n-1 from row j + 1 and the token before it (a, then draft j - 1):
 //      c = hidden_norm(z[j+1]) :: embed_norm(e(prev)), h' = z[j+1] + down(silu(gate(c)) * up(c)).
@@ -211,14 +211,14 @@ public:
         int device = -1;
         std::function<bool(int32_t, float*)> embed;              ///< a token's embedding row (E floats, host)
         int sel_cap = 2056;                                      ///< cells of a selection
-        bool fp8 = false;                                        ///< the target's caches hold --kv fp8 rows (kFp8RowBytes)
+        KvRow row = KvRow::Fp16;                                ///< target sparse cache storage
     };
     static std::unique_ptr<DflyRunner> create(const Env& env, std::string& err);
     ~DflyRunner();
 
     /// Enqueues `n` drafts (up to 5 for DFly2 or 7 for DFly2.1) after `anchor` at `pos`: the target's caches `cache[i]` (draft
-    /// layer i's: fp16 rows of 576, or FP8 rows with Env::fp8) and the tap's row `row`. Nothing is read from the host but the
-    /// embeddings. With FP8 caches the block's own rows are rounded to FP8 rows too, as the target's would be. `rope_pos`: the
+    /// layer i's: fp16 rows of 576, or packed rows) and the tap's row `row`. Nothing is read from the host but the
+    /// embeddings. With packed caches the block's own rows are rounded as the target's would be. `rope_pos`: the
     /// rotary position of cell `pos` (< 0: `pos`); after a picture the text runs behind the cells (vision.hpp).
     bool begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, int row, const void* const* cache, void* stream,
                std::string& err, int64_t rope_pos = -1);
@@ -248,9 +248,9 @@ public:
     /// `w` null: no drafter. `ctx` the context in positions.
     /// `dump` (--diag-dump's directory, may be empty): each block's inputs (the source row's hidden state, the cache rows it attends)
     /// are written there for the first few blocks, to compare with a reference.
-    /// `fp8`: the target's sparse caches hold --kv fp8 rows.
+    /// `row`: the target's sparse cache format.
     bool init(const DflyWeights* w, int sel_cap, int64_t ctx, std::function<bool(int32_t, float*)> embed,
-              const std::string& dump, bool fp8, std::string& err);
+              const std::string& dump, KvRow row, std::string& err);
     void release() { tap_.reset(); runner_.reset(); row0_ = -1; pending_ = 0; }
     bool on() const { return runner_ != nullptr; }
     void begin_window(int64_t pos0) { if (tap_) tap_->begin_window(pos0); }
@@ -282,7 +282,7 @@ private:
     std::function<void(int, int32_t)> on_row_;
     std::string dump_;
     int64_t ctx_ = 0;
-    bool fp8_ = false;
+    KvRow row_ = KvRow::Fp16;
 };
 
 /// The drafts of a block in order, `step(j, previous)` giving draft j after the token before it (the anchor first), or

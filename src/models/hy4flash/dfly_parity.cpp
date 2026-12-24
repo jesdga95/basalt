@@ -229,7 +229,7 @@ void test_kernels() {
     dfly_gather_rows(dc, nullptr, 20, kDflyRowWidth, dout, nullptr);
     got = download(dout, 20 * kDflyRowWidth);
     CHECK(std::equal(got.begin(), got.end(), cache.begin()));
-    {   // --kv fp8: rows written by mla_prepare, gathered and decoded to BF16 exactly
+    {   // Compare decoded target rows with an independent unpack to fp16.
         const int n8 = 50;
         MlaArgs a;
         std::vector<float> q((size_t) n8 * a.heads * 256), qa((size_t) n8 * a.heads * kDflyRank), kv((size_t) n8 * kDflyRowWidth), nw(kDflyRank);
@@ -239,38 +239,53 @@ void test_kernels() {
         for (float& x : nw) x = 1.f + gauss(0.5f);
         float *dq = upload(q), *dqa = upload(qa), *dkv = upload(kv), *dnw = upload(nw), *dqc = nullptr;
         cudaMalloc(&dqc, (size_t) n8 * a.heads * kDflyRowWidth * 4);
-        uint8_t* d8 = nullptr;
-        cudaMalloc(&d8, (size_t) n8 * kFp8RowBytes);
-        mla_prepare(dq, dqa, dkv, dnw, a, 0, n8, 0, dqc, d8, nullptr);
-        std::vector<uint8_t> rows8 = download(d8, (size_t) n8 * kFp8RowBytes);
-        dfly_gather_rows_fp8(d8, dcells, 5, dout, nullptr);
-        got = download(dout, 5 * kDflyRowWidth);
-        bool exact = true;
-        for (int j = 0; j < 5; ++j) {
-            const uint8_t* row = &rows8[(size_t) cells[(size_t) j] * kFp8RowBytes];
-            float sc[4];
-            std::memcpy(sc, row + kDflyRank, sizeof sc);
-            for (int c = 0; c < kDflyRowWidth; ++c) {
-                uint16_t want;
-                if (c < kDflyRank) {
-                    const uint8_t b = row[c];
-                    const int e = (b >> 3) & 15, m = b & 7;
-                    double v = e ? std::ldexp(1.0 + m / 8.0, e - 7) : std::ldexp((double) m, -9);
-                    v = ((b & 0x80) ? -v : v) * sc[c >> 7];
-                    const float f = (float) v;
-                    exact = exact && from_f16(to_f16(f)) == f;
-                    want = to_f16(f);
-                } else {
-                    uint16_t b;
-                    std::memcpy(&b, row + kDflyRank + 16 + 2 * (c - kDflyRank), 2);
-                    want = to_f16(from_bf16(b));
+        const auto e4m3 = [](uint8_t b) {
+            const int e = (b >> 3) & 15, m = b & 7;
+            const float v = e ? std::ldexp(1.f + m / 8.f, e - 7) : std::ldexp((float) m, -9);
+            return (b & 0x80) ? -v : v;
+        };
+        for (KvRow format : {KvRow::Fp8, KvRow::Int8, KvRow::Nvfp4}) {
+            a.row = format;
+            const int stride = kv_row_bytes(format);
+            uint8_t* packed = nullptr;
+            cudaMalloc(&packed, (size_t) n8 * stride);
+            mla_prepare(dq, dqa, dkv, dnw, a, 0, n8, 0, dqc, packed, nullptr);
+            const auto rows = download(packed, (size_t) n8 * stride);
+            std::vector<uint16_t> want((size_t) n8 * kDflyRowWidth);
+            for (int j = 0; j < n8; ++j) {
+                const uint8_t* row = rows.data() + (size_t) j * stride;
+                for (int c = 0; c < kDflyRowWidth; ++c) {
+                    float f;
+                    if (c >= kDflyRank) {
+                        uint16_t b;
+                        std::memcpy(&b, row + stride - 2 * (kDflyRowWidth - c), 2);
+                        f = from_bf16(b);
+                    } else if (format == KvRow::Nvfp4) {
+                        constexpr float mag[] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+                        const int code = (row[c / 2] >> (4 * (c % 2))) & 15;
+                        f = ((code & 8) ? -mag[code & 7] : mag[code & 7]) * e4m3(row[256 + c / 16]);
+                    } else {
+                        const bool fp8 = format == KvRow::Fp8;
+                        float scale;
+                        std::memcpy(&scale, row + kDflyRank + sizeof(float) * (c / (fp8 ? 128 : 32)), sizeof(float));
+                        f = (fp8 ? e4m3(row[c]) : (float) (int8_t) row[c]) * scale;
+                        if (fp8) CHECK(from_f16(to_f16(f)) == f);
+                    }
+                    want[(size_t) j * kDflyRowWidth + c] = to_f16(f);
                 }
-                exact = exact && got[(size_t) j * kDflyRowWidth + c] == want;
             }
+            dfly_gather_packed(packed, nullptr, n8, format, dout, nullptr);
+            CHECK(download(dout, want.size()) == want);
+            dfly_gather_packed(packed, dcells, 5, format, dout, nullptr);
+            got = download(dout, 5 * kDflyRowWidth);
+            for (int j = 0; j < 5; ++j) {
+                const auto first = want.begin() + cells[(size_t) j] * kDflyRowWidth;
+                CHECK(std::equal(first, first + kDflyRowWidth, got.begin() + j * kDflyRowWidth));
+            }
+            std::printf("gather %s rows: checked contiguous and selected rows\n", kv_row_name(format));
+            cudaFree(packed);
         }
-        std::printf("gather fp8 rows: %s\n", exact ? "exact" : "FAIL");
-        CHECK(exact);
-        cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dnw); cudaFree(dqc); cudaFree(d8);
+        cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dnw); cudaFree(dqc);
     }
     std::vector<float> gotf;
     std::vector<float> a(300), b(300), g(300);

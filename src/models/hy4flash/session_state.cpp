@@ -118,7 +118,7 @@ bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
 }
 
 std::string Session::info_words() const {
-    const std::string kv = m_.cache_fp8() ? "kv=fp8" : "kv=fp16";   // what a community row records
+    const std::string kv = std::string("kv=") + kv_row_name(m_.cache_format());   // what a community row records
     const std::string words = core::tier_info_words(tiers(), kv);
     return words.empty() ? kv + " " + program::spill_words({}) : words;   // no tier: every expert is on the card, none read from the file
 }
@@ -218,7 +218,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
 size_t Session::cells_bytes(int64_t positions) const {
     int sparse = 0;
     for (int l = 0; l < g_.n_layers; ++l) sparse += !g_.swa[(size_t) l];
-    return ctxp::cache_bytes(positions, sparse, fp8()) * (f32() ? 2 : 1);
+    return ctxp::cache_bytes(positions, sparse, m_.cache_format());
 }
 
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
