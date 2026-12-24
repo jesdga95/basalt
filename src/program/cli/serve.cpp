@@ -57,9 +57,9 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
 }
 
 /// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
-/// over this binary.  The server gets `--engine-bin` and the arguments with their model and config paths made absolute;
-/// a MODEL.basalt argument stands for `--model MODEL.basalt`. The checks of `basalt doctor` run first, and a problem
-/// stops it with their lines. Only returns on failure.
+/// over this binary.  The server gets `--engine-bin` and the arguments with their model, config, certificate and key
+/// paths made absolute; a MODEL.basalt argument stands for `--model MODEL.basalt`. The checks of `basalt doctor` run
+/// first, and a problem stops it with their lines. Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     if (argc <= 2) {
         basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");

@@ -12,15 +12,16 @@ bin/basalt serve MODEL.basalt --tls-cert fullchain.pem --tls-key privkey.pem
 
 ## Config file
 
-Both paths work under `"server"` in `basalt_config.json`. Relative paths resolve against the directory of the command
-line or the config file.
+Both paths work under `"server"` in `basalt_config.json`. Relative paths resolve against the working directory for
+command-line flags and against the config file's directory in it.
 
 ```json
 { "version": 2, "models": [{ "model": "model.basalt" }],
   "server": { "tls-cert": "tls/fullchain.pem", "tls-key": "tls/privkey.pem" } }
 ```
 
-`--tls off` on the command line overrides a config file's TLS settings back to plain HTTP.
+`--tls off` on the command line overrides a config file's TLS settings back to plain HTTP, and a command-line
+`--tls-cert`/`--tls-key` pair overrides a config file's `tls: off`.
 
 ## Startup and validation
 
