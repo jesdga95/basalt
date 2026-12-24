@@ -113,7 +113,9 @@ def _schemas() -> dict:
                        "description": "true (the default): the session answers as text/event-stream events; "
                                       "false: the whole session as one JSON object"},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
-            "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+            "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                     "description": "string stops; a token-id session (prompt_tokens) takes none - a stop can "
+                                    "cut a token, which the session's token-id continuation cannot represent exactly"},
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
             "additionalProperties": True},
         "ChatRequest": {"type": "object", "properties": {

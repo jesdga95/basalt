@@ -156,6 +156,13 @@ class StreamSession(unittest.TestCase):
     def test_a_bad_chunk_line_is_a_400_before_the_stream(self):
         self.assertEqual(self.post(ndjson(REQUEST) + b"{oops}\n")[0], 400)
 
+    def test_an_ids_session_with_a_string_stop_is_a_400(self):
+        body = ndjson({**REQUEST, "stop": ["ne"]}, {"prompt_tokens": [65]}, {"prompt_tokens": [66]})
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 400)
+        self.assertIn("string stops", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])      # refused before the first chunk generates
+
     def test_a_bad_chunk_mid_session_is_the_streams_error_event(self):
         self.engine = self.svc.engine = MockEngine(self.tok, "aaaaaaaaaa", max_context=4096, delay_s=0.03)
         self.svc.stop_ids = set(self.tok.encode(IM_END, parse_special=True))
