@@ -41,6 +41,14 @@ size_t act_row_bytes(int64_t n_embd) {
     return std::max<size_t>((size_t) (n_embd / 32) * 36, basalt::kernels::moe::tile_row_bytes(n_embd));
 }
 
+/// The share's compute stream at the card's top priority: the owner waits on its rows, so where the card runs other
+/// work beside it (a tensor-mode rank, a split stage) the experts' blocks go first.
+cudaError_t create_expert_stream(cudaStream_t* s) {
+    int least = 0, greatest = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess) return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
+    return cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, greatest);
+}
+
 }  // namespace
 
 PeerExperts::~PeerExperts() { close(); }
@@ -198,7 +206,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     // scratch first, so the slots take what is really left
     const size_t scratch = scratch_bytes(n_ff);
     const bool alloc_ok =
-        ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
+        ck(create_expert_stream(&stream_), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
         ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "event", err) &&
         ck(cudaEventCreateWithFlags(&evict_ev_, cudaEventDisableTiming), "event", err) &&
@@ -248,7 +256,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     }
     const bool ok =
         ck(mark_err, "exchange marks", err) &&
-        ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
+        ck(create_expert_stream(&stream_), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "read stream", err) &&
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&
         ck(cudaHostAlloc(&h_meta_, kMetaBytes, cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
