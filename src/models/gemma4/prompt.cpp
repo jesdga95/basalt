@@ -58,7 +58,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     for (int l = 0; l < g.n_layers; ++l)
         if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
-    v16_ = one && kv == KvType::F8 ? c.take<uint16_t>((size_t) context * one) : nullptr;
+    v16_ = one && kv != KvType::F16 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
     const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp;
     tabs_ = c.take<unsigned long long>((size_t) g.n_layers * NE);
@@ -160,33 +160,46 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
     if (!tier) return true;
     if (!m.experts()->prompt_begin(st, err)) return false;
     // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
-    // homes give the staging its room
+    // homes give the staging its room (and when copies are lendable, lend if KV took VRAM)
     if (m.stage_experts() > 0) tier->shrink();
     tier->settle();
     const int NE = g.n_expert;
-    ram_.assign((size_t) g.n_layers, {});
     int most = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        int n = 0;
-        for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
-        most = std::max(most, n);
-    }
-    if (most > m.stage_experts()) {
-        if (m.stage_experts() > 0) tier->grow();
-        err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
-              std::to_string(most) + " off the card";
-        return false;
-    }
-    if (most > 0) {
+    for (int attempt = 0;; ++attempt) {
+        ram_.assign((size_t) g.n_layers, {});
+        most = 0;
+        for (int l = 0; l < g.n_layers; ++l) {
+            int n = 0;
+            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            most = std::max(most, n);
+        }
+        if (most > m.stage_experts()) {
+            if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
+            if (m.stage_experts() > 0) tier->grow();
+            err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
+                  std::to_string(most) + " off the card";
+            return false;
+        }
+        if (most == 0) break;
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            staging_ = nullptr;
+        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemset(staging_, 0, bytes) == cudaSuccess) break;
+        cudaGetLastError();
+        if (staging_) { cudaFree(staging_); staging_ = nullptr; }
+        stage_n_ = 0;
+        if (attempt >= 2 || tier->frozen() || tier->main_card_homes() > 0) {
+            if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
             if (m.stage_experts() > 0) tier->grow();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
+        }
+        const size_t max_bytes = 2 * (size_t) m.stage_experts() * m.stage_slot() + 4096;
+        if (attempt == 0 && tier->partial_lend() && tier->lend(max_bytes)) {
+            lent_ = true;
+        } else {
+            tier->lend_all();
+            lent_ = true;
         }
     }
     began_ = true;
@@ -221,7 +234,13 @@ void PromptPath::end() {
         staging_ = nullptr;
         stage_n_ = 0;
     }
-    if (m_->stage_experts() > 0) m_->tier()->grow();
+    if (lent_ && m_->tier()) {
+        std::string e;
+        if (!m_->tier()->reclaim(e, /*restore=*/true))
+            basalt::log::warn("basalt gemma4", "the expert tier stays small after prompt: %s", e.c_str());
+        lent_ = false;
+    }
+    if (m_->stage_experts() > 0 && m_->tier()) m_->tier()->grow();
 }
 
 void PromptPath::issue(int l) {
@@ -290,9 +309,9 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
         if (s.one) {   // its keys rotated once into fp16, read in place with the values
-            const bool f8 = m.kv_type() == KvType::F8;
-            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
-            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
+            const bool unpack_v = m.kv_type() != KvType::F16;
+            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, unpack_v ? v16_ : nullptr, st);
+            a.kv = {k16_, unpack_v ? v16_ : a.kv.k, a.kv.cap, 0, unpack_v ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
         }
