@@ -147,7 +147,7 @@ public:
             bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
-                      buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
+                      buf(cd.rw, C * 8) && buf(cd.ids, C * 8) && buf(cd.gate32, (size_t) g_.n_expert * n) &&
                       buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
             if (ok) {
                 cd.x2 = cd.kv_dev;
@@ -726,6 +726,8 @@ private:
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
+            for (int c = 0; c < nc_; ++c)
+                if (cd_[c].ffn) cd_[c].ffn->lab_rows(tokens, T, pos0);
             if (cd_[0].ffn && n0 > 0)
                 cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
@@ -851,10 +853,12 @@ private:
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
                 if (Tf >= 256 && n % 32 == 0) {
-                    kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
+                    const DevTensor& gate = *m_.tensor(il, "ffn_gate_inp.weight");
+                    if (gate.type == 30) kernels::router_widen((const uint16_t*) gate.ptr, cd.gate32, (int64_t) g_.n_expert * (int64_t) n, st);
+                    kernels::f32_rows_dot(nx, gate.type == 30 ? cd.gate32 : (const float*) gate.ptr, cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
                     router_select(cd.rlogits, bias, Tf, ra, cd.ids, cd.rw, st);
                 } else {
-                    router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
+                    route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);

@@ -86,8 +86,7 @@ constexpr int kMxfp4 = 39;
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+    return t.bytes;
 }
 
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
@@ -117,6 +116,10 @@ DsModel::~DsModel() {
         if (vhead_proxy_) cudaFree(vhead_proxy_);
         if (vhead_ws_) cudaFree(vhead_ws_);
     }
+    for (size_t il = 0; il < early_gate_.size(); ++il) {
+        core::OnDevice here(card_device(card_of((int) il)));
+        cudaFree(early_gate_[il]);
+    }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -136,11 +139,17 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
-        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-        if (widen) {
-            d.type = 0;
-            d.bytes = t.bytes * 2;
+        // a router gate whose F32 values are all BF16 ones goes to the card as BF16: half the room, half the reading, the same bits
+        std::vector<uint16_t> narrow;
+        if (t.type == 0 && name.find("ffn_gate_inp.weight") != std::string::npos && t.bytes % 8 == 0 && std::getenv("LAB_WIDE_GATE") == nullptr) {
+            std::vector<uint32_t> wide((size_t) (t.bytes / 4));
+            if (platform::pread_all(embd_fd_, wide.data(), t.bytes, t.offset) &&
+                std::all_of(wide.begin(), wide.end(), [](uint32_t v) { return (v & 0xffffu) == 0; })) {
+                narrow.resize(wide.size());
+                std::transform(wide.begin(), wide.end(), narrow.begin(), [](uint32_t v) { return (uint16_t) (v >> 16); });
+                d.type = 30;
+                d.bytes = t.bytes / 2;
+            }
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
@@ -150,16 +159,67 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             err = "out of device memory loading " + name;
             return false;
         }
+        if (!narrow.empty()) {
+            if (cudaMemcpy(d.ptr, narrow.data(), d.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "copying " + name + " to the GPU failed";
+                return false;
+            }
+            total += d.bytes;
+            dev_.emplace(name, std::move(d));
+            continue;
+        }
         core::LoadItem it;
         it.file = dense_file;
         it.off = t.offset;
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+        it.conv = core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
+    }
+    if (const int ahead = core::ExpertTier::lab_early(); ahead > 0) {   // lab
+        const auto floats = [&](int layer, const char* suffix) {
+            const TensorRef& t = pack_.tensors.at("blk." + std::to_string(layer) + "." + suffix);
+            std::vector<uint8_t> raw((size_t) t.bytes);
+            std::vector<float> v;
+            if (!platform::pread_all(embd_fd_, raw.data(), t.bytes, t.offset)) return v;
+            v.resize((size_t) (t.bytes / (t.type == 30 ? 2 : 4)));
+            if (t.type != 30) std::memcpy(v.data(), raw.data(), (size_t) t.bytes);
+            else
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const uint32_t w = (uint32_t) ((const uint16_t*) raw.data())[i] << 16;
+                    std::memcpy(&v[i], &w, 4);
+                }
+            return v;
+        };
+        const int L = pack_.geo.n_layers;
+        const size_t n = (size_t) pack_.geo.n_embd;
+        early_bias_.resize((size_t) L);
+        for (int il = 0; il < L; ++il) early_bias_[(size_t) il] = floats(il, "exp_probs_b.bias");
+        for (int il = 0; il + ahead < L; ++il) {
+            const std::vector<float> own = floats(il, "ffn_norm.weight"), later = floats(il + ahead, "ffn_norm.weight"), gate = floats(il + ahead, "ffn_gate_inp.weight");
+            if (own.size() != n || later.size() != n || gate.empty()) {
+                err = "lab: the look ahead cannot read layer " + std::to_string(il);
+                return false;
+            }
+            std::vector<uint16_t> out(gate.size());
+            for (size_t i = 0; i < gate.size(); ++i) {
+                const float f = own[i % n] != 0.0f ? gate[i] * later[i % n] / own[i % n] : 0.0f;
+                uint32_t w;
+                std::memcpy(&w, &f, 4);
+                out[i] = (uint16_t) ((w + 0x7fffu + ((w >> 16) & 1u)) >> 16);
+            }
+            core::OnDevice here(card_device(card_of(il)));
+            void* p = nullptr;
+            if (cudaMalloc(&p, out.size() * 2) != cudaSuccess || cudaMemcpy(p, out.data(), out.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "lab: no room for the look ahead";
+                return false;
+            }
+            early_gate_.push_back(p);
+            total += out.size() * 2;
+        }
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
@@ -881,11 +941,11 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         VheadProxyBudget b;
         b.has_q6k_head = true;
         b.explicit_tier_cap = explicit_cap;
-        b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp);
+        b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp) || lab_vhead();
         b.free_bytes = free_b;
         b.free_floor = t ? t->free_floor() : ((uint64_t) tiers_.vram_reserve_mib << 20);
         // Preserve remaining KV growth room and kernel-module room beside free_floor.
-        b.headroom_bytes = tr.copies > kv_credit ? tr.copies - kv_credit : 0;
+        b.headroom_bytes = lab_vhead() ? 0 : tr.copies > kv_credit ? tr.copies - kv_credit : 0;
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };

@@ -232,6 +232,22 @@ static double prompt_skip() {
     static const double v = [] { const char* p = std::getenv("LAB_PROMPT_SKIP"); return p != nullptr ? std::atof(p) : 0.0; }();
     return v;
 }
+// the largest part of its own weight a word may lose, and the same for special marks and a conversation's first words
+static double prompt_loss() {
+    static const double v = [] { const char* p = std::getenv("LAB_PROMPT_LOSS"); return p != nullptr ? std::atof(p) : 1.0; }();
+    return v;
+}
+static double prompt_mark() {
+    static const double v = [] { const char* p = std::getenv("LAB_PROMPT_MARK"); return p != nullptr ? std::atof(p) : 0.0; }();
+    return v;
+}
+
+void PrefillFfnImpl::lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0) {
+    if (prompt_skip() <= 0.0) return;
+    // DeepSeek's marks are the ids 0 to 2 and 128798 up; four first words, because every later word looks at them
+    lab_mark_.assign((size_t) n_tokens, 0);
+    for (int t = 0; t < n_tokens; ++t) lab_mark_[(size_t) t] = pos0 + t < 4 || (tokens[t] >= 0 && tokens[t] < 3) || tokens[t] >= 128798;
+}
 
 static bool stage_ok(cudaError_t rc, std::string& err) {
     if (rc == cudaSuccess) return true;
@@ -344,6 +360,24 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         std::fwrite(hw.data(), 4, hw.size(), lab);
         std::fflush(lab);
     }
+    // lab: LAB_PTRACE_X names a file; for the layers in LAB_PTRACE_L (3,12,22,32,38) {layer, tokens, n_embd, 2} int32, the ids int32, their weights fp32 and the rows the experts read, fp32
+    static std::FILE* const labx = [] { const char* v = std::getenv("LAB_PTRACE_X"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
+    if (labx != nullptr) {
+        static const std::string layers = [] { const char* v = std::getenv("LAB_PTRACE_L"); return "," + std::string(v != nullptr ? v : "3,12,22,32,38") + ","; }();
+        if (layers.find("," + std::to_string(il) + ",") != std::string::npos) {
+            static std::mutex mu;
+            std::vector<float> hw((size_t) T * K), hx((size_t) T * g_.n_embd);
+            if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err) ||
+                !stage_ok(cudaMemcpy(hx.data(), x, hx.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
+            std::lock_guard<std::mutex> lk(mu);
+            const int32_t head[4] = {il, T, g_.n_embd, 2};
+            std::fwrite(head, sizeof head, 1, labx);
+            std::fwrite(h_ids_, 4, (size_t) T * K, labx);
+            std::fwrite(hw.data(), 4, hw.size(), labx);
+            std::fwrite(hx.data(), 4, hx.size(), labx);
+            std::fflush(labx);
+        }
+    }
     const int buf = il & 1;
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
     if (layer_is_exl3(el)) {
@@ -384,7 +418,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         tier_->heat_plan_card(il - tier_lo_, card_in, card_out);
     }
     // lab: LAB_PROMPT_SKIP=P: of the experts that would have to be read from the file, those that carry the least routed
-    // weight are left out (their entries add nothing), up to the part P of the layer's weight. Changes the output.
+    // weight are left out (their entries add nothing), up to the part P of the layer's weight. No word may lose more than
+    // the part LAB_PROMPT_LOSS of its own, a mark or first word LAB_PROMPT_MARK. Changes the output.
     if (prompt_skip() > 0.0 && tier_) {
         std::vector<float> hw((size_t) T * K);
         if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
@@ -399,8 +434,19 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             if (!src.dev && !src.pinned && !src.peer) file.push_back({s, e});
         }
         std::sort(file.begin(), file.end());
+        std::vector<double> sum((size_t) T, 0.0), gone((size_t) T, 0.0);
+        for (int p = 0; p < T * K; ++p) sum[(size_t) (p / K)] += hw[(size_t) p];
+        const size_t shift = lab_mark_.size() > (size_t) T ? lab_mark_.size() - (size_t) T : 0;   // late layers take the chunk's last rows only
+        const auto most = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] ? prompt_mark() : prompt_loss(); };
         for (const auto& [s, e] : file) {
             if (lost + s > prompt_skip() * all) break;
+            bool fits = true;
+            for (int32_t p : by[(size_t) e]) {
+                const int t = p / K;
+                if (gone[(size_t) t] + hw[(size_t) p] > most(t) * sum[(size_t) t] + 1e-9) { fits = false; break; }
+            }
+            if (!fits) continue;
+            for (int32_t p : by[(size_t) e]) gone[(size_t) (p / K)] += hw[(size_t) p];
             lost += s;
             ++left;
             for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;

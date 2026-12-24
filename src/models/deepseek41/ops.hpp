@@ -17,6 +17,15 @@ void add(const float* a, const float* b, float* out, int n, void* stream);
 
 /// dst[0..n_words) = src[0..n_words) as a kernel, so mapped host memory reaches the device without a copy-engine job.
 void copy_words(const void* src, void* dst, int n_words, void* stream);
+/// lab: up to eight copies in one launch.
+struct CopySpans {
+    const int* from[8] = {};
+    int* to[8] = {};
+    int words[8] = {};
+    int n = 0;
+    void add(const void* f, void* t, int w) { from[n] = (const int*) f, to[n] = (int*) t, words[n++] = w; }
+};
+void copy_spans(const CopySpans& s, void* stream);
 
 /// Words one put_words launch carries; longer puts step through kPutWordsMid or kPutWordsWide.
 constexpr int kPutWords = 256;

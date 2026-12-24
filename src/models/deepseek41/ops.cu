@@ -182,6 +182,15 @@ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void
     }
 }
 
+__global__ void k_copy_spans(CopySpans s) {
+    const int b = blockIdx.x / 4, part = blockIdx.x % 4;   // four blocks a span
+    for (int i = part * 256 + threadIdx.x; i < s.words[b]; i += 1024) s.to[b][i] = s.from[b][i];
+}
+
+void copy_spans(const CopySpans& s, void* stream) {
+    if (s.n > 0) k_copy_spans<<<(unsigned) (4 * s.n), 256, 0, (cudaStream_t) stream>>>(s);
+}
+
 void copy_words(const void* src, void* dst, int n_words, void* stream) {
     k_copy_words<<<1, 64, 0, (cudaStream_t) stream>>>((const int*) src, (int*) dst, n_words);
 }

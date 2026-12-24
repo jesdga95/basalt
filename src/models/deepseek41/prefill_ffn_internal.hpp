@@ -115,6 +115,7 @@ public:
     bool init(std::string& err);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
+    void lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0) override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
@@ -241,6 +242,7 @@ private:
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
+    std::vector<uint8_t> lab_mark_;                 // [row of the chunk] a special mark or one of the first words: the prompt shortcut spares it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     int64_t issued_ = 0, consumed_ = 0;
     Stage dstage_[prefillp::kAheadSlots];

@@ -326,12 +326,16 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
             ra.prior = lossy_->route_prior();
         }
-        router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+        route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                      lossy_->route_counts(), st);
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
+        if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr) {   // lab
+            router_logits_bf16(normed_, gate, R, ra, rlogits_, st);
+            copy_words(rlogits_, ops_->early_out(il), R * g_.n_expert, st);
+        }
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);

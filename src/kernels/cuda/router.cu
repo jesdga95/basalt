@@ -810,6 +810,16 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
     router_logits_impl(x, gate, n_tokens, a, logits, stream);
 }
 
+namespace {
+__global__ void router_widen_kernel(const uint16_t* __restrict__ gate, float* __restrict__ y, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (int64_t) gridDim.x * 256) y[i] = __uint_as_float((uint32_t) gate[i] << 16);
+}
+}  // namespace
+
+void router_widen(const uint16_t* gate, float* y, int64_t n, void* stream) {
+    if (n > 0) router_widen_kernel<<<1024, 256, 0, (cudaStream_t) stream>>>(gate, y, n);
+}
+
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream) {
     router_logits_bf16(x, gate, n_tokens, a, logits, stream);

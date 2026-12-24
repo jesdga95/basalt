@@ -712,7 +712,9 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
-        if (const char* v = std::getenv("LAB_LEARN"); v != nullptr && !direct_vram_ssd_ && (s_.route_tail_skip > 0 || s_.route_prior > 0.0f)) {
+        if (const char* v = looks_ahead() ? "12" : std::getenv("LAB_LEARN");
+            v != nullptr && !direct_vram_ssd_ && (looks_ahead() || s_.route_tail_skip > 0 || s_.route_prior > 0.0f)) {
+            if (looks_ahead()) named_.assign((size_t) n_layers_ * n_expert_, 0);
             const char* d = std::getenv("LAB_LEARN_DEPTH");   // lab: pieces of 1 MB in flight
             for (int i = 0; i < std::atoi(v) && i < 64; ++i) later_.push_back(std::make_unique<Later>());
             later_reads_ = std::make_unique<core::LabQueueReads>();
@@ -997,8 +999,7 @@ uint64_t ExpertTier::blob_off_at(int layer, int e) const {
 uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
         return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
-    const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
-    return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
+    return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e]);
 }
 
 }  // namespace basalt::core

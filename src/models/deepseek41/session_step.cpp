@@ -177,7 +177,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (float* to = ops_->logits_out()) copy_words(rlogits_, to, T * g_.n_expert, st);   // lab: ahead of the ids
     if (lossy_ && lossy_->learning())   // lab
         kernels::route_wants(rlogits_, wf(il, "exp_probs_b.bias"), ra.held, T, g_.n_expert, g_.n_used, ops_->wants_out(), st);
@@ -189,6 +189,10 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     ops_->stage_ids(T, ids_, st);
+    if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr) {   // lab: which experts will a later layer ask for?
+        router_logits_bf16(normed_, gate, T, ra, rlogits_, st);
+        copy_words(rlogits_, ops_->early_out(il), T * g_.n_expert, st);
+    }
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     // it needs no routing: it runs while the host finds the routed experts' places
     if (!fused_) return true;
@@ -214,6 +218,25 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
     return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+}
+
+// lab (LAB_GHOST): layer il waits for experts from the file. The cards go on with what they have, only to learn which experts the next
+// layers will ask for; those reads start at once. All that these layers write is either saved by the caller or written again by the true
+// pass, which computes the same layers at the same position.
+bool Session::ghost_run(int il) {
+    const int end = split_ && il < xcut_ ? xcut_ : g_.n_layers;
+    for (int g = il + 1; g < end && ops_->ghost_go(); ++g) {
+        if (engram_at(g)) break;   // its rows of the word table are not staged yet
+        if (drafter_ && g == feat_first_on_[(size_t) card_]) {   // the head writes the drafter's rows, as the true pass's does
+            if (card_ == drafter_card_) drafter_->after_staging(stream_);
+            else if (split_) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+        }
+        if (!run_head(g, ghost_pos_, ghost_token_, true, ghost_T_)) return false;
+        bool on = false;
+        if (!ops_->ghost_layer(g, ghost_T_, g + 1 < end && !engram_at(g + 1), rw_, ffn_sum_, sh_out_, stream_, on, err_)) return false;
+        if (!on) break;
+    }
+    return true;
 }
 
 // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
@@ -346,6 +369,15 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
     const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
+    const bool ghost = core::ExpertTier::lab_ghost() && T <= kMaxT && graphs;
+    ghost_pos_ = pos, ghost_token_ = token, ghost_T_ = T;
+    const auto hand_ghost = [&] {
+        LayerOps::Ghost& g = ghost_[card_];
+        g.run = [](void* s, int il) { return static_cast<Session*>(s)->ghost_run(il); };
+        g.ctx = this, g.x2 = x2_, g.n_x2 = (int) (kHcMult * n), g.coef[0] = coef_f_[0], g.coef[1] = coef_f_[1], g.n_coef = kHcCoef;
+        ops_->set_ghost(ghost ? &g : nullptr);
+    };
+    hand_ghost();
     for (int il = 0; il < g_.n_layers; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
@@ -357,6 +389,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             // the drafter's rows on the head card must not change while one stage still reads them
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
             set_card(head_);
+            hand_ghost();
             st = stream_;
             if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
         }

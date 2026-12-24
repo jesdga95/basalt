@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -122,6 +123,8 @@ struct CardScratch {
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     int32_t *h_wants = nullptr, *d_wants_host = nullptr;   // lab: route_wants
     float *h_logits = nullptr, *d_logits_host = nullptr;   // lab: LAB_TRACE_L, the router's logits of a window
+    float *h_early = nullptr, *d_early_host = nullptr;     // lab: [layer][row][expert] the look ahead's logits
+    int early_rows = 0;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
@@ -287,6 +290,18 @@ public:
     void await_ids(cudaStream_t st, int n_ids);
     int32_t* wants_out() override { return sc_->d_wants_host; }
     float* logits_out() override { return sc_->d_logits_host; }
+    float* early_out(int il) override { return sc_->d_early_host ? sc_->d_early_host + (size_t) il * sc_->early_rows * g_.n_expert : nullptr; }
+    void ask_early(int il, int T);   // lab
+    void set_ghost(const Ghost* g) override { ghost_ = g; }
+    bool ghost_go() override;
+    bool ghost_layer(int il, int T, bool compute, const float* w, float* out, float* shared_out, void* stream, bool& on, std::string& err) override;
+    bool ghost_window(int il, int T, bool compute, const float* w, float* out, float* shared_out, void* stream, bool& on, std::string& err);
+    bool ghost_wait(int il, int T, core::ExpertTier::Lookup& lk, const int* start, const int* tok, const int* row, std::string& err);
+    void ghost_keep(int il, int T, const float* w, const float* out, void* stream);
+    void ghost_back(int il, int T, void* stream);
+    bool ghost_buffers(std::string& err);
+    bool launch_share(int il, const kernels::NativeExpertLayout& L, const core::ExpertTier::Lookup& lk, const void* act, int& nhits, void* stream,
+                      std::string& err);
     void learn_wants(int tl, int T, const int32_t* ids, int k);   // lab
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
@@ -352,6 +367,13 @@ private:
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;
+    // lab: the look ahead
+    const Ghost* ghost_ = nullptr;
+    float *gh_x2_ = nullptr, *gh_coef_ = nullptr, *gh_w_ = nullptr, *gh_sum_ = nullptr, *gh_zero_ = nullptr;
+    int32_t* gh_sel_ = nullptr;
+    std::vector<float> gh_x_;
+    std::chrono::steady_clock::time_point gh_t0_{};
+    double gh_ms_ = 3.0;   // what a layer's reads usually take
     void* overlap_ctx_ = nullptr;
 };
 

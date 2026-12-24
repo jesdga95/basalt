@@ -23,6 +23,7 @@ struct ResidentTabs {
     float ram = 1.f;   ///< lab: the part of --route-prior an expert held in RAM (table value 1) gains; one on a card (0) gains all of it
     float wait = 0.f;  ///< lab: above 0, the tail is what carries less than this part of its token's weight, whatever its rank (1: all of it)
     float wait_ram = 0.f;   ///< lab: the same for an expert held in RAM (table value 1): below it the CPU does not compute it either
+    float wait_draft = 0.f; ///< lab: above 0, the drafts' rows (all but a window's first) wait for a missing expert only from this part on
     /// lab: 0 on a card, 1 in RAM, 2 nowhere
     ROUTE_LOSSY_HD int where(int32_t e) const {
         int v = 2;

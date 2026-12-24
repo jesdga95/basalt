@@ -154,6 +154,8 @@ public:
     virtual int32_t* wants_out() { return nullptr; }
     /// lab: where a window's router logits go for LAB_TRACE_L, or null.
     virtual float* logits_out() { return nullptr; }
+    /// lab: where layer `il`'s look ahead goes for the host (DsModel::early_gate), or null.
+    virtual float* early_out(int il) { (void) il; return nullptr; }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
@@ -162,6 +164,27 @@ public:
     /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
     /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
+    /// lab (LAB_GHOST): what a look ahead needs of the session. While layer il waits for experts from the file, `run(ctx, il)` computes
+    /// the next layers without them (ghost_layer for each), only to learn which experts they will ask for. `x2` and `coef` are the
+    /// session's buffers that the true pass still needs afterwards: saved before, put back after.
+    struct Ghost {
+        bool (*run)(void* ctx, int il) = nullptr;
+        void* ctx = nullptr;
+        float* x2 = nullptr;
+        float* coef[2] = {nullptr, nullptr};
+        int n_x2 = 0, n_coef = 0;
+    };
+    virtual void set_ghost(const Ghost* g) { (void) g; }
+    /// Whether another layer may be looked at before the reads land.
+    virtual bool ghost_go() { return false; }
+    /// The routed experts of a layer looked at (its head has run on `rows` rows): the missing ones' reads start; with `compute` and time
+    /// left the ones at hand are computed into `out`, and `on` says that the next layer may follow.
+    virtual bool ghost_layer(int layer, int rows, bool compute, const float* weights, float* out, float* shared_out, void* stream, bool& on,
+                             std::string& err) {
+        (void) layer, (void) rows, (void) compute, (void) weights, (void) out, (void) shared_out, (void) stream, (void) err;
+        on = false;
+        return true;
+    }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
 };

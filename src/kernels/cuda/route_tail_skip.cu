@@ -22,9 +22,10 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
     if (tid < n) {
         const int32_t e = ids[tid];
         s_ids[tid] = e;
-        if (held.wait > 0.f) {
+        const bool draft = held.wait_draft > 0.f && tid >= k;
+        if (held.wait > 0.f || draft) {
             const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
-            const float from = at == 0 ? 0.f : at == 1 ? held.wait_ram : held.wait;
+            const float from = at == 0 ? 0.f : at == 1 ? held.wait_ram : draft ? held.wait_draft : held.wait;
             float sum = 0.f;
             for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
             s_tail[tid] = w[tid] < from * sum;

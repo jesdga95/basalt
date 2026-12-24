@@ -254,6 +254,15 @@ bool KernelOps::ensure_staging(std::string& err) {
             err = "deepseek41: cannot allocate the lab's logit buffer";
             return false;
         }
+        if (core::ExpertTier::lab_early() > 0) {
+            c.early_rows = rows;
+            const size_t words = (size_t) g_.n_layers * rows * g_.n_expert;
+            if (!c.host((void**) &c.h_early, words * 4, kMapped) || cudaHostGetDevicePointer((void**) &c.d_early_host, c.h_early, 0) != cudaSuccess) {
+                err = "deepseek41: cannot allocate the lab's look ahead";
+                return false;
+            }
+            for (size_t i = 0; i < words; ++i) ((int32_t*) c.h_early)[i] = kIdPending;
+        }
         *c.h_join = 0;
         c.experts = true;
     }

@@ -8,6 +8,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -21,6 +22,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -37,6 +39,12 @@ class ExpertPool;
 
 namespace basalt::models::deepseek41 {
 
+/// lab: LAB_VHEAD=1: the verify head's 2-bit copy (197 MiB) stands beside a partly held expert tier too
+inline bool lab_vhead() {
+    static const bool on = [] { const char* v = std::getenv("LAB_VHEAD"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
 struct DevTensor {
     void* ptr = nullptr;
     int type = 0;
@@ -44,6 +52,13 @@ struct DevTensor {
     int device = 0;
     std::vector<uint64_t> shape;
 };
+
+/// The router over a gate as it was loaded: BF16 where the pack's values fit it, with fp32's bits.
+inline void route_rows(const DevTensor& gate, const float* x, const float* bias, int T, const kernels::RouterArgs& a, float* logits,
+                       int32_t* ids, float* weights, void* stream) {
+    if (gate.type == 30) kernels::router_bf16(x, (const uint16_t*) gate.ptr, bias, T, a, logits, ids, weights, stream);
+    else kernels::router(x, (const float*) gate.ptr, bias, T, a, logits, ids, weights, stream);
+}
 
 /// y[c][r] = W[r] . x[c] for `ncols` float columns, quantized through `scratch_q8_1`, whatever W's type.
 inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
@@ -100,6 +115,10 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// lab (LAB_EARLY=D): the gate of layer il + D for the rows layer il's router reads (that layer's norm weights in place of
+    /// il's own), BF16 on il's card; null without. `early_bias`: a layer's routing bias on the host.
+    const uint16_t* early_gate(int il) const { return (size_t) il < early_gate_.size() ? (const uint16_t*) early_gate_[(size_t) il] : nullptr; }
+    const std::vector<float>& early_bias(int layer) const { return early_bias_[(size_t) layer]; }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
@@ -224,6 +243,8 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    std::vector<void*> early_gate_;            // lab
+    std::vector<std::vector<float>> early_bias_;
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;

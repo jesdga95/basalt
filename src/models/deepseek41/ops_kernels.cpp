@@ -535,7 +535,11 @@ uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_by
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();
-    const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+    // lab: LAB_MODULE_ROOM=MiB is kept instead (after every kernel has loaded nearly all of the room is still free); LAB_VHEAD=1 adds the
+    // verify head's copy on the head card
+    static const char* const lab_room = std::getenv("LAB_MODULE_ROOM");
+    uint64_t mod_room = lab_room != nullptr ? (uint64_t) std::atoll(lab_room) << 20 : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+    if (lab_vhead() && card == head_card()) mod_room += 224ull << 20;
     const uint64_t caches = context_bytes(card);
     core::ExpertTier::Reserve r;
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it

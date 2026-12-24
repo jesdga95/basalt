@@ -325,6 +325,11 @@ private:
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
+    bool ghost_run(int il);   // lab
+    LayerOps::Ghost ghost_[2];
+    int64_t ghost_pos_ = 0;
+    int32_t ghost_token_ = 0;
+    int ghost_T_ = 1;
     bool run_tail(int il, int64_t pos, int T = 1) {
         return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }

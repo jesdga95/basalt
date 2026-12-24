@@ -88,7 +88,10 @@ void ExpertTier::report(const char* tag) const {
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
     if (heated_ + heated_card_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: lab heat: %lld experts of prompts kept on the card, %lld in RAM", tag, (long long) heated_card_, (long long) heated_);
-    if (!later_.empty())
+    if (looks_ahead())
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab early: %lld experts read ahead, %lld of them asked for (%lld still on their way), %lld found no free reader", tag,
+                          (long long) early_reads_, (long long) early_used_, (long long) early_met_, (long long) unlearned_);
+    else if (!later_.empty())
         basalt::log::info(s_.area.c_str(), "TIER %s: lab learn: %lld experts read behind the decode, %lld wishes found every reader busy", tag,
                           (long long) learned_, (long long) unlearned_);
     unsigned long long c[8] = {};

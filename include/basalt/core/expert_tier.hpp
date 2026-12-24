@@ -331,7 +331,26 @@ public:
     /// lab: LAB_LEARN=N: the experts the routing wanted and a lossy flag left out are read behind the decode, up to N at once, so
     /// that the next word finds them in RAM. Called after the layer's own reads; `wants` [n]: experts of `layer` or -1, the
     /// weightiest first; `ids` [k]: the experts of the layer's lookup, whose places stay.
-    bool learning() const { return !later_.empty(); }
+    bool learning() const { return !later_.empty() && !looks_ahead(); }
+    /// lab: LAB_EARLY=D: a layer's router input is also shown to the router of the layer D further on; the experts it names there and
+    /// that only the file holds are read in the drive's idle time. `early` starts one such read into a RAM place, never one of `busy`
+    /// (experts of `layer`); it counts as used now, or the next such read would take its place before the layer comes. False when it
+    /// is at hand or on its way, or nothing is free.
+    static int lab_early();
+    /// lab: LAB_GHOST=1: while a layer waits for the file, the cards go on without the missing experts, only to learn what the next
+    /// layers will ask for (`peek`: where the experts are, nothing stamped or read); those are read by `early`.
+    static bool lab_ghost();
+    static bool looks_ahead() { return lab_early() > 0 || lab_ghost(); }
+    void peek(int layer, const int32_t* ids, int k, Lookup& lk) const;
+    /// Whether every read of the last lookup has landed; reads ahead go on from then.
+    bool reads_landed() const;
+    bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0);
+    /// lab: the experts a look ahead found at hand stay until the layer comes.
+    void touch(int layer, const int32_t* ids, int k) {
+        for (int i = 0; i < k; ++i)
+            if (ids[i] >= 0 && ids[i] < n_expert_) stamp_[(size_t) layer * n_expert_ + ids[i]] = tick_;
+    }
+    bool at_hand(int layer, int expert) const { return res_[(size_t) layer * n_expert_ + expert] >= 0 || pinned(layer, expert); }
     void learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
     /// lab: LAB_PROMPT_HEAT=H: a prompt's own choices of experts count (half forgotten after H of its tokens), and the RAM tier takes
     /// the experts that have the most of it while the prompt reads them from the file anyway, so that the reply finds them. 0: off.
@@ -819,7 +838,21 @@ private:
     };
     std::vector<std::unique_ptr<Later>> later_;
     std::unique_ptr<core::LabQueueReads> later_reads_;   // after later_: it ends first
+    /// lab: LAB_POOL=1: the layers share the RAM places, so that a layer with more need holds more experts; the one that was used longest
+    /// ago in any layer leaves. A place is then `span_` * the layer whose span holds it + its slot there (0: each layer has its own).
+    int32_t span_ = 0;
+    uint8_t* place_ptr(int layer, int32_t place) const {
+        const int home = span_ > 0 ? place / span_ : layer;
+        return ram_[(size_t) home] + (size_t) (span_ > 0 ? place % span_ : place) * (size_t) s_.layers[(size_t) home].blob_bytes;
+    }
+    void pool_open();
+    /// A RAM place for an expert of `layer`: a vacant one or its victim's, never one of `busy` or the source of a copy on its way; -1: none.
+    int32_t take_place(int layer, const int32_t* busy, int n_busy, bool keep_twice = false);
     int64_t learned_ = 0, unlearned_ = 0;
+    Later* early_[kMaxK] = {};               ///< [read of the last lookup] the early read it waits for (their entries are the last ones)
+    int n_early_ = 0;
+    std::vector<uint8_t> named_;             ///< [layer * n_expert + e] read early and not asked for yet
+    int64_t early_reads_ = 0, early_used_ = 0, early_met_ = 0;
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
     int64_t heated_ = 0, heated_card_ = 0;
     void later_land(bool wait);
