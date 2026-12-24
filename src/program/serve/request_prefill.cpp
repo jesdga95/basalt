@@ -286,6 +286,22 @@ Flow Request::read_prompt() {
     mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);
+    if (!cancelled && req_decode_only) {
+        if (runtime_.o.prompt_cache > 0 && n > 1) {
+            runtime_.ckd_finish();
+            const ConvCheckpoint* existing = nullptr;
+            for (const ConvCheckpoint& c : runtime_.checks)
+                if ((int64_t) c.ids.size() == n - 1 && starts_with(c.ids, c.imgs)) { existing = &c; break; }
+            if (existing != nullptr) {
+                neutral_snap = *existing;
+            } else {
+                ConvCheckpoint snap;
+                if (capture_neutral_snap(n - 1, snap)) neutral_snap = std::move(snap);
+            }
+        }
+        set_adapter(req_adapter);
+        decode_adapter_on = true;
+    }
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here

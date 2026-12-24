@@ -26,7 +26,8 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     const int64_t nb = base_slots();
     if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
-    return ext_.device_slot((int32_t) (slot - nb));
+    const int32_t i = (int32_t) (slot - nb);
+    return ext_.device_slot(direct_phys_.empty() ? i : direct_phys_[(size_t) i]);
 }
 
 void ExpertTier::apply(const Pending& p) {
@@ -108,6 +109,12 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
+    for (const auto& p : peers_) {
+        if (p) {
+            std::string pe;
+            (void) p->finish(nullptr, pe);
+        }
+    }
     drain_direct_pending();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
@@ -261,6 +268,11 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     const int32_t s = res_[(size_t) layer * n_expert_ + e];
     if (s >= 0) {
         r.dev = slot_ptr(s);
+        return r;
+    }
+    if (!kept_direct_.empty()) {
+        const int32_t kept = kept_direct_[(size_t) layer * n_expert_ + e];
+        if (kept >= 0) r.dev = ext_.device_slot(kept);
         return r;
     }
     if (!peers_.empty()) r.peer = peer_blob(layer, e);

@@ -86,7 +86,7 @@ public:
     bool begin_window(cudaStream_t stream, std::string& err);
     /// After begin_window, when a second card can be reached card to card: has its chain for a window of `rows` rows queued
     /// (by a thread of its own, the launches may wait on the card), so the window's second-card pairs skip the host. Rows
-    /// beyond kPeerRows, or no such card, leave the window on the doorbell.
+    /// beyond PeerDirect::rows(), or no such card, leave the window on the doorbell.
     bool launch_peers(int rows, std::string& err);
     /// After layer l's router and latent projection (before the card's own experts): the choices and `x` (the latent rows)
     /// to the second card that holds layer l's experts, when the window runs card to card.

@@ -60,11 +60,11 @@ struct ResidencyState {
 
 /// `vhead`: the head runs in its two stages (mx_vhead), 2 to the depth of a min_p list. `head` and `rows` are at most 64, so bits
 /// 15 and 7 are free for it.
-inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, int vhead = 0) {
-    return ((uint64_t) keys << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) (vhead > 0) << 15) | ((uint64_t) (vhead > 1) << 7) | ((uint64_t) head << 8) | (uint64_t) rows;
+inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, int vhead = 0, bool adapted = false) {
+    return ((uint64_t) keys << 18) | ((uint64_t) adapted << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) (vhead > 0) << 15) | ((uint64_t) (vhead > 1) << 7) | ((uint64_t) head << 8) | (uint64_t) rows;
 }
 
-inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 17); }
+inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 18); }
 
 constexpr int kDraftGraphSuffixBits = 10;   // four bits per step bound, collection and the step-zero RAM policy
 inline uint64_t draft_graph_key(int64_t keys, bool collect, int first, int n, bool ram) {

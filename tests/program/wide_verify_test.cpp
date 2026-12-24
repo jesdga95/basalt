@@ -1,6 +1,5 @@
 // tests/program/wide_verify_test.cpp - history proposal width under memory pressure.
 #include "program/serve/wide_verify.hpp"
-#include "program/serve/fields.hpp"
 
 #include <cstdio>
 
@@ -100,19 +99,5 @@ int run_wide_verify_test() {
     d.probe_first_draft = true;
     d.tree_accepted = nullptr;
     check(!sample_proposals(d, 3), "the session must be able to return its acceptance count");
-
-    {
-        using namespace basalt::program::serve::fields;
-        Row rows[3];
-        View partial;
-        std::string tail;
-        check(recent("\nL A=1\nL B=2\nL C=3\nL ", "\n", rows, partial) && partial == "L " &&
-              continue_rows("1,A\n2,B\n3,C\n4,D\n5,E\n", rows, partial, tail) && tail == "D=4\nL E=5\n",
-              "field forecast follows the unique input columns and respects partial output");
-        check(!continue_rows("1,A\n2,B\n3,C\n4,D\n1,A\n2,B\n3,C\n5,E\n", rows, partial, tail) &&
-              !continue_rows("1,A,A\n2,B,B\n3,C,C\n4,D,D\n", rows, partial, tail),
-              "ambiguous input groups or columns suppress the forecast");
-        check(!continue_rows("1,A\n2,B\n3,C\n4,D\n", rows, "X", tail), "partial field mismatch is declined");
-    }
     return failed ? 1 : 0;
 }

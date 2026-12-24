@@ -39,7 +39,7 @@ struct ConversationKvSource {
 struct ConversationSource {
     std::array<int64_t, 18> geometry{};
     int64_t layer_lo = 0, layer_hi = 0;
-    bool cvec = true;
+    uint64_t adapter = 0;
     const std::vector<int32_t>* ids = nullptr;
     const std::vector<ConversationImageKey>* imgs = nullptr;
     std::vector<const ConversationCheckpoint*> checkpoints;

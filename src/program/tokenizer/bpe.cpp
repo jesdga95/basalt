@@ -589,7 +589,7 @@ bool Tokenizer::encode_proposal(std::string_view text, std::vector<int32_t>& out
         if (piece.size() > kScanMaxSymbols) return false;
         int32_t sym[kScanMaxSymbols];
         for (size_t i = 0; i < piece.size(); ++i) {
-            sym[i] = byte_id_[(uint8_t)piece[i]];
+            sym[i] = byte_id_[(uint8_t) piece[i]];
             if (sym[i] < 0) return false;
         }
         merge_scan(sym, piece.size(), out);

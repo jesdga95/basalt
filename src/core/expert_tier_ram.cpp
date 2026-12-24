@@ -238,30 +238,30 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
     }
-    // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
-    // share is not read)
+    // Load only the RAM and card homes in the startup pass.
     const int experts_file = plan.file_fd(s_.fd);
     int main_device = 0;
     const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
-    // Bounded registrations need the whole tier's ordered budget. Otherwise register each
-    // completed layer while the other workers are already reading the following layers.
     if (!device_known) main_device = 0;
+    // Bounded registrations need the whole tier's ordered budget.
+    const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
     std::function<void(int)> on_layer;
-    if (s_.mxfp4_sector_layers > 0 && device_known && !platform::kBoundHostRegistration && huge &&
+    if (pipeline && s_.mxfp4_sector_layers > 0 &&
         std::none_of(ram_allocations_.begin(), ram_allocations_.end(),
                      [](const auto& a) { return a.allocation_pinned() || a.vmm_capped(); })) {
         if (!plan_mxfp4(s_.mxfp4_sector_layers, err, &plan, on_layer)) return false;
-        if (on_layer) ram_pins_.resize(ram_allocations_.size());
     }
+    if (pipeline) ram_pins_.resize(ram_allocations_.size());
     for (int l = 0; l < n_layers_; ++l) {
         core::LoadItem::Completion ready;
-        if (on_layer) {
+        if (pipeline) {
             ready = std::make_shared<std::function<void()>>([this, l, main_device, on_layer] {
-                // Keep the loader's device. If it differs, land_ram registers this span at attach.
-                int current = -1;
-                if (cudaGetDevice(&current) != cudaSuccess) (void) cudaGetLastError();
-                else if (current == main_device) ram_pins_[(size_t) l] = core::pin_ram(ram_allocations_[(size_t) l], {}, false);
-                on_layer(l);
+                auto& pin = ram_pins_[(size_t) l];
+                if (!pin.registered_bytes && pin.refused.empty()) {
+                    if (cudaSetDevice(main_device) == cudaSuccess) pin = core::pin_ram(ram_allocations_[(size_t) l], {}, false);
+                    else (void) cudaGetLastError();   // land_ram retries on the owning thread
+                }
+                if (on_layer) on_layer(l);
             });
         }
         for (int e = 0; e < n_expert_; ++e) {
@@ -342,8 +342,7 @@ bool ExpertTier::plan_mxfp4(int target_layers, std::string& err, core::LoadPlan*
         if (plan.host.size() != (size_t) target_layers * cover_ ||
             plan.device.size() != (size_t) target_layers * homes_.main) return true;
         on_layer = [this, landing](int l) { landing->landed(*pool_, l); };
-        // The loader has joined the readers and synchronized the device streams.
-        // Publish the format only on success, before plan_ext duplicates homes.
+        // Publish after readers join and streams synchronize, before plan_ext duplicates homes.
         reads->after_reads([this, landing, device, target_layers](std::string& why) {
             int current = -1;
             if (cudaGetDevice(&current) != cudaSuccess || current != device) {

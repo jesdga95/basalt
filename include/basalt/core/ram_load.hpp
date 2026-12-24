@@ -88,8 +88,8 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
-/// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
-/// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance;
+/// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), after the mapping reserve.
+/// `all_devices` queries the shared multi-adapter allowance.
 /// `devices`, when given, are the cards the mapping reaches (the model's cards), not every visible one.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false,
                          const std::vector<int>* devices = nullptr);

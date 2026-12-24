@@ -1,15 +1,11 @@
-// src/program/serve/fields.hpp - predict tabular output only when its varying fields can all
-// be located in three consecutive lines of this request. This is a source
-// of plain token proposals only. No output, sampler or tokenizer state here.
-#pragma once
+// src/spec/fields.cpp - look up a repeating row's changing fields in the prompt.
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
-#include <cstdint>
 #include <string>
-#include <string_view>
-#include <vector>
 
-namespace basalt::program::serve::fields {
+namespace basalt::spec {
+namespace {
 using View = std::string_view;
 
 struct Row {
@@ -43,7 +39,7 @@ struct Row {
     }
 };
 
-inline bool recent(View text, View delim, Row (&ex)[3], View& partial) {
+bool recent(View text, View delim, Row (&ex)[3], View& partial) {
     size_t end = text.rfind(delim);
     if (end == View::npos) return false;
     partial = text.substr(end + delim.size());
@@ -63,34 +59,33 @@ inline bool recent(View text, View delim, Row (&ex)[3], View& partial) {
 
 // Find a unique input run and a unique input column per varying field.
 // Stable output and punctuation are copied exactly from the last full row.
-inline bool continue_rows(View source, const Row (&ex)[3], View partial, std::string& tail) {
+bool continue_rows(View source, const Row (&ex)[3], View partial, std::string& tail) {
     Row last[3];
     int n = 0;
     bool found = false;
     const Row& e = ex[2];
     while (!source.empty()) {
         const size_t pos = source.find('\n');
-        if (pos == View::npos) break;
         Row& row = last[n % 3];
         const bool parsed = row.parse(source.substr(0, pos));
-        source.remove_prefix(pos + 1);
+        source.remove_prefix(pos == View::npos ? source.size() : pos + 1);
         if (!parsed) { n = 0; continue; }
         if (++n < 3 || !row.same(last[n % 3]) || !row.same(last[(n + 1) % 3])) continue;
         int candidate[Row::limit];
-        bool ok = true;
+        bool ok = true, ambiguous = false;
         for (int j = 0; j < e.n && ok; ++j) {
             candidate[j] = -1;
             if (ex[0].word[j] == e.word[j] && ex[1].word[j] == e.word[j]) continue;
             for (int i = 0; i < row.n; ++i) {
                 if (row.word[i] != e.word[j] || last[n % 3].word[i] != ex[0].word[j] ||
                     last[(n + 1) % 3].word[i] != ex[1].word[j]) continue;
-                if (candidate[j] >= 0) { ok = false; break; }
+                if (candidate[j] >= 0) ambiguous = true;
                 candidate[j] = i;
             }
             if (candidate[j] < 0) ok = false;
         }
         if (!ok) continue;
-        if (found) return false;
+        if (ambiguous || found) return false;
         found = true;
         tail.clear();
         View ahead = source;
@@ -112,17 +107,20 @@ inline bool continue_rows(View source, const Row (&ex)[3], View partial, std::st
     return true;
 }
 
-// Recompute on the current anchor. A stop, different request, grammar,
-// truncated prefix or failed check must never inherit a speculative tail.
-template<class R, class S>
-int forecast(const R& rt, const S& sl, int cap, int32_t* out) {
-    const int64_t prompt = (int64_t) sl.ids.size() + 1 - sl.produced;
-    if (cap < 8 || sl.produced < 20 || prompt < 20 || (sl.guard && sl.guard->on())) return 0;
-    const int n = (int) std::min<int64_t>(sl.produced, 192);
-    auto last = [&](int back) { return rt.token_bytes(back ? sl.ids[sl.ids.size() - back] : sl.x); };
+}  // namespace
+
+// Use only committed history. Recompute after a stop, edit or change of request.
+int SuffixDrafter::propose_fields(size_t generated, int cap, int32_t* out,
+                                  const std::function<View(int32_t)>& bytes,
+                                  const std::function<bool(View, std::vector<int32_t>&)>& encode) const {
+    if (cap < 7 || generated < 24 || generated > hist_.size()) return 0;
+    const size_t prompt = hist_.size() - generated;
+    if (prompt < 20) return 0;
+    const int n = (int) std::min<size_t>(generated, 192);
+    const int32_t* end = hist_.data() + hist_.size();
     int lines = 0, records = 0, kept = 0;
     for (; kept < n; ++kept) {
-        const View t = last(kept);
+        const View t = bytes(end[-1 - kept]);
         if (t.empty()) break;
         lines += t.find('\n') != View::npos;
         records += t.find('}') != View::npos;
@@ -130,28 +128,28 @@ int forecast(const R& rt, const S& sl, int cap, int32_t* out) {
     }
     if (lines < 4 && records < 4) return 0;
     std::string out_text;
-    for (int i = kept; i >= 0; --i) out_text.append(last(i));
+    for (int i = kept; i >= 0; --i) out_text.append(bytes(end[-1 - i]));
     Row ex[3];
     View partial;
     if (!(lines >= 4 && recent(out_text, "\n", ex, partial)) &&
         !(records >= 4 && recent(out_text, "},", ex, partial))) return 0;
-    const int64_t begin = std::max<int64_t>(0, prompt - 4096);
     std::string source;
-    for (int64_t i = begin; i < prompt; ++i) {
-        View t = rt.token_bytes(sl.ids[(size_t) i]);
-        if (t.empty()) source.append("\n\n");
+    for (size_t i = prompt - std::min<size_t>(prompt, 4096); i < prompt; ++i) {
+        const View t = bytes(hist_[i]);
+        if (t.empty()) source.append("\n\n");   // a control token breaks the input run
         else source.append(t);
         if (source.size() > 32768) return 0;
     }
     std::string tail;
     if (!continue_rows(source, ex, partial, tail)) return 0;
     std::vector<int32_t> ids;
-    if (!rt.text_tokenizer.encode_proposal(View(tail).substr(0, 512), ids)) return 0;
-    const int avail = std::min(cap - 1, (int) ids.size());
+    if (!encode(View(tail).substr(0, 512), ids)) return 0;
+    const int avail = std::min(cap, (int) ids.size());
     const int k = avail >= 31 ? 31 : avail >= 15 ? 15 : avail >= 11 ? 11 : avail >= 7 ? 7 : 0;
     for (int i = 0; i < k; ++i)
-        if (ids[i] < 0 || ids[i] >= rt.n_vocab || rt.token_bytes(ids[i]).empty()) return 0;
+        if (ids[i] < 0 || bytes(ids[i]).empty()) return 0;
     std::copy_n(ids.begin(), k, out);
     return k;
 }
-}  // namespace basalt::program::serve::fields
+
+}  // namespace basalt::spec

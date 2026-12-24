@@ -167,6 +167,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                "reasoning_tokens": 0}
                 return
             with turn:
+                if tools and hasattr(parser, "pending_tool_call"):
+                    # A retry replaces the parser. Poll the one decoding the current attempt.
+                    self.monitor.watch_tool(turn, lambda limit: None if cancel.is_set() else parser.pending_tool_call(limit))
                 try:
                     self._start_request(st, rate, par, wait_key, path, ids, max_new)
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo

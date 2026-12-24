@@ -98,7 +98,9 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
                 return true;
             }
         }
-        const bool shared_mapping = !current_only && devices.size() > 1;
+        using platform::PinMapping;
+        const auto mapping = current_only ? PinMapping::SingleVmm :
+                             devices.size() > 1 ? PinMapping::Shared : PinMapping::Portable;
         bool known = false;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (!valid[i]) continue;
@@ -106,7 +108,7 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
             const auto& prop = props[i];
             uint64_t allowance = 0;
             std::string note;
-            if (!platform::pin_budget(allowance, note, prop.luid, prop.luidDeviceNodeMask, shared_mapping)) continue;
+            if (!platform::pin_budget(allowance, note, prop.luid, prop.luidDeviceNodeMask, mapping)) continue;
             if (!known || allowance < limit) {
                 limit = allowance;
                 why = "CUDA" + std::to_string(d) + " " + note;
@@ -344,11 +346,10 @@ namespace {
 constexpr uint64_t kNvmlHeadroom = 512ull << 20;
 constexpr uint64_t kNvmlPinRatio = 24;
 
-uint64_t host_vmm_cap(uint64_t budget, bool shared) {
+uint64_t shared_host_vmm_cap(uint64_t budget) {
     const uint64_t total_ram = platform::total_physical_memory();
     const uint64_t safety =
-        shared ? (total_ram > 0 ? std::clamp<uint64_t>(total_ram / 12, 2ull << 30, 16ull << 30) : (4ull << 30))
-               : (3072ull << 20);
+        total_ram > 0 ? std::clamp<uint64_t>(total_ram / 12, 2ull << 30, 16ull << 30) : (4ull << 30);
     return budget > safety ? budget - safety : 0;
 }
 
@@ -386,7 +387,7 @@ uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uin
     uint64_t budget = 0;
     std::string why;
     if (!host_vmm_pin_budget(budget, why, true)) return 0;
-    const uint64_t host_cap = host_vmm_cap(budget, true);
+    const uint64_t host_cap = shared_host_vmm_cap(budget);
     const uint64_t ram = bytes - homes;
     const uint64_t ram_room = ram_tier_room(platform::pinnable_memory(), platform::ram_reserve(), true);
     // Each byte given back adds one byte to RAM but raises the peer's pin limit by kNvmlPinRatio bytes.
@@ -442,7 +443,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             uint64_t budget = 0;
             std::string why;
             const bool known = host_vmm_pin_budget(budget, why, /*all_devices=*/shared, host_devices);
-            const uint64_t host_cap = known ? host_vmm_cap(budget, shared) : ~uint64_t(0);
+            const uint64_t host_cap = !known ? ~uint64_t(0) : shared ? shared_host_vmm_cap(budget) : budget;
             uint64_t cur_safe = host_cap;
             // On WDDM, mapping host VMM pages into a GPU context can hit a hidden local VidMm residency ceiling
             // that cudaMemGetInfo() does not deduct incrementally until it abruptly fails with code 2 (out of memory).

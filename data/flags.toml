@@ -15,7 +15,7 @@
 #                     or mib), choice (one of `choices`, else `error`), custom (the program's own code reads it); the
 #                     engine reads int and i64 as decimal digits with an optional '-' and f64 as a finite number, the
 #                     whole word ("12x" is refused), basalt-bench reads its numbers as C does. server: its converter.
-#            form     "optional": the value may be left out; "two": two values (`parts`). eq: `--flag=VALUE` is read too.
+#            form     "optional": the value may be left out. eq: `--flag=VALUE` is read too.
 #            default  what the program uses when the flag is not given; min: a smaller value is raised to it
 #                     (min_models: on these models only)
 #            models   the models that take the flag (none named: every model); except: every model but these
@@ -77,8 +77,8 @@ kv-resident.flag = {value = "N|host", type = "custom", models = ["qwen4exp", "qw
 kv-resident.help = "KV streaming: keep N cells of each QSA layer in VRAM (min 20480; a 10 or wider verify\nwindow needs its rows x 2,056 cells) and the\nwhole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\nall of it in VRAM. A context of N cells or fewer is not streamed.\nThe dense stack: each attention layer keeps its first N cells in VRAM and\nthe rest in pinned RAM, read over the bus by every decoded token (no minimum).\nMuse Glimmer 1.5: host backs the 13 global layers' elastic KV cache cells\nwith NVIDIA host NUMA VMM instead of VRAM (sliding-window rings stay in VRAM)"
 kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from 10 verify rows, 2,056 cells a row), `host` (Muse Glimmer 1.5), or `0`", default = "0", text = "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B: keep N cells of KV in VRAM and the rest in pinned RAM (`int8`, `k8v5` and `nvfp4` slots share batch windows on Flash-Next/Qwen4-35B-A3B; Qwen3.8-27B keeps the first N positions on the card and reads the rest over the bus, [guide](../models/qwen38-27b.md#memory)). Muse Glimmer 1.5: `host` backs the 13 global layers' elastic KV cache cells with NVIDIA host NUMA VMM (pinned host RAM mapped into the GPU) while keeping the sliding-window rings in VRAM; numeric N > 0 is refused."}
 kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"], by_hand = false}
-kv-disk.help = "disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\nholding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\nabove the window's minimum, single active conversation)"
-kv-disk.doc = {type = "directory", default = "none (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed INT8 K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Requires `--kv int8`, an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation."}
+kv-disk.help = "disk-backed KV streaming (int8 or fp16): store committed K/V blocks in DIR\ninstead of holding the full K/V in RAM (requires --kv int8 or --kv fp16, explicit\n--kv-resident N above the window's minimum, single active conversation)"
+kv-disk.doc = {type = "directory", default = "none (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Supports `--kv int8` (codes + scales) and unquantized `--kv fp16` (raw FP16 blocks). Requires an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation."}
 serve.flag = {by_hand = true}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"], by_hand = true}
@@ -274,21 +274,9 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
-control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"], by_hand = false}
-control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
-control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
-control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp"], by_hand = false}
-control-vector.help_in = "control-vector-scaled"
-control-vector.doc = {type = "file", default = "off", text = "Flash-Next only. A vector at scale 1."}
-control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp"]}
-control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last)"
-control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Flash-Next only. Layers it applies to, inclusive."}
-cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp"]}
-cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
-cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."}
-cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"], by_hand = false}
-cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
-cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
+adapter.flag = {value = "FILE[,...]", type = "string", models = ["qwen4exp", "museglimmer", "mistral5", "deepseek41"], by_hand = false}
+adapter.help = "--serve: a LoRA adapter (a PEFT folder or safetensors file, or a GGUF) or a control\nvector beside the model, whose weights stay as they are. Options after the file:\nname=NAME (requests ask for it with adapter=NAME; without a name every request that\nnames none runs with it), scale=S, layers=A-B, mode=add|project (a vector's),\ndecode-only=1|0 (control vectors only: prompts stay neutral and share base caches,\nsteers decode only). Again for more: files of one name are summed, each name is an\nadapter of its own"
+adapter.doc = {where = "entry only", type = "a file, `{\"file\": FILE, \"scale\": S, \"layers\": [A, B], \"mode\": \"add\", \"decode-only\": true}` or a list", default = "off", text = "Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md))."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
@@ -394,12 +382,12 @@ peer-adapt-swaps.help = [
 ]
 peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card."}
 pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
-pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
+pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores, or fewer, down to half the\nE-cores, so that an eighth of the logical CPUs\n(at least two) stay free; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
 pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
-pool-affinity.help = "Cores counted for automatic pool sizing: all (physical cores),\nauto (default, P-cores and E-cores) or p-cores (P-cores only).\nEach count excludes one core for the host. On non-hybrid CPUs\nall modes count the same cores. If these span multiple L3 caches,\nthe pool may limit each worker to cores sharing one cache even\nwith an explicit --pool-workers count."
-mmap-experts.flag = {models = ["qwen4exp"]}
+pool-affinity.help = "Cores counted for automatic pool sizing (and on hybrid CPUs, p-cores\nrestricts workers to the performance cores): all (physical cores),\nauto (default, P-cores and E-cores, unpinned) or p-cores (P-cores only).\nEach count excludes one core for the host. On non-hybrid CPUs\nall modes count the same cores. If these span multiple L3 caches,\nthe pool may limit each worker to cores sharing one cache even\nwith an explicit --pool-workers count."
+mmap-experts.flag = {models = ["qwen4exp", "mistral5"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
-mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
+mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano. Use a file mapping instead of the RAM copy (Mistral 5 keeps VRAM homes pinned and backs off-card experts via mmap). The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
 shared-expert-arena.flag = {value = "FILE", type = "string", models = ["qwen4exp"], by_hand = true}
 shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model.\nThe first engine fills it; one that finds it filled reads nothing."
 shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). The first engine fills it. Later engines reuse it while the source file is unchanged. After replacing or modifying the pack, use a new arena file."}

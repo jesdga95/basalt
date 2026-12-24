@@ -115,8 +115,9 @@ public:
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Prepare the staging banks. A positive solo_rows denotes one independent text chunk.
     void start(cudaStream_t st, int solo_rows, bool last);
-    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
-    void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// A null x uses the prepared input codes. Explicit planes override input_planes() for an adapted MLP.
+    void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
+    void* hidden_planes() const { return eb_.xq_h; }
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);

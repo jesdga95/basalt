@@ -5,6 +5,7 @@
 // never includes a model's headers, and models never include each other (tools/check_model_layering.sh).
 #pragma once
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
@@ -120,7 +121,9 @@ struct LoadRequest {
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
+    std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name (none: nothing of them is allocated, launched or logged)
     bool kv_host_vmm = false;         ///< --kv-resident host: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
@@ -343,10 +346,13 @@ public:
     virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
-    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
-    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
-    virtual void set_control_vector(bool on) { (void) on; }
-    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors, or how the running state
+    /// The id of the adapter a request names (`name` empty: names none), 0 the base model; `known` false: there is no such one.
+    virtual uint64_t adapter_id(const std::string& name, bool& known) const { known = name.empty(); return 0; }
+    /// Whether adapter `id` applies only during decode (prompts run neutrally on the base model and caches key to base).
+    virtual bool adapter_decode_only(uint64_t id) const { (void) id; return false; }
+    /// The session's tokens from here run with this adapter.
+    virtual void set_adapter(uint64_t id) { (void) id; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. how the running state
     /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
     /// Returns false when a configured external input cannot be identified and disk caching must stay off.
     virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
@@ -360,6 +366,8 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
+    virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
     struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
     /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
