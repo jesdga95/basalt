@@ -97,7 +97,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+  otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
+  the borrowed arena when free memory above the tier floor allows it, falling back to the borrowed arena when memory is tight.
+  The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
@@ -168,9 +170,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   thinking or answer as text. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
   to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
-  header, the server keeps any preceding prose and asks the model to try again once in place of the rejected
-  calls. Neither fragment runs. A valid call anywhere in the reply prevents the retry. The retry needs room
-  for the note and at least 64 more tokens, with no forced call or stop strings.
+  header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
+  and asks the model to try again once. Neither fragment runs. A valid call anywhere in the reply prevents the retry.
+  The retry needs room for the note and at least 64 more tokens, with no forced call or stop strings.
   If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
@@ -235,7 +237,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 ## Flags
 
-- `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
+- `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in

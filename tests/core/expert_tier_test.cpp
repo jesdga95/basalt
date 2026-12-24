@@ -2,7 +2,7 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 #include "expert_tier_loan.hpp"
-
+#include "expert_tier_peer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -155,8 +155,8 @@ int main() {
         bool ok = tier.open(reserve, h_rows, plan, err);
         if (ok) {
             core::Loader loader;
+            CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // The loader can pin each completed layer.
             ok = loader.run(plan, err);
-            if (ok) CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // attach records CUDA pinning
             if (ok) ok = tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
@@ -491,6 +491,7 @@ int main() {
                     if (!where) continue;
                     CHECK(cudaMemcpy(back.data(), where, blob, cudaMemcpyDefault) == cudaSuccess);
                     CHECK(std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0);
+                    if (src.peer && peer_seen == 0) CHECK(check_worker_finish(tier, L, l, h_rows));
                     peer_seen += src.peer != nullptr;
                 }
             CHECK(peer_seen > 0);

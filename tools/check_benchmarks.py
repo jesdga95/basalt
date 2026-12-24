@@ -128,6 +128,11 @@ def check_row(r, err):
     for key in ("ram_gib", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_DRAFT):
         if key in r and not is_pos(r[key]):
             err(f"{key} must be a number > 0")
+    # Total tokens / total time is a time-weighted mean. Rounding can put it on either endpoint.
+    if all(is_pos(r.get(k)) for k in ("decode_tps", *TEST_TPS)):
+        rates = [r[k] for k in TEST_TPS]
+        if not min(rates) <= r["decode_tps"] <= max(rates):
+            err("decode_tps must be within the range of the three decode fixture rates")
     for key in TEST_ACCEPT:
         if key in r and not (is_num(r[key]) and 0 <= r[key] <= 100):
             err(f"{key} must be a number from 0 to 100")

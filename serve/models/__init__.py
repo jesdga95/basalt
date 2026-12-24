@@ -118,6 +118,10 @@ class Dialect:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
 
+    def unguarded_opening(self, name: str, tools: list[dict]) -> str:
+        """The opening for a named tool when no grammar constrains the continuation."""
+        return self.forced_opening(name)
+
 
 def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. Qwen4's
