@@ -166,6 +166,7 @@ Mistral5Model::~Mistral5Model() {
     if (side_[0]) cudaStreamDestroy(side_[0]);
     if (stream_[0]) cudaStreamDestroy(stream_[0]);
     experts_.reset();   // its thread first, then the tier it reads
+    if (tier_) tier_->save_profile("exit");
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
@@ -636,6 +637,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
+    s.expert_profile_save = req.expert_profile_save;
+    s.expert_profile_save_every = req.expert_profile_save_every;
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;

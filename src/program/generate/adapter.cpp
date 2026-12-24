@@ -413,6 +413,15 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    lreq.expert_profile_save = o.expert_profile_save;
+    lreq.expert_profile_save_every = o.expert_profile_save_every;
+    if (lreq.expert_profile.empty() && !o.expert_profile_save.empty()) {
+        uint64_t bytes = 0;
+        if (basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0) {
+            lreq.expert_profile = o.expert_profile_save;
+            basalt::log::info("basalt generate", "loading saved expert profile from %s", o.expert_profile_save.c_str());
+        }
+    }
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;

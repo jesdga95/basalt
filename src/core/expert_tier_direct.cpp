@@ -1,4 +1,5 @@
 // src/core/expert_tier_direct.cpp - unified-memory direct file->VRAM streaming path (shared host staging ring + SM copy).
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/region_copy.hpp"
@@ -399,6 +400,36 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
     }
     direct_pending_.clear();
     return true;
+}
+
+bool ExpertTier::save_profile(const char* why) const {
+    if (s_.expert_profile_save.empty() || n_layers_ <= 0 || n_expert_ <= 0 || tick_ == 0) return false;
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    ranked.reserve((size_t) n_layers_ * n_expert_);
+    for (int l = 0; l < n_layers_; ++l) {
+        for (int e = 0; e < n_expert_; ++e) {
+            ranked.emplace_back(l, e);
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [&](const auto& a, const auto& b) {
+        const size_t ia = (size_t) a.first * n_expert_ + a.second;
+        const size_t ib = (size_t) b.first * n_expert_ + b.second;
+        const bool ga = res_[ia] >= 0;
+        const bool gb = res_[ib] >= 0;
+        if (ga != gb) return ga > gb;
+        const uint64_t sa = ia < stamp_.size() ? stamp_[ia] : 0;
+        const uint64_t sb = ib < stamp_.size() ? stamp_[ib] : 0;
+        if (sa != sb) return sa > sb;
+        return a < b;
+    });
+    std::string err;
+    if (core::write_expert_profile(s_.expert_profile_save, n_layers_, n_expert_, ranked, err)) {
+        basalt::log::info(s_.area.c_str(), "expert profile saved to %s (%s, %zu pairs, ticks=%llu)",
+                          s_.expert_profile_save.c_str(), why, ranked.size(), (unsigned long long) tick_);
+        return true;
+    }
+    basalt::log::warn(s_.area.c_str(), "expert profile save failed: %s", err.c_str());
+    return false;
 }
 
 }  // namespace basalt::core
