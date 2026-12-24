@@ -23,6 +23,8 @@ from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile, resplit  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
+# Leave room for gguf and engram at separate aligned offsets in one part.
+SPLIT_GB = str(4 * SECTION_ALIGN / 1e9)
 TOKENS = ["a", "b", "c", "d"]
 CHAT_TEMPLATE = "{{ messages }}"
 BLOCK = {"IQ1_S": 50, "IQ2_XXS": 66, "Q6_K": 210, "IQ4_NL": 18, "Q5_K": 176, "MXFP4": 17, "F8_E4M3_RAW": 33}
@@ -368,7 +370,7 @@ class DeepSeek41Test(unittest.TestCase):
         base = self.multipart_dspark_pack()
         new = self.drafter(name="replacement.gguf", fill=29, routed=True)
         originals = {Path(path): Path(path).read_bytes() for path in base.parts}
-        for size in (None, "0.0078125"):
+        for size in (None, SPLIT_GB):
             with self.subTest(max_part_gb=size):
                 out = self.t / ("new.basalt" if size is None else "split.basalt")
                 flags = () if size is None else ("--max-part-gb", size)
@@ -421,7 +423,7 @@ class DeepSeek41Test(unittest.TestCase):
         out = self.t / "new-01.basalt"
         previous = (self.t / "base.basalt").read_bytes()
         out.write_bytes(previous)
-        args = (base, draft, self.t / "parts" / ".." / out.name, "--max-part-gb", "0.003", "--force")
+        args = (base, draft, self.t / "parts" / ".." / out.name, "--max-part-gb", SPLIT_GB, "--force")
         before = set(self.t.iterdir())
         read_back = model_file._chunk_read_back
         reads = 0
@@ -463,7 +465,7 @@ class DeepSeek41Test(unittest.TestCase):
             return files
 
         with patch.object(convert_splice, "split_in_place", concurrent_writer):
-            result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", "0.003", "--force")
+            result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", SPLIT_GB, "--force")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(other.read_bytes(), b"another writer")
         self.assertEqual(out.read_bytes(), b"previous output")
@@ -503,7 +505,7 @@ class DeepSeek41Test(unittest.TestCase):
                 with self.subTest(suffix=suffix):
                     occupied = self.t / ("new" + suffix)
                     occupied.hardlink_to(base.parts[1])
-                    result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", "0.003", "--force")
+                    result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", SPLIT_GB, "--force")
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("input", result.stderr)
                     self.assertTrue(occupied.samefile(base.parts[1]))
