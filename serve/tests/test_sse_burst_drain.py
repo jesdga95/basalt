@@ -375,6 +375,8 @@ class TestSseBurstDrain(unittest.TestCase):
                 })()
                 self.monitor = type("M", (), {"capture": staticmethod(lambda g, k: g)})()
 
+            chat_tools = Service.chat_tools
+
             def require_grammar(self, fmt):
                 pass
 

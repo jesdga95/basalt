@@ -211,6 +211,13 @@ public:
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
+    bool reuses_restored_cells() const override {
+        return alone() && !m_.cut().split() && m_.kv_type() == KvType::I8 &&
+               m_.kv_host_vmm() && !m_.flags().kv_host_vmm_auto;
+    }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
@@ -302,6 +309,15 @@ private:
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
+    // The server can return the buffers just restored by this session. A write, trim or
+    // rewind invalidates everything from that position on, including speculative rows.
+    uintptr_t restored_image_ = 0;
+    int64_t restored_tokens_ = 0;
+    void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
+    int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
+                              core::ConversationKvReuse* reuse, size_t* reused_bytes);
+
     std::vector<int32_t> hist_;
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
