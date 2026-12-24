@@ -24,6 +24,67 @@ namespace {
 
 double h2d(float x) { return (double) __half2float(__float2half_rn(x)); }
 
+// Pure-CPU E4M3 (fn, max 448, ties-to-even) and E2M1 matching basalt/kernels/kv_fp4.cuh.
+uint8_t cpu_e4m3_code(float v) {
+    const uint32_t sign = std::signbit(v) ? 0x80u : 0u;
+    float a = std::fabs(v);
+    if (a > 448.0f) return (uint8_t) (sign | 0x7eu);
+    if (a == 0.0f) return (uint8_t) sign;
+    int exp = 0;
+    float m = std::frexp(a, &exp);   // a = m * 2^exp, m in [0.5, 1)
+    int e = exp - 1;
+    if (e < -6) {   // subnormal: step 2^-9
+        const float q = std::nearbyint(a * 512.0f);
+        const uint32_t mant = (uint32_t) std::min(q, 8.0f);
+        return (uint8_t) (sign | (mant == 8 ? 0x08u : mant));
+    }
+    const float scaled = (m * 2.0f - 1.0f) * 8.0f;
+    int mant = (int) std::nearbyint(scaled);
+    if (mant == 8) { mant = 0; ++e; }
+    if (e > 8 || (e == 8 && mant > 6)) return (uint8_t) (sign | 0x7eu);
+    return (uint8_t) (sign | ((uint32_t) (e + 7) << 3) | (uint32_t) mant);
+}
+float cpu_e4m3_val(uint8_t c) {
+    const float sign = (c & 0x80u) ? -1.0f : 1.0f;
+    const int e = (c >> 3) & 15, m = c & 7;
+    if (e == 0) return sign * std::ldexp((float) m, -9);
+    return sign * std::ldexp(1.0f + (float) m / 8.0f, e - 7);
+}
+double cpu_e2m1_round(float v) {
+    static constexpr float kMag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    const float a = std::fabs(v);
+    int m = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
+    return std::signbit(v) ? -kMag[m] : kMag[m];
+}
+std::vector<double> nvfp4_round(const std::vector<double>& in) {
+    std::vector<double> out(in.size());
+    for (size_t g = 0; g < in.size(); g += 16) {
+        float amax = 0.f;
+        for (size_t j = 0; j < 16; ++j) amax = std::max(amax, std::fabs((float) in[g + j]));
+        const uint8_t sc = cpu_e4m3_code(std::max(amax, 6.0f * 0.001953125f) / 6.0f);
+        const float s = cpu_e4m3_val(sc);
+        for (size_t j = 0; j < 16; ++j) {
+            const float x = std::min(std::max((float) in[g + j] / s, -6.0f), 6.0f);
+            out[g + j] = cpu_e2m1_round(x) * (double) s;
+        }
+    }
+    return out;
+}
+void hadamard_cpu(std::vector<double>& v) {
+    const size_t n = v.size();
+    for (size_t h = 1; h < n; h <<= 1) {
+        for (size_t i = 0; i < n; i += h * 2) {
+            for (size_t j = i; j < i + h; ++j) {
+                const double a = v[j], b = v[j + h];
+                v[j] = a + b;
+                v[j + h] = a - b;
+            }
+        }
+    }
+    const double s = 1.0 / std::sqrt((double) n);
+    for (double& x : v) x *= s;
+}
+
 // The reference of one layer: the rows' q, k, v (projection outputs), the cache's earlier positions filled the same way
 // from `past` rows, then attention. Returns out [rows][n_head][hd].
 struct Ref {
@@ -386,8 +447,9 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
     auto q = randv((size_t) C * qd, rng, 2.f), k = randv((size_t) C * kd, rng, 2.f), v = randv((size_t) C * kd, rng, 2.f);
     float *dq = dev(q), *dk = dev(k), *dv = dev(v), *qp, *ref, *got, *scr;
     void *ck = nullptr, *cv = nullptr;
-    cudaMalloc(&ck, (size_t) cap * kd * kv_elem_bytes(kv));
-    cudaMalloc(&cv, (size_t) cap * kd * kv_elem_bytes(kv));
+    const int rb = kv_row_bytes(hd, kv);
+    cudaMalloc(&ck, (size_t) cap * nk * rb);
+    cudaMalloc(&cv, (size_t) cap * nk * rb);
     cudaMalloc(&qp, (size_t) C * qd * 4);
     cudaMalloc(&ref, (size_t) C * qd * 4);
     cudaMalloc(&got, (size_t) C * qd * 4);
@@ -433,7 +495,7 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
     if (sh.one) {   // the keys rotated once into fp16 and read in place: bitwise the tiles the attention derives itself
         void *k16 = nullptr, *v16 = nullptr;
         cudaMalloc(&k16, (size_t) cap * kd * 2);
-        if (kv == KvType::F8) cudaMalloc(&v16, (size_t) cap * kd * 2);
+        if (kv != KvType::F16) cudaMalloc(&v16, (size_t) cap * kd * 2);
         derive_keys(pr.kv.c[0], dkn, rt, sh, kv, N, k16, v16, nullptr);
         AttnPrompt ad = ap;
         ad.kv = {k16, v16 ? v16 : ck, cap}, ad.sh.one = false, ad.kv_type = KvType::F16, ad.out = ref;
@@ -445,6 +507,111 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
     }
     for (void* p : {(void*) dq, (void*) dk, (void*) dv, (void*) dqn, (void*) dkn, (void*) rt.lo, (void*) rt.hi, ck, cv, (void*) qp,
                     (void*) ref, (void*) got, (void*) scr, (void*) dpos})
+        cudaFree(p);
+}
+
+// NVFP4 decode parity with strided SegKv (cs > 0, as PooledKv::add_cells lays it out): attn_prep + attn_decode against
+// double precision over the per-16 NVFP4-rounded cache rows.
+void nvfp4_decode_case(const char* name, const LayerShape& sh, int P, int R, std::mt19937& rng) {
+    const int hd = sh.hd, nq = sh.n_head, nk = sh.n_kv, qd = nq * hd, kd = nk * hd;
+    const int64_t cap = sh.window > 0 ? sh.window + kRows : P;
+    const int rb = kv_row_bytes(hd, KvType::F4);
+    const int64_t cs = (int64_t) nk * rb + 64;   // non-zero stride simulating pooled cells
+    Ref ref;
+    ref.sh = sh;
+    ref.qn = randv(hd, rng, 0.3f);
+    ref.kn = randv(hd, rng, 0.3f);
+    for (float& x : ref.qn) x += 1.f;
+    for (float& x : ref.kn) x += 1.f;
+    const double base = sh.window > 0 ? 1e4 : 1e6;
+    ref.finv.assign(hd / 2, 0.0);
+    for (int i = 0; i < sh.rot; ++i) ref.finv[i] = std::pow(base, -2.0 * i / hd);
+    std::vector<float> lo(rope_lo_floats(hd)), hi(rope_hi_floats(hd, P + kRows));
+    rope_tables(hd, sh.rot, base, P + kRows, lo.data(), hi.data());
+    auto q = randv((size_t) P * qd, rng, 2.f), k = randv((size_t) P * kd, rng, 2.f), v = randv((size_t) P * kd, rng, 2.f);
+    float *dq = dev(q), *dk = dev(k), *dv = dev(v), *dqn = dev(ref.qn), *dkn = dev(ref.kn), *dlo = dev(lo), *dhi = dev(hi);
+    void *ck = nullptr, *cv = nullptr;
+    cudaMalloc(&ck, (size_t) cap * cs);
+    cudaMalloc(&cv, (size_t) cap * cs);
+    cudaMemset(ck, 0, (size_t) cap * cs);
+    cudaMemset(cv, 0, (size_t) cap * cs);
+    float *qp = nullptr, *out = nullptr, *scr = nullptr;
+    cudaMalloc(&qp, (size_t) R * qd * 4);
+    cudaMalloc(&out, (size_t) R * qd * 4);
+    cudaMalloc(&scr, attn_scratch_floats(R, nq, hd) * 4);
+    std::vector<int32_t> pos(R);
+    int32_t* dpos = nullptr;
+    cudaMalloc(&dpos, (size_t) R * 4);
+    for (int p0 = 0; p0 < P; p0 += R) {
+        const int n = std::min(R, P - p0);
+        for (int i = 0; i < n; ++i) pos[i] = p0 + i;
+        cudaMemcpy(dpos, pos.data(), (size_t) n * 4, cudaMemcpyHostToDevice);
+        Prep pr;
+        pr.q = dq + (size_t) p0 * qd, pr.k = dk + (size_t) p0 * kd, pr.v = dv + (size_t) p0 * kd;
+        pr.ldq = qd, pr.ldk = kd, pr.ldv = kd, pr.pos = dpos, pr.q_norm = dqn, pr.k_norm = dkn;
+        pr.rope = {dlo, dhi}, pr.sh = sh, pr.kv_type = KvType::F4, pr.q_out = qp;
+        pr.kv.c[0] = {ck, sh.one ? nullptr : cv, cap, cs, cs};
+        attn_prep(pr, n, nullptr);
+        Attn a;
+        a.q = qp, a.pos = dpos, a.k_norm = dkn, a.rope = {dlo, dhi}, a.sh = sh, a.kv_type = KvType::F4, a.kv = pr.kv;
+        a.max_keys = sh.window > 0 ? sh.window : P, a.scratch = scr, a.out = out;
+        attn_decode(a, n, nullptr);
+    }
+    cudaDeviceSynchronize();
+    const int last0 = (P - 1) / R * R, nl = P - last0;
+    const std::vector<float> got = host(out, (size_t) nl * qd);
+    std::vector<std::vector<double>> K((size_t) P * nk), V((size_t) P * nk);
+    for (int p = 0; p < P; ++p)
+        for (int h = 0; h < nk; ++h) {
+            const float* kr = k.data() + (size_t) p * kd + (size_t) h * hd;
+            const float* vr = (sh.one ? k : v).data() + (size_t) p * kd + (size_t) h * hd;
+            std::vector<double> vv = nvfp4_round(ref.prep(vr, nullptr, false, p));
+            std::vector<double> kk;
+            if (sh.one) {
+                kk.resize(hd);
+                for (int i = 0; i < hd; ++i) kk[i] = vv[i] * ref.kn[i];
+                std::vector<double> z = kk;
+                for (int i = 0; i < sh.rot; ++i) {
+                    const double ang = p * ref.finv[i], c = std::cos(ang), s = std::sin(ang);
+                    z[i] = kk[i] * c - kk[i + hd / 2] * s;
+                    z[i + hd / 2] = kk[i + hd / 2] * c + kk[i] * s;
+                }
+                kk = z;
+            } else {
+                kk = ref.prep(kr, ref.kn.data(), true, p);
+                if (hd == 256) hadamard_cpu(kk);
+                kk = nvfp4_round(kk);
+            }
+            K[(size_t) p * nk + h] = std::move(kk);
+            V[(size_t) p * nk + h] = std::move(vv);
+        }
+    double maxerr = 0;
+    for (int t = 0; t < nl; ++t) {
+        const int p = last0 + t, lo0 = sh.window > 0 ? std::max(0, p - sh.window + 1) : 0;
+        for (int hq = 0; hq < nq; ++hq) {
+            const int h = hq / (nq / nk);
+            std::vector<double> qq = ref.prep(q.data() + (size_t) p * qd + (size_t) hq * hd, ref.qn.data(), true, p);
+            if (!sh.one && hd == 256) hadamard_cpu(qq);
+            std::vector<double> sc;
+            double M = -1e300;
+            for (int j = lo0; j <= p; ++j) {
+                double d = 0;
+                for (int i = 0; i < hd; ++i) d += qq[i] * K[(size_t) j * nk + h][i];
+                sc.push_back(d);
+                M = std::max(M, d);
+            }
+            double L = 0;
+            for (double& x : sc) L += (x = std::exp(x - M));
+            for (int i = 0; i < hd; ++i) {
+                double o = 0;
+                for (int j = lo0; j <= p; ++j) o += sc[(size_t) (j - lo0)] * V[(size_t) j * nk + h][i];
+                maxerr = std::max(maxerr, std::fabs(o / L - got[((size_t) t * nq + hq) * hd + i]));
+            }
+        }
+    }
+    expect(maxerr < 5e-3, name, maxerr);
+    for (void* p : {(void*) dq, (void*) dk, (void*) dv, (void*) dqn, (void*) dkn, (void*) dlo, (void*) dhi, ck, cv, (void*) qp, (void*) out,
+                    (void*) scr, (void*) dpos})
         cudaFree(p);
 }
 
@@ -715,6 +882,13 @@ int main() {
     prompt_case("prompt attention, full layer (32x512, 4 kv), 200 rows", {32, 4, 512, 64, 0, true}, 900, 200, KvType::F16, rng);
     prompt_case("prompt attention, window layer (32x256, 16 kv, window 64), 150 rows", {32, 16, 256, 128, 64, false}, 333, 150,
                 KvType::F16, rng);
+    nvfp4_decode_case("nvfp4 decode, window layer (256, 8 kv, window 64, cs>0), ring wrapped, 5 rows", {16, 8, 256, 128, 64, false}, 203, 5, rng);
+    nvfp4_decode_case("nvfp4 decode, full layer (512, 2 kv, keys=values, cs>0), 4 rows", {16, 2, 512, 64, 0, true}, 300, 4, rng);
+    prompt_case("prompt attention, window layer, nvfp4 cache, 77 rows", {16, 8, 256, 128, 64, false}, 40, 77, KvType::F4, rng);
+    prompt_case("prompt attention, full layer, nvfp4 cache, 129 rows", {16, 2, 512, 64, 0, true}, 0, 129, KvType::F4, rng);
+    prompt_case("prompt attention, full layer, nvfp4 cache, 97 rows after 150", {16, 2, 512, 64, 0, true}, 150, 97, KvType::F4, rng);
+    prompt_case("prompt attention, full layer, group 16, nvfp4 cache, 129 rows", {16, 1, 512, 64, 0, true}, 0, 129, KvType::F4, rng);
+    prompt_case("prompt attention, full layer (32x512, 4 kv), nvfp4 cache, 129 rows after 200", {32, 4, 512, 64, 0, true}, 200, 129, KvType::F4, rng);
     glue_checks(rng);
     fused_checks(rng);
     experts_mxfp8_checks(rng);

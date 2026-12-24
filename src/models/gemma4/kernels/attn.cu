@@ -7,6 +7,7 @@
 
 #include "attn_split.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -38,16 +39,89 @@ __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
 }
 
 template <int D>
-__device__ __forceinline__ void store_cell(void* base, KvType t, int64_t off, const float (&v)[D]) {
-    if (t == KvType::F8) {
-        auto* p = reinterpret_cast<__nv_fp8_e4m3*>(base) + off;
+__device__ __forceinline__ void store_cell(uint8_t* row, KvType t, int lane, const float (&v)[D]) {
+    if (t == KvType::F4) {
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(v[i]));
+        if constexpr (D == 8) {   // hd = 256: two lanes share one 16-value group
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            const uint32_t sc = bk::kv4_group_scale(amax);
+            const float s = bk::kv4_e4m3_value(sc);
+            uint32_t w = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t lo = bk::kv4_group_code(v[2 * i], s);
+                const uint32_t hi = bk::kv4_group_code(v[2 * i + 1], s);
+                w |= (lo | (hi << 4)) << (8 * i);
+            }
+            reinterpret_cast<uint32_t*>(row)[lane] = w;
+            if ((lane & 1) == 0) row[128 + (lane >> 1)] = (uint8_t) sc;
+        } else {   // D == 16, hd = 512: one lane holds one 16-value group
+            const uint32_t sc = bk::kv4_group_scale(amax);
+            const float s = bk::kv4_e4m3_value(sc);
+            uint32_t w0 = 0, w1 = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t lo = bk::kv4_group_code(v[2 * i], s);
+                const uint32_t hi = bk::kv4_group_code(v[2 * i + 1], s);
+                w0 |= (lo | (hi << 4)) << (8 * i);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t lo = bk::kv4_group_code(v[8 + 2 * i], s);
+                const uint32_t hi = bk::kv4_group_code(v[8 + 2 * i + 1], s);
+                w1 |= (lo | (hi << 4)) << (8 * i);
+            }
+            reinterpret_cast<uint2*>(row)[lane] = make_uint2(w0, w1);
+            row[256 + lane] = (uint8_t) sc;
+        }
+    } else if (t == KvType::F8) {
+        auto* p = reinterpret_cast<__nv_fp8_e4m3*>(row) + lane * D;
 #pragma unroll
         for (int i = 0; i < D; ++i) p[i] = __nv_fp8_e4m3(v[i]);
     } else {
-        auto* p = reinterpret_cast<__half*>(base) + off;
+        auto* p = reinterpret_cast<__half*>(row) + lane * D;
 #pragma unroll
         for (int i = 0; i < D; ++i) p[i] = __float2half_rn(v[i]);
     }
+}
+
+// Normalized 256-point Walsh-Hadamard transform over one warp (lane L holds dims 8*L..8*L+7).
+// Orthonormal and its own inverse; zero shared memory, 3 register butterflies + 5 warp shuffles.
+__device__ __forceinline__ void hadamard256_warp(float (&v)[8], int lane) {
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const float a = v[i] + v[i + 1], b = v[i] - v[i + 1];
+        v[i] = a;
+        v[i + 1] = b;
+    }
+#pragma unroll
+    for (int base = 0; base < 8; base += 4) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float a = v[base + j] + v[base + j + 2], b = v[base + j] - v[base + j + 2];
+            v[base + j] = a;
+            v[base + j + 2] = b;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j] + v[j + 4], b = v[j] - v[j + 4];
+        v[j] = a;
+        v[j + 4] = b;
+    }
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const bool hi = (lane & off) != 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[i], off);
+            v[i] = hi ? (other - v[i]) : (v[i] + other);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
 }
 
 // The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
@@ -105,16 +179,20 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 #pragma unroll
     for (int i = 0; i < D; ++i) x[i] = w ? x[i] * inv * w[lane * D + i] : x[i] * inv;
     if (kind == 0 || (kind == 1 && !sh.one)) rotate<D>(x, lane, hd, sh.rot, pos, p.rope);
-    const int eb = p.kv_type == KvType::F8 ? 1 : 2;
-    const int64_t off = kv_elem(kind == 2 ? c.vcs : c.cs, cell, sh.n_kv, head, hd, eb) + lane * D;
+    if constexpr (D == 8) {
+        if (p.kv_type == KvType::F4 && !sh.one && (kind == 0 || kind == 1)) hadamard256_warp(x, lane);
+    }
+    const int rb = kv_row_bytes(hd, p.kv_type);
     if (kind == 0) {
         float* o = p.q_out + ((size_t) r * sh.n_head + head) * hd + lane * D;
 #pragma unroll
         for (int i = 0; i < D; ++i) o[i] = x[i];
     } else if (kind == 1) {
-        store_cell<D>(c.k, p.kv_type, off, x);
+        uint8_t* dst = static_cast<uint8_t*>(c.k) + kv_row_off(c.cs, cell, sh.n_kv, head, rb);
+        store_cell<D>(dst, p.kv_type, lane, x);
     } else {
-        store_cell<D>(c.v, p.kv_type, off, x);
+        uint8_t* dst = static_cast<uint8_t*>(c.v) + kv_row_off(c.vcs, cell, sh.n_kv, head, rb);
+        store_cell<D>(dst, p.kv_type, lane, x);
     }
 }
 
@@ -155,24 +233,38 @@ __global__ void __launch_bounds__(128) attn_merge_kernel(Attn a, int rows) {
 // grid (key, kv head), a thread two rotary pairs: V widened, K = rope(V * k_norm), both rounded to fp16.
 template <int HD>
 __global__ void __launch_bounds__(HD / 4) derive_keys_kernel(SegKv kv, const float* __restrict__ k_norm, RopeTab rope, int n_kv,
-                                                             int rot, bool f8, __half* __restrict__ k16, __half* __restrict__ v16) {
+                                                             int rot, KvType kv_type, __half* __restrict__ k16, __half* __restrict__ v16) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     constexpr int H = HD / 2;
     const int key = blockIdx.x, h = blockIdx.y, i = threadIdx.x * 2;
-    const size_t off = (size_t) kv_elem(kv.cs, key % kv.cap, n_kv, h, HD, f8 ? 1 : 2);   // the cache's cell
-    const size_t od = ((size_t) (key % kv.cap) * n_kv + h) * HD;                          // k16's and v16's, end to end
+    const int rb = kv_row_bytes(HD, kv_type);
+    const uint8_t* row = static_cast<const uint8_t*>(kv.k) + kv_row_off(kv.cs, key % kv.cap, n_kv, h, rb);   // the cache's cell
+    const size_t od = ((size_t) (key % kv.cap) * n_kv + h) * HD;                                             // k16's and v16's, end to end
     const float2* lo = reinterpret_cast<const float2*>(rope.lo) + (size_t) (key & 255) * H;
     const float2* hi = reinterpret_cast<const float2*>(rope.hi) + (size_t) (key >> 8) * H;
     float x[2], y[2];
+    if (kv_type == KvType::F4) {
+        const uint32_t bx = row[i >> 1];
+        const float sx = bk::kv4_e4m3_value(row[H + (i >> 4)]) * 16384.0f;
+        x[0] = bk::kv4_e2m1_value14(bx & 15u) * sx;
+        x[1] = bk::kv4_e2m1_value14(bx >> 4) * sx;
+        const int iy = i + H;
+        const uint32_t by = row[iy >> 1];
+        const float sy = bk::kv4_e4m3_value(row[H + (iy >> 4)]) * 16384.0f;
+        y[0] = bk::kv4_e2m1_value14(by & 15u) * sy;
+        y[1] = bk::kv4_e2m1_value14(by >> 4) * sy;
+    } else if (kv_type == KvType::F8) {
 #pragma unroll
-    for (int c = 0; c < 2; ++c) {
-        if (f8) {
-            x[c] = float(reinterpret_cast<const __nv_fp8_e4m3*>(kv.k)[off + i + c]);
-            y[c] = float(reinterpret_cast<const __nv_fp8_e4m3*>(kv.k)[off + i + H + c]);
-        } else {
-            x[c] = __half2float(reinterpret_cast<const __half*>(kv.k)[off + i + c]);
-            y[c] = __half2float(reinterpret_cast<const __half*>(kv.k)[off + i + H + c]);
+        for (int c = 0; c < 2; ++c) {
+            x[c] = float(reinterpret_cast<const __nv_fp8_e4m3*>(row)[i + c]);
+            y[c] = float(reinterpret_cast<const __nv_fp8_e4m3*>(row)[i + H + c]);
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            x[c] = __half2float(reinterpret_cast<const __half*>(row)[i + c]);
+            y[c] = __half2float(reinterpret_cast<const __half*>(row)[i + H + c]);
         }
     }
     if (v16) {
@@ -235,14 +327,13 @@ void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const Layer
                  void* k16, void* v16, void* stream) {
     if (n <= 0) return;
     check_shape(sh);
-    if (!sh.one || (kv_type == KvType::F8) != (v16 != nullptr)) throw std::invalid_argument("gemma4 derive_keys: not a layer whose keys are its values, or v16 against the cache type");
+    if (!sh.one || (kv_type != KvType::F16) != (v16 != nullptr)) throw std::invalid_argument("gemma4 derive_keys: not a layer whose keys are its values, or v16 against the cache type");
     const dim3 grid((unsigned) n, (unsigned) sh.n_kv);
-    const bool f8 = kv_type == KvType::F8;
     if (sh.hd == 256)
-        bk::launch_pdl(derive_keys_kernel<256>, grid, dim3(64), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
+        bk::launch_pdl(derive_keys_kernel<256>, grid, dim3(64), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, kv_type,
                        (__half*) k16, (__half*) v16);
     else
-        bk::launch_pdl(derive_keys_kernel<512>, grid, dim3(128), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, f8,
+        bk::launch_pdl(derive_keys_kernel<512>, grid, dim3(128), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, kv_type,
                        (__half*) k16, (__half*) v16);
     check("derive_keys");
 }
