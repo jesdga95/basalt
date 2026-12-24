@@ -110,8 +110,9 @@ for run in a1 b1 b2 a2; do
 done
 ```
 
-Compare `ms_per_window` with `mix_verify_ms` and check `window_share_by_t` in the JSON. The
-difference includes host work as well as drafting. A high window cap does not imply that the
+Check `ms_per_window` and `window_share_by_t` in the JSON. The `mix_verify_ms` estimate
+weights the median verification time at each window length by its share of non-suffix windows.
+Use the raw window log for elapsed totals. A high window cap does not imply that the
 target verified that many rows. For serving throughput, measure again with promotions enabled.
 
 ### Comparing expert offload
@@ -166,6 +167,31 @@ Mean conversation throughput fell 0.7% and prose rose 1.4%. With only two runs p
 and different token sequences, these small changes may reflect sampling variation.
 In a separate greedy check with frozen placement, all 128 output IDs matched on a
 512-token WikiText prompt.
+
+#### DFly2.1 verification time
+
+Two fresh processes used the same settings as B above with the peer wait counter from
+`1bd5637ec` (built from `63631a358` with the reporting patch). The table uses emitted
+tokens from the benchmark and sums field six of the `W` lines per request in `draft.log`.
+The last column divides emitted tokens by verification time alone, keeping the observed
+windows and acceptance fixed and assuming all other decode work takes zero time.
+
+| Run | Workload | Tokens | Windows | Measured tok/s | Verification (s) | Verification alone (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Conversation | 1,176 | 610 | 51.13 | 22.042 | 53.35 |
+| 1 | Prose | 1,200 | 829 | 54.52 | 20.750 | 57.83 |
+| 2 | Conversation | 1,116 | 593 | 51.85 | 20.598 | 54.18 |
+| 2 | Prose | 1,200 | 800 | 55.60 | 20.359 | 58.94 |
+
+At unchanged acceptance and other costs, reaching 60 tok/s requires cutting mean verification
+time by 4.93–5.58 ms per conversation window and 1.98–2.43 ms per prose window.
+Different accepted drafts can change both the number of windows and the work in each one.
+
+Across both workloads in each process, CPU expert batches took 29.04 and 27.90 seconds
+(55.7 and 56.0 GB/s). The host spent 0.642 seconds in each run waiting directly on the
+peer stream. These process totals can overlap. The peer counter excludes work hidden
+behind CPU execution and waits elsewhere in the pipeline. Removing this direct wait alone
+would save less than the time needed even for prose.
 
 ### Original Hy4-flash
 
