@@ -1,4 +1,5 @@
 // src/core/expert_tier_direct.cpp - unified-memory direct file->VRAM streaming path (shared host staging ring + SM copy).
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/region_copy.hpp"
