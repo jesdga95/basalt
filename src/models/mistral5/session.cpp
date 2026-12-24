@@ -397,7 +397,8 @@ Session::~Session() {
         return;
     }
     if (stream_) cudaStreamSynchronize(stream_);
-    if (backed_ > 0) pk_.trim(0, m_.kv_pool());
+    m_.unregister_session(this);
+    if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -468,6 +469,7 @@ bool Session::init(std::string& err) {
         err = "the session's setup failed";
         return false;
     }
+    m_.register_session(this);
     return true;
 }
 

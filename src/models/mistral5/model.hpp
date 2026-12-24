@@ -99,6 +99,7 @@ class TierExperts;
 class PromptPath;
 class TpPromptPath;
 struct BatchScratch;
+class Session;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -187,6 +188,13 @@ public:
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
     uint64_t prompt_room() const;
+    void register_session(Session* s);
+    void unregister_session(Session* s);
+    std::mutex& sessions_mu() const { return sessions_mu_; }
+    bool claim_idle_kv(Session* s);
+    bool reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_t need_vram, uint64_t keep_free,
+                         bool count_reservoir = false);
+    uint64_t idle_kept_bytes(const Session* except = nullptr, const Session* except2 = nullptr) const;
 
     // --gpu-mode tensor: the pair's link, the second card's thread, the launch gate and the exchanges' sync pairs (decode
     // window, the routed latent beside it, the drafter, the prompt).
@@ -313,6 +321,8 @@ private:
     std::unique_ptr<TpPromptPath> tp_prompt_;
     std::unique_ptr<BatchScratch> batch_[2];
     mutable core::SharedKvPool kv_pool_[2];
+    mutable std::mutex sessions_mu_;
+    std::vector<Session*> sessions_;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.

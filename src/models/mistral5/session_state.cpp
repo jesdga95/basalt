@@ -2,6 +2,7 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/idle_kv_recycle.hpp"
 #include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -33,8 +34,20 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
         return false;
     }
+    struct IdleGuard {
+        Session& s;
+        bool armed = false;
+        ~IdleGuard() {
+            if (armed && s.backed_ == 0 && s.pk_.backed() > 0) s.pk_.trim(0, s.m_.kv_pool());
+        }
+    } idle_guard{*this, m_.claim_idle_kv(this)};
     core::SharedKvPool& pool = m_.kv_pool();
-    {
+    const auto pool_short_for = [&] {
+        const std::lock_guard<std::mutex> lk(pool.mu);
+        return pk_.growth(positions) > pool.pool.free();
+    };
+    if (pool_short_for()) {
+        m_.reclaim_idle_kv(this, pk_.growth(positions), 0, 0, false);
         const std::lock_guard<std::mutex> lk(pool.mu);
         const uint64_t need = pk_.growth(positions);
         if (need > pool.pool.free()) {
@@ -67,6 +80,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
+        if (m_.reclaim_idle_kv(this, 0, pk_.growth(positions), keep_free, true)) continue;
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
         if (step == KvEnsureStep::DropPromptRoom) {
             st.keep_prompt = false;
@@ -101,6 +115,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
+    idle_guard.armed = false;
     return !st.needs_restore() || prompt_->restore_tier(stream_, err);
 }
 
@@ -156,10 +171,20 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
         return 0;
     }
     const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
-    const uint64_t after = free_b > grow ? free_b - grow : 0;
+    const uint64_t avail = free_b + m_.idle_kept_bytes(this);
+    const uint64_t after = avail > grow ? avail - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
-    if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
+    if (!t->frozen() && grow > 0 && avail < t->free_floor() + grow) return t->free_floor() + grow - avail;
     return 0;
+}
+
+uint64_t Session::release_idle_kv_locked() {
+    if (!idle_kept_) return 0;
+    const uint64_t had = pk_.backing();
+    pk_.trim(0, m_.kv_pool());
+    idle_kept_ = false;
+    backed_ = 0;
+    return had > pk_.backing() ? had - pk_.backing() : 0;
 }
 
 void Session::kv_trim(int64_t positions) {
@@ -174,6 +199,20 @@ void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
+    if (idle_kv_keep_on_trim(positions, m_.slots(), pk_.usable(), m_.vram_loan())) {
+        const std::lock_guard<std::mutex> lk(m_.sessions_mu());
+        // Keep fixed state and the first cell granule mapped for immediate slot reuse;
+        // excess cell granules return now, and reclaim_idle_kv() releases the rest on pressure.
+        pk_.trim(1, m_.kv_pool());
+        backed_ = 0;
+        idle_kept_ = pk_.backed() > 0;
+        stale_ = false;
+        return;
+    }
+    if (positions == 0) {
+        const std::lock_guard<std::mutex> lk(m_.sessions_mu());
+        idle_kept_ = false;
+    }
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
@@ -247,6 +286,7 @@ void Session::kv_room_take() {
     }
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
+    m_.reclaim_idle_kv(nullptr, UINT64_MAX, 0, 0, false);
     const core::OnDevice on(m_.device());
     cudaDeviceSynchronize();
     std::string e;
@@ -275,8 +315,19 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
     if (positions > m_.context()) return 0;
     const auto* other = dynamic_cast<const Session*>(&freed);
     if (!other || &other->m_ != &m_) return -1;
-    const int first = pk_.fits_after(positions, m_.kv_pool(), other->pk_);
-    if (!m_.tp2() || first == 0) return first;
+    int first = pk_.fits_after(positions, m_.kv_pool(), other->pk_);
+    if (!m_.tp2()) {
+        if (first == 0) {
+            const uint64_t reclaimable = m_.idle_kept_bytes(this, other);
+            if (reclaimable > 0) {
+                const std::lock_guard<std::mutex> lk(m_.kv_pool().mu);
+                const uint64_t need = positions > pk_.backed() ? pk_.growth(positions) : 0;
+                if (idle_kv_fits_after(m_.kv_pool().pool.free(), other->pk_.pool_held(), reclaimable, need)) first = 1;
+            }
+        }
+        return first;
+    }
+    if (first == 0) return first;
     if (r1_.pk.empty()) return -1;
     return kv_pair_fits_after(first, r1_.pk.fits_after(positions, m_.kv_pool(1), other->r1_.pk));
 }
