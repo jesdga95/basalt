@@ -147,6 +147,13 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.ld_dst = N;
     if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;
     m.mmq_ctx->run(dn, m.cs);
+    if (experts.chunk.expert_steps) {
+        const float* scale[MMQ_GROUP] = {};
+        if (scaled && experts.scale_form().scale_down)
+            for (int i = 0; i < ngx; ++i) scale[i] = grp_scales(m.grp_d) + 4 * i + 2;   // s_down, which the SwiGLU folded into H
+        experts.chunk.adapt_experts(l, order.data() + j0, ngx, nr, dn.bounds, m.H + r0 * FF, basalt::adapter::Num::F32, 0, m.Dm + r0 * N,
+                                    basalt::adapter::Num::F32, scale);
+    }
     if (in_place && gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel = gg_slots[gg_nslots - 1];
         if (!experts.chunk.record_used(rel, m.cs)) return false;

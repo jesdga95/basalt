@@ -19,7 +19,8 @@ Several models share one server. A request's `model` field picks one, and one is
 }
 ```
 
-- `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports.
+- `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports. An entry with a
+  `base` in place of a `model` is an [adapter](adapters.md) on another entry's model, under a name of its own.
 - `engine`: applies to every model that takes it. An entry's own value wins. Here both models have a 32 GiB disk
   budget. Flash Next inherits the 16 GiB [write queue](../running.md#conversations-on-disk---conversation-cache-disk-mib)
   limit and DeepSeek overrides it with 4 GiB.

@@ -395,6 +395,20 @@ void test_mla_long() {
             ref.insert(ref.end(), o.begin(), o.end());
         }
     report("mla_attend 2,048 selected", got, ref, 1e-5);
+    // Reuse the first row's counter with alternating chunk counts, then verify the entire window.
+    for (int rep = 0; rep < 4; ++rep) {
+        RowSpans row = rs;
+        const int t = rep % T;
+        row.counts += t;
+        row.firsts += t;
+        row.cells += (size_t) t * stride;
+        mla_attend(dq + (size_t) t * a.heads * W, dc, row, 1, ds, a, 0, stride, work, d1, nullptr);
+    }
+    cudaMemset(dlat, 0xff, got.size() * sizeof(float));
+    mla_attend(dq, dc, rs, T, ds, a, 0, stride, work, dlat, nullptr);
+    const bool replay = std::memcmp(host(dlat, got.size()).data(), got.data(), got.size() * sizeof(float)) == 0;
+    std::printf("%-30s %s\n", "  chunk counter reuse", replay ? "bitwise" : "FAIL");
+    failures += !replay;
     RowSpans r1 = rs;
     r1.firsts = df + 4;
     r1.counts = dcnt + 4;

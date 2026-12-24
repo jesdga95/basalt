@@ -379,7 +379,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function statLine(s) {
     if (!s) return "";
     const p = [];
-    if (s.tokens != null) p.push(t("chat.statTokens", { n: num(s.tokens, 0) }));
+    if (s.prompt != null) p.push(t("chat.statIn", { n: num(s.prompt, 0) }));
+    if (s.tokens != null) p.push(t(s.prompt != null ? "chat.statOut" : "chat.statTokens", { n: num(s.tokens, 0) }));
     if (s.rate != null) p.push(t("chat.statRate", { n: num(s.rate, 1) }));
     if (s.ttft != null) p.push(t("chat.statTtft", { n: num(Math.round(s.ttft), 0) }));
     return p.join(" · ");
@@ -421,7 +422,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const HEXRUN = () => `<span class="hx" role="img" aria-label="${chatEsc(t("chat.tsRunning"))}">`
     + `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 .8l3.6 2.1v4.2L5 9.2 1.4 7.1V2.9z"/></svg>`.repeat(3) + `</span>`;
   const turnCache = new WeakMap();
-  const localeSig = () => `${BTI18N.lang || ""}\0${BTI18N.tag || ""}\0${t("chat.copyCode")}\0${t("chat.thinking")}\0${t("chat.worked")}\0${t("chat.stopped")}\0${t("chat.tvState")}\0${t("chat.tvSearch")}\0${t("chat.tvRead")}\0${t("chat.tsError")}\0${t("chat.statTokens", { n: "0" })}\0${t("chat.statRate", { n: "0" })}\0${t("chat.statTtft", { n: "0" })}`;
+  const localeSig = () => `${BTI18N.lang || ""}\0${BTI18N.tag || ""}\0${t("chat.copyCode")}\0${t("chat.thinking")}\0${t("chat.worked")}\0${t("chat.stopped")}\0${t("chat.tvState")}\0${t("chat.tvSearch")}\0${t("chat.tvRead")}\0${t("chat.tsError")}\0${t("chat.statTokens", { n: "0" })}\0${t("chat.statIn", { n: "0" })}\0${t("chat.statOut", { n: "0" })}\0${t("chat.statRate", { n: "0" })}\0${t("chat.statTtft", { n: "0" })}`;
   function turnSnapshot(g, loc) {
     const first = S.msgs[g[0]];
     if (g.length === 1 && first.role === "user") {
@@ -444,7 +445,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       items.push({
         i, m, role: m.role, content: m.content, reasoning: m.reasoning, toolCallId: m.tool_call_id,
         open: !!m.open, wopen: !!m.wopen, error: m.error, stopped: !!m.stopped,
-        hasStats: !!st, stTokens: st ? st.tokens : undefined, stRate: st ? st.rate : undefined, stTtft: st ? st.ttft : undefined,
+        hasStats: !!st, stPrompt: st ? st.prompt : undefined, stTokens: st ? st.tokens : undefined, stRate: st ? st.rate : undefined, stTtft: st ? st.ttft : undefined,
         calls: csnap,
       });
     }
@@ -461,7 +462,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (s.i !== i || s.m !== m || s.role !== m.role || s.content !== m.content || s.reasoning !== m.reasoning || s.toolCallId !== m.tool_call_id
         || s.open !== !!m.open || s.wopen !== !!m.wopen || s.error !== m.error || s.stopped !== !!m.stopped) return false;
       const st = m.stats;
-      if (s.hasStats !== !!st || (st && (s.stTokens !== st.tokens || s.stRate !== st.rate || s.stTtft !== st.ttft))) return false;
+      if (s.hasStats !== !!st || (st && (s.stPrompt !== st.prompt || s.stTokens !== st.tokens || s.stRate !== st.rate || s.stTtft !== st.ttft))) return false;
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : null;
       const clen = calls ? calls.length : 0;
       if ((s.calls ? s.calls.length : 0) !== clen) return false;
@@ -721,6 +722,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const reader = r.body.getReader(), dec = new TextDecoder();
       const feed = chatFrames(d => {
         if (!d) return;
+        if (d.error) throw new Error(d.error.message);       // a failure after the headers: the status was already 200
         if (d.usage) usage = d.usage;
         if (d.timings) timings = d.timings;
         const ch = d.choices && d.choices[0];
@@ -744,7 +746,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     } finally {
       const n = usage && usage.completion_tokens != null ? usage.completion_tokens : chunks;
       const s = {};
-      if (n) s.tokens = n;
+      if (usage && Number.isInteger(usage.prompt_tokens) && usage.prompt_tokens >= 0) s.prompt = usage.prompt_tokens;
+      if (n || (usage && usage.completion_tokens === 0)) s.tokens = n;
       if (timings && timings.predicted_per_second > 0) s.rate = timings.predicted_per_second;
       else if (first && end > first && n > 1) s.rate = (n - 1) / ((end - first) / 1000);
       if (timings && timings.prompt_ms >= 0) s.ttft = timings.prompt_ms; else if (first) s.ttft = first - t0;
