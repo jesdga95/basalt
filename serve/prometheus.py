@@ -542,4 +542,15 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         for reason in ("full", "timeout"):
             b.add("basalt_queue_refused_total", "counter", "Requests the queue limits answered: full (429) or "
                   "timeout (503).", [("reason", reason)], int(limits["refused"][reason]))
+    pending = next((m["pending_config"] for m, _ in entries if isinstance(m.get("pending_config"), dict)), None)
+    if pending is not None:
+        b.add("basalt_config_reload_pending", "gauge",
+              "Whether a changed config file is waiting to apply or needs a server restart (1 = yes, 0 = no).",
+              [("reason", "restart")], 1 if pending.get("restart_required") else 0)
+        b.add("basalt_config_reload_pending", "gauge",
+              "Whether a changed config file is waiting to apply or needs a server restart (1 = yes, 0 = no).",
+              [("reason", "waiting")], 1 if pending.get("waiting_models") else 0)
+        b.add("basalt_config_reload_pending", "gauge",
+              "Whether a changed config file is waiting to apply or needs a server restart (1 = yes, 0 = no).",
+              [("reason", "error")], 1 if pending.get("error") else 0)
     return b.render()

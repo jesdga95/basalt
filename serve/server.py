@@ -30,7 +30,7 @@ faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
-from serve import ROOT, service  # noqa: E402
+from serve import ROOT, config_reload, service  # noqa: E402
 from serve.config import (build_parser,  # noqa: E402
                           engine_build_of, engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text)
@@ -566,7 +566,8 @@ def main() -> int:
         is named and left out; the others serve."""
         refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None
         try:
-            checked = model_settings(ap, sys.argv[1:], refused)
+            initial_bytes, initial_text = config_reload.read_initial_config(a.config)
+            checked = model_settings(ap, sys.argv[1:], refused, text=initial_text)
         except ValueError as e:
             return give_up(f"--config: {e}")
         try:
@@ -592,7 +593,7 @@ def main() -> int:
             print(tagged("engine", line), flush=True)
         from serve.totals import totals_path_of, totals_path_for_model, totals_reset_file
         pricing_cli = getattr(a, "pricing_cli", set())
-        totals_owner: dict[str, str] = {}
+        totals_owner, replica_cfgs_by_name = {}, {}
         for i in ok:
             if stopped.is_set():
                 return
@@ -603,6 +604,7 @@ def main() -> int:
                 replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
                 warn_without_conversation_cache(replicas)
                 s = replicas[0]
+                replica_cfgs_by_name[s.model] = configs
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
                 try:
@@ -663,6 +665,7 @@ def main() -> int:
         if router.cache is not None:
             router.start_guard()
         registry.finish()
+        config_reload.start_reloader(a, sys.argv[1:], router, shared, engine_bin, known, initial_text, initial_bytes, checked, cfgs, replica_cfgs_by_name)
         first = registry.slots[0].svc
         if a.mock_engine:
             for s in services:
@@ -727,7 +730,7 @@ def main() -> int:
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         services = list(router.services)
-        closers = [router.stop, httpd.shutdown]
+        closers = [shared.config_reloader.stop if shared.config_reloader else None, router.stop, httpd.shutdown]
         for s in router.engines:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):

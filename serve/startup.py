@@ -36,6 +36,7 @@ class Shared:
         self.settings_view: dict = {}                 # the --config file and command line, secrets dropped, for /api/salty/config
         self.config_editor = None                     # the changes the console's Salty may propose to it (config_edit)
         self.config_text = None                       # the same file as text, for the console's config editor (config_text)
+        self.config_reloader = None                   # live --config watcher (--config-reload)
         self.build: dict | None = None                # the engine binary's {"version", "commit"} (--version); None: unknown
 
 
