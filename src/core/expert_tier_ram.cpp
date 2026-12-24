@@ -348,6 +348,7 @@ bool ExpertTier::attach(std::string& err) {
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     pool_open();   // lab
+    guests_open();
     return true;
 }
 

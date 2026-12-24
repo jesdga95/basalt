@@ -16,6 +16,15 @@ __global__ void k_add(const float* a, const float* b, float* out, int n) {
     if (i < n) out[i] = a[i] + b[i];
 }
 
+__global__ void k_late_inject(float* x, const float* d, float w0, float w1, float w2, float w3, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    x[i] += w0 * d[i];
+    x[n + i] += w1 * d[i];
+    x[2 * n + i] += w2 * d[i];
+    x[3 * n + i] += w3 * d[i];
+}
+
 __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -243,6 +252,10 @@ void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, fl
 }
 
 void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, out, n, stream); }
+
+void late_inject(float* x, const float* d, const float* w, int n, void* stream) {
+    k_late_inject<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, d, w[0], w[1], w[2], w[3], n);
+}
 
 void add(const float* a, const float* b, float* out, int n, void* stream) {
     k_add<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a, b, out, n);

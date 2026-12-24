@@ -373,9 +373,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     ghost_pos_ = pos, ghost_token_ = token, ghost_T_ = T;
     const auto hand_ghost = [&] {
         LayerOps::Ghost& g = ghost_[card_];
-        g.run = [](void* s, int il) { return static_cast<Session*>(s)->ghost_run(il); };
+        static const bool late = std::getenv("LAB_LATE") != nullptr;
+        g.run = ghost ? [](void* s, int il) { return static_cast<Session*>(s)->ghost_run(il); } : (bool (*)(void*, int)) nullptr;
+        g.coef_a = coef_a_;
         g.ctx = this, g.x2 = x2_, g.n_x2 = (int) (kHcMult * n), g.coef[0] = coef_f_[0], g.coef[1] = coef_f_[1], g.n_coef = kHcCoef;
-        ops_->set_ghost(ghost ? &g : nullptr);
+        ops_->set_ghost(ghost || late ? &g : nullptr);
     };
     hand_ghost();
     for (int il = 0; il < g_.n_layers; ++il) {

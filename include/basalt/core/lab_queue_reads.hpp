@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -26,12 +27,20 @@ public:
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
         std::atomic<int> state{1};   ///< 0 on its way, 1 landed, 2 failed
+        std::atomic<bool> first{false};   ///< a layer waits for it by now (LAB_SHARE_DEPTH): its pieces go ahead of the others'
         uint64_t next = 0;           ///< the reader's own: bytes submitted, pieces out, all right so far
         int out = 0;
         bool ok = true;
     };
     static std::atomic<int>& blocking() {   ///< reads the decode waits for right now, of every store
         static std::atomic<int> n{0};
+        return n;
+    }
+
+    /// LAB_SHARE_DEPTH=N: pieces of these reads that may be out while the decode waits for a read (`blocking`): -1 (as before) none, or with
+    /// LAB_GHOST_SHARE all of them.
+    static int beside() {
+        static const int n = [] { const char* v = std::getenv("LAB_SHARE_DEPTH"); return v != nullptr ? std::atoi(v) : -1; }();
         return n;
     }
 
@@ -63,6 +72,7 @@ public:
     void push(Job* j) {
         j->state.store(0, std::memory_order_relaxed);
         j->next = 0, j->out = 0, j->ok = true;
+        j->first.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> g(mu_);
             q_.push_back(j);
@@ -106,10 +116,13 @@ private:
         cv_.notify_all();
     }
     /// The next piece of the job at the head of the queue (the urgent one first); null when nothing may start.
-    Job* pick() {
+    Job* pick(int out) {
         std::lock_guard<std::mutex> g(mu_);
         if (urgent_ != nullptr && urgent_->next < urgent_->bytes) return urgent_;
-        if (blocking().load(std::memory_order_relaxed) > 0) return nullptr;
+        if (beside() >= 0)
+            for (Job* j : q_)
+                if (j->first.load(std::memory_order_relaxed) && j->next < j->bytes) return j;
+        if (blocking().load(std::memory_order_relaxed) > 0 && out >= std::max(0, beside())) return nullptr;
         while (!q_.empty() && q_.front()->next >= q_.front()->bytes) q_.pop_front();
         return q_.empty() ? nullptr : q_.front();
     }
@@ -121,7 +134,7 @@ private:
         for (;;) {
             for (int b = 0; b < depth_; ++b) {
                 if (at[b].j != nullptr) continue;
-                Job* j = pick();
+                Job* j = pick(out);
                 if (j == nullptr) break;
                 const uint64_t lo = j->off + j->next, from = lo / kAlign * kAlign, hi = std::min(from + kPiece, j->off + j->bytes);
                 const uint64_t len = (hi - from + kAlign - 1) / kAlign * kAlign;

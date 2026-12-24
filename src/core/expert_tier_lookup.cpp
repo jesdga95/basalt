@@ -119,6 +119,7 @@ void ExpertTier::settle() {
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
     land_all();
+    if (guest_stream_) cudaStreamSynchronize(guest_stream_);   // lab: a prompt may give their sources' places to other experts
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
         if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess)
@@ -183,6 +184,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
+        lk.guest[i] = false;
         lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
@@ -208,6 +210,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.host[i] = nullptr;
             ++peer_hits_;
             ++n_peer_hits;
+        } else if (const uint8_t* g = guest_at(layer, e, /*keep=*/true)) {   // lab: copied while an earlier layer waited
+            lk.dev[i] = g;
+            lk.guest[i] = true;
+            lk.host[i] = nullptr;
+            ++ram_hits_;
+            ++guests_met_;
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
@@ -504,7 +512,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_blob(layer, e))) {
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || guest_at(layer, e, false) || (!peers_.empty() && peer_blob(layer, e))) {
             for (int j = 0; j < i; ++j) {
                 if (!reading[j] || ids[j] != e) continue;
                 reading[i] = true;
@@ -525,6 +533,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                 read_states_[at].store(FileReads::State::Pending, std::memory_order_relaxed);
                 read_index_[i] = at;
                 reading[i] = true;
+                on->job.first.store(true, std::memory_order_relaxed);
                 ++early_met_;
                 continue;
             }
@@ -542,10 +551,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                           place_ptr(layer, slot), &read_states_[read]});
         reading[i] = true;
     }
+    if (n_early_ > 0 && core::LabQueueReads::beside() >= 0) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
     static const bool share = std::getenv("LAB_GHOST_SHARE") != nullptr;   // lab: reads ahead go on beside the ones a layer waits for
-    if (!later_.empty() && !share) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
+    if (!later_.empty() && (!share || core::LabQueueReads::beside() >= 0)) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
     reads_.start(blobs_);
     return true;
 }
@@ -581,16 +591,19 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
     }
     const size_t base = (size_t) layer * n_expert_;
     int64_t v = -1;
+    if (span_ == 0 && !guests_.empty()) (void) cudaStreamSynchronize(guest_stream_);   // a copy to a guest place may still read the victim's
     if (span_ == 0) {
         const int e = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy, n_busy, keep_twice ? nullptr : &res_[base]);
         if (e >= 0) v = (int64_t) base + e;
     } else {
-        size_t held[2 * kMaxPending + kMaxK * kMaxWindow];   // sources of copies on their way to the card, and the experts in use now
+        size_t held[2 * kMaxPending + kMaxK * kMaxWindow + 64];   // sources of copies on their way to the card, and the experts in use now
         size_t n = 0;
         const auto hold = [&](int l, int e) { if (e >= 0 && n < std::size(held)) held[n++] = (size_t) l * n_expert_ + (size_t) e; };
         for (const Pending& p : pending_) hold(p.layer, p.expert);
         for (const Queued& q : queue_) hold(q.p.layer, q.p.expert);
         for (int i = 0; i < n_busy; ++i) hold(layer, busy[i]);
+        for (const Guest& g : guests_)
+            if (g.layer >= 0 && cudaEventQuery(g.in) != cudaSuccess) hold(g.layer, g.expert);
         const uint64_t need = s_.layers[(size_t) layer].blob_bytes;
         bool best_twice = false;
         for (int64_t i = 0; i < (int64_t) ram_idx_.size(); ++i) {
@@ -620,18 +633,107 @@ bool ExpertTier::lab_ghost() {
     return on;
 }
 
-void ExpertTier::peek(int layer, const int32_t* ids, int k, Lookup& lk) const {
+void ExpertTier::peek(int layer, const int32_t* ids, int k, Lookup& lk) {
     lk.k = k;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
-        lk.again[i] = lk.fetched[i] = lk.reading[i] = false;
+        lk.again[i] = lk.fetched[i] = lk.reading[i] = lk.guest[i] = false;
         lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
         if (e >= 0 && e < n_expert_) {
             if (const int32_t s = res_[(size_t) layer * n_expert_ + e]; s >= 0) lk.dev[i] = slot_ptr(s);
+            else if (const uint8_t* g = guest_at(layer, e, /*keep=*/true)) lk.dev[i] = g, lk.guest[i] = true;
             else if (pinned(layer, e)) lk.host[i] = blob_of(layer, e);
         }
         lk.dropped[i] = lk.dev[i] == nullptr && lk.host[i] == nullptr;
+    }
+}
+
+int ExpertTier::lab_guests() {
+    static const int n = [] { const char* v = std::getenv("LAB_GUESTS"); return v != nullptr ? std::clamp(std::atoi(v), 0, 64) : 0; }();
+    return n;
+}
+
+void ExpertTier::guests_open() {
+    if (lab_guests() == 0 || !guests_.empty() || !lab_ghost() || homes_.main > 0 || !peers_.empty() || any_per_expert()) return;
+    for (const ExpertTierSpec::Layer& l : s_.layers) guest_stride_ = std::max<uint64_t>(guest_stride_, (l.blob_bytes + 255) / 256 * 256);
+    guests_.resize((size_t) lab_guests());
+    bool ok = cudaMalloc((void**) &guest_mem_, guests_.size() * guest_stride_) == cudaSuccess &&
+              cudaStreamCreateWithFlags(&guest_stream_, cudaStreamNonBlocking) == cudaSuccess;
+    for (Guest& g : guests_) ok = ok && cudaEventCreateWithFlags(&g.in, cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) {
+        (void) cudaGetLastError();
+        guests_close();
+    }
+    basalt::log::info(s_.area.c_str(), "lab guests: %zu places of %.1f MiB", guests_.size(), (double) guest_stride_ / 1048576.0);
+}
+
+void ExpertTier::guests_close() {
+    if (guest_stream_) cudaStreamSynchronize(guest_stream_);
+    for (Guest& g : guests_)
+        if (g.in) cudaEventDestroy(g.in);
+    guests_.clear();
+    if (guest_mem_) cudaFree(guest_mem_);
+    if (guest_stream_) cudaStreamDestroy(guest_stream_);
+    guest_mem_ = nullptr, guest_stream_ = nullptr;
+}
+
+const uint8_t* ExpertTier::guest_at(int layer, int e, bool keep) {
+    for (size_t i = 0; i < guests_.size(); ++i) {
+        Guest& g = guests_[i];
+        if (g.layer != layer || g.expert != e) continue;
+        if (cudaEventQuery(g.in) != cudaSuccess) return nullptr;
+        if (keep) g.token = token_;
+        return guest_mem_ + i * guest_stride_;
+    }
+    return nullptr;
+}
+
+// The place taken is one that nothing on the card reads any more: a layer before the last lookup's has been computed when that lookup's
+// ids arrived, and a place of an earlier token that was not used again in this one is free as well.
+void ExpertTier::invite(int layer, int e) {
+    if (guests_.empty() || tier_failed_ || !pinned(layer, e) || !cuda_pinned(layer) || res_[(size_t) layer * n_expert_ + e] >= 0) return;
+    for (Guest& g : guests_)
+        if (g.layer == layer && g.expert == e) {
+            g.token = token_;
+            return;
+        }
+    // LAB_GUEST_QUEUE=N: no more than N copies on their way at once, or they go on beside the true pass and slow the card's small transfers
+    static const int most = [] { const char* v = std::getenv("LAB_GUEST_QUEUE"); return v != nullptr ? std::atoi(v) : 64; }();
+    int moving = 0;
+    for (const Guest& g : guests_) moving += g.layer >= 0 && cudaEventQuery(g.in) != cudaSuccess;
+    if (moving >= most) {
+        ++guests_late_;
+        return;
+    }
+    for (size_t n = 0; n < guests_.size(); ++n) {
+        const size_t i = (guest_next_ + n) % guests_.size();
+        Guest& g = guests_[i];
+        if (g.layer >= read_layer_ && g.token == token_) continue;
+        guest_next_ = i + 1;
+        g.layer = layer, g.expert = e, g.token = token_;
+        if (cudaMemcpyAsync(guest_mem_ + i * guest_stride_, blob_of(layer, e), blob_bytes_at(layer, e), cudaMemcpyHostToDevice, guest_stream_) != cudaSuccess ||
+            cudaEventRecord(g.in, guest_stream_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            g.layer = g.expert = -1;
+            return;
+        }
+        (void) cudaStreamQuery(guest_stream_);   // submit it now
+        ++guests_in_;
+        return;
+    }
+    ++guests_late_;
+}
+
+void ExpertTier::invite_landed() {
+    if (guests_.empty()) return;
+    for (const auto& b : later_) {
+        const int l = b->layer, e = b->expert;
+        if (l <= read_layer_ || b->job.state.load(std::memory_order_acquire) != 1) continue;
+        ram_idx_[(size_t) l * n_expert_ + e] = b->slot;   // as later_land does
+        ++learned_;
+        b->layer = -1;
+        invite(l, e);
     }
 }
 
@@ -1287,7 +1389,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
+        if ((lk.dev[i] && !lk.guest[i]) || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         // lab: LAB_USES=N, uses by the processor that earn a slot (12)
         static const int uses = [] { const char* v = std::getenv("LAB_USES"); return v ? std::atoi(v) : core::policy::kPromoteUses; }();
@@ -1302,7 +1404,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
             if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
         }
-        claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
+        claim(layer, lk.experts[i], lk.guest[i] ? blob_of(layer, lk.experts[i]) : lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
     }
 }
 

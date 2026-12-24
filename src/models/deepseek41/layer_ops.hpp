@@ -172,6 +172,7 @@ public:
         void* ctx = nullptr;
         float* x2 = nullptr;
         float* coef[2] = {nullptr, nullptr};
+        const float* coef_a = nullptr;   // the attention sublayer's mixes (LAB_LATE_HC)
         int n_x2 = 0, n_coef = 0;
     };
     virtual void set_ghost(const Ghost* g) { (void) g; }

@@ -49,6 +49,7 @@ ExpertTier::~ExpertTier() {
     wait_stage_all();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
+    guests_close();
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
         std::string e;
@@ -712,7 +713,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
-        if (const char* v = looks_ahead() ? "12" : std::getenv("LAB_LEARN");
+        static const char* const lab_later = [] { const char* v = std::getenv("LAB_LATER"); return v != nullptr ? v : "12"; }();   // lab: experts read ahead at once
+        if (const char* v = looks_ahead() ? lab_later : std::getenv("LAB_LEARN");
             v != nullptr && !direct_vram_ssd_ && (looks_ahead() || s_.route_tail_skip > 0 || s_.route_prior > 0.0f)) {
             if (looks_ahead()) named_.assign((size_t) n_layers_ * n_expert_, 0);
             const char* d = std::getenv("LAB_LEARN_DEPTH");   // lab: pieces of 1 MB in flight

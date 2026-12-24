@@ -202,6 +202,7 @@ public:
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
+        bool guest[kMaxK] = {};            ///< lab: `dev` is a guest place (LAB_GUESTS); RAM holds the expert
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.
@@ -280,6 +281,7 @@ public:
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
+    static bool lab_refill();   ///< lab: LAB_REFILL=1: a prompt's end fills the slots it gave back at once
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -341,10 +343,16 @@ public:
     /// layers will ask for (`peek`: where the experts are, nothing stamped or read); those are read by `early`.
     static bool lab_ghost();
     static bool looks_ahead() { return lab_early() > 0 || lab_ghost(); }
-    void peek(int layer, const int32_t* ids, int k, Lookup& lk) const;
+    void peek(int layer, const int32_t* ids, int k, Lookup& lk);
     /// Whether every read of the last lookup has landed; reads ahead go on from then.
     bool reads_landed() const;
     bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0);
+    /// lab: LAB_GUESTS=N: N places of the card beside its slots, for experts that RAM holds and a look ahead has named: they are copied
+    /// there while a layer waits for the file, and the card computes them instead of the processor when their layer comes. An expert is the
+    /// same bytes wherever it stands, so nothing else changes.
+    static int lab_guests();
+    void invite(int layer, int expert);
+    void invite_landed();   ///< the experts read ahead that have landed in RAM meanwhile
     /// lab: the experts a look ahead found at hand stay until the layer comes.
     void touch(int layer, const int32_t* ids, int k) {
         for (int i = 0; i < k; ++i)
@@ -630,6 +638,7 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
+    void refill_enqueue();   ///< lab: LAB_REFILL: slots left empty take the most recently used RAM experts
     bool bulk_place(int layer, int e, uint64_t stamp = 0);   ///< `stamp` 0: the next tick; else the recency the expert starts with
     bool place_with_reloc(int layer, int e, bool allow_base, uint64_t stamp = 0);
     bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
@@ -853,6 +862,21 @@ private:
     int n_early_ = 0;
     std::vector<uint8_t> named_;             ///< [layer * n_expert + e] read early and not asked for yet
     int64_t early_reads_ = 0, early_used_ = 0, early_met_ = 0;
+    struct Guest {                          ///< lab: a guest place: whose bytes it holds, for which token, and the event behind its copy
+        int layer = -1, expert = -1;
+        uint64_t token = 0;
+        cudaEvent_t in = nullptr;
+    };
+    std::vector<Guest> guests_;
+    uint8_t* guest_mem_ = nullptr;
+    uint64_t guest_stride_ = 0;
+    size_t guest_next_ = 0;
+    cudaStream_t guest_stream_ = nullptr;
+    int64_t guests_in_ = 0, guests_met_ = 0, guests_late_ = 0;
+    void guests_open();
+    void guests_close();
+    /// The place that holds the expert, landed (with `keep` it stays until the token is through its layer); null: none.
+    const uint8_t* guest_at(int layer, int expert, bool keep);
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
     int64_t heated_ = 0, heated_card_ = 0;
     void later_land(bool wait);

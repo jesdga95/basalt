@@ -258,12 +258,14 @@ static std::vector<int> cache_ratios(const Geometry& g) {
 
 uint64_t DsModel::context_bytes() const { return ctxp::context_bytes(context(), cache_ratios(pack_.geo), cache_format_); }
 
-uint64_t DsModel::context_bytes(int card) const {
+uint64_t DsModel::context_bytes(int card) const { return context_bytes(card, context()); }
+
+uint64_t DsModel::context_bytes(int card, int64_t positions) const {
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
         if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
-    return ctxp::context_bytes(context(), ratios, cache_format_);
+    return ctxp::context_bytes(positions, ratios, cache_format_);
 }
 
 int64_t DsModel::keep_positions(int64_t backed) const {

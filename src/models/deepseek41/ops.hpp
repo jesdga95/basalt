@@ -14,6 +14,8 @@ void add_inplace(float* out, const float* a, int n, void* stream);
 
 /// out[i] = a[i] + b[i].
 void add(const float* a, const float* b, float* out, int n, void* stream);
+/// lab: x[s][i] += w[s] * d[i] for the 4 streams of one token.
+void late_inject(float* x, const float* d, const float* w, int n, void* stream);
 
 /// dst[0..n_words) = src[0..n_words) as a kernel, so mapped host memory reaches the device without a copy-engine job.
 void copy_words(const void* src, void* dst, int n_words, void* stream);

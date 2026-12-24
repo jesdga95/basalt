@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -299,8 +300,64 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
 }
 
 bool ExpertTier::restore(bool ranked_too) {
-    restore_enqueue(ranked_too);
+    const auto lab_empty = [&] {   // lab: how many of the card's slots hold no expert
+        int64_t n = 0;
+        for (int l = 0; l < n_layers_; ++l)
+            for (int64_t s = base_lo_[(size_t) l]; s < base_lo_[(size_t) l] + live_n(l); ++s) n += owner_[(size_t) s] < 0;
+        return (long long) n;
+    };
+    const long long lab_before = lab_empty();
+    struct Say {
+        const ExpertTier& t;
+        const decltype(lab_empty)& now;
+        long long before;
+        ~Say() { basalt::log::info(t.s_.area.c_str(), "lab restore: %lld slots, %lld empty before, %lld after", (long long) t.slots(), before, now()); }
+    } say{*this, lab_empty, lab_before};
+    if (lab_refill()) {
+        restore_enqueue(false);
+        refill_enqueue();
+    } else {
+        restore_enqueue(ranked_too);
+    }
     return finish_bulk();
+}
+
+bool ExpertTier::lab_refill() {
+    static const bool on = [] { const char* v = std::getenv("LAB_REFILL"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+
+// lab: LAB_REFILL=1: where the cards and RAM hold different experts, a prompt's scratch leaves slots that no recalled expert fills (its
+// only copy was the one overwritten). They take the layer's most recently used RAM experts at once: a copy costs nothing here, and the
+// next reads take the RAM places of experts held twice first.
+void ExpertTier::refill_enqueue() {
+    if (!base_ready() || !base_cap_.empty() || !ext_cap_.empty() || homes_.main > 0 || !peers_.empty()) return;
+    std::vector<int32_t> from;
+    std::vector<uint8_t> taken((size_t) n_expert_);
+    int64_t filled = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (!cuda_pinned(l)) continue;
+        const size_t base = (size_t) l * n_expert_;
+        const int64_t lo = base_lo_[(size_t) l], xlo = base_slots() + (int64_t) l * ext_per_layer_;
+        std::fill(taken.begin(), taken.end(), 0);
+        int64_t empty = 0;
+        const auto look = [&](int64_t s) {
+            if (const int32_t o = owner_[(size_t) s]; o >= 0) taken[(size_t) o] = 1;
+            else ++empty;
+        };
+        for (int64_t s = lo; s < lo + live_n(l); ++s) look(s);
+        for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s) look(s);
+        if (empty == 0) continue;
+        from.clear();
+        for (int e = 0; e < n_expert_; ++e)
+            if (pinned(l, e) && res_[base + e] < 0 && !taken[(size_t) e]) from.push_back(e);
+        std::sort(from.begin(), from.end(), [&](int32_t a, int32_t b) {
+            return stamp_[base + a] != stamp_[base + b] ? stamp_[base + a] > stamp_[base + b] : a < b;
+        });
+        for (size_t i = 0; i < from.size() && empty > 0; ++i, --empty, ++filled)
+            if (!bulk_place(l, from[i], stamp_[base + from[i]])) break;
+    }
+    if (filled > 0) basalt::log::info(s_.area.c_str(), "lab refill: %lld empty slots take experts from RAM", (long long) filled);
 }
 
 void ExpertTier::shrink() {

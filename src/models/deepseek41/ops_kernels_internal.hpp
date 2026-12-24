@@ -370,6 +370,13 @@ private:
     // lab: the look ahead
     const Ghost* ghost_ = nullptr;
     float *gh_x2_ = nullptr, *gh_coef_ = nullptr, *gh_w_ = nullptr, *gh_sum_ = nullptr, *gh_zero_ = nullptr;
+    bool late_buffers(std::string& err);   // lab: LAB_LATE
+    float *late_acc_ = nullptr, *late_w_ = nullptr, *late_zero_ = nullptr;
+    std::vector<uint8_t> late_used_;       // [layer] late parts wait for its sum
+    struct LatePart { int from, to; float w[4]; };   // LAB_LATE_HC: the part of layer `from` and how much of it each stream holds by now
+    std::vector<LatePart> late_parts_;
+    float late_post_[4] = {};
+    bool late_carry(int il, void* stream, std::string& err);
     int32_t* gh_sel_ = nullptr;
     std::vector<float> gh_x_;
     std::chrono::steady_clock::time_point gh_t0_{};
