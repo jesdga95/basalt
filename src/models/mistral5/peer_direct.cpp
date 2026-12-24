@@ -54,10 +54,10 @@ struct PeerDirect::Impl {
     };
     // A chain's graph is built the first time its row count runs and the least recently used one goes at the cap: a graph
     // of a chain costs a few MiB of its card (logged at the first), and batch windows take any row count up to rcap. Past
-    // kPeerRowsBase rows every count may keep its graph (the row counts of drafted windows differ from round to round), and
+    // kRows batch rows every count up to rows_cap may keep its graph (batch widths vary from round to round), and
     // a card that runs short of free memory drops the least recently launched ones first, down to kGraphsKept, so the graphs
     // never take what its other buffers need.
-    size_t max_graphs = 12;                 // every row count's when windows may be wider than kPeerRowsBase
+    size_t max_graphs = 12;                 // every row count up to rows_cap when rows_cap > kRows
     static constexpr size_t kGraphsKept = 12;                  // what stays when a card is short of memory
     static constexpr size_t kGraphFloor = 160ull << 20;        // a card's free bytes below which a graph's built only after one goes
     int n_moe = 0, E = 0, k = 0, LT = 0, main_dev = 0;
@@ -471,7 +471,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     for (Impl::Side& s : p.sides)
         for (int n = 1; n <= p.rcap; ++n)
             if (!p.warm(s, n, why)) return nullptr;
-    if (p.rcap > kPeerRowsBase) p.max_graphs = (size_t) p.rcap;   // the row counts of drafted windows differ from round to round
+    if (rows_cap > kRows) p.max_graphs = (size_t) std::min(rows_cap, p.rcap);   // batch windows vary in width from round to round
     // the main card's own kernels once over scratch words, before any chain waits (a kernel first launched beside a waiting
     // one may wait for it to end while it waits for the launch)
     {
