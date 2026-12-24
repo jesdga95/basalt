@@ -91,7 +91,8 @@ private:
         uint64_t errors = 0;
         uint64_t samples = 0;
         double bw_bps = kDefaultBwBps;
-        double busy_since_us = 0.0;
+        double last_ts_us = 0.0;
+        double window_active_us = 0.0;
         uint64_t window_bytes = 0;
         bool busy = false;
     };

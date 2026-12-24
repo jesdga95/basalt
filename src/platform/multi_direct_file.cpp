@@ -80,8 +80,7 @@ void JswqScheduler::on_submit(int drive, uint32_t length, double now) {
     State& s = drives_[(size_t) drive];
     if (!s.busy) {
         s.busy = true;
-        s.busy_since_us = now;
-        s.window_bytes = 0;
+        s.last_ts_us = now;
     }
     s.in_flight_bytes += length;
 }
@@ -90,37 +89,32 @@ void JswqScheduler::on_submit_failed(int drive, uint32_t length) {
     if (drive < 0 || (size_t) drive >= drives_.size()) return;
     State& s = drives_[(size_t) drive];
     s.in_flight_bytes = s.in_flight_bytes >= length ? s.in_flight_bytes - length : 0;
-    if (s.in_flight_bytes == 0) {
-        s.busy = false;
-        s.window_bytes = 0;
-    }
+    if (s.in_flight_bytes == 0) s.busy = false;
 }
 
 void JswqScheduler::on_complete(int drive, uint32_t submitted_length, uint32_t bytes_transferred, double now, bool ok) {
     if (drive < 0 || (size_t) drive >= drives_.size()) return;
     State& s = drives_[(size_t) drive];
     s.in_flight_bytes = s.in_flight_bytes >= submitted_length ? s.in_flight_bytes - submitted_length : 0;
+    const bool idle = s.in_flight_bytes == 0;
     if (ok) {
+        if (s.busy && now > s.last_ts_us) s.window_active_us += (now - s.last_ts_us);
+        s.last_ts_us = now;
         ++s.reads;
         s.bytes += bytes_transferred;
         s.window_bytes += bytes_transferred;
-        const double elapsed_us = now - s.busy_since_us;
-        const bool idle = s.in_flight_bytes == 0;
-        if (s.window_bytes > 0 && (idle || elapsed_us >= kWindowUs)) {
-            const double dt_s = std::max(elapsed_us, 1.0) * 1e-6;
+        if (s.window_bytes > 0 && s.window_active_us >= kWindowUs) {
+            const double dt_s = s.window_active_us * 1e-6;
             const double inst_bw = std::clamp(static_cast<double>(s.window_bytes) / dt_s, kMinBwBps, kMaxBwBps);
             s.bw_bps = s.samples == 0 ? inst_bw : (1.0 - kEmaAlpha) * s.bw_bps + kEmaAlpha * inst_bw;
             ++s.samples;
             s.window_bytes = 0;
-            s.busy_since_us = now;
+            s.window_active_us = 0.0;
         }
         if (idle) s.busy = false;
     } else {
         ++s.errors;
-        if (s.in_flight_bytes == 0) {
-            s.busy = false;
-            s.window_bytes = 0;
-        }
+        if (idle) s.busy = false;
     }
 }
 
@@ -161,7 +155,10 @@ struct MultiDirectFile::Impl {
         uint64_t local_base = 0;
         uint64_t coverage_bytes = 0;
         std::vector<DriveExtent> extents;
-        std::thread reaper;
+        std::mutex inbox_mu;
+        std::vector<ReadRequest> inbox;
+        bool wake_pending = false;
+        std::thread worker;
 
         bool resolve(uint64_t logical_offset, uint32_t length, uint64_t& local_offset) const {
             if (length == 0 || logical_offset > UINT64_MAX - length) return false;
@@ -211,10 +208,49 @@ struct MultiDirectFile::Impl {
     std::deque<Completion> ready;
     std::atomic<bool> stop{false};
 
-    void reaper_loop(int drive_idx) {
+    // Single owner thread per DirectFile: submits queued ReadRequests and reaps completions on the same thread so
+    // non-synchronized backends (such as Linux io_uring) never face concurrent submit() and wait() calls.
+    void worker_loop(int drive_idx) {
         Drive& drv = *drives[(size_t) drive_idx];
         Completion buf[64];
+        std::vector<ReadRequest> pending;
+        pending.reserve(64);
         while (!stop.load(std::memory_order_acquire)) {
+            pending.clear();
+            {
+                std::lock_guard<std::mutex> ilk(drv.inbox_mu);
+                if (!drv.inbox.empty()) pending.swap(drv.inbox);
+                drv.wake_pending = false;
+            }
+            if (!pending.empty()) {
+                std::string sub_err;
+                const size_t accepted = drv.file.submit_batch(pending.data(), pending.size(), sub_err);
+                if (accepted < pending.size()) {
+                    const double now = now_us();
+                    bool pushed = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        for (size_t i = accepted; i < pending.size(); ++i) {
+                            auto it = inflight.find(pending[i].tag);
+                            if (it == inflight.end()) continue;
+                            const InflightMeta meta = it->second;
+                            inflight.erase(it);
+                            sched.on_complete(meta.drive, meta.submitted_length, 0, now, false);
+                            ready.push_back(Completion{meta.user_tag, 0, false, 0});
+                            pushed = true;
+                        }
+                    }
+                    if (pushed) cv.notify_one();
+                }
+            }
+            // Wait for completions or a coalesced inbox/stop wake. Re-check inbox immediately if new items arrived
+            // between the swap and wait().
+            bool more_pending = false;
+            {
+                std::lock_guard<std::mutex> ilk(drv.inbox_mu);
+                more_pending = !drv.inbox.empty();
+            }
+            if (more_pending) continue;
             const int n = drv.file.wait(buf, 64, -1);
             if (n <= 0) {
                 if (stop.load(std::memory_order_acquire) || !drv.file.is_open()) break;
@@ -313,11 +349,11 @@ bool MultiDirectFile::open(const std::vector<DriveSpec>& specs, std::string& err
     if (!impl_->direct_passthrough) {
         try {
             for (size_t i = 0; i < impl_->drives.size(); ++i) {
-                impl_->drives[i]->reaper = std::thread([this, idx = (int) i] { impl_->reaper_loop(idx); });
+                impl_->drives[i]->worker = std::thread([this, idx = (int) i] { impl_->worker_loop(idx); });
             }
         } catch (const std::exception& e) {
             close();
-            err = std::string("MultiDirectFile: cannot start completion reaper: ") + e.what();
+            err = std::string("MultiDirectFile: cannot start drive worker: ") + e.what();
             return false;
         }
     }
@@ -331,7 +367,7 @@ void MultiDirectFile::close() {
         if (d) d->file.wake();
     }
     for (auto& d : impl_->drives) {
-        if (d && d->reaper.joinable()) d->reaper.join();
+        if (d && d->worker.joinable()) d->worker.join();
     }
     for (auto& d : impl_->drives) {
         if (d) d->file.close();
@@ -393,41 +429,33 @@ bool MultiDirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uin
         return false;
     }
 
-    while (n_cand > 0) {
-        int chosen = -1;
-        uint64_t internal_id = 0;
-        const double now = now_us();
-        {
-            std::lock_guard<std::mutex> lk(impl_->mu);
-            chosen = impl_->sched.select(candidates, n_cand, length);
-            if (chosen < 0) {
-                err = "MultiDirectFile: no candidate drive available";
-                return false;
-            }
-            internal_id = impl_->next_id++;
-            if (internal_id == 0 || internal_id == DirectFile::WAKE_TAG) internal_id = impl_->next_id++;
-            impl_->inflight.emplace(internal_id, Impl::InflightMeta{tag, length, chosen});
-            impl_->sched.on_submit(chosen, length, now);
+    int chosen = -1;
+    uint64_t internal_id = 0;
+    const double now = now_us();
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        chosen = impl_->sched.select(candidates, n_cand, length);
+        if (chosen < 0) {
+            err = "MultiDirectFile: no candidate drive available";
+            return false;
         }
-        std::string sub_err;
-        if (impl_->drives[(size_t) chosen]->file.submit(local_offs[(size_t) chosen], buffer, length, internal_id,
-                                                        sub_err)) {
-            return true;
-        }
-        {
-            std::lock_guard<std::mutex> lk(impl_->mu);
-            impl_->inflight.erase(internal_id);
-            impl_->sched.on_submit_failed(chosen, length);
-        }
-        err = sub_err;
-        // Remove the failed drive from candidates and retry any remaining covering drive.
-        size_t keep = 0;
-        for (size_t i = 0; i < n_cand; ++i) {
-            if (candidates[i] != chosen) candidates[keep++] = candidates[i];
-        }
-        n_cand = keep;
+        internal_id = impl_->next_id++;
+        if (internal_id == 0 || internal_id == DirectFile::WAKE_TAG) internal_id = impl_->next_id++;
+        impl_->inflight.emplace(internal_id, Impl::InflightMeta{tag, length, chosen});
+        impl_->sched.on_submit(chosen, length, now);
     }
-    return false;
+    Impl::Drive& drv = *impl_->drives[(size_t) chosen];
+    bool need_wake = false;
+    {
+        std::lock_guard<std::mutex> ilk(drv.inbox_mu);
+        drv.inbox.push_back(ReadRequest{local_offs[(size_t) chosen], buffer, length, internal_id});
+        if (!drv.wake_pending) {
+            drv.wake_pending = true;
+            need_wake = true;
+        }
+    }
+    if (need_wake) drv.file.wake();
+    return true;
 }
 
 size_t MultiDirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::string& err) {

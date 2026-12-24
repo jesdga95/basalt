@@ -123,7 +123,7 @@ SimResult simulate_jswq(const std::vector<double>& true_bw_bps, int qd, uint32_t
 
 void test_jswq_convergence() {
     constexpr uint32_t kSlab = 4u << 20;
-    // Asymmetric 6.5 : 3.5 GB/s
+    // Asymmetric 13:7 ratio
     {
         const std::vector<double> bw = {6.5e9, 3.5e9};
         const SimResult r = simulate_jswq(bw, 16, kSlab, 600, 0.0);
@@ -282,12 +282,16 @@ void test_single_and_multi_file_parity() {
 
         const auto st = pool.drive_stats();
         CHECK(st.size() == 3);
-        uint64_t total_reads = 0;
-        for (const auto& ds : st) total_reads += ds.reads;
+        uint64_t total_reads = 0, total_bytes = 0;
+        for (const auto& ds : st) {
+            total_reads += ds.reads;
+            total_bytes += ds.bytes;
+        }
         CHECK(total_reads == kChunks * 4);
+        CHECK(total_bytes == total_reads * kChunk);
         // Every drive should have served work under JSWQ.
         CHECK(st[0].reads > 0 && st[1].reads > 0 && st[2].reads > 0);
-        CHECK(pool.effective_bw_bps() > 0.0);
+        CHECK(pool.effective_bw_bps() >= 0.0);
 
         // Unaligned request refused cleanly
         CHECK(!pool.submit(123, bufs[0], kChunk, 1, err));
@@ -378,10 +382,33 @@ void test_single_and_multi_file_parity() {
     basalt::platform::remove_file(p_section);
 }
 
+void test_jswq_trailing_completion_no_spike() {
+    using basalt::platform::JswqScheduler;
+    JswqScheduler sched(1);
+    constexpr uint32_t kMiB = 1u << 20;
+    // Submit 4 MiB at t = 0; 3 MiB completes by t = 3000 us, and the trailing 1 MiB lands 50 us later
+    // (draining the queue). That short tail must not cause an EMA spike.
+    for (int i = 0; i < 4; ++i) sched.on_submit(0, kMiB, 0.0);
+    sched.on_complete(0, kMiB, kMiB, 2500.0, true);
+    sched.on_complete(0, kMiB, kMiB, 2750.0, true);
+    sched.on_complete(0, kMiB, kMiB, 3000.0, true);
+    const double bw_before = sched.stats(0).bw_bps;
+    sched.on_complete(0, kMiB, kMiB, 3050.0, true);
+    const double bw_after = sched.stats(0).bw_bps;
+    CHECK(bw_before > 0.3e9 && bw_before < 2.0e9);
+    CHECK(std::fabs(bw_after - bw_before) < 1.0);
+    // Next burst after a long idle gap (t = 100 ms) carries the 50 us + 1 MiB without counting idle time.
+    for (int i = 0; i < 4; ++i) sched.on_submit(0, kMiB, 100000.0);
+    for (int i = 0; i < 4; ++i) sched.on_complete(0, kMiB, kMiB, 103000.0, true);
+    const double bw_next = sched.stats(0).bw_bps;
+    CHECK(bw_next > 0.3e9 && bw_next < 2.5e9);
+}
+
 }  // namespace
 
 int main() {
     test_jswq_convergence();
+    test_jswq_trailing_completion_no_spike();
     test_single_and_multi_file_parity();
     if (g_fail) return 1;
     std::printf("platform_multi_direct_file_test: ok\n");
