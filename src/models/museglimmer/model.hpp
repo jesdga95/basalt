@@ -61,6 +61,16 @@ int lookup_limit(const Pools& pools, int64_t pos) {
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
+// Copying a full prefix does not pay for a short reply. Scale the minimum reply budget
+// by the fraction still missing. A warm mirror can catch up a narrow window even at the tail.
+inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t remaining) {
+    if (rows < 2 || rows > kRows || pos < (rows <= 4 ? 262144 : 65536)) return false;
+    const int64_t missing = pos - mirrored;   // mirrored was clipped to the first write
+    constexpr int64_t cold = 512;
+    if (missing <= kRows || remaining >= cold) return true;
+    return remaining > 0 && missing * cold <= pos * remaining;
+}
+
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
