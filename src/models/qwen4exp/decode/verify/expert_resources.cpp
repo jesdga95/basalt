@@ -110,6 +110,11 @@ bool Verifier::dm_init(std::string& err) {
             !peer_coverage(hits_.h_res, peer_->residency(), (size_t) g.n_layers * g.n_expert)) {
             why = "these Q5_K down pairs require full two-card residency with standard routing";
             fine = true;
+        } else if (kv_loan_expected_) {
+            // Even after a fallback the graph allocations change how many expert slots a KV grow takes.
+            // Keep the host plan from the start when the configured context already needs a loan.
+            why = "the configured KV needs room from the expert cache";
+            fine = true;
         } else {
             peer_only_tail_ = true;
         }

@@ -92,7 +92,10 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init, assign the expert tier that the verifier drives through a persistent kernel and mapped rings.
-    void set_peer(PeerExperts* peer) { peer_ = peer; }
+    void set_peer(PeerExperts* peer, bool kv_loan_expected = false) {
+        peer_ = peer;
+        kv_loan_expected_ = kv_loan_expected;
+    }
     /// After set_peer and before init, add a peer with its own ring and kernel for the device-planned MoE tail.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
     /// Before init, enable CPU expert prefetch for the device-planned tail. Between doorbells, parked workers use
@@ -485,6 +488,7 @@ private:
     void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
     // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
     uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
+    bool kv_loan_expected_ = false;   // the configured KV would take memory from the expert cache
     /// Plan a peer-only tail on the host while any expert has no copy on either card.
     bool peer_only_tail_ = false;
     bool tail_on() const { return dm_ != nullptr && !ar_on() && !(peer_only_tail_ && ar_off_); }
