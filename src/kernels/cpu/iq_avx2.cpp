@@ -1,5 +1,5 @@
 // src/kernels/cpu/iq_avx2.cpp - the i-quant expert rows in 256-bit lanes, several tokens at once (iq_avx2_rows.inc),
-// the activation quantizer, and the choice between this file's rows and the AVX-VNNI build of the same code.
+// the activation quantizer, and the choice between this file's rows and the other ISA builds of the same code.
 
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 
@@ -185,7 +185,9 @@ void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 void iq_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                        float* const* out, int r0, int r1) {
     static const bool vnni = cpu_avxvnni_ok();
+    const bool bmi2fast = nt == 1 && cpu_bmi2_fast_ok();
     if (vnni) iq_exact_256_rows_vnni(type, w, row_bytes, n, act, nt, out, r0, r1);
+    else if (bmi2fast) iq_exact_256_rows_bmi2(type, w, row_bytes, n, act, nt, out, r0, r1);
     else iq_exact_256_rows_base(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 

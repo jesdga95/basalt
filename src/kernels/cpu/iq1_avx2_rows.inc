@@ -1,5 +1,5 @@
-// src/kernels/cpu/iq1_avx2_rows.inc - shared body of the AVX-2 (iq1_avx2.cpp) and AVX-VNNI + BMI2 (iq1_avx2_vnni.cpp)
-// multi-token dot products for IQ1_S (19) and IQ1_M (29), bit-exact against ggml-cpu's single-token AVX-2 vec_dot.
+// src/kernels/cpu/iq1_avx2_rows.inc - shared body of the AVX-2, AVX-2 + BMI2, and AVX-VNNI + BMI2 multi-token dot
+// products for IQ1_S (19) and IQ1_M (29), bit-exact against ggml-cpu's single-token AVX-2 vec_dot.
 //
 // Each 32-value sub-block looks up four 8-weight rows from iq1s_grid once and selects its scale via SIMD shuffle,
 // then sweeps all tokens in the tile while preserving every integer sum and float FMA order.
