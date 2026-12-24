@@ -513,8 +513,9 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int 
                  ::"r"(smem_u32(dst)), "l"(map), "r"(k), "r"(row), "r"(smem_u32(bar)) : "memory");
 }
 
-__global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __grid_constant__ TmaGemmArgs p) {
-    extern __shared__ __align__(1024) uint8_t smem[];
+// Block (bx, by) of the grid: token tile bx, weight-row tile by (the first matrix's, then the second's). `p` must be the
+// kernel's own argument, as the copies take the descriptors' addresses in it; `smem` holds kTmSmem bytes.
+__device__ __forceinline__ void stq_mxfp8_tma_stage(const TmaGemmArgs& p, uint8_t* smem, int bx, int by) {
     uint8_t* act = smem;
     uint8_t* wgt = smem + kTmAct;
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + kTmAct + kTmWgt);
@@ -529,8 +530,8 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __gr
     const int sfa_row = ((lane & 1) << 3) | group;
 
     const int n_tiles = (a.strip_rows + kTmBR - 1) / kTmBR;
-    const int m = (int) blockIdx.y / n_tiles, row_l = ((int) blockIdx.y % n_tiles) * kTmBR;   // the matrix, its first row
-    const int tok0 = (int) blockIdx.x * kTmBT;
+    const int m = by / n_tiles, row_l = (by % n_tiles) * kTmBR;   // the matrix, its first row
+    const int tok0 = bx * kTmBT;
     const int nkt = a.K / kTmBK, act0 = a.act_row0 + m * a.M + tok0, wgt0 = m * a.strip_rows + row_l;
 
     if (tid == 0) {
@@ -668,6 +669,11 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __gr
                 if (live && t0 + b + j < a.M) om[(size_t) (t0 + b + j) * (size_t) a.ld_y] = v[j] * 0.08838834764831845f * sv;
         }
     }
+}
+
+__global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __grid_constant__ TmaGemmArgs p) {
+    extern __shared__ __align__(1024) uint8_t smem[];
+    stq_mxfp8_tma_stage(p, smem, (int) blockIdx.x, (int) blockIdx.y);
 }
 
 // ---- Stage 3: SwiGLU (inputs already Hadamard*svh from GEMM epilogue) + fused down Hadamard-128 + MXFP8 quant --------
