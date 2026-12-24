@@ -400,8 +400,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (req.vision) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
-        } else {
-            p.host.pinned += ImageEncoder::staged_bytes(g);
+        } else if (req.vision_device < 0 || req.vision_device == ask.cards[0].device) {
+            p.host.pinned += ImageEncoder::staged_bytes(g);   // an offloaded resident encoder keeps no pinned host copy
         }
     }
     c.weights = d.bytes + adapters.dense;
