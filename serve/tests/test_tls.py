@@ -167,10 +167,20 @@ class LoadContextTest(unittest.TestCase):
             body = base64.b64encode(der + b"\x30\x03\x02\x01\x01").decode()
             trusted_path = d / "trusted.pem"
             trusted_path.write_text(f"-----BEGIN TRUSTED CERTIFICATE-----\n{body}\n"
-                                    f"  -----END TRUSTED CERTIFICATE-----\n")
+                                    f"-----END TRUSTED CERTIFICATE-----\n")
             plain = load_tls_context(cert_path, key_path)
             self.assertEqual(tls._leaf_fingerprint(trusted_path), plain.fingerprint)
             self.assertEqual(plain.fingerprint, hashlib.sha256(der).hexdigest())
+
+    def test_fingerprint_ignores_a_comment_naming_the_delimiter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cert_path, key_path = write_pair(d)
+            real = cert_path.read_bytes()
+            # OpenSSL skips the lines before the block; the fingerprint must not let a comment join it
+            cert_path.write_bytes(b"# -----BEGIN CERTIFICATE-----\nnot the key\n" + real)
+            self.assertEqual(load_tls_context(cert_path, key_path).fingerprint,
+                             hashlib.sha256(_pem_der(real)).hexdigest())
 
     def test_real_handshake_and_versions(self):
         with tempfile.TemporaryDirectory() as tmp:

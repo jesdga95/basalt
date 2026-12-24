@@ -16,10 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 TLS_HANDSHAKE_S = 10.0
+_PEER_DRAIN_BYTES = 1 << 20                           # one peer_closed drain's bound: an endless sender cannot hold the lock
 
-_CERT_PEM_RE = re.compile(r"-----BEGIN (?:TRUSTED )?CERTIFICATE-----.*?-----END (?:TRUSTED )?CERTIFICATE-----",
-                          re.DOTALL)
-_CERT_BEGIN_RE = re.compile(r"-----BEGIN (?:TRUSTED )?CERTIFICATE-----")
+# PEM blocks as OpenSSL reads them: a delimiter names a block only at the start of its line, so a comment that
+# mentions one is skipped, not parsed.
+_CERT_PEM_RE = re.compile(r"^-----BEGIN (?:TRUSTED )?CERTIFICATE-----.*?^-----END (?:TRUSTED )?CERTIFICATE-----",
+                          re.DOTALL | re.MULTILINE)
+_CERT_BEGIN_RE = re.compile(r"^-----BEGIN (?:TRUSTED )?CERTIFICATE-----", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -57,7 +60,11 @@ def _leaf_fingerprint(cert_path: Path) -> str:
         raise ValueError(f"--tls-cert: no certificate found in {cert_path}")
     body = "".join(line.strip() for line in match.group(0).splitlines()
                    if line.strip() and not line.strip().startswith("-----"))
-    return hashlib.sha256(_first_der_element(base64.b64decode(body))).hexdigest()
+    try:
+        der = base64.b64decode(body)
+    except ValueError as e:
+        raise ValueError(f"--tls-cert: cannot decode the certificate in {cert_path}: {e}") from None
+    return hashlib.sha256(_first_der_element(der)).hexdigest()
 
 
 def _pem_block_count(path: Path) -> int:
@@ -124,7 +131,8 @@ class _ServerSSLSocket(ssl.SSLSocket):
                     raise TimeoutError("timed out")
 
     def peer_closed(self) -> bool:
-        """True when unread TLS bytes on an already-read HTTP/1.0 connection decode to close_notify or a TLS error."""
+        """True when unread TLS bytes on an already-read HTTP/1.0 connection decode to close_notify or a TLS error.
+        Trailing bytes are drained, within a bound, so a close_notify queued behind them is seen in this call."""
         with self._io_lock:
             sslobj = self._sslobj
             if sslobj is None:
@@ -134,8 +142,13 @@ class _ServerSSLSocket(ssl.SSLSocket):
                 self.setblocking(False)
             except OSError:
                 return True
+            drained = 0
             try:
-                return sslobj.read(64) == b""
+                while drained < _PEER_DRAIN_BYTES:
+                    chunk = sslobj.read(65536)
+                    if not chunk:
+                        return True
+                    drained += len(chunk)
             except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                 return False
             except (ssl.SSLError, OSError):
@@ -145,6 +158,7 @@ class _ServerSSLSocket(ssl.SSLSocket):
                     self.settimeout(prev)
                 except OSError:
                     pass
+            return False
 
     def close_notify(self, timeout_s: float = 0.05) -> None:
         """Send the server's TLS close_notify alert without waiting for the peer's reply."""

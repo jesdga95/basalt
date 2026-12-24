@@ -13,16 +13,19 @@ from serve.engine.process import WakeEvent
 
 
 def _client_gone(sock) -> bool:
-    # An SSLSocket refuses MSG_PEEK: peek the OS descriptor first, and when TLS record bytes sit unread on an
-    # already-read HTTP/1.0 connection, ask the locked server TLS socket whether they are close_notify.
+    # A TLS socket answers a TCP end and a close_notify through peer_closed, under its lock: a raw descriptor peek
+    # could stall for the socket's timeout once OpenSSL already holds the pending record.
+    if hasattr(sock, "peer_closed"):
+        return sock.peer_closed() or _peer_end_behind(sock)
+    # A plain socket peeks the descriptor without consuming: nothing there at all is a hang-up.
     peeked = (socket.socket.recv(sock, 1, socket.MSG_PEEK) if isinstance(sock, socket.socket)
               else sock.recv(1, socket.MSG_PEEK))
-    if peeked == b"":
-        return True
-    if hasattr(sock, "peer_closed") and sock.peer_closed():
-        return True
-    # A peek keeps returning the same trailing byte even after FIN. Look behind it
-    # without consuming a pipelined request or changing the socket's blocking mode.
+    return peeked == b"" or _peer_end_behind(sock)
+
+
+def _peer_end_behind(sock) -> bool:
+    """True when a FIN or an error sits behind unread trailing bytes. The probe looks without consuming, so a
+    pipelined request survives and the socket's blocking mode is unchanged."""
     if hasattr(select, "POLLRDHUP"):
         probe = select.poll()
         probe.register(sock, select.POLLRDHUP)
