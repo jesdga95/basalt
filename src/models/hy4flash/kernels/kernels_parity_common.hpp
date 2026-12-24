@@ -112,6 +112,7 @@ void test_fp8_chunk();
 void test_indexer();
 void bench_indexer_batch();
 void test_select_long();
+void test_select_crowded_bin();
 // kernels_parity_experts.cpp
 void test_mmq_dense();
 void test_mmq_expert(int type, const char* label);

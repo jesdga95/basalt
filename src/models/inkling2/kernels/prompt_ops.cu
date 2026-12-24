@@ -331,7 +331,7 @@ namespace {
 // Matches block_q8_1_mmq (MMQ_Q8_1_DS_LAYOUT_D4): 4 float scales + 128 int8 codes = 144 bytes per 128 values.
 // Writes 4 floats of a 32-value block (8 consecutive lanes -> 32 values) into prefill::q8 planes:
 // int8 codes [rows][cols] and coalesced fp32 scales [cols / 32][sc_ld] (sc_ld = act_scale_ld(rows)).
-__device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, int cols, int64_t sc_ld,
+__device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, int rows, int cols, int64_t sc_ld,
                                                      int8_t* __restrict__ codes, float* __restrict__ scales) {
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
@@ -343,7 +343,7 @@ __device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, i
     const uint32_t q2 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.z * id);
     const uint32_t q3 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.w * id);
     *reinterpret_cast<uint32_t*>(codes + (size_t) r * cols + col) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
-    if ((threadIdx.x & 7) == 0) scales[(int64_t) (col >> 5) * sc_ld + r] = d;
+    basalt::prefill::q8::store_act_scale<8>(scales + (int64_t) (col >> 5) * sc_ld, r, rows, sc_ld, d);
 }
 
 constexpr int kNormQ8Threads = 288;   // 288 * 8 floats = kWidth (2304); 2 float4s per thread, 8 threads per 32-block
@@ -382,7 +382,7 @@ __global__ void __launch_bounds__(kNormQ8Threads)
         const float4 wv = w4[c4];
         const float4 nv = make_float4(xv[j].x * inv * wv.x, xv[j].y * inv * wv.y,
                                       xv[j].z * inv * wv.z, xv[j].w * inv * wv.w);
-        emit_q8_planes_sub32(nv, c4 * 4, r, kWidth, sc_ld, codes, scales);
+        emit_q8_planes_sub32(nv, c4 * 4, r, rows, kWidth, sc_ld, codes, scales);
     }
 }
 
@@ -399,7 +399,7 @@ __global__ void __launch_bounds__(kGateQ8Threads)
     const float4 g = *reinterpret_cast<const float4*>(yq + (size_t) r * yq_ld + kOffGate + col);
     const float4 v = make_float4(a.x / (1.f + expf(-g.x)), a.y / (1.f + expf(-g.y)),
                                  a.z / (1.f + expf(-g.z)), a.w / (1.f + expf(-g.w)));
-    emit_q8_planes_sub32(v, col, r, kHeads * kHeadDim, sc_ld, codes, scales);
+    emit_q8_planes_sub32(v, col, r, rows, kHeads * kHeadDim, sc_ld, codes, scales);
 }
 
 }  // namespace

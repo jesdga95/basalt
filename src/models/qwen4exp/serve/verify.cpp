@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
@@ -240,8 +241,9 @@ int Engine::init_verify() {
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
         if (!multi_gpu) {
             for (int st = 0; st < n_stages; ++st)
-                stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-            sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+                stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
+            sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets,
+                                dflash2.config().hc_mean);
         } else {
             auto alloc_mapped_taps = [&](size_t bytes, float*& dev_out) -> bool {
                 float* host = nullptr;
@@ -263,16 +265,18 @@ int Engine::init_verify() {
             if (pipe_batch_on && !alloc_mapped_taps(dec_bytes, df_tap_dev[1])) return 1;
             for (int st = 0; st < n_stages; ++st) {
                 const basalt::core::OnDevice on(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
-                stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets);
+                stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
             }
             const size_t pf_bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) dflash2.tap_ld() * sizeof(float);
             df_pf_tap_dev.assign((size_t) n_stages, nullptr);
             for (int st = 0; st < n_stages; ++st)
                 if (!alloc_mapped_taps(pf_bytes, df_pf_tap_dev[(size_t) st])) return 1;
-            sp.set_dflash2_taps_ring(df_pf_tap_dev, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+            sp.set_dflash2_taps_ring(df_pf_tap_dev, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows,
+                                     dflash2.config().targets, dflash2.config().hc_mean);
             for (int st = 1; st < n_stages; ++st) {
                 const basalt::core::OnDevice on(stages[(size_t) st - 1]->dev);
-                stages[(size_t) st - 1]->sp.set_dflash2_taps(nullptr, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+                stages[(size_t) st - 1]->sp.set_dflash2_taps(nullptr, dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows,
+                                                       dflash2.config().targets, dflash2.config().hc_mean);
             }
         }
     }
@@ -288,15 +292,27 @@ int Engine::init_verify() {
         return 1;
     }
     if (pipe_batch_on && df_on && multi_gpu) {
-        ver_b.set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets);
+        ver_b.set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
         const basalt::core::OnDevice on(stages[0]->dev);
-        stage_verb(1).set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets);
+        stage_verb(1).set_dflash2_taps(df_tap_dev[1], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
     }
     // the window chains: chain A is ver with its stage partner; chain B is ver_b with stages[0]->ver_b (pipe_batch_on only)
     chains_[0] = Chain{&ver, n_stages > 1 ? &stage_ver(1) : nullptr};
     if (pipe_batch_on) chains_[1] = Chain{&ver_b, &stages[0]->ver_b};
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (g.adapters != nullptr && (o.batch <= 0 || turns)) {
+        basalt::log::error("basalt serve", "--adapter: no slot fits beside the model, and an adapter needs one (a smaller --max-context)");
+        return 1;
+    }
+    if (g.adapters != nullptr) {
+        const basalt::core::NativeHead& head = n_stages > 1 ? stages.back()->head : native_head;
+        if (g.adapters->touches(head_place(g)) && (!head.loaded() || n_vocab < kVocabRows)) {
+            basalt::log::error("basalt serve", "--adapter: an adapter on the output head needs the model file's own head over its whole vocabulary");
+            return 1;
+        }
+        slot_adapter.assign((size_t) o.batch, -1);
+    }
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
                           o.kv.c_str(), o.batch);
