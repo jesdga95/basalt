@@ -260,8 +260,8 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
 
 bool Engine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
-    if (wait && o.batch > 1 && !job.failed.empty()) {
-        e = "expert loan return failed: " + job.failed;
+    if (auto latched = latched_loan_return_error(wait, o.batch > 1, job.failed)) {
+        e = *latched;
         return false;
     }
     if (!job.state.active() && !job.residency_pending) return true;
@@ -304,9 +304,11 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
     }
     // A multi-slot window was promised the whole publication; a failed copy leaves experts missing, so the
     // turn fails instead of routing around them (the single-slot partial path still warns and continues).
-    if (copy_failed && wait && o.batch > 1) {
-        e = "expert loan return failed: " + copy_error_text;
-        return false;
+    if (copy_failed) {
+        if (auto latched = latched_loan_return_error(wait, o.batch > 1, copy_error_text)) {
+            e = *latched;
+            return false;
+        }
     }
     if (!job.residency_pending) return true;
     e = std::string("expert loan residency: ") + cudaGetErrorString(upload_error);

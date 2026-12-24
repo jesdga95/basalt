@@ -322,6 +322,16 @@ int main() {
         check_prefix(lent.size());
         CHECK(uploads == 1 && !state.active() && state.protected_experts.empty());
 
+        // The engine-boundary latch itself: a full multi-slot wait re-reports the kept failure
+        // verbatim; every other combination proceeds. Deleting the guard the engine calls this
+        // through fails the first check.
+        CHECK(latched_loan_return_error(true, true, "injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)") ==
+              std::optional<std::string>(
+                  "expert loan return failed: injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)"));
+        CHECK(!latched_loan_return_error(false, true, "boom"));
+        CHECK(!latched_loan_return_error(true, false, "boom"));
+        CHECK(!latched_loan_return_error(true, true, ""));
+
         begin();
         FakeLoanEvents partial_submit{{LoanEvent::Pending}, true};
         CHECK(state.finish(false, partial_submit, residency, upload) == kLoanReturnBatch);
