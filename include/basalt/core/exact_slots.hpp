@@ -10,13 +10,13 @@
 
 namespace basalt::core {
 
-/// How many leading blobs fit in `cap` bytes when each takes its size rounded up to 256 (the slot stride).
-inline int64_t blobs_within(const std::vector<int64_t>& blob_bytes, uint64_t cap) {
+/// Count up to `max_slots` leading blobs in `cap` bytes, rounding each size up to 256 (the slot stride).
+inline int64_t blobs_within(const std::vector<int64_t>& blob_bytes, uint64_t cap, int64_t max_slots = INT64_MAX) {
     uint64_t used = 0;
     int64_t n = 0;
     for (const int64_t b : blob_bytes) {
         const uint64_t padded = ((uint64_t) b + 255) / 256 * 256;
-        if (used + padded > cap) break;
+        if (n >= max_slots || used + padded > cap) break;
         used += padded;
         ++n;
     }

@@ -21,13 +21,19 @@ import time
 from os.path import commonprefix
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from greedy_identity import model_arch  # noqa: E402
+
 
 def document(blocks: int) -> list[str]:
     return [f"Entry {i + 1}: crate {i * 17 + 3} went to shelf {i % 29} in hall {i % 7}, was weighed at "
             f"{(i * 37) % 911} kilograms and signed off on day {i % 365 + 1} of the year.\n" for i in range(blocks)]
 
 
-def chat(system: str, user: str) -> str:
+def chat(arch: str | None, system: str, user: str) -> str:
+    if arch == "museglimmer":
+        return (f"<|begin_of_text|><|start|>system<|message|>{system}<|eot|>"
+                f"<|start|>user<|message|>{user}<|eot|><|start|>assistant to=user<|message|>")
     return (f"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
@@ -95,6 +101,7 @@ def main() -> int:
     if extra and extra[0] == "--":
         extra = extra[1:]
 
+    arch = model_arch(args.model)
     doc = document(args.blocks)
     cut = int(len(doc) * 0.7)
     added = doc[:cut] + ["Entry 0: the blue crate was returned unopened.\n"] + doc[cut:]
@@ -103,8 +110,8 @@ def main() -> int:
     prompts = [("cold", "".join(doc) + first), ("same", "".join(doc) + first), ("other ending", "".join(doc) + other),
                ("line at 70 %", "".join(added) + first), ("first version", "".join(doc) + first),
                ("one-off", "".join(document(2 * args.blocks)[args.blocks:]) + first),
-               ("system", chat("".join(doc), "Hello.")), ("system edited", chat("".join(added), "Hello.")),
-               ("system again", chat("".join(added), "Which hall did crate 3 go to?"))]
+               ("system", chat(arch, "".join(doc), "Hello.")), ("system edited", chat(arch, "".join(added), "Hello.")),
+               ("system again", chat(arch, "".join(added), "Which hall did crate 3 go to?"))]
     modes = [("fresh", ["--prompt-cache-every", str(args.every)]), ("off", ["--prompt-cache-every", "0"]),
              ("on", ["--prompt-cache-every", str(args.every)])]
 

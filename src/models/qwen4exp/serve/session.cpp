@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "slot_read.hpp"
 #include "../load/window_rows.hpp"
 #include <utility>
 #include <vector>
@@ -128,7 +129,7 @@ int Session::max_lookup_window() const {
 
 int Session::solo_series_rows(const SeriesHistory& h) const {
     if (!e_.ver.series_rows() || !h.solo_windows) return 0;
-    if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_) return 0;
+    if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_ || e_.adapter_of(b_) >= 0) return 0;
     // A shared round breaks the solo run. A short tail cannot amortize another graph.
     const bool peer = e_.peer.valid();
     if ((!peer || h.solo_windows != h.windows) && !series::ready(h.solo_windows, h.offered, h.accepted)) return 0;
@@ -147,7 +148,7 @@ int Session::window_limit(int64_t) const {
     // The first window may fall back to a segment if the slot cannot bind its solo graphs.
     // Only an already bound slot can use the extra rows, and only while it runs alone.
     if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
-    return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ ? 0 : basalt::kernels::kSegMaxT;
+    return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ && e_.adapter_of(b_) < 0 ? 0 : basalt::kernels::kSegMaxT;
 }
 
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
@@ -165,7 +166,11 @@ cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
 bool Session::batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) {
     if (r.pos == 0) clear_drawn();
     if (!e_.commit_settle(err)) return false;
-    return r.pos > 0 ? e_.privatize_slot(b_, r.pos, err) : e_.zero_slot(b_, err, r.n_tokens);
+    const Result cr = r.pos > 0 ? e_.privatize_slot(b_, r.pos) : e_.zero_slot(b_, r.n_tokens);
+    if (!cr.ok()) { err = cr.message; return false; }
+    const Result br = e_.ensure_slot_backed(b_, r.pos + r.n_tokens);
+    if (!br.ok()) { err = br.message; return false; }
+    return true;
 }
 
 bool Session::batch_forward(const basalt::model::BatchView& v, std::string& err) {
@@ -190,6 +195,7 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 // (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
 // the serving thread.
 bool Session::batch_stage0_capable() const {
+    if (e_.adapter_of(b_) >= 0) return false;   // the pipeline's graphs are the base model's
     if (!e_.pipe_batch_on || e_.n_stages != 2 || (!e_.mtp_on && !e_.df_on) || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
     // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
@@ -261,8 +267,9 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {Status::Error, err};
-    if (r.pos > 0 && !e_.privatize_slot(b_, r.pos, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
+    if (r.pos == 0) { if (const Result zr = e_.zero_slot(b_, r.n_tokens); !zr.ok()) return zr; }
+    if (r.pos > 0) { if (const Result pr = e_.privatize_slot(b_, r.pos); !pr.ok()) return pr; }
+    if (const Result br = e_.ensure_slot_backed(b_, r.pos + r.n_tokens); !br.ok()) return br;
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.chain(0).out[r.n_tokens - 1];
@@ -702,9 +709,7 @@ Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState
 
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     clear_drawn();
-    std::string err;
-    if (!e_.slot_running_restored(b_, pos, head, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
-    return {};
+    return e_.slot_running_restored(b_, pos, head);
 }
 
 size_t Session::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
@@ -777,9 +782,7 @@ Result Session::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv
 
 Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     clear_drawn();
-    std::string err;
-    if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
-    return {};
+    return e_.slot_restore_cells(b_, kv, positions);
 }
 
 bool Session::copies_cells() const {
@@ -796,9 +799,7 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     clear_drawn();
     const Session* f = dynamic_cast<const Session*>(&from);
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
-    std::string err;
-    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
-    return {};
+    return e_.slot_copy_cells(f->b_, b_, positions);
 }
 
 int64_t Session::idle_copy_limit() const {
@@ -848,10 +849,8 @@ Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv
 Result Session::restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                       basalt::core::ConversationKvRead& kv, int64_t positions) {
     clear_drawn();
-    std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
-    if (!e_.slot_restore_cells_read(b_, shapes, kv, positions, err)) return {Status::Error, err};
-    return {};
+    return e_.slot_restore_cells_read(b_, shapes, kv, positions);
 }
 
 Result Session::set_history(const int32_t* tokens, int64_t n) {
@@ -905,7 +904,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {Status::Error, err};
+    if (r.pos == 0) { if (const Result zr = e_.zero_slot(b_, read_positions(0, r.n_tokens, r.total_tokens)); !zr.ok()) return zr; }
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);

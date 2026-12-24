@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
@@ -219,12 +220,19 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
-    const bool all_devices = !peers_.empty();
+    // the mapping reaches the model's own cards only: an offloaded encoder/drafter card visible after them is no
+    // reader of the RAM tier (mapping a host VMM arena into it pressures its residency for nothing).
+    std::vector<int> host_devices;
+    host_devices.reserve(s_.gpus.cards.size());
+    for (const auto& c : s_.gpus.cards) host_devices.push_back(c.device);
+    const bool scoped = !host_devices.empty();
+    const bool all_devices = scoped ? host_devices.size() > 1 : !peers_.empty();
+    const std::vector<int>* scope = scoped ? &host_devices : nullptr;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -234,8 +242,23 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
     int main_device = 0;
-    if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
+    const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
+    // Bounded registrations need the whole tier's ordered budget. Otherwise register each
+    // completed layer while the other workers are already reading the following layers.
+    const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
+    if (pipeline) ram_pins_.resize(ram_allocations_.size());
     for (int l = 0; l < n_layers_; ++l) {
+        core::LoadItem::Completion ready;
+        if (pipeline) {
+            ready = std::make_shared<std::function<void()>>([this, l, main_device] {
+                auto& pin = ram_pins_[(size_t) l];
+                if (pin.registered_bytes || !pin.refused.empty()) return;
+                if (cudaSetDevice(main_device) == cudaSuccess)
+                    pin = core::pin_ram(ram_allocations_[(size_t) l], {}, false);
+                else
+                    (void) cudaGetLastError();   // retry on the owning thread at land_ram
+            });
+        }
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
@@ -244,7 +267,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.bytes = blob_bytes_at(l, e);
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
+                it.ready = ready;
                 plan.add(it);
+                it.ready.reset();
                 it.host = nullptr;
             }
             if (!device_home.empty() && device_home[idx] >= 0) {
@@ -524,7 +549,13 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        if (ram_pins_.empty()) {
+            ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        } else {
+            for (size_t i = 0; i < ram_pins_.size(); ++i)
+                if (!ram_pins_[i].registered_bytes && ram_pins_[i].refused.empty())
+                    ram_pins_[i] = core::pin_ram(ram_allocations_[i], {}, false);
+        }
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;

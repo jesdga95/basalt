@@ -217,6 +217,13 @@ int main() {
     {
         Json j;
         std::string jerr;
+        const auto keep = [](const std::string& key) { return key == "end" || key == "nested"; };
+        const std::string filtered = R"({"skip":1,"end":2,"nested":{"skip":3},"e\u006ed":4})";
+        check(parse_json(filtered.data(), filtered.size(), j, jerr, keep) && j.members.size() == 2 &&
+                  j.get("end") && j.get("end")->u64() == 4 && j.get("nested") && j.get("nested")->get("skip"),
+              "filter only top-level keys after unescaping, keeping the last duplicate");
+        const std::string bad = R"({"end":2,"skip":[1,]})";
+        check(!parse_json(bad.data(), bad.size(), j, jerr, keep), "filtered values still validate");
         const std::string jtxt =
             R"({"u64_max":18446744073709551615,"u64_over":18446744073709551616,)"
             R"("i64_min":-9223372036854775808,"i64_under":-9223372036854775809,"neg_zero":-0})";
