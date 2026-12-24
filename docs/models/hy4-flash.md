@@ -5,12 +5,12 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 
 ## Pack
 
-**Hy4.1-flash** uses the same `hy_v4_flash` architecture identifier. For experimental target-only conversion
-use its own BF16 GGUF and matching `--hf-dir`, and omit `--dfly`. The converter recognizes a `Hy4.1-flash`
-prefix in the GGUF name or filename. For generic names set `--name` explicitly.
-Its DFly2.1 drafter combines three slots and
-applies logit correction. The Hy4-flash drafter path expects slot 0 and hidden correction. Hy4.1 inference
-and image processing have yet to be validated.
+**Hy4.1-flash (experimental)** uses the same `hy_v4_flash` architecture identifier. Use its own BF16 GGUF
+and matching `--hf-dir`. To include DFly2.1, pass `--dfly` the last shard of
+[Tencent's checkpoint](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff),
+`model-00132-of-00132.safetensors`. Omit it for a target-only pack. The converter recognizes a `Hy4.1-flash`
+prefix in the GGUF name or filename. For generic names set `--name` explicitly. Full-model inference and image
+processing have yet to be validated.
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
 projector and the DFly2 drafter:
@@ -129,6 +129,11 @@ refused with the modes it runs.
   10, 50 and 90 % of a 253,410-token prompt were found with either cache format.
 
 ## Drafting
+
+Hy4.1-flash uses DFly2.1. It drafts up to seven tokens starting at the anchor, with an eight-token verification
+window. Three gates mix the same projection into the first three rows. At each step a rank-128 correction,
+scaled for that slot, changes the vocabulary scores before greedy selection. Confidence uses both the hidden
+row and the scaled correction. The head scores the entire vocabulary. The following describes the original Hy4-flash.
 
 On when the pack has the DFly2 drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance, and the
 draft policy picks the window by expected tokens per millisecond, as for DeepSeek
