@@ -755,9 +755,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (home_swaps_)
         basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
     else if (may_swap_homes && swap_ram_bytes == est_ram_bytes)
-        basalt::log::warn(s_.area.c_str(), "the main card's homes stay fixed, which slows decode: no expert in RAM has the size of one");
+        basalt::log::warn(s_.area.c_str(), "the main card's homes in layers of mixed expert sizes stay fixed, which slows decode: no expert in RAM has the size of one");
     else if (may_swap_homes)
-        basalt::log::warn(s_.area.c_str(), "the main card's homes stay fixed, which slows decode: to follow use they need %.1f GiB of "
+        basalt::log::warn(s_.area.c_str(), "the main card's homes in layers of mixed expert sizes stay fixed, which slows decode: to follow use they need %.1f GiB of "
                           "RAM for the other experts, %llu MiB more than there is", (double) swap_ram_bytes / 1073741824.0,
                           (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
