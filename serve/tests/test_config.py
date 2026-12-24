@@ -445,6 +445,13 @@ class Precedence(unittest.TestCase):
         settings = model_settings(build_parser(), ["--config", path])
         self.assertEqual([file_words for _, _, file_words, _ in settings], [["--late-edit-checkpoint"], []])
 
+    def test_late_edit_checkpoint_with_host_kv(self):
+        path = conf({"models": [{"model": "a.basalt", "kv-resident": "host", "late-edit-checkpoint": True},
+                                {"model": "b.basalt", "kv-resident": "host"}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([file_words for _, _, file_words, _ in settings],
+                         [["--kv-resident", "host", "--late-edit-checkpoint"], ["--kv-resident", "host"]])
+
     def test_keep_parked_document_per_model(self):
         path = conf({"engine": {"keep-parked-document": True},
                      "models": [{"model": "a.basalt"}, {"model": "b.basalt", "keep-parked-document": False}]})

@@ -185,7 +185,7 @@ struct CommonOptions {
     int prompt_cache = model::flag_default::prompt_cache;
     /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
-    /// --serve: keep a completed prompt pass for edits near the end of a long document.
+    /// --serve: keep an earlier boundary for edits near the end of a long text read.
     bool late_edit_checkpoint = false;
     /// --serve: let a parked document outlast short side questions in the single RAM slot.
     bool keep_parked_document = false;

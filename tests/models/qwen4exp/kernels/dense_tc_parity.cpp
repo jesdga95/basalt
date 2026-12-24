@@ -628,7 +628,7 @@ bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
 // window bitwise equal to the same column computed alone.
 bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
     constexpr int TM = 256;
-    const int widths[] = {41, 48, 63, 64, 65, 96, 128, 129, 192, 255, 256};
+    const int widths[] = {41, 48, 63, 64, 65, 96, 128, 129, 192, 223, 224, 225, 255, 256};
     std::mt19937 rng(4242u + (unsigned) a.n_out + (b ? (unsigned) b->n_out * 7u : 0u));
     const std::vector<uint8_t> wa = make_weights(a, rng), wb = b ? make_weights(*b, rng) : std::vector<uint8_t>();
     std::vector<float> x((std::size_t) TM * a.n_in);
@@ -689,6 +689,70 @@ bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
     return diff == 0;
 }
 
+bool i8_dispatch_check(int active_sms) {
+    alignas(16) uint8_t aligned_buf[16]{};
+    const void* x16 = aligned_buf;
+    const void* x4 = aligned_buf + 4;
+    auto eq = [](const basalt::kernels::DenseSkMmaPlan& p, int bm, int bn, int st) {
+        return p.bm == bm && p.bn == bn && p.st == st;
+    };
+    bool ok = true;
+    for (int sms : {36, 48, 64, 65, 96, 97, 128, 129, 170, active_sms}) {
+        // q I8ROW and qkv I8ROW (2048 -> 8192): must keep BM=128 at both T=32 and T=64 (never 1-CTA/SM BM=64).
+        for (int n_out : {8192}) {
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 16, n_out, 0, x16, sms), 128, 32, 4);
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, n_out, 0, x16, sms), 128, 32, 4);
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 48, n_out, 0, x16, sms), 128, 64, 2);
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, n_out, 0, x16, sms), 128, 64, 2);
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 128, n_out, 0, x16, sms), 128, 64, 2);
+            ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 224, n_out, 0, x16, sms), 128, 64, 2);
+        }
+        // qkv+z pair (2048 -> 8192+4096) and z (2048 -> 4096)
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 8192, 4096, x16, sms), 128, 32, 4);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, 8192, 4096, x16, sms), 128, 64, 2);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 4096, 0, x16, sms), 128, 32, 4);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, 4096, 0, x16, sms), 128, 64, 2);
+        // out (4096 -> 2048): 32x32 st4 on smaller SM counts at T<=64, fallback below 32*sms on larger SMs at T<=32.
+        const int out32_bm = sms <= 64 ? 32 : 0;
+        const int out32_st = sms <= 64 ? 4 : 0;
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 32, 2048, 0, x16, sms), out32_bm, out32_bm, out32_st);
+        for (bool discrete : {false, true}) {
+            for (int t : {63, 64, 65, 128, 192, 223, 224, 225, 256}) {
+                const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms, discrete);
+                ok = ok && p.rows_on_x == (discrete && (t == 64 || (t == 224 && sms > 128)));
+                if (t >= 223) ok = ok && (sms > 128 ? eq(p, 128, 32, 4) : eq(p, 64, 64, 2));
+                if (t <= 64) ok = ok && eq(p, 32, 32, 4);
+            }
+        }
+        ok = ok && !basalt::kernels::dense_sk_mma_plan(4096, 64, 1024, 1024, x16, sms, true).rows_on_x;
+        ok = ok && !basalt::kernels::dense_sk_mma_plan(2048, 64, 2048, 0, x16, sms, true).rows_on_x;
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 64, 2048, 0, x4, sms, true), 0, 0, 0);
+        ok = ok && !basalt::kernels::dense_sk_mma_plan(4096, 224, 1024, 1024, x16, sms, true).rows_on_x;
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 224, 2048, 0, x4, sms, true), 0, 0, 0);
+        // A 64x64 grid covers 64, 96 or 128 SMs at these widths. Check both sides of each transition.
+        for (int t : {65, 128}) {
+            const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms);
+            ok = ok && (sms > 64 ? eq(p, 32, 32, 4) : eq(p, 64, 64, 2));
+        }
+        for (int t : {129, 192, 193, 224, 256}) {
+            const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms);
+            ok = ok && (sms > (t <= 192 ? 96 : 128) ? eq(p, 128, 32, 4) : eq(p, 64, 64, 2));
+        }
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 224, 2048, 0, x4, sms), 0, 0, 0);
+        // kv (2048 -> 512) and unaligned activations: fallback to dense_sk<1..8> when needed.
+        if (sms >= 36) ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 512, 0, x16, sms), 0, 0, 0);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, 512, 0, x16, sms), 32, 32, 4);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 224, 512, 0, x16, sms), 64, 64, 2);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 32, 8192, 0, x4, sms), 0, 0, 0);
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(2048, 64, 8192, 0, x4, sms), 0, 0, 0);
+    }
+    const auto q32 = basalt::kernels::dense_sk_mma_plan(2048, 32, 8192, 0, x16, active_sms);
+    const auto q64 = basalt::kernels::dense_sk_mma_plan(2048, 64, 8192, 0, x16, active_sms);
+    std::printf("I8ROW dispatch: q/qkv (sms=%d): T=32 -> %dx%d st%d, T=64 -> %dx%d st%d  %s\n",
+                active_sms, q32.bm, q32.bn, q32.st, q64.bm, q64.bn, q64.st, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
@@ -718,11 +782,17 @@ int main(int argc, char** argv) {
     }
     bool ok = true;
     if (!only_bench) {
+        if (!pair_only && (parity_pick == nullptr || match_cases("q I8ROW", parity_pick) || match_cases("qkv I8ROW", parity_pick) ||
+                           match_cases("out I8ROW", parity_pick))) {
+            int sms = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            ok = i8_dispatch_check(sms) && ok;
+        }
         if (!pair_only)
             for (const Case& c : CASES)
                 if (match_cases(c.name, parity_pick)) ok = parity(c, s) && ok;
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}};
+                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}, {39, 40}};
         for (const auto& pr : pairs)
             if (match_cases(CASES[pr[0]].name, parity_pick) || match_cases(CASES[pr[1]].name, parity_pick))
                 ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
