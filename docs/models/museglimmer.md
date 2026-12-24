@@ -111,6 +111,11 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
+With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
+can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
+positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
+fit, the server can drop them and save the full conversation as usual.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
