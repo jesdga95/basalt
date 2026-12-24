@@ -13,6 +13,30 @@ int Engine::mtp_store_for_slot(int b) const {
     return prompt_store(batch_spec, b, mtp.main_store());
 }
 
+// Slot b holds cells for `positions` on every stage before a prompt read writes them.
+bool Engine::read_back(int b, int64_t positions, std::string& e) {
+    if (kv_floor <= 0) return true;
+    bool lent = false;
+    for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
+    return read_backed(positions, lent,
+        [&](int64_t want) {
+            for (size_t k = 0; k <= stages.size(); ++k) {
+                const basalt::core::SessionState& u = stage_state(k, b);
+                if (basalt::core::session_kv_cells(u) < cells_needed(u, want)) return false;
+            }
+            return true;
+        },
+        [&] {
+            kv_short = false;
+            return read_release({}, false, e);
+        },
+        [&](int64_t want) {
+            const basalt::model::Result r = slot_kv_back(b, want);
+            if (!r.ok()) e = r.message;
+            return r.ok();
+        });
+}
+
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
@@ -24,11 +48,12 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
+    if (!read_back(b, read_positions(r.pos, r.n_tokens, r.total_tokens), e)) return kv_short ? 2 : 1;
     if (!privatize_slot(b, r.pos, e)) return kv_short ? 2 : 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
-    basalt::core::SessionState& view = rviews[(size_t) b];
+    basalt::core::SessionState& view = rview(b);
     (void) cudaGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
@@ -133,6 +158,9 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
+    sp.set_adapter(adapter_of(b));
+    for (auto& st : stages) st->sp.set_adapter(adapter_of(b));
+    for (auto& st : pstages) st->sp.set_adapter(adapter_of(b));
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
     if (tp.active) {
         make_tp_view(tp_rviews[(size_t) b], b);
@@ -228,7 +256,7 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
     int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
     if (W > basalt::kernels::kSegMaxT && !solo())
-        W = solo_enter(self.slot(), a) ? ver.solo_max_t() : basalt::kernels::kSegMaxT;
+        W = solo_enter(self.slot(), a) ? ver.solo_max_t(rview(self.slot())) : basalt::kernels::kSegMaxT;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
@@ -256,7 +284,7 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
             if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
             const bool ok = mtp.prefill_store(mtp_store_for_slot(self.slot()), ver.final_R_all(), nxt.data(), T, q, e,
                                               batch_spec ? 0 : mtp.first_needed());
-            if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
+            if (own) mtp.set_ple_session(&rview(self.slot()));
             if (!ok) return false;
         }
         q += T;

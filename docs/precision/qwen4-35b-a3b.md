@@ -301,7 +301,7 @@ Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-3
 Reproduce any row against `ref_qwen4_35b_assistant.safetensors` with:
 
 ```sh
-basalt-bench --model Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv fp16 --ple-io ram --quality --quality-ref ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 --quality-role assistant --quality-boot 2000
+basalt-bench --model Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv fp16 --ple-io ram --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 --quality-role assistant --quality-boot 2000
 ```
 
 ### Native GGUF `UD-IQ4_XS` (fused int8 v2 prefill and `Q4_K` decode tail)

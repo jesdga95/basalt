@@ -175,6 +175,8 @@ public:
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
+    static void set_adapted_experts(bool on);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
@@ -233,6 +235,9 @@ public:
     /// Off: the peer card's share (set_peer) is skipped, every expert of a chunk stays on this card - while the peer
     /// card runs a stage of the same prompt.
     void set_peer_share(bool on);
+    /// The adapter the next runs' tokens are read with (an index into the geometry's bank), -1: the base model.
+    void set_adapter(int adapter) { adapter_ = adapter; }
+    bool adapted_experts() const;
     /// The longest routed-only chunk for which prompt-split defers to CUDA0 + PeerShare (0: no peer share).
     int64_t peer_split_defer_max() const;
 
@@ -304,6 +309,7 @@ private:
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    int adapter_ = -1;
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     std::vector<float*> df_taps_ring_;

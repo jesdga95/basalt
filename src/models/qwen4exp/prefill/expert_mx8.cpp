@@ -9,6 +9,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 #include <algorithm>
+#include <vector>
 
 namespace basalt::prefill {
 using namespace detail;
@@ -103,6 +104,11 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
         }
         core::progress_beat();
         mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, m.cs);
+        if (chunk.expert_steps) {
+            std::vector<int32_t> of((size_t) t.n);
+            for (int i = 0; i < t.n; ++i) of[(size_t) i] = e0 + i;
+            chunk.adapt_experts(l, of.data(), t.n, T * K * t.n / E, off_dev + e0, p.hf, basalt::adapter::Num::F32, 0, m.Dm, basalt::adapter::Num::F32);
+        }
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
             if (!chunk.record_used(rel, m.cs)) return false;
@@ -124,6 +130,8 @@ bool Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     // prepare_products' absolute bounds of the walk's experts: the group's rows are contiguous
     const int64_t rows = m.bounds_host[fp4_j0 + (size_t) fp4_n] - m.bounds_host[fp4_j0];
     mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, m.cs);
+    chunk.adapt_experts(l, order.data() + fp4_j0, t.n, rows, m.bounds_dev + fp4_j0, p.hf, basalt::adapter::Num::F32, 0, m.Dm,
+                        basalt::adapter::Num::F32);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
         if (!experts.chunk.record_used(rel_slot, m.cs)) return false;
