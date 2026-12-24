@@ -76,7 +76,6 @@ struct DflyDims {
         if (requested <= 0 || pos < 0 || pos >= ctx) return 0;
         return (int) std::min<int64_t>(std::min(requested, max_drafts()), ctx - pos - 1);
     }
-    bool q4_projections() const { return lc_rank == 0; }
     int query_rows(int n) const { return lc_rank ? n : n + 1; }
     int fusion_rows() const { return lc_rank ? 3 : 1; }
     int mask_rows() const { return query_rows(max_drafts()) - fusion_rows(); }
@@ -119,14 +118,14 @@ std::vector<DflySpec> dfly_specs(const DflyDims& d);
 bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDims& d, std::string& err);
 
 struct DflyLayer {
-    const void *q_a, *q_b, *kv_a;                        // Q8_0
-    const void *gate, *o, *mlp_gate, *mlp_up, *mlp_down;  // Q4_0 for DFly2, Q8_0 for DFly2.1
+    const void *q_a, *q_b, *kv_a;                        // Q8_0 for DFly2, BF16 for DFly2.1
+    const void *gate, *o, *mlp_gate, *mlp_up, *mlp_down;  // Q4_0 for DFly2, BF16 for DFly2.1
     const uint16_t* kv_b;                                                    // BF16: the per-head kernels read it
     const float *in_ln, *q_a_ln, *kv_a_ln, *post_proj_ln, *post_attn_ln, *sink;
 };
 
-/// Projections are rounded on load to Q8_0 except for the Q4_0 subset above. Both versions keep kv_b in BF16
-/// and vectors in FP32. Only DFly2 allocates the 2-bit screening copy of the target head.
+/// DFly2.1 keeps the drafter's matrices in BF16. DFly2 rounds projections on load and allocates a 2-bit
+/// screening copy of the target head. Both use FP32 vectors and share the target's Q8_0 output head.
 class DflyWeights {
 public:
     ~DflyWeights();
@@ -139,7 +138,7 @@ public:
 
     DflyDims dims;
     std::vector<DflyLayer> layer;
-    const void *eh_proj = nullptr, *hc_gate = nullptr, *hc_up = nullptr, *hc_down = nullptr;   // Q8_0
+    const void *eh_proj = nullptr, *hc_gate = nullptr, *hc_up = nullptr, *hc_down = nullptr;   // Q8_0 for DFly2, BF16 for DFly2.1
     const void* lc_out = nullptr;
     const float *slot_scale = nullptr, *gate1 = nullptr, *gate2 = nullptr;
     const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,

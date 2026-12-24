@@ -171,7 +171,7 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
     }
     basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (%s projections)", d.layers,
                       d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30),
-                      d.q4_projections() ? "Q8_0 and Q4_0" : "Q8_0");
+                      d.lc_rank ? "BF16" : "Q8_0 and Q4_0");
     out = std::move(w);
     return {};
 }
@@ -327,12 +327,19 @@ struct DflyRunner::Impl {
         return (float*) p;
     }
 
-    // y[r] = W x[r] for `rows` (at most a block's) packed rows, W [n_out][n_in] in Q8_0 (or Q4_0 with q4): the rows in q8_1,
-    // then MMVQ
+    // The target head stays Q8_0. The drafter's own projections follow dfly_specs.
     void mm(const void* wt, const float* x, int ldx, float* y, int ldy, int n_in, int n_out, int rows, void* st, bool q4 = false) {
         if (ldx != n_in || ldy != n_out || rows > kDflyMaxDrafts) throw std::logic_error("dfly: a projection's rows are not packed");
+        if (d.lc_rank) {
+            bk::bf16_gemv_fp32_mmvf_multi(x, ldx, (const uint16_t*) wt, y, ldy, n_in, n_out, rows, st);
+            return;
+        }
         bk::native_quantize_q8_1(x, act_q8, n_in, rows, st);
         mmq(wt, act_q8, y, n_in, n_out, rows, st, q4);
+    }
+    static void bf_pair(const float* x, int width, const void* a, float* y, int ny, const void* b, float* z, int nz,
+                        int rows, void* st) {
+        bk::bf16_gemv_fp32_mmvf_pair(x, width, (const uint16_t*) a, y, ny, ny, (const uint16_t*) b, z, nz, nz, width, rows, st);
     }
     // the MMVQ alone, over rows already in q8_1
     void mmq(const void* wt, const void* xq, float* y, int n_in, int n_out, int rows, void* st, bool q4 = false) {
@@ -381,9 +388,10 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
         p.hd = p.dev(E, ok);
         p.screen = p.dev(bk::q80_screen_scratch_bytes(d.vocab) / 4 + 1, ok);
     }
-    const int widest_in = std::max({2 * d.E, d.q_lora, d.heads * (int) kDflyV, d.ffn, d.hc_ffn});
+    // DFly2.1 only quantizes the final rows for the shared target head.
+    const int widest_in = d.lc_rank ? d.E : std::max({2 * d.E, d.q_lora, d.heads * (int) kDflyV, d.ffn, d.hc_ffn});
     p.act_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
-    p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
+    if (!d.lc_rank) p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
     p.pick = (int32_t*) p.dev(1, ok);
     p.h_emb = p.host(E, ok); p.h_conf = p.host(1, ok);
     p.mask = p.dev((size_t) d.mask_rows() * E, ok);
@@ -480,21 +488,20 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             {
             bk::PdlScope pdl(true, /*first_plain=*/true);
             bk::rms_norm_rows(p.X, L.in_ln, p.xn, R, E, d.rms_eps, st);
-            bk::native_quantize_q8_1(p.xn, p.in_q8, E, R, st);   // q_a, kv_a and the gate read it
-            if (E == 3072) {
-                const Q8xMat mats[2] = {
-                    {L.q_a, p.in_q8, p.qa, d.q_lora},
-                    {L.kv_a, p.in_q8, p.kvraw, kDflyRowWidth},
-                };
-                q8x_mmvq(mats, 2, E, R, st);
-                bk::rms_norm_rows(p.qa, L.q_a_ln, p.qan, R, d.q_lora, d.rms_eps, st);
-                p.mm(L.q_b, p.qan, d.q_lora, p.q, H * QW, d.q_lora, H * QW, R, st);
+            if (d.lc_rank) {
+                p.bf_pair(p.xn, E, L.q_a, p.qa, d.q_lora, L.kv_a, p.kvraw, kDflyRowWidth, R, st);
             } else {
-                p.mmq(L.q_a, p.in_q8, p.qa, E, d.q_lora, R, st);
-                bk::rms_norm_rows(p.qa, L.q_a_ln, p.qan, R, d.q_lora, d.rms_eps, st);
-                p.mm(L.q_b, p.qan, d.q_lora, p.q, H * QW, d.q_lora, H * QW, R, st);
-                p.mmq(L.kv_a, p.in_q8, p.kvraw, E, kDflyRowWidth, R, st);
+                bk::native_quantize_q8_1(p.xn, p.in_q8, E, R, st);   // q_a, kv_a and the gate read it
+                if (E == 3072) {
+                    const Q8xMat mats[2] = {{L.q_a, p.in_q8, p.qa, d.q_lora}, {L.kv_a, p.in_q8, p.kvraw, kDflyRowWidth}};
+                    q8x_mmvq(mats, 2, E, R, st);
+                } else {
+                    p.mmq(L.q_a, p.in_q8, p.qa, E, d.q_lora, R, st);
+                    p.mmq(L.kv_a, p.in_q8, p.kvraw, E, kDflyRowWidth, R, st);
+                }
             }
+            bk::rms_norm_rows(p.qa, L.q_a_ln, p.qan, R, d.q_lora, d.rms_eps, st);
+            p.mm(L.q_b, p.qan, d.q_lora, p.q, H * QW, d.q_lora, H * QW, R, st);
             dfly_absorb_k(L.kv_b, p.q, H * QW, QW, R, H, p.qabs, st);
             // the block's rows land after the selected ones, turned by their rotary positions: position rp + r of this base is
             // row nctx + r of ctx
@@ -510,17 +517,22 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             rs.counts = p.meta_d + i * 16 + 8;
             mla_attend(p.qcur, p.ctx, rs, R, L.sink, a, 0, p.env.sel_cap + kDflyMaxDrafts, p.attw, p.olat, st);
             dfly_expand_v(L.kv_b, p.olat, R, H, p.vout, st);
-            p.mmq(L.gate, p.in_q8, p.gate, E, H * kDflyV, R, st, d.q4_projections());
+            if (d.lc_rank) p.mm(L.gate, p.xn, E, p.gate, H * kDflyV, E, H * kDflyV, R, st);
+            else p.mmq(L.gate, p.in_q8, p.gate, E, H * kDflyV, R, st, true);
             mul_sigmoid(p.gate, p.vout, R * H * kDflyV, st);
-            p.mm(L.o, p.vout, H * kDflyV, p.o, E, H * kDflyV, E, R, st, d.q4_projections());
+            p.mm(L.o, p.vout, H * kDflyV, p.o, E, H * kDflyV, E, R, st, true);
             bk::rms_norm_rows(p.o, L.post_proj_ln, p.o2, R, E, d.rms_eps, st);
             add_vectors(p.X, p.o2, p.X1, R * E, st);
             bk::rms_norm_rows(p.X1, L.post_attn_ln, p.xn, R, E, d.rms_eps, st);
-            bk::native_quantize_q8_1(p.xn, p.in_q8, E, R, st);   // the MLP's gate and up read it
-            p.mmq(L.mlp_gate, p.in_q8, p.g, E, d.ffn, R, st, d.q4_projections());
-            p.mmq(L.mlp_up, p.in_q8, p.u, E, d.ffn, R, st, d.q4_projections());
+            if (d.lc_rank) {
+                p.bf_pair(p.xn, E, L.mlp_gate, p.g, d.ffn, L.mlp_up, p.u, d.ffn, R, st);
+            } else {
+                bk::native_quantize_q8_1(p.xn, p.in_q8, E, R, st);
+                p.mmq(L.mlp_gate, p.in_q8, p.g, E, d.ffn, R, st, true);
+                p.mmq(L.mlp_up, p.in_q8, p.u, E, d.ffn, R, st, true);
+            }
             bk::swiglu_scaled(p.g, p.u, nullptr, nullptr, p.h, R, d.ffn, d.ffn, st);
-            p.mm(L.mlp_down, p.h, d.ffn, p.mlp, E, d.ffn, E, R, st, d.q4_projections());
+            p.mm(L.mlp_down, p.h, d.ffn, p.mlp, E, d.ffn, E, R, st, true);
             add_vectors(p.X1, p.mlp, p.X, R * E, st);
             }
         }
@@ -583,16 +595,17 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             bk::PdlScope pdl(true, /*first_plain=*/true);
             bk::rms_norm_rows(zrow, w.hc_hidden_norm, p.cat, 1, E, d.rms_eps, st, 2 * E);
             bk::rms_norm_rows(p.emb0, w.hc_embed_norm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
-            bk::native_quantize_q8_1(p.cat, p.in_q8, 2 * E, 1, st);   // the gate and up read it
-            if (2 * E == 6144) {
-                const Q8xMat mats[2] = {
-                    {w.hc_gate, p.in_q8, p.hg, d.hc_ffn},
-                    {w.hc_up, p.in_q8, p.hu, d.hc_ffn},
-                };
-                q8x_mmvq(mats, 2, 2 * E, 1, st);
+            if (d.lc_rank) {
+                p.bf_pair(p.cat, 2 * E, w.hc_gate, p.hg, d.hc_ffn, w.hc_up, p.hu, d.hc_ffn, 1, st);
             } else {
-                p.mmq(w.hc_gate, p.in_q8, p.hg, 2 * E, d.hc_ffn, 1, st);
-                p.mmq(w.hc_up, p.in_q8, p.hu, 2 * E, d.hc_ffn, 1, st);
+                bk::native_quantize_q8_1(p.cat, p.in_q8, 2 * E, 1, st);
+                if (2 * E == 6144) {
+                    const Q8xMat mats[2] = {{w.hc_gate, p.in_q8, p.hg, d.hc_ffn}, {w.hc_up, p.in_q8, p.hu, d.hc_ffn}};
+                    q8x_mmvq(mats, 2, 2 * E, 1, st);
+                } else {
+                    p.mmq(w.hc_gate, p.in_q8, p.hg, 2 * E, d.hc_ffn, 1, st);
+                    p.mmq(w.hc_up, p.in_q8, p.hu, 2 * E, d.hc_ffn, 1, st);
+                }
             }
             bk::swiglu_scaled(p.hg, p.hu, nullptr, nullptr, p.hh, 1, d.hc_ffn, d.hc_ffn, st);
             if (d.lc_rank) {
@@ -616,7 +629,10 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             }
             if (d.lc_rank) {
                 // Only the correction depends on the previous token. Share the target head read across the block.
-                if (j == 0) p.mm(w.head_q8, p.z, E, p.logits, d.vocab, E, d.vocab, p.n, st);
+                if (j == 0) {
+                    bk::native_quantize_q8_1(p.z, p.act_q8, E, p.n, st);
+                    p.mmq(w.head_q8, p.act_q8, p.logits, E, d.vocab, p.n, st);
+                }
                 p.mm(w.lc_out, p.hcout + E, d.lc_rank, p.delta, d.vocab, d.lc_rank, d.vocab, 1, st);
                 bk::add_scaled(p.delta, p.logits + (size_t) j * d.vocab, nullptr, d.vocab, st);
                 if (!bk::sample_greedy_cluster(p.delta, 1, d.vocab, p.pick, st)) {

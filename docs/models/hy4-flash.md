@@ -170,9 +170,10 @@ window. Three gates mix the same projection into the first three rows. At each s
 scaled for that slot, changes the vocabulary scores before greedy selection. Confidence uses both the hidden
 row and the scaled correction. Once the first slot passes the confidence check, DFly2.1 scores the full
 vocabulary for all requested rows together. It applies corrections in order because each one uses the
-previous token. A later early stop skips the remaining corrections. DFly2.1 loads its attention gate,
-output and MLP projections in Q8_0. This costs 322.5 MiB more than loading those five matrices per layer
-in Q4_0. It leaves the on-disk BF16 drafter unchanged.
+previous token. A later early stop skips the remaining corrections. DFly2.1 keeps its own matrices in
+BF16 with FP32 activations. The shared target head stays Q8_0. This costs about 729 MiB more GPU memory
+than rounding the drafter projections to Q8_0 while keeping the KV expansion in BF16. The on-disk pack
+is unchanged.
 
 The following describes the original Hy4-flash.
 

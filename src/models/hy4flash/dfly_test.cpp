@@ -128,8 +128,8 @@ void test_logit_correction_record() {
     CHECK(dfly_check_shapes(p.tensors, p.dims, err));
     CHECK(p.dims.max_drafts() == 7 && p.dims.query_rows(7) == 7 && dfly_specs(p.dims).size() == 91);
     for (const auto& s : dfly_specs(p.dims)) {
-        CHECK(!s.q4);
-        if (s.name == "0.mlp.down_proj.weight" || s.name == "0.self_attn.o_proj.weight") CHECK(s.q8);
+        CHECK(!s.q4 && !s.q8);
+        CHECK(s.bytes() == s.elems() * (s.f32 ? 4 : 2));
     }
     CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":64,\"vocab_size\":120832,"), p, err));
     CHECK(parse(meta_text(tensors), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
