@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <set>
 #include <string>
+#include <vector>
 
 using namespace basalt::models::museglimmer;
 
@@ -19,7 +20,7 @@ int main() {
     Pack pack;
     Geometry& g = pack.geo;
     g.n_layers = 3, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968, g.n_head = 32, g.n_kv = 2, g.hd = 128, g.window = 2048;
-    g.swa.assign(3, true);
+    g.swa = std::vector<bool>(3, true);
     const basalt::adapter::Places p = adapter_places(g);
     check((int) p.list.size() == g.n_layers * (int) At::kCount + 1, "every layer has its places, the embedding stands after them");
     std::set<std::string> names;
