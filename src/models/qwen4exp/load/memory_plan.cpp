@@ -419,6 +419,15 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
                                                    g.n_embd, g.n_ff))
             return refuse(err);
     }
+    if (split) {
+        const auto& lay = kernels::cpu::expert_layout();
+        for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
+            const auto& f = lay.fmt[(size_t) l];
+            const std::string why = generate::split_expert_format_refusal(
+                l, f.gu_type, f.d_type, ggml_type_name((uint32_t) f.gu_type), ggml_type_name((uint32_t) f.d_type));
+            if (!why.empty()) return refuse(why);
+        }
+    }
     const core::Json& meta = k.mf.meta();
     if (o.expert_profile.empty()) {
         const std::string key = cli::profile_key(meta);
