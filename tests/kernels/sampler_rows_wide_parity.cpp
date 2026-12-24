@@ -216,7 +216,7 @@ int main(int argc, char** argv) {
                 std::printf("sampler_rows_wide_parity: compact unexpectedly accepted top_k=200 FAIL\n");
                 failures += 1;
             }
-            const std::vector<int> c_rows = {1, 8, 32, 64, 128};
+            const std::vector<int> c_rows = {1, 8, 16, 21, 32, 64, 128};
             const struct {
                 const char* name;
                 int top_k;
