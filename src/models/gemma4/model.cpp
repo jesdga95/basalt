@@ -206,16 +206,19 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
-    s.vram_reserve_mib = (int) ((pool_spare_ + kMiB - 1) / kMiB);
+    s.vram_reserve_mib = req.diag_tier_frozen ? 0 : (int) ((pool_spare_ + kMiB - 1) / kMiB);
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;
     s.pool_workers = req.pool_workers;
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
-    s.keep_homes = req.diag_tier_frozen;
-    s.lend_segment = 128ull << 20;
-    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
+    const bool keep_homes = req.diag_tier_frozen;
+    s.keep_homes = keep_homes;
+    s.lend_segment = keep_homes ? 0 : (128ull << 20);
+    tier_max_rows_ = gemma4::window_rows(std::max(req.sessions, 1), true);
+    const size_t tier_pairs = (size_t) tier_max_rows_ * (size_t) g.n_used;
+    if (cudaHostAlloc((void**) &tier_rows_, tier_pairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
         cudaSuccess) {
         cudaGetLastError();
         tier_rows_ = nullptr;
@@ -223,13 +226,18 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
         return false;
     }
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    const uint64_t attach_b = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter_ != nullptr,
-                                           std::max(req.sessions, 1));
     core::ExpertTier::Reserve res;
-    res.copies = attach_b + floor_bytes_ + kSessionOwn + kSessionGraphs;
-    res.homes = need > pool_spare_ ? need - pool_spare_ : 0;
-    res.beside_homes = 128ull << 20;
-    res.modules = 128ull << 20;
+    if (keep_homes) {
+        res.copies = need + 2 * (uint64_t) (g.n_expert - h) * room.slot;
+        res.homes = res.beside_homes = need;
+    } else {
+        const uint64_t attach_b = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter_ != nullptr,
+                                               std::max(req.sessions, 1));
+        res.copies = attach_b + floor_bytes_ + kSessionOwn + kSessionGraphs;
+        res.homes = need > pool_spare_ ? need - pool_spare_ : 0;
+        res.beside_homes = 128ull << 20;
+        res.modules = 128ull << 20;
+    }
     res.per_off = 2 * (uint64_t) room.slot;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = (int) (g.n_expert - tier_->main_card_homes());
@@ -563,7 +571,8 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
         (tier_ && tier_->main_card_homes() == 0) ? 2 * (uint64_t) pack_.geo.n_expert * stage_slot_ + 4096 : 0;
     if (tier_ && lendable_pre == 0) {
         std::string err;
-        if (!tier_->attach(err) || !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, err)))
+        if (!tier_->attach(err) ||
+            !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, tier_max_rows_, err)))
             return {model::Status::Error, "gemma4: " + err};
     }
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
@@ -600,7 +609,8 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     }
     if (tier_ && !experts_) {
         std::string err;
-        if (!tier_->attach(err) || !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, err)))
+        if (!tier_->attach(err) ||
+            !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, tier_max_rows_, err)))
             return {model::Status::Error, "gemma4: " + err};
     }
     {
