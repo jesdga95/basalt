@@ -122,12 +122,14 @@ public:
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Prepare the staging buffers for a pass.
     void start(cudaStream_t st);
-    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes().
-    void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes(); `planes`: where x is
+    /// rounded to, in place of the path's own choice.
+    void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
+    void* hidden_planes() { return eb_.xq_h; }   ///< an MLP's or the experts' hidden rows; free before the up product
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);

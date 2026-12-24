@@ -37,7 +37,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
                 staged = next > 0;
                 if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
             } catch (const std::exception& e) {
@@ -54,8 +54,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
-            const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
-            body(n, 0, keys, logits_);
+            stage(r.tokens + t0, n, at, nullptr);
+            body(n, 0, logits_);
             draft_commit(x_->draft.dacc, n, at, stream_);
             x_ = sh_.get();
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
@@ -74,6 +74,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop) break;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
 }
@@ -87,7 +88,9 @@ model::Result Session::lend_encoder() {
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
-    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
+    const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
+    enc.set_lender({[this, sh, spare, drop_graphs](uint64_t want, std::string& e) {
+                        if (drop_graphs) clear_graphs();
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
                         core::gpu_mem_info(&free_b, &total_b);
@@ -164,7 +167,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
-            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }
