@@ -176,6 +176,11 @@ int main() {
     CHECK(pick_victim(idx, st, 6, busy, 1) == 3);
     int32_t none[3] = {-1, -1, -1};
     CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
+    // an expert a card holds as well goes first, the least recently used of several; a busy one stays all the same
+    const int32_t one[] = {-1, -1, -1, 7, -1, -1}, two[] = {5, -1, -1, 7, -1, -1}, unpinned[] = {-1, 4, -1, -1, -1, -1};
+    CHECK(pick_victim(idx, st, 6, nullptr, 0, one) == 3);
+    CHECK(pick_victim(idx, st, 6, nullptr, 0, two) == (st[0] < st[3] ? 0 : 3));
+    CHECK(pick_victim(idx, st, 6, nullptr, 0, unpinned) == pick_victim(idx, st, 6, nullptr, 0));
 
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time

@@ -775,15 +775,21 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
 }
 
 /// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
-/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
+/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies. With `on_card`, a pinned
+/// expert that a card holds too (`on_card[e] >= 0`) goes before every other one: it stays at hand without its place in RAM.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy,
+                       const int32_t* on_card = nullptr) {
     int best = -1;
+    bool best_twice = false;
     for (int e = 0; e < n_expert; ++e) {
         if (idx[e] < 0) continue;
         bool skip = false;
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;
-        if (best < 0 || stamp[e] < stamp[best]) best = e;
+        const bool twice = on_card != nullptr && on_card[e] >= 0;
+        if (best >= 0 && (twice != best_twice ? best_twice : stamp[e] >= stamp[best])) continue;
+        best = e;
+        best_twice = twice;
     }
     return best;
 }
