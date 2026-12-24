@@ -5,6 +5,7 @@
 
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -70,6 +71,29 @@ private:
     bool vmm_capped_ = false;
     bool vmm_shared_ = false;
     int vmm_device_ = -1;
+};
+
+/// WDDM keeps host VMM mapped into a card up to a multiple of the VRAM that is free there, less a headroom.
+inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24;
+
+/// The free VRAM of the cards a host VMM span is mapped into: the least of NVML's readings and of cudaMemGetInfo's.
+struct MappedVram {
+    int slots_device = -1;   ///< the card that holds the caller's own expert slots
+    uint64_t slots = 0;      ///< and their bytes, which NVML counts as used there
+    uint64_t nvml = ~uint64_t(0), cuda = ~uint64_t(0);
+    bool has_nvml = true;    ///< every card has an NVML reading
+
+    void add(int device, uint64_t cuda_free, bool nvml_ok, uint64_t nvml_free) {
+        cuda = std::min(cuda, cuda_free);
+        if (nvml_ok) nvml = std::min(nvml, nvml_free + (device == slots_device ? slots : 0));
+        else has_nvml = false;
+    }
+    /// The host VMM they allow, from NVML's reading or, where a card has none, from cudaMemGetInfo's.
+    uint64_t pin_limit() const {
+        if (has_nvml) return nvml > kNvmlHeadroom ? (nvml - kNvmlHeadroom) * kNvmlPinRatio : 0;
+        constexpr uint64_t kCudaHeadroom = 256ull << 20;
+        return cuda > kCudaHeadroom ? (cuda - kCudaHeadroom) * 64ull : 0;
+    }
 };
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,

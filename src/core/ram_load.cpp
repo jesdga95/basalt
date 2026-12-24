@@ -343,8 +343,6 @@ bool pin_reaches_cma(uint64_t bytes) {
 }
 
 namespace {
-constexpr uint64_t kNvmlHeadroom = 512ull << 20;
-constexpr uint64_t kNvmlPinRatio = 24;
 
 uint64_t shared_host_vmm_cap(uint64_t budget) {
     const uint64_t total_ram = platform::total_physical_memory();
@@ -452,14 +450,11 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // falling back to cudaMemGetInfo) so single, peer, and split all fall back cleanly to pageable RAM
             // whenever dense weights or large contexts leave tight VRAM headroom.  The caller's own expert slots fill what
             // those leave, and NVML counts them from their zeroing on, so they are added back.
-            const auto min_mapped_vram = [&](uint64_t& min_nvml_vf, uint64_t& min_cuda_vf, bool& has_nvml) -> bool {
+            const auto min_mapped_vram = [&](MappedVram& vram) -> bool {
+                vram = {cur_dev, card_slots};
                 if constexpr (!platform::kBoundHostRegistration) {
-                    min_nvml_vf = min_cuda_vf = ~uint64_t(0);
-                    has_nvml = false;
                     return true;
                 } else {
-                    min_nvml_vf = min_cuda_vf = ~uint64_t(0);
-                    has_nvml = true;
                     const auto check_dev = [&](int d) -> bool {
                         const bool sw = d != cur_dev;
                         if (sw && cudaSetDevice(d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
@@ -469,9 +464,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         const bool nvml_ok = (e == cudaSuccess) && nvml_device_memory(nf, nt);
                         if (sw) (void) cudaSetDevice(cur_dev);
                         if (e != cudaSuccess) { (void) cudaGetLastError(); return false; }
-                        min_cuda_vf = std::min<uint64_t>(min_cuda_vf, (uint64_t) vf);
-                        if (nvml_ok) min_nvml_vf = std::min<uint64_t>(min_nvml_vf, (uint64_t) nf + (sw ? 0 : card_slots));
-                        else has_nvml = false;
+                        vram.add(d, (uint64_t) vf, nvml_ok, (uint64_t) nf);
                         return true;
                     };
                     if (shared) {
@@ -483,18 +476,13 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         };
                         for (int d = 0; d < dev_count; ++d)
                             if (in_scope(d) && !check_dev(d)) return false;
-                        return min_cuda_vf != ~uint64_t(0);
+                        return vram.cuda != ~uint64_t(0);
                     }
                     return check_dev(cur_dev);
                 }
             };
             const auto track_name = [&]() -> std::string {
                 return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
-            };
-            const auto vram_cap_from = [](uint64_t nvml_vf, uint64_t cuda_vf, bool has_nvml) -> uint64_t {
-                if (has_nvml) return nvml_vf > kNvmlHeadroom ? (nvml_vf - kNvmlHeadroom) * kNvmlPinRatio : 0;
-                constexpr uint64_t kCudaHeadroom = 256ull << 20;
-                return cuda_vf > kCudaHeadroom ? (cuda_vf - kCudaHeadroom) * 64ull : 0;
             };
             if (track.pinned == 0) {
                 track.initial_host_cap = host_cap;
@@ -505,14 +493,13 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 track.initial_vram_ok = false;
                 track.initial_has_nvml = false;
                 if constexpr (platform::kBoundHostRegistration) {
-                    uint64_t min_nvml_vf = ~uint64_t(0), min_cuda_vf = ~uint64_t(0);
-                    bool has_nvml = false;
-                    if (min_mapped_vram(min_nvml_vf, min_cuda_vf, has_nvml)) {
-                        const uint64_t vram_cap = vram_cap_from(min_nvml_vf, min_cuda_vf, has_nvml);
+                    MappedVram vram;
+                    if (min_mapped_vram(vram)) {
+                        const uint64_t vram_cap = vram.pin_limit();
                         track.initial_vram_ok = true;
-                        track.initial_has_nvml = has_nvml;
-                        track.initial_nvml_free = min_nvml_vf;
-                        track.initial_cuda_free = min_cuda_vf;
+                        track.initial_has_nvml = vram.has_nvml;
+                        track.initial_nvml_free = vram.nvml;
+                        track.initial_cuda_free = vram.cuda;
                         track.initial_vram_cap = vram_cap;
                         cur_safe = std::min(cur_safe, vram_cap);
                         track.budget_known = true;
@@ -522,7 +509,6 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         track.initial_budget = 0;
                     }
                 } else {
-                    (void) vram_cap_from;
                     track.budget_known = known;
                     track.initial_budget = cur_safe;
                 }
@@ -540,9 +526,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 if (data_ != nullptr) {
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
-                        uint64_t post_nvml = ~uint64_t(0), post_cuda = ~uint64_t(0);
-                        bool post_has_nvml = false;
-                        post_ok = min_mapped_vram(post_nvml, post_cuda, post_has_nvml);
+                        MappedVram after;
+                        post_ok = min_mapped_vram(after);
                     }
                     if (!post_ok) {
                         vmm::free_host(data_, capacity_);
@@ -551,10 +536,9 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         vmm_capped_ = true;
                         track.budget_known = true;
                         if constexpr (platform::kBoundHostRegistration) {
-                            uint64_t rb_nvml = ~uint64_t(0), rb_cuda = ~uint64_t(0);
-                            bool rb_has_nvml = false;
-                            if (min_mapped_vram(rb_nvml, rb_cuda, rb_has_nvml)) {
-                                const uint64_t rb_cap = vram_cap_from(rb_nvml, rb_cuda, rb_has_nvml);
+                            MappedVram vram;
+                            if (min_mapped_vram(vram)) {
+                                const uint64_t rb_cap = vram.pin_limit();
                                 track.initial_budget = std::min<uint64_t>(track.pinned, rb_cap);
                                 basalt::log::warn(
                                     "RAM allocation",
