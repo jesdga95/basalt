@@ -12,6 +12,7 @@ import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+from serve.adapted import base_of, on_replica
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
@@ -31,7 +32,7 @@ from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 
@@ -82,10 +83,7 @@ OWN_PAGE_ROUTES = {
     "/v1/cache/clear": "the conversation cache can be emptied",
     "/api/salty/propose": "a config change can be proposed",
     "/api/salty/save": "the config can be changed",
-    "/api/config/read": "the config can be read",
-    "/api/config/check": "a config can be checked",
-    "/api/config/merge": "a config edit can be merged",
-    "/api/config/save": "the config can be changed",
+    **CONFIG_ROUTES,
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -110,8 +108,7 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
-    "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
-    "/api/config/merge", "/api/config/save",
+    "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -122,6 +119,8 @@ BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/re
 def _serves(path: str, surface) -> bool:
     """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
     routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
+    if (path == "/api/config" or path.startswith("/api/config/")) and path not in CONFIG_ROUTES:
+        return False
     if surface is None or path in BOTH_PATHS:
         return True
     web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
@@ -254,13 +253,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
             prefix = ""
-            if live is not None and not live.session and self.svc in router.pools:
+            if live is not None and not live.session and base_of(self.svc) in router.pools:
                 if messages is None:
                     prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
                 else:
                     # Each message has its own boundary so adding turns preserves the earlier prefix.
-                    chunks = ["chat\n"]
-                    remaining = POOL_PREFIX_CHARS - len(chunks[0])
+                    chunks, remaining = ["chat\n"], POOL_PREFIX_CHARS - len("chat\n")
                     for message in messages:
                         chunk = json.dumps(message, sort_keys=True, ensure_ascii=False)[:remaining] + "\n"
                         chunks.append(chunk)
@@ -284,7 +282,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             self.wfile.flush()
                         except OSError:
                             raise ClientGone from None
-            self.svc = self.turn.replica
+            self.svc = on_replica(self.svc, self.turn.replica)
 
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
@@ -637,7 +635,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     raise ValueError("send a JSON object")
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
-                if path.startswith("/api/config/"):
+                if path in CONFIG_ROUTES:
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
@@ -679,7 +677,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if target is None:
                         self._json(404, {"error": {"message": "model not found"}})
                         return
-                    self.svc = target
+                    self.svc = target = base_of(target)
                     if path in ("/v1/unload", "/models/unload"):
                         result = router.unload(target)
                         if result == "busy":
@@ -790,7 +788,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
-                if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
+                if self.svc is None and router.one_name and isinstance(requested, str) and requested.strip():
                     # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
                     # as Strata and llama.cpp's single-model servers do (#456). The reply names the served model, never
                     # the requested one (below). A missing or blank name stays a 404: a conversation must name its model.

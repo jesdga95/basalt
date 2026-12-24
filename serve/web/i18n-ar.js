@@ -309,6 +309,8 @@ window.BASALT_LOCALES.ar = {
   "cfg.discard": "تجاهل",
   "cfg.edit": "تعديل",
   "cfg.leave": "إغلاق دون حفظ تعديلك؟",
+  "chat.statIn": "إدخال {n}",
+  "chat.statOut": "إخراج {n}",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

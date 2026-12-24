@@ -309,6 +309,8 @@ window.BASALT_LOCALES.fr = {
   "cfg.discard": "Ignorer",
   "cfg.edit": "Modifier",
   "cfg.leave": "Fermer sans enregistrer vos modifications ?",
+  "chat.statIn": "{n} en entrée",
+  "chat.statOut": "{n} en sortie",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

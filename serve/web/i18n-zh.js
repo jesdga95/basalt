@@ -309,6 +309,8 @@ window.BASALT_LOCALES.zh = {
   "cfg.discard": "放弃",
   "cfg.edit": "编辑",
   "cfg.leave": "不保存编辑并关闭吗？",
+  "chat.statIn": "输入 {n}",
+  "chat.statOut": "输出 {n}",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

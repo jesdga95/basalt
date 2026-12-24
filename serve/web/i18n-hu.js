@@ -309,6 +309,8 @@ window.BASALT_LOCALES.hu = {
   "cfg.discard": "Elvetés",
   "cfg.edit": "Szerkesztés",
   "cfg.leave": "Bezárod a módosításaid mentése nélkül?",
+  "chat.statIn": "{n} be",
+  "chat.statOut": "{n} ki",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

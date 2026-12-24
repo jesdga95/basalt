@@ -124,6 +124,18 @@ inline int full_window_rows(int cap, int slots) {
     return even >= 2 && cap % n != 0 ? even + 1 : even;
 }
 
+/// Cuts every group that holds windows of the base model and windows with an adapter in two: a window's graph is one or the
+/// other. Different adapters share a window.
+inline void part_adapted_groups(std::vector<std::vector<size_t>>& groups, const std::vector<bool>& adapted) {
+    for (size_t k = 0; k < groups.size(); ++k) {
+        std::vector<size_t> base, rest;
+        for (const size_t i : groups[k]) (adapted[i] ? rest : base).push_back(i);
+        if (base.empty() || rest.empty()) continue;
+        groups[k] = std::move(base);
+        groups.insert(groups.begin() + (std::ptrdiff_t) ++k, std::move(rest));
+    }
+}
+
 /// The row cap of one job of a split pipeline's continuation (`job_slots` of `total_slots` in flight). A full draft model
 /// gives its job the whole batch: its windows are split over the job's own slots (pipeline_share_slots), not over the
 /// round's. Other models share the batch's rows over the round's slots.
