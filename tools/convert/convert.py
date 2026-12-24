@@ -931,13 +931,9 @@ def main():
                 ap.error("--head goes with a qwen35 checkpoint")
             from_checkpoint(a)
             return
-        if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
-            import checkpoint_qwen35moe as M
-            M.build(a, Job, fingerprint, die)
-            return
-        if checkpoint_model_type(Path(a.checkpoint)) == "clover_moe":
-            import checkpoint_clovermoe as CM
-            CM.build(a, Job, fingerprint, die)
+        if (kind := checkpoint_model_type(Path(a.checkpoint))) in ("qwen3_5_moe", "clover_moe"):
+            import checkpoint_clovermoe, checkpoint_qwen35moe
+            (checkpoint_clovermoe if kind == "clover_moe" else checkpoint_qwen35moe).build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
