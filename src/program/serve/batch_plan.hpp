@@ -327,15 +327,17 @@ private:
 
 /// Two ways to run a round, chosen by what the rounds measured: for each class of running slots the rounds keep a running
 /// mean of the tokens a millisecond of the whole round gave each way (arm 0 and arm 1). An arm holds for
-/// a run of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each
-/// arm is measured kMinSamples times, arm 0 first, then the faster one runs and every kRefreshRuns-th run of the class tries the
-/// other, so the means follow the state; as GroupPolicy's retries, a retry that does not make the retried arm the preferred
-/// one doubles the wait before the next, up to kBackoffMax times, so a near tie does not keep flipping arms. The measured
-/// rate includes the per-round overhead (`overhead_ms`, the command-thread gap between rounds), so a plain round's smaller
-/// token yield per round pays for the extra rounds it needs. A lone slot always takes arm 0.
+/// a run of kRun rounds, whose first kWarm are not counted (the drafter's chain rebuilds its window a row at a time after a
+/// plain run, and the windows also verify the drafts the round before made, or made none); each arm is measured
+/// kMinSamples times, arm 0 first, then the faster one runs and every kRefreshRuns-th run of the class tries the other, so
+/// the means follow the state; as GroupPolicy's retries, a retry that does not make the retried arm the preferred one
+/// doubles the wait before the next, up to kBackoffMax times, so a near tie does not keep flipping arms, and its fresh mean
+/// is only adopted whole when it wins (otherwise it is blended in half so one noisy run does not swing the estimate). The
+/// measured rate includes the per-round overhead (`overhead_ms`, the command-thread gap between rounds), so a plain round's
+/// smaller token yield per round pays for the extra rounds it needs. A lone slot always takes arm 0.
 class RoundArms {
 public:
-    static constexpr int kRun = 4, kMinSamples = 4, kRefreshRuns = 32, kBackoffMax = 8;
+    static constexpr int kRun = 8, kWarm = 2, kMinSamples = 24, kRefreshRuns = 32, kBackoffMax = 8;
     RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
     }
@@ -378,7 +380,7 @@ public:
         if (retry_) {
             retry_acc_all_[key_] += accepted;
             retry_off_all_[key_] += offered;
-            if (run_ == 0) {   // the retry run's warm-up round: its observation is discarded
+            if (run_ < kWarm) {   // the retry run's warm-up rounds: their observations are discarded
                 ++retry_dropped_[key_];
                 return;
             }
@@ -387,7 +389,7 @@ public:
             ++retry_obs_;
             return;
         }
-        if (run_ == 0) {   // a run's first round: its windows verify the drafts the round before made
+        if (run_ < kWarm) {   // a run's warm-up rounds: its chain settles and verifies the drafts made before it
             ++warm_rounds_[key_][arm_];
             return;
         }
@@ -429,18 +431,32 @@ public:
         return out;
     }
 private:
-    static constexpr double kRate = 0.15, kPlainMargin = 0.04;
+    static constexpr double kRate = 0.10, kPlainMargin = 0.04, kRetryMargin = 0.08;
+    /// Which arm is preferred for `drafted` (arm 0) and `plain` (arm 1) at `margin`: plain only when it clearly beats
+    /// drafting, a near tie keeps drafting.
+    static int preferred(double drafted, double plain, double margin) { return plain > drafted * (1.0 + margin) ? 1 : 0; }
     void finish_retry() {
         if (!retry_) return;
-        if (key_ >= 0 && retry_obs_ > 0) {
-            const double fresh = retry_tok_ / retry_ms_;
-            value_[key_][arm_] = fresh;   // the retried arm's fresh mean replaces its old one
-            retry_obs_total_[key_] += retry_obs_;
-            retry_ms_total_[key_] += retry_ms_;
-            // only a retry that makes the retried arm the preferred one earns the short wait again; a near tie (still
-            // behind, or ahead only within the plain margin) backs off like a clear loss so probes do not keep flipping it
-            const int best = value_[key_][1] > value_[key_][0] * (1.0 + kPlainMargin) ? 1 : 0;
-            wait_[key_] = best == arm_ ? kRefreshRuns : std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax);
+        if (key_ >= 0) {
+            if (retry_obs_ > 0) {
+                const double fresh = retry_tok_ / retry_ms_;
+                const double other = value_[key_][1 - arm_];
+                const double drafted = arm_ == 0 ? fresh : other;
+                const double plain = arm_ == 1 ? fresh : other;
+                retry_obs_total_[key_] += retry_obs_;
+                retry_ms_total_[key_] += retry_ms_;
+                // only a retry that clearly makes the retried arm the preferred one adopts its fresh mean whole and earns
+                // the short wait again; a near tie blends it in half and backs off, so probes do not keep flipping arms
+                if (preferred(drafted, plain, kRetryMargin) == arm_) {
+                    value_[key_][arm_] = fresh;
+                    wait_[key_] = kRefreshRuns;
+                } else {
+                    value_[key_][arm_] = 0.5 * value_[key_][arm_] + 0.5 * fresh;
+                    wait_[key_] = std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax);
+                }
+            } else {   // a retry closed before any fresh observation (a lone slot) still backs off its next try
+                wait_[key_] = std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax);
+            }
             due_[key_] = runs_[key_] + wait_[key_];
         }
         retry_ = false;
@@ -451,7 +467,7 @@ private:
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
         // plain rounds (arm 1) must beat drafted ones by kPlainMargin: a near tie (noise on a small edge) keeps drafting
-        const int best = value_[key][1] > value_[key][0] * (1.0 + kPlainMargin) ? 1 : 0;
+        const int best = preferred(value_[key_][0], value_[key_][1], kPlainMargin);
         if (runs_[key] < due_[key]) return best;
         retry_ = true;
         ++retries_[key];

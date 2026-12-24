@@ -589,15 +589,15 @@ int run_batch_plan_test() {
         check(sim(lone, 0.1, 0.9, 1, 64) == 64, "SpecPolicy: a lone slot always drafts");
         basalt::program::serve::SpecPolicy drift;
         sim(drift, 0.28, 0.35, 8, 320);
-        check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
+        check(sim(drift, 0.45, 0.30, 8, 1280) > 1280 / 2, "SpecPolicy: the drafts come back once they pay again");
         basalt::program::serve::SpecPolicy settled;
-        check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+        check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 16 / 2, "SpecPolicy: retries of an arm clearly behind back off");
         basalt::program::serve::SpecPolicy drop;
         bool retried = false;
         for (int i = 0; i < 640 && !retried; ++i) {
             const bool d = drop.draft(4);
             drop.observe(100, 100.0 / (d ? 0.28 : 0.35));
-            retried = i >= 16 && d;
+            retried = i >= 80 && d;
         }
         drop.draft(4);
         drop.observe(100, 100.0 / 0.28);
@@ -707,14 +707,14 @@ int run_batch_plan_test() {
                   s.find("win=32/0") != std::string::npos && s.find("acc=16/0") != std::string::npos &&
                   s.find("off=24/0") != std::string::npos && s.find("retry=0/0/0/0/0/0/0/") != std::string::npos,
               "SpecPolicy diagnostics: counts rounds, windows, warm-ups and drafts per slot class and arm");
-        // Plain rounds clearly faster; the first retry run (drafted arm) lasts kRun rounds: 3 fresh observations and
-        // its warm-up observation discarded, replacing the stale mean
+        // Plain rounds clearly faster; the first retry run (drafted arm) lasts kRun rounds: 6 fresh observations and
+        // its 2 warm-up observations discarded, replacing the stale mean
         SpecPolicy r;
         bool retry_seen = false;
         for (int i = 0; i < 1000 && !retry_seen; ++i) {
             const bool d = r.draft(4);
             r.observe(100, 100.0 / (d ? 0.28 : 0.35), d ? 3 : 0, d ? 2 : 0);
-            retry_seen = r.describe().find("retry=1/4/16/3/1/8/12/") != std::string::npos;
+            retry_seen = r.describe().find("retry=1/8/32/6/2/16/24/") != std::string::npos;
         }
         check(retry_seen, "SpecPolicy diagnostics: retry cost counts rounds, windows, fresh observations, discarded warm-up and drafts");
         // A second slot class keeps its own counters and retry accounting

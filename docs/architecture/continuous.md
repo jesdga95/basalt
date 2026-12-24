@@ -182,15 +182,17 @@ change the read's bits. They only advertise the alone grid on one card when the 
 hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
 one-part behavior.
 
-Models that declare `adaptive_drafting()` (Qwen4 / Flash-Next, DeepSeek-V4.1-Flash) weigh whole drafted rounds against
-plain rounds from their measured tokens/ms: `SpecPolicy` toggles drafting per slot-count class (2 through 15 each keep
+A model that declares `adaptive_drafting()` weighs whole drafted rounds against plain rounds from their measured tokens/ms
+(no built-in model enables it yet: a drafter's chain needs to rebuild after plain rounds before probing it again is fair);
+`SpecPolicy` toggles drafting per slot-count class (2 through 15 each keep
 their own measured rounds; 16 and more share the last class), and a round without drafts keeps one row a slot and launches
-no drafter (the first round back is the policy's warm-up). Plain rounds must clearly beat drafted ones (4% margin) before
+no drafter (the first rounds back are the policy's warm-up). Plain rounds must clearly beat drafted ones (4% margin) before
 drafting is turned off; a retry run after the policy backed off is judged on its own fresh mean, so a recovered arm is not
-locked out by an old estimate, and a retry that does not make the retried arm preferred backs off instead of repeating
-every 32 runs, so a near tie does not keep flipping arms. The measured rate includes the command-thread gap before each
-round (the per-round overhead plain rounds need more of), and graph-capture and uncaptured-first-run rounds are left out
-of the measured rates.
+locked out by an old estimate; a retry that does not make the retried arm preferred blends its fresh mean in half and backs
+off instead of repeating every 32 runs, so a near tie does not keep flipping arms. The measured rate includes the
+command-thread gap before each round (the per-round overhead plain rounds need more of), each arm run warms up for two
+rounds while a drafter's chain rebuilds, and graph-capture and uncaptured-first-run rounds are left out of the measured
+rates.
 `--reproducible` keeps the fixed rules, and an adaptive model outside the `measured_rounds()` bandit path leaves a round
 that reads prompt rows on the fixed rule. The engine logs the policy's measured tokens/ms and diagnostic counters under
 `basalt batch`: per slot class and arm (drafted/plain) the rounds, windows, warm-up rounds and draft tokens
