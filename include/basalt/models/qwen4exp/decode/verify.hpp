@@ -159,9 +159,9 @@ public:
     /// head samples on (the last stage's); false with `err` when the memory cannot be had.
     bool reserve_wide_sampler(std::string& err);
     /// A wide list or a logit bias needs every logit: a two-stage head (exact only near the top,
-    /// q6k_vhead, or a Q8_0 head's screened window, q80p_vhead) is run again exactly over the window's T columns, the
+    /// q6k_vhead, or a Q8_0 head's screened window, q80p_vhead) is run again exactly over the window's columns, the
     /// plain kernel's bits.  Other heads, or a window whose head was exact: nothing.
-    bool exact_head_rows(int T, std::string& err);
+    bool exact_head_rows(std::string& err);
     /// Draws row `t` of the window just run again under optional packed allow bitmask `allow_mask` (`n_words` uint32_t
     /// words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the request's logit_bias for this
     /// draw when non-null), keeping penalties, filters and position draw. `pos0` is the window's first position; a

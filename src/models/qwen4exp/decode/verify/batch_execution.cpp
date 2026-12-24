@@ -511,7 +511,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         pen_any = pen_any || pen;
         rows[(size_t) t] = sp;
     }
-    if (exact && !exact_head_rows(S, err)) return false;
+    if (exact && !exact_head_rows(err)) return false;
     const bool any = basalt::models::qwen4exp::draw_slot_rows(head_logits_, (int) n_vocab_, rows, pen_any ? bh_d_ : nullptr,
                                                               pen_any ? bh_len_ : 0, m_out_, cs_);
     if (any && sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
