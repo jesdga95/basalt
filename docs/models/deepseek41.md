@@ -221,6 +221,8 @@ target release. Where the target specifies a mask token or ordered target layers
 that includes a token table must use the same token IDs as the target.
 The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
 all use IQ2_XXS within that stage. The [pack guide](../model-file/deepseek.md#deepseek-pack) explains how to attach a drafter.
+Attachment and rollback lock the single-file pack. If another writer holds the lock, the command exits without
+changing the pack. Check which drafter is attached before retrying.
 
 ### What it costs
 

@@ -15,6 +15,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_experts as CE  # noqa: E402
+import model_file  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
@@ -281,6 +282,83 @@ class ModelFileAppendUndoTest(unittest.TestCase):
         w.add_bytes("dense", payload)
         w.add_bytes("meta", meta)
         w.close()
+
+    def test_overlapping_appends_leave_one_verified_pack(self):
+        winner_data = b"A" * 512
+        for contender_data in (winner_data, b"B" * 512):
+            with self.subTest(identical=contender_data == winner_data), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                pack = t / "model.basalt"
+                base_meta = b'{"v":1}'
+                self._make_pack(pack, b"base weights", base_meta)
+                before = pack.read_bytes()
+                winner_src, contender_src = t / "winner.bin", t / "contender.bin"
+                winner_src.write_bytes(winner_data)
+                contender_src.write_bytes(contender_data)
+                winner_undo, contender_undo = t / "undo-winner", t / "undo-contender"
+                expected_meta = hashlib.sha256(base_meta).digest()
+                write_zeros = model_file._write_zeros
+                overlapped = False
+
+                def overlap(f, size):
+                    nonlocal overlapped
+                    if not overlapped:
+                        overlapped = True
+                        self.assertTrue((winner_undo / "meta.bin").exists())
+                        with self.assertRaisesRegex(BlockingIOError, "another writer"):
+                            append_section(str(pack), "extra", str(contender_src), b'{"v":2}', str(contender_undo),
+                                           expected_meta=expected_meta,
+                                           expected_source=(len(contender_data), hashlib.sha256(contender_data).digest()))
+                        with self.assertRaisesRegex(BlockingIOError, "another writer"):
+                            undo_append(str(pack), str(winner_undo))
+                        self.assertFalse(contender_undo.exists())
+                        self.assertEqual(pack.read_bytes(), before)
+                    write_zeros(f, size)
+
+                winner_meta = b'{"v":2}'
+                with mock.patch.object(model_file, "_write_zeros", side_effect=overlap):
+                    append_section(str(pack), "extra", str(winner_src), winner_meta, str(winner_undo),
+                                   expected_meta=expected_meta,
+                                   expected_source=(len(winner_data), hashlib.sha256(winner_data).digest()))
+
+                self.assertTrue(overlapped)
+                m = ModelFile(str(pack))
+                self.assertCountEqual(m.names(), ("dense", "extra", "meta"))
+                self.assertTrue(all(m.verify(name) for name in m.names()))
+                self.assertEqual(m.read("dense"), b"base weights")
+                self.assertEqual(m.read("extra"), winner_data)
+                self.assertEqual(m.read("meta"), winner_meta)
+                undo_append(str(pack), str(winner_undo))
+                self.assertEqual(pack.read_bytes(), before)
+
+    def test_undo_excludes_other_writers_until_its_final_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src = t / "model.basalt", t / "extra.bin"
+            undo, contender_undo = t / "undo", t / "undo-contender"
+            self._make_pack(pack, b"base weights", b'{"v":1}')
+            before = pack.read_bytes()
+            src.write_bytes(b"new weights")
+            append_section(str(pack), "extra", str(src), b'{"v":2}', str(undo))
+            sync = model_file._sync
+            overlapped = False
+
+            def overlap(f):
+                nonlocal overlapped
+                if not overlapped and pack.stat().st_size == len(before):
+                    overlapped = True
+                    with self.assertRaisesRegex(BlockingIOError, "another writer"):
+                        append_section(str(pack), "other", str(src), b'{"v":3}', str(contender_undo))
+                    with self.assertRaisesRegex(BlockingIOError, "another writer"):
+                        undo_append(str(pack), str(undo))
+                sync(f)
+
+            with mock.patch.object(model_file, "_sync", side_effect=overlap):
+                undo_append(str(pack), str(undo))
+
+            self.assertTrue(overlapped)
+            self.assertFalse(contender_undo.exists())
+            self.assertEqual(pack.read_bytes(), before)
 
     def test_append_mid_copy_failure_truncates_and_stays_appendable(self):
         with tempfile.TemporaryDirectory() as tmp:
