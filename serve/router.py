@@ -100,13 +100,15 @@ class Router(RouterStatus):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
-                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False):
+                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False,
+                 allow_shared: bool = False):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them.
         `max_loaded` is the most models loaded at once; `max_queue` the most requests waiting and `queue_timeout`
-        the longest one waits (0: no limit)."""
+        the longest one waits (0: no limit). `allow_shared` lets loaded models co-reside on one card."""
         self.max_loaded, self.max_queue, self.queue_timeout = max_loaded, max_queue, queue_timeout
+        self.allow_shared = allow_shared               # --co-resident: models may share a card instead of swapping
         self.refused = {"full": 0, "timeout": 0}        # requests the queue limits answered, since start
         self.active: collections.OrderedDict = collections.OrderedDict()   # the loaded models, least recently used first
         self.busy = collections.Counter()               # each model's granted requests that have not left
@@ -178,10 +180,11 @@ class Router(RouterStatus):
                                    *([r.vision_card] if getattr(r, "vision_card", None) is not None else [])])
 
     def _victims(self, svc) -> list:
-        """The loaded models that end before `svc` loads: every one on a card it needs, then while the count is full
-        the least recently used idle ones (a busy one when none is idle, which then drains). Caller holds the lock."""
+        """The loaded models that end before `svc` loads: every one on a card it needs (never with `allow_shared` —
+        there models co-reside on the card), then while the count is full the least recently used idle ones (a busy
+        one when none is idle, which then drains). Caller holds the lock."""
         need = self.cards(svc)
-        out = [s for s in self.active if s is not svc and self.cards(s) & need]
+        out = [] if self.allow_shared else [s for s in self.active if s is not svc and self.cards(s) & need]
         rest = [s for s in self.active if s is not svc and s not in out]
         over = len(rest) + 1 - self.max_loaded
         if over > 0:
