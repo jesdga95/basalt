@@ -29,7 +29,7 @@ struct Device {
     std::vector<std::pair<int64_t, int32_t>> copies;
 };
 
-bool run(Evicted& ev, std::vector<int32_t>& res, int64_t live, Device& d, std::vector<RegrowFill>& fills, std::string& e) {
+bool run(Evicted& ev, std::vector<int32_t>& res, int64_t live, Device& d, RegrowFills& fills, std::string& e) {
     auto choose = [&](int32_t i, int32_t slot, const std::vector<char>& queued) -> int64_t {
         if (slot == 7) return kRefillKeep;
         if (res[(size_t) i] < 0 && !queued[(size_t) i]) return i;
@@ -38,9 +38,11 @@ bool run(Evicted& ev, std::vector<int32_t>& res, int64_t live, Device& d, std::v
             if (res[(size_t) j] < 0 && !queued[(size_t) j]) return j;
         return kRefillDrop;
     };
-    auto queue = [&](int64_t pick, int32_t slot, std::string& err) {
-        if (d.queued++ == d.fail_queue_at) { err = "queue refused"; return false; }
-        d.copies.emplace_back(pick, slot);
+    auto queue = [&](const RegrowFills& picks, std::string& err) {
+        for (const auto& [pick, slot] : picks) {
+            if (d.queued++ == d.fail_queue_at) { err = "queue refused"; return false; }
+            d.copies.emplace_back(pick, slot);
+        }
         return true;
     };
     auto sync = [&](std::string& err) {
@@ -62,7 +64,7 @@ int main() {
         Evicted ev = ev0;
         Device d;
         d.fail_sync = true;
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(!run(ev, res, 8, d, fills, e), "a failed sync fails the refill");
         check(e == "elastic KV: sync failed", "the sync's error is named");
@@ -86,7 +88,7 @@ int main() {
         Evicted ev = ev0;
         Device d;
         d.fail_queue_at = 1;
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(!run(ev, res, 8, d, fills, e), "a failed queue fails the refill");
         check(e == "elastic KV: refilling the cache failed: queue refused", "the queue's error is named");
@@ -97,7 +99,7 @@ int main() {
         std::vector<int32_t> res = {0, kOut, 2, kOut, 1, 3, kOut, kOut};
         Evicted ev = {{2, 4}, {0, 5}, {0, 6}};
         Device d;
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(run(ev, res, 8, d, fills, e), "substitutes refill");
         check(res[1] == 4 && res[3] == 5, "each slot takes a different free expert");
@@ -108,7 +110,7 @@ int main() {
         Evicted ev = {{0, 9}};
         Device d;
         d.fail_sync = true;   // never called
-        std::vector<RegrowFill> fills;
+        RegrowFills fills;
         std::string e;
         check(run(ev, res, 8, d, fills, e) && fills.empty() && ev == Evicted({{0, 9}}) && !regrow_refill_due(ev, 8),
               "an entry past the live count waits for a grow");

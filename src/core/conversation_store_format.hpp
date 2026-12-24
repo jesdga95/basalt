@@ -48,12 +48,12 @@ enum Kind : uint32_t {
 struct Header {
     char magic[8];
     uint32_t version, header_bytes;
-    uint32_t file_kind, cvec;
+    uint32_t file_kind, one;                   // `one`: 1 in every file
     uint64_t identity, key, prefix_key, file_bytes;
     int64_t geometry[18];
     int64_t layer_lo, layer_hi;
     int64_t n_ids, n_imgs, n_checks, n_kv;
-    int64_t block_cells, n_blocks, position;   // a block's index, a state's tokens
+    int64_t block_cells, n_blocks, position;   // a block's index, a state's tokens, a conversation's adapter id
     uint32_t n_sections, pad;
     uint64_t table_offset, table_bytes, hash_offset, hash_count;
     uint64_t table_hash, hashes_hash, header_hash;
@@ -149,9 +149,11 @@ private:
 
 uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<ConversationImageKey>& imgs);
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec);
+// What the hash of a key's tokens starts from: 1 for the base model, else the adapter's id hashed.
+uint64_t adapter_seed(uint64_t adapter);
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
 
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
 
 // the images of `all` that start before `tokens`
 std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
@@ -302,7 +304,7 @@ struct ConversationStore::Entry {
     uint64_t key = 0, bytes = 0, used = 0;
     int64_t mtime = 0;                        ///< last written or read, by any process (the file's write time)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
-    bool cvec = true;
+    uint64_t adapter = 0;
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order

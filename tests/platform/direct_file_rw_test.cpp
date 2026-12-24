@@ -1,8 +1,10 @@
 // tests/platform/direct_file_rw_test.cpp - tests DirectFile::create_rw, write_all, read_all, and mixed async reads.
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -149,6 +151,18 @@ int main() {
         async_ok &= seen[i] && verify_page(rbuf.ptr + i * page, page, seed);
     }
     check(async_ok, "parallel async reads match across low+high offsets");
+
+    // A thread that has waited and now runs without blocking must not keep another thread's completions from it.
+    std::atomic<int> second{-1};
+    std::thread waiter([&] {
+        std::string werr;
+        Completion c{};
+        const bool ok = f.submit(0, rbuf.ptr, page, 1, werr) && f.wait(&c, 1, 2000) == 1 && c.ok && c.tag == 1;
+        second.store(ok ? 1 : 0, std::memory_order_release);
+    });
+    while (second.load(std::memory_order_acquire) < 0) basalt::platform::cpu_relax();
+    waiter.join();
+    check(second.load() == 1, "a wait completes while an earlier waiter spins");
 
     // 3. Overwrite existing pages with write_all, verify via both async submit/wait and sync read_all.
     for (size_t i = 2; i < 6; ++i) fill_page(wbuf.ptr + i * page, page, 5000 + i);

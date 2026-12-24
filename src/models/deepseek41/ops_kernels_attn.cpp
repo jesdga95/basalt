@@ -92,6 +92,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+    adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
     if (n_segs == 1) {
         kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
                   seg[0]->ring_[il], fmt_, br_[0]);
@@ -151,7 +152,13 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (touched(il, At::Qa)) {   // the step comes before the latent's norm
+        kernels::native_mmvq(qa->type, qa->ptr, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
+        adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
+        q_latent_norm(qw, R, qr_, xq2_, stream);
+    } else {
+        q_latent(xq_, qw, R, qr_, xq2_, stream);
+    }
     if (indexing) {
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
@@ -161,7 +168,13 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    if (touched(il, At::Qb)) {   // and before the heads' rotation
+        kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
+        adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
+        rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
+    } else {
+        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    }
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
@@ -217,6 +230,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
     attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
+    adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
     return true;
 }
 
@@ -249,6 +264,12 @@ bool KernelOps::ensure_staging(std::string& err) {
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
+        const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
+        c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);
+        if (cudaMemset(c.d_peer_join, 0, 64) != cudaSuccess) {
+            err = "deepseek41: cannot zero peer join word";
+            return false;
+        }
         c.experts = true;
     }
     ex_xq_ = sc_->ex_xq;
@@ -263,6 +284,7 @@ bool KernelOps::ensure_staging(std::string& err) {
     d_ids_host_ = sc_->d_ids_host;
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
+    d_peer_join_ = sc_->d_peer_join;
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
         (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
@@ -303,6 +325,11 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    for (const auto& peer : t->peers()) {
+        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_)) {
+            basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter enabled", peer->device());
+        }
+    }
     tier_ = t;
     shared.tier = std::move(t);
     return true;

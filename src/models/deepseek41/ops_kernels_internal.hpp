@@ -113,6 +113,8 @@ struct CardScratch {
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
+    int32_t* ad_rows = nullptr;                      // with adapters: each window row's,
+    float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
     bool experts = false;
     bool has_exl3 = false, has_gguf = false, has_v8 = false;
@@ -121,7 +123,9 @@ struct CardScratch {
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
-    uint32_t join_seq = 0;                           // the value it was last armed with
+    uint32_t* d_peer_join = nullptr;                 // on-card completion word signaled via P2P (tail of ex_rows)
+    uint32_t join_seq = 0;                           // the value h_join was last armed with
+    uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
@@ -169,7 +173,7 @@ inline Staging expert_staging(const DsModel& m) {
     if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
     st.xf32 = st.exl3 ? (size_t) rows * (size_t) g.n_embd * sizeof(float) : 0;
-    st.rows = (size_t) routed * g.n_embd * 4;
+    st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
     return st;
 }
 // The staging's device bytes, each buffer at the driver's 2 MiB rounding.
@@ -205,6 +209,7 @@ public:
         }
     }
     size_t cache_bytes(int64_t positions) const override;
+    bool copy_prefix(const LayerOps& from, int64_t positions, void* src_stream, void* dst_stream, std::string& err) override;
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override;
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override;
     size_t turn_bytes() const override;
@@ -217,7 +222,15 @@ public:
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
-        if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        if (tier_) {
+            for (const auto& p : tier_->peers()) {
+                if (p) {
+                    std::string e;
+                    (void) p->finish(nullptr, e);
+                }
+            }
+            tier_->pump(-1, core::ExpertTier::kAllPieces);
+        }
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
@@ -288,6 +301,11 @@ public:
         return shared_impl(il, 1, x, out, stream, err);
     }
     bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
+    void set_adapter(int adapter) override { adapter_ = adapter; }
+    void stage_adapters(std::span<const int32_t> rows, void* stream) override;
+    void adapt_window(int il, At at, const float* x, float* y, int rows, void* stream) override { adapt(il, {{at, y}}, x, rows, 0, stream); }
+    bool adapts_chunk(int il, At at) const override { return adapter_ >= 0 && m_.adapters()->host(place_of(il, at), adapter_) != nullptr; }
+    void adapt_chunk(int il, At at, const float* x, float* y, int64_t rows, void* stream) override;
 
 private:
     /// The rows layer `il`'s caches hold for `positions` positions.
@@ -297,6 +315,10 @@ private:
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;
     }
     bool shared_iws(size_t bytes);
+    /// An adapter of the window's rows changes `at`.
+    bool touched(int il, At at) const { return adapted_ && m_.adapters()->touches(place_of(il, at)); }
+    /// A window's steps on scratch CardScratch::ad_z[region].
+    void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int rows, int region, void* stream);
     bool alloc(void** p, size_t bytes);
     static bool oom(std::string& err);
 
@@ -333,7 +355,7 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
-    uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
+    uint32_t *h_join_ = nullptr, *d_join_ = nullptr, *d_peer_join_ = nullptr;   // weighted-sum join words (mapped host / local VRAM)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
@@ -342,6 +364,8 @@ private:
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;
+    int adapter_ = -1;       // the conversation's
+    bool adapted_ = false;   // the window's rows have adapters
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;

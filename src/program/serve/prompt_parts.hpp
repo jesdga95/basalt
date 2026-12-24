@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -100,6 +101,30 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
             const bool reply = reply_role >= 0 && i + 1 < (int64_t) ids.size() && ids[(size_t) i + 1] == reply_role;
             return i >= min_tokens && !reply ? i : -1;
         }
+    return -1;
+}
+
+/// A short question on the last line of a long first user turn. Only suggest where to save fresh state.
+/// Restore still compares every token of the prefix, including the token that ends the preceding line.
+template <class Bytes>
+int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes) {
+    constexpr int64_t prefix = 384, shortest = 4, longest = 64;
+    if (marker < 0 || turn < prefix + shortest || turn != (int64_t) ids.size() - 1) return -1;
+    bool question = false;
+    for (int64_t i = turn - 1; i >= turn - longest - 1; --i) {
+        const std::string_view text = bytes(ids[(size_t) i]);
+        if (text.empty()) return -1;
+        if (text.find('\n') != std::string_view::npos) {
+            const int64_t split = i + 1;
+            if (!question || text.back() != '\n' || turn - split < shortest) return -1;
+            const auto end = ids.begin() + turn;
+            const auto user = std::find(ids.begin(), end, marker);
+            if (user == end || split - (user - ids.begin()) < prefix) return -1;
+            if (std::find(user + 1, end, marker) != end) return -1;
+            return split;
+        }
+        question |= text.find('?') != std::string_view::npos;
+    }
     return -1;
 }
 
@@ -327,17 +352,17 @@ inline int64_t tail_role_boundary(const std::vector<int64_t>& ids, int64_t turn_
     return turn_at;
 }
 
-/// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's control
-/// vector `cvec`: a checkpoint of a slot that decodes or keeps its conversation (the cells below a checkpoint never
+/// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's
+/// `adapter`: a checkpoint of a slot that decodes or keeps its conversation (the cells below a checkpoint never
 /// change), or with `live_ends` an idle slot's whole conversation. `eligible(slot, ids, imgs)` checks the prompt match
 /// and whether the source can be copied. The first eligible slot wins a tie.
 template <class Slot, class Eligible>
-auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floor, bool live_ends, Eligible eligible) {
+auto slot_start(const std::vector<Slot>& slots, int own, uint64_t adapter, int64_t floor, bool live_ends, Eligible eligible) {
     using Checkpoint = typename std::decay_t<decltype(std::declval<const Slot&>().checks)>::value_type;
     SlotStart<Checkpoint> best;
     for (int b = 0; b < (int) slots.size(); ++b) {
         const Slot& sl = slots[(size_t) b];
-        if (b == own || (!sl.active && !sl.cached) || sl.cvec != cvec) continue;
+        if (b == own || (!sl.active && !sl.cached) || sl.adapter != adapter) continue;
         if (live_ends && !sl.active && (int64_t) sl.ids.size() > std::max(floor, best.tokens) && eligible(b, sl.ids, sl.imgs))
             best = {b, (int64_t) sl.ids.size(), nullptr, &sl.checks};
         for (const Checkpoint& c : sl.checks)

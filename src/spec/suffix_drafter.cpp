@@ -28,6 +28,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::reset() {
     hist_.clear();
+    older_.clear();
     for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
     dirty_.clear();
     used_[0] = used_[1] = 0;
@@ -136,9 +137,16 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
 
 void SuffixDrafter::push(Slot* s, size_t end) {
     if (s == nullptr) return;
-    for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-    s->pos[0] = (uint32_t) end;
-    if (s->n < WAYS) ++s->n;
+    if (s->latest) {
+        if (!s->older) {
+            older_.emplace_back();
+            s->older = (uint32_t) older_.size();
+        }
+        auto& prev = older_[s->older - 1].pos;
+        for (int w = WAYS - 2; w > 0; --w) prev[w] = prev[w - 1];
+        prev[0] = s->latest;
+    }
+    s->latest = (uint32_t) end;
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -171,8 +179,10 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     int best_len = 0;
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;                         // the current suffix itself
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
@@ -256,8 +266,10 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;
             int len = 0;
             while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
@@ -272,22 +284,41 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
 }
 
 // Look for a repeated layout in committed output. At least half the positions must be identical in
-// three successive blocks. Others can repeat over a longer cycle or advance in equal
-// integer steps. Stop at the first unknown piece, including a tokenizer boundary.
+// three successive blocks. Others can repeat over a longer cycle, advance in equal
+// steps or follow a list in the prompt. Stop at the first unknown piece.
 int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<std::string_view(int32_t)>& bytes,
-                                  const std::function<int32_t(std::string_view)>& piece) const {
+                                  const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers) const {
     constexpr int max_stride = 256;   // bound the search independently of context length
     constexpr int max_cycle = 4;
     const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
     if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
     const int32_t* end = hist_.data() + hist_.size();
     if (bytes(end[-1]).empty()) return 0;
-    auto number = [&](int32_t token, uint32_t& value) {
-        const std::string_view s = bytes(token);
-        if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
+    auto number = [](std::string_view s, uint32_t& value) {
+        if (s.empty() || s.front() < '0' || s.front() > '9' || (s.size() > 1 && s.front() == '0')) return false;
         const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
         return r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    // Scan the prompt tail at most once per window. Control tokens separate lists.
+    auto following = [&](const int32_t* col, int stride) -> int32_t {
+        const size_t stop = hist_.size() - generated;
+        int32_t x = -1, y = -1, z = -1, next = -1;
+        for (size_t i = stop - std::min<size_t>(stop, 2048); i < stop; ++i) {
+            const int32_t id = hist_[i];
+            const auto s = bytes(id);
+            if (s.empty()) { x = y = z = -1; continue; }
+            uint32_t value;
+            if (!number(s, value)) continue;
+            if (x == col[-2 * stride] && y == col[-stride] && z == col[0]) {
+                if (next >= 0 && next != id) return -1;
+                next = id;
+            }
+            x = y;
+            y = z;
+            z = id;
+        }
+        return next;
     };
     // Some tokenizers split every decimal digit. Advance a fixed-width counter
     // as one number so a carry can change a previously constant column.
@@ -360,14 +391,20 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
             }
             if (id < 0) {
                 uint32_t a, b, c;
-                if (!number(col[0], a) || !number(col[-stride], b) || !number(col[-2 * stride], c)) break;
+                if (!number(bytes(col[0]), a) || !number(bytes(col[-stride]), b) || !number(bytes(col[-2 * stride]), c)) break;
                 const int64_t step = (int64_t) a - b;
-                if (step != (int64_t) b - c) break;
-                const int64_t next = a + step * (1 + k / stride);
-                if (next < 0 || next > UINT32_MAX) break;
-                char digits[10];
-                const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
-                id = piece({digits, (size_t) (r.ptr - digits)});
+                if (step != (int64_t) b - c) {
+                    if (!prompt_numbers || generated >= hist_.size() || k >= stride ||
+                        stride < LONG_ORDER || stride - changes < 6) break;
+                    prompt_numbers = false;
+                    id = following(col, stride);
+                } else {
+                    const int64_t next = a + step * (1 + k / stride);
+                    if (next < 0 || next > UINT32_MAX) break;
+                    char digits[10];
+                    const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
+                    id = piece({digits, (size_t) (r.ptr - digits)});
+                }
             }
             if (id < 0 || bytes(id).empty()) break;
             out[k] = id;

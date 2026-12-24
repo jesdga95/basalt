@@ -139,16 +139,19 @@ const BTBar = (function () {
     return m.id === ((M && M.engine) || {}).model && (live.state === "reading" || live.state === "generating" || live.queued > 0);
   }
 
+  const startupFailed = () => (M && M.startup && M.startup.failed) || [];
+
   // a model row's two icon buttons, each orange (on) while its state holds, its tooltip the action a click takes: power (loaded:
   // Unload, which asks for its check first; else Load) and sleep (asleep: Wake up; else Sleep, off while not loaded). While the
-  // model serves, Unload and Sleep are off with the reason; while any load or control is in flight, every icon is off
+  // model serves, Unload and Sleep are off with the reason; while any load or control is in flight, every icon is off.
+  // A failed load can be tried again; a model the start-up checks refused can't, so its Load is off
   function rowView(m, v) {
     const st = m.status.value, loaded = st === "loaded", asleep = loaded && !!m.asleep;
     const pend = pending && pending.id === m.id ? pending.path : null, held = !!v.busy, busy = loaded && rowBusy(m, v.live || {});
     const why = busy ? t("models.requestRunningOrQueued") : "";
     const word = (path, label) => pend === path ? ACT()[path][0] : label;
     const power = loaded ? { act: "unrow", on: true, off: held || busy, title: why || word("v1/unload", t("topbar.unload")) }
-      : { act: "rload", on: false, off: held || !(st === "unloaded" || (st === "failed" && !m.status.error)),
+      : { act: "rload", on: false, off: held || !(st === "unloaded" || (st === "failed" && !startupFailed().some(f => f.model === m.id))),
           title: st === "loading" ? t("ui.loading") : word("v1/load", t("ui.load")) };
     // a model parked in RAM wakes through a load, which swaps it in beside the others
     const sleep = asleep ? { act: "rwake", on: true, off: held || busy, title: why || (pend === "v1/load" || pend === "wake" ? ACT().wake[0] : t("topbar.wakeModel")) }
@@ -176,7 +179,7 @@ const BTBar = (function () {
     // asleep while no loaded model is awake: with several loaded the shown one may sleep beside another that serves
     else if (live.state === "asleep" && !models.some(m => m.status.value === "loaded" && !m.asleep)) { word = t("ui.asleep"); s = "idle"; icon = "zzz"; }
     else { word = t("topbar.ready"); s = "online"; icon = "ready"; }   // ready: the outline turns green (the word stays as its label)
-    const refused = (M.startup && M.startup.failed) || [];
+    const refused = startupFailed();
     if (refused.length) tip = refused.map(f => `${f.model}: ${f.error}`).join("\n");
     // two or more loaded (a model parked in RAM is not): the bar counts them instead of naming one
     const n = models.filter(m => m.status.value === "loaded" && m.parked_mib == null).length;

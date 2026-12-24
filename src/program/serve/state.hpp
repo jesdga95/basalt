@@ -240,6 +240,12 @@ public:
     virtual LookupCounts lookup_counts() { return {}; }
     /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
     virtual bool slot_logit_bias() { return false; }
+    /// ModelSession::adapter_id
+    virtual uint64_t adapter_id(const std::string& name, bool& known) { known = name.empty(); return 0; }
+    /// ModelSession::adapter_decode_only
+    virtual bool adapter_decode_only(uint64_t id) const { (void) id; return false; }
+    /// Mounts a checkpoint onto batch slot `b`'s session (for restoring a decode-only slot's neutral prompt snapshot).
+    virtual bool restore_slot_checkpoint(int b, const ConvCheckpoint& c) { (void) b; (void) c; return false; }
     /// The expert map's sample: the 576 cells over all pairs, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -359,7 +365,7 @@ public:
     size_t check_pool{};
     uint64_t check_bytes{};
     uint64_t check_clock{};
-    bool cvec_cached{};
+    uint64_t adapter_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
@@ -420,7 +426,7 @@ public:
         return "auto";
     }
     basalt::core::ConversationFloor disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -439,10 +445,19 @@ public:
                text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
+    bool lookup_prompt_rows = false;
+    bool lookup_full_series = false;
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                      const int32_t* drafts, int count) const {
-        const int k = index.propose_series(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
-                                           [this](std::string_view s) { return text_tokenizer.whole_id(s); });
+                      const int32_t* drafts, int count, bool fields = false) const {
+        const auto bytes = [this](int32_t id) { return token_bytes(id); };
+        int k = index.propose_series(generated, rows - 1, out, bytes,
+                                     [this](std::string_view s) { return text_tokenizer.whole_id(s); }, lookup_prompt_rows);
+        if (!k && fields && lookup_prompt_rows)
+            k = index.propose_fields(generated, rows - 1, out, bytes, [this](std::string_view s, std::vector<int32_t>& ids) {
+                return text_tokenizer.encode_proposal(s, ids) &&
+                       std::all_of(ids.begin(), ids.end(), [this](int32_t id) { return id >= 0 && id < n_vocab; });
+            });
+        if (lookup_full_series && k != rows - 1) return 0;
         if (k > 0 && count > 0 && out[0] != drafts[0]) return 0;
         // Only pay for a larger target shape when the proposal fills it.
         return k == rows - 1 ? k : std::min(k, basalt::spec::DraftPolicy::kMaxT - 1);
@@ -523,7 +538,11 @@ public:
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
-        bool cvec = true;              ///< the control vector setting `ids` were read with
+        uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
+        uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
+        bool decode_only = false;      ///< prompt/checkpoints stay on base; decode_adapter steers decode only
+        std::optional<ConvCheckpoint> neutral_snap;   ///< neutral prompt snapshot at n - 1 restored when slot ends
+        uint64_t active_adapter() const { return decode_only ? decode_adapter : adapter; }
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -654,7 +673,8 @@ public:
     struct SoloBook {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
-        bool live_ok = false, cvec = true;
+        bool live_ok = false;
+        uint64_t adapter = 0;
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
@@ -675,7 +695,7 @@ public:
         }
     }
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
-    bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
+    uint64_t solo_adapter() const { return solo_out != nullptr ? solo_out->adapter : adapter_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted

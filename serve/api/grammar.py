@@ -56,7 +56,8 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format, 
     tool_choice is none); `raw_tools`: the request's tools as received, for strict; `response_format`: the chat
     path's shape ({"type": "json_schema", "json_schema": {...}} or {"type": "json_object"}), None for text.
     A JSON format with tools under tool_choice auto: the answer is tool calls or the JSON value. `parallel` false
-    (parallel_tool_calls: false) limits a reply to one call: the spec says "parallel": false."""
+    (parallel_tool_calls: false, on Messages tool_choice.disable_parallel_tool_use: true) limits a reply to one call:
+    the spec says "parallel": false."""
     answer = None
     kind = response_format.get("type") if isinstance(response_format, dict) else None
     if kind == "json_schema":

@@ -132,6 +132,38 @@ int main() {
     check(z0.flushed == 0 && ok1.flushed == 1 && ok2.flushed == 1, "happy path flushed counts");
     check(h_ok.on.size() == 2 && !h_ok.hist_on, "happy path active list");
 
+    // Shared host staging slot ranges remain disjoint across interleaved batch and history wraps.
+    constexpr int kTestStage = 4;
+    using basalt::models::mistral5::batch_io_slot_offset;
+    using basalt::models::mistral5::kBatchIoPlanes;
+    using basalt::models::mistral5::kHistoryIoPlanes;
+    check(kHistoryIoPlanes == 2 && kBatchIoPlanes >= kHistoryIoPlanes, "history copy stays two planes within slot stride");
+    for (int rows : {1, 16, 64, 128}) {
+        const size_t total = batch_io_slot_offset(kTestStage, rows);
+        struct Range {
+            int slot;
+            size_t begin, end;
+        };
+        std::vector<Range> active(kTestStage);
+        bool have[kTestStage] = {};
+        for (int step = 0; step < 2 * kTestStage; ++step) {
+            const int slot = step % kTestStage;
+            // Interleave history (2 planes), unadapted batch (2 planes), and adapted batch (3 planes).
+            const int planes = (step % 3 == 2) ? kBatchIoPlanes : kHistoryIoPlanes;
+            const size_t begin = batch_io_slot_offset(slot, rows);
+            const size_t end = begin + (size_t) planes * (size_t) rows;
+            check(end <= total, "slot range fits inside allocated staging buffer");
+            for (int other = 0; other < kTestStage; ++other) {
+                if (other == slot || !have[other]) continue;
+                check(end <= active[(size_t) other].begin || active[(size_t) other].end <= begin,
+                      "active staging slot ranges do not overlap across wrap");
+            }
+            if (step >= kTestStage) check(begin == active[(size_t) slot].begin, "wrapped slot reuses its own base offset");
+            active[(size_t) slot] = {slot, begin, end};
+            have[slot] = true;
+        }
+    }
+
     if (g_fail) {
         std::printf("FAILED: %d checks\n", g_fail);
         return 1;

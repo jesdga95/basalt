@@ -122,8 +122,6 @@ struct Drive {
     basalt::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
-    /// The routing trace: written once per layer from the calling thread, so it needs no lock.
-    std::FILE* routing = nullptr;
 };
 /// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
 /// cache and the PCIe share the pool uses for a layer are those of the stage that runs it.

@@ -69,11 +69,11 @@ bool Session::history_flush(std::string& err) {
     const int E = g_.n_embd, rows = q.rows;
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
-    int32_t* io = b.io_h + (size_t) slot * 2 * w.R;
-    std::fill(io, io + 2 * w.R, 0);
+    int32_t* io = b.io_h + batch_io_slot_offset(slot, w.R);
+    std::fill(io, io + (size_t) kHistoryIoPlanes * w.R, 0);
     std::copy(q.tok.begin(), q.tok.end(), io);
     std::copy(q.pos.begin(), q.pos.end(), io + w.R);
-    cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(w.io, io, (size_t) kHistoryIoPlanes * w.R * 4, cudaMemcpyHostToDevice, stream_);
     segs_.clear();
     for (const BatchScratch::History::Item& it : q.items) segs_.push_back({it.s, it.row0, it.rows, (int64_t) q.pos[(size_t) it.row0], 1});
     stage_row_kv(slot, true);   // the MTP block's row table for these rows: each row's own session's cache

@@ -8,7 +8,7 @@ target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
-add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
+add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
   src/models/mistral5/model_tp2.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_tp2.cpp src/models/mistral5/session_tp2_draft.cpp
@@ -17,7 +17,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
+target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
@@ -46,9 +46,17 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_peer_exchange_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_peer_exchange_parity COMMAND mistral5_peer_exchange_parity)
   set_tests_properties(mistral5_peer_exchange_parity PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(mistral5_memory_plan_test tests/models/mistral5/memory_plan_test.cpp
+    src/models/mistral5/memory_plan.cpp src/models/mistral5/places.cpp)
+  target_include_directories(mistral5_memory_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(mistral5_memory_plan_test PRIVATE model adapter_files)
+  basalt_cpu_test(NAME mistral5_memory_plan_test COMMAND mistral5_memory_plan_test)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
   basalt_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
+  add_executable(mistral5_places_test tests/models/mistral5/places_test.cpp)   # the places an adapter may change (CPU)
+  target_link_libraries(mistral5_places_test PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_places COMMAND mistral5_places_test)
   add_executable(mistral5_tp_limits_test src/models/mistral5/tp_limits_test.cpp)
   target_include_directories(mistral5_tp_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME mistral5_tp_limits_test COMMAND mistral5_tp_limits_test)
@@ -69,6 +77,11 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_experts_learn_test PRIVATE warnings)
   basalt_embed_manifest(mistral5_experts_learn_test)
   basalt_cpu_test(NAME mistral5_experts_learn_test COMMAND mistral5_experts_learn_test)
+  add_executable(mistral5_peer_graph_cache_test src/models/mistral5/peer_graph_cache_test.cpp)
+  target_include_directories(mistral5_peer_graph_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mistral5_peer_graph_cache_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_peer_graph_cache_test)
+  basalt_cpu_test(NAME mistral5_peer_graph_cache_test COMMAND mistral5_peer_graph_cache_test)
   add_executable(mistral5_vision_parity src/models/mistral5/vision_parity.cpp)
   target_link_libraries(mistral5_vision_parity PRIVATE model_mistral5)
   add_executable(mistral5_tp2_parity src/models/mistral5/tp2_parity.cpp)
