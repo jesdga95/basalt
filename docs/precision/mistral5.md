@@ -155,19 +155,39 @@ diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` 
 tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
 prose `5.813 → 4.362`.
 
-### Single-GPU TC WY prompt scan and `relu2` `tanh.approx`
+### Single-GPU TC WY prompt scan, `relu2` `tanh.approx`, and weighted elastic copy slots
 
-Scored on all 417 conversations (491,059 assistant rows, `--spec 0`, `--kv fp8`, `--max-context 34000`, top 256,
-2,000 conversation bootstrap resamples; 138 GPU homes + 374 RAM experts per layer):
+Scored across all 417 conversations (`493,592` raw rows, `491,059` scored assistant rows, zero target exclusions for
+PPL, `--max-context 36864 --prompt-cache 0 --spec 0 --kv fp8`, `score_top=256`, `ppl_t=16`, `2,000` paired conversation
+bootstrap resamples against `ref_mistral5_nano_assistant.safetensors` SHA-256
+`d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76` on `Mistral-5-Nano-Preview-MXFP4.basalt` SHA-256
+`a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200`, RTX 5090 32 GB, Linux `sm_120`):
 
-| Build | Mean KLD | Top-1 agreement | PPL ratio |
+- **Active mixed-home placement** (`3ee1e4fb6` vs `0e9bbfa64`, CUDA 13.4; both arms `233` VRAM homes + `279` RAM
+  experts per layer; baseline `532` uniform copy slots (`252/layer`, `86.80%` decode hit rate) → candidate `1,484`
+  weighted copy slots (`286/layer [241..397 weighted]`, `27` prompt `ext_` loans of `1.80 GiB`, `94.00%` decode hit
+  rate); missing reference IDs bounded by row minimum `2,735,457` / `2,737,586`; prompt `2,529.8 → 3,342.5 tok/s`,
+  decode `457.2 → 553.9 tok/s`):
+
+| Metric (mixed-home, 491,059 assistant rows, 417 convs) | Baseline (`3ee1e4fb6`) | Candidate (`0e9bbfa64`) | Paired delta (`B − A`) |
 | --- | ---: | ---: | ---: |
-| Baseline (`main`) | 0.006009 ± 0.000157 | 97.310% ± 0.059% | 1.005326 ± 0.000192 |
-| Single-GPU TC WY + `tanh.approx` | 0.006026 ± 0.000157 | 97.300% ± 0.059% | 1.005256 ± 0.000191 |
+| Mean KLD | `0.006007 ± 0.000161` | `0.006026 ± 0.000159` | `+0.000019 ± 0.000022` (`+0.86σ`) |
+| Top-1 agreement | `97.3013% ± 0.0600%` | `97.3030% ± 0.0598%` | `+0.0016 ± 0.0203 pp` (`+0.08σ`) |
+| PPL / BF16 | `1.005422 ± 0.000200` | `1.005322 ± 0.000197` | `PPL(B)/PPL(A) = 0.999900 ± 0.000095` |
 
-The paired changes over all 417 conversations were +0.000017 ± 0.000021 KLD (0.8σ) and −0.010 ± 0.019 percentage points
-of top-1 agreement (0.5σ); on the 7 long-context conversations (12,530 assistant rows), the paired changes were
-+0.000039 ± 0.000208 KLD and +0.096 ± 0.147 percentage points of top-1 agreement.
+- **Copies-only placement** (`381f15bc4` vs `0e9bbfa64`, CUDA 13.3, 475 W; both arms `512` RAM homes + `285` GPU copies
+  per layer; missing reference IDs bounded by row minimum `2,738,150` / `2,739,599`):
+
+| Metric (copies-only, 491,059 assistant rows, 417 convs) | Baseline (`381f15bc4`) | Candidate (`0e9bbfa64`) | Paired delta (`B − A`) |
+| --- | ---: | ---: | ---: |
+| Mean KLD | `0.006033` | `0.006027` | `−0.000006 ± 0.000014` |
+| Top-1 agreement | `97.2889%` | `97.3066%` | `+0.0177 ± 0.0112 pp` |
+| PPL / BF16 | `1.005416 ± 0.000205` | `1.005387 ± 0.000203` | `PPL(B)/PPL(A) = 0.999971 ± 0.000055` |
+
+All paired deltas are within noise on both active mixed-home and copies-only placements. On a pinned fixed-placement
+control (`--diag-tier-frozen --expert-cache 6272`, `224` VRAM + `288` RAM, 21 smoke conversations / `26,133` assistant
+rows), decode scoring is bit-exact (`Δ KLD = 0.000000`, `Δ top-1 = 0.0000 pp`, `PPL(B)/PPL(A) = 1.000000`,
+`max|Δlogp| = 0`).
 
 ## Reproduce
 
