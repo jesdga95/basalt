@@ -7,6 +7,7 @@
 //   - every column is bitwise the column computed alone, at every width;
 //   - with the first k columns marked discarded (`col_from`), the others keep the full call's bits and the first k
 //     their approximate scores; with every column discarded nothing is written, and the next call is exact again;
+//   - with a `depth`, every row within it of the column's best is exact too and the others keep their bits;
 //   - CUDA Graph capture and repeated replay match eager mx_vhead bit-for-bit;
 //   - with a column stride ld_y > n_out (a vocab shard writing straight into the full logits: a gap after each column,
 //     and the second half of a 2 n_out stride), every column is the contiguous call's bits and nothing outside the
@@ -97,7 +98,10 @@ void dequant_row(const uint8_t* row, int qpr, float* out) {
     }
 }
 
-int level(float w, float sh) { return std::min(3, std::max(0, static_cast<int>(std::floor(w / sh + 2.0f)))); }
+int level(float w, float sh) {
+    if (sh == 0.0f) return 2;   // A rounded-zero step reconstructs every level as zero.
+    return std::min(3, std::max(0, static_cast<int>(std::floor(w / sh + 2.0f))));
+}
 
 // head_proxy.cuh's fit_group<true> on the CPU: the levels and the stored scale.
 float fit_group(const float* w, int* q) {
@@ -512,6 +516,26 @@ int main(int argc, char** argv) {
                 skip_bad += std::memcmp(cbuf.data(), b.data(), cbuf.size() * 4) != 0;
             }
 
+            // To a depth (a min_p list with no top_k): every row within it of the best is exact, by the exact logits and
+            // by the copy's less the margin, and every other row is the full call's or its exact bits.
+            long depth_bad = 0;
+            for (float depth : {7.0f, 12.0f}) {
+                k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s, nullptr, 0, depth);
+                ck(cudaStreamSynchronize(s), "depth");
+                std::vector<float> d(b.size());
+                ck(cudaMemcpy(d.data(), y1, d.size() * 4, cudaMemcpyDeviceToHost), "depth down");
+                for (int c = 0; c < nc; ++c) {
+                    const size_t at = static_cast<size_t>(c) * static_cast<size_t>(rows);
+                    const float best = *std::max_element(&a[at], &a[at] + rows);
+                    const float best_ap = *std::max_element(&approx[at], &approx[at] + rows);
+                    for (size_t i = at; i < at + static_cast<size_t>(rows); ++i) {
+                        const bool exact = std::memcmp(&d[i], &a[i], 4) == 0;
+                        depth_bad += !exact && (a[i] >= best - depth || approx[i] >= best_ap - depth - 11.8f);
+                        depth_bad += !exact && std::memcmp(&d[i], &b[i], 4) != 0;
+                    }
+                }
+            }
+
             // CUDA Graph capture and repeated replay check for nc in {1, 4}.
             long graph_bad = 0;
             if (nc == 1 || nc == 4) {
@@ -523,6 +547,8 @@ int main(int argc, char** argv) {
                 ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph inst");
                 std::vector<float> gbuf(static_cast<size_t>(nc) * static_cast<size_t>(rows));
                 for (int rep = 0; rep < 2; ++rep) {
+                    // Interleave a different grid width with graph replay on the same scratch.
+                    k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc == 1 ? 4 : 1, scratch, s);
                     ck(cudaMemsetAsync(y1, 0, gbuf.size() * 4, s), "graph clear");
                     ck(cudaGraphLaunch(exec, s), "graph launch");
                     ck(cudaStreamSynchronize(s), "graph sync");
@@ -649,19 +675,19 @@ int main(int argc, char** argv) {
             const double u2 = iters > 0 && nc > 8 ? 1e3 * tot[2] / iters : 0.0;
             const bool no_prune = std::strcmp(set, "spread") == 0 && rows >= 4096 && avg_exact >= 0.5 * rows;
             const bool bad = missed || off_cpu || argmax_bad || width_bad || skip_bad || graph_bad || stride_bad ||
-                             split_bad || no_prune;
+                             depth_bad || split_bad || no_prune;
             if (nc > 8) {
                 std::printf(
                     "%-6s T=%-2d  exact=%7.0f (%4.1f%%)  missed=%ld off=%ld argmax=%ld wbad=%ld skip=%ld "
-                    "graph=%ld stride=%ld  mmvq=%6.0f us  vhead=%6.0f us  (8x=%6.0f us)  x%.2f  %s\n",
+                    "graph=%ld stride=%ld depth=%ld  mmvq=%6.0f us  vhead=%6.0f us  (8x=%6.0f us)  x%.2f  %s\n",
                     set, nc, avg_exact, 100.0 * avg_exact / rows, missed, off_cpu, argmax_bad, width_bad,
-                    skip_bad, graph_bad, stride_bad, u0, u1, u2, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
+                    skip_bad, graph_bad, stride_bad, depth_bad, u0, u1, u2, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
             } else {
                 std::printf(
                     "%-6s T=%-2d  exact=%7.0f (%4.1f%%)  missed=%ld off=%ld argmax=%ld wbad=%ld skip=%ld "
-                    "graph=%ld stride=%ld  mmvq=%6.0f us  vhead=%6.0f us  x%.2f  %s\n",
+                    "graph=%ld stride=%ld depth=%ld  mmvq=%6.0f us  vhead=%6.0f us  x%.2f  %s\n",
                     set, nc, avg_exact, 100.0 * avg_exact / rows, missed, off_cpu, argmax_bad, width_bad,
-                    skip_bad, graph_bad, stride_bad, u0, u1, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
+                    skip_bad, graph_bad, stride_bad, depth_bad, u0, u1, u1 > 0.0 ? u0 / u1 : 0.0, bad ? "FAIL" : "OK");
             }
             if (resc_max > 0 || split_bad)
                 std::printf("        split: %ld bad, rescored rows/column %.0f at each shard's cutoff, %.0f at their max\n",
@@ -678,6 +704,30 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "spread") run_set("spread", spread_scale);
     if (only.empty() || only == "flat") run_set("flat", flat_scale);
 
+    // Repack one tile with a zero group, an underflowing group and one where only some trials round to zero.
+    hw[0] = 127;
+    hw[1] = 127 - 26;
+    hw[2] = 127 - 24;
+    std::fill_n(hw.data() + 4, 32, 0);
+    for (int l = 32; l < 96; ++l) hw[4 + l] = f32_to_e4m3_cpu(l & 1 ? -1.f : 1.f);
+    ck(cudaMemcpy(w, hw.data(), kMxBlk, cudaMemcpyHostToDevice), "tiny weights");
+    k::mx_vproxy_pack(w, n_in, 16, proxy, s);
+    ck(cudaStreamSynchronize(s), "tiny pack");
+    ck(cudaMemcpy(hwq.data(), proxy, 32 * 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost), "tiny levels");
+    ck(cudaMemcpy(hsc.data(), static_cast<char*>(proxy) + vq * 32 * 4 * sizeof(uint32_t),
+                  64 * sizeof(__half), cudaMemcpyDeviceToHost), "tiny scales");
+    float dq[128];
+    dequant_row(hw.data(), 1, dq);
+    for (int g = 0; g < 3; ++g) {
+        int q[32];
+        const float sc = fit_group(dq + g * 32, q);
+        bool ok = cp.scale(0, g) == sc && (g < 2 ? sc == 0.f : sc > 0.f);
+        for (int l = 0; l < 32; ++l) ok &= cp.lvl(0, g, l) == q[l] && (g == 2 || q[l] == 2);
+        if (!ok) {
+            std::fprintf(stderr, "tiny proxy group %d differs from CPU or expected zero-step encoding\n", g);
+            fail = 1;
+        }
+    }
     fail |= allmax_pair_test();
     for (int sh = 0; sh < 2 && split_on; ++sh) {
         ck(cudaFree(sscr[sh]), "free shard scratch");

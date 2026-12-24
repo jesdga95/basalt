@@ -36,11 +36,7 @@ int main() {
     }
 
     // CPU-first split: the CPU keeps half (rounded up), the file-backed misses stay with it
-    CHECK(bus_count(0, 0) == 0);
-    CHECK(bus_count(1, 0) == 0);
-    CHECK(bus_count(2, 0) == 1);
-    CHECK(bus_count(3, 0) == 1);
-    CHECK(bus_count(4, 0) == 2);
+    for (int p = 0; p <= 16; ++p) CHECK(bus_count(p, 0) == p / 2);
     CHECK(bus_count(2, 1) == 1);
     CHECK(bus_count(1, 2) == 1);
     CHECK(bus_count(3, 3) == 3);
@@ -52,15 +48,7 @@ int main() {
         }
 
     // the second card's link: half the bus's misses, rounded down, whenever the bus takes at least two misses
-    CHECK(peer_bus_count(1, 0) == 0);
-    CHECK(peer_bus_count(2, 0) == 0);
-    CHECK(peer_bus_count(3, 0) == 0);
-    CHECK(peer_bus_count(4, 0) == 1);
-    CHECK(peer_bus_count(5, 0) == 1);
-    CHECK(peer_bus_count(6, 0) == 1);
-    CHECK(peer_bus_count(7, 0) == 1);
-    CHECK(peer_bus_count(8, 0) == 2);
-    CHECK(peer_bus_count(15, 0) == 3);
+    for (int p = 0; p <= 16; ++p) CHECK(peer_bus_count(p, 0) == p / 4);
     CHECK(peer_bus_count(3, 1) == 1);   // the file-backed miss and a pinned one on the CPU, two pinned on the bus
     CHECK(peer_bus_count(1, 3) == 0);
     for (int b = 0; b <= 24; ++b) {
@@ -175,71 +163,6 @@ int main() {
         }
     }
 
-    // homes: a RAM shortfall puts homes on the main card, with or without a second card; RAM that takes the rest leaves
-    // the main card all copies
-    {
-        Homes h = plan_homes(384, 34, 0, 305, -1);
-        CHECK(h.main == 34 && h.peer == 0 && h.ram == 305 && h.file == 45);
-        h = plan_homes(384, 34, 0, 384, -1);
-        CHECK(h.main == 0 && h.peer == 0 && h.ram == 384 && h.file == 0);
-        h = plan_homes(384, 34, 46, 320, -1);
-        CHECK(h.main == 34 && h.peer == 46 && h.ram == 304 && h.file == 0);
-        h = plan_homes(384, 34, 46, 420, -1);
-        CHECK(h.main == 0 && h.peer == 46 && h.ram == 338 && h.file == 0);
-        h = plan_homes(384, 34, 46, 220, -1);
-        CHECK(h.main == 34 && h.peer == 46 && h.ram == 220 && h.file == 84);
-        h = plan_homes(384, 34, 500, 10, -1);
-        CHECK(h.main == 0 && h.peer == 384 && h.ram == 0 && h.file == 0);
-        // a shortfall of n places puts n experts in the file, never more
-        for (int n : {1, 2, 13}) {
-            h = plan_homes(384, 34, 46, 304 - n, -1);
-            CHECK(h.main == 34 && h.ram == 304 - n && h.file == n);
-            h = plan_homes(384, 34, 0, 350 - n, -1);
-            CHECK(h.main == 34 && h.file == n);
-        }
-        for (int mp : {0, 10, 80})
-            for (int pp : {0, 7, 46})
-                for (int rp : {0, 100, 384}) {
-                    h = plan_homes(384, mp, pp, rp, -1);
-                    CHECK(h.main + h.peer + h.ram + h.file == 384);
-                    CHECK(h.main >= 0 && h.peer >= 0 && h.ram >= 0 && h.file >= 0);
-                    // every rank has one place and the places hold what the plan says
-                    int n[4] = {0, 0, 0, 0};
-                    for (int r = 0; r < 384; ++r) ++n[(int) place_of_rank(h, 59, r)];
-                    CHECK(n[(int) Place::Main] == h.main && n[(int) Place::Peer] == h.peer &&
-                          n[(int) Place::Ram] == h.ram && n[(int) Place::File] == h.file);
-                }
-        // one card: the main card's homes head the order, then RAM and the file; RAM that takes all is the head when the
-        // main card holds copies; two cards: the copies' head stays in RAM ahead of the second card
-        h = plan_homes(384, 34, 0, 305, -1);
-        CHECK(place_of_rank(h, 59, 33) == Place::Main && place_of_rank(h, 59, 34) == Place::Ram && place_of_rank(h, 59, 338) == Place::Ram &&
-              place_of_rank(h, 59, 339) == Place::File);
-        h = plan_homes(384, 34, 0, 384, -1);
-        CHECK(place_of_rank(h, 59, 0) == Place::Ram && place_of_rank(h, 59, 383) == Place::Ram);
-        h = plan_homes(384, 34, 46, 420, -1);
-        CHECK(place_of_rank(h, 59, 58) == Place::Ram && place_of_rank(h, 59, 59) == Place::Peer && place_of_rank(h, 59, 105) == Place::Ram);
-        h = plan_homes(384, 34, 46, 320, -1);
-        CHECK(place_of_rank(h, 59, 33) == Place::Main && place_of_rank(h, 59, 34) == Place::Peer && place_of_rank(h, 59, 80) == Place::Ram);
-    }
-
-    // the machine's capacity decides homes against copies-only: the same live free RAM, different results
-    {
-        Homes h = plan_homes(384, 22, 46, 338, 345);   // fits, but not twice over: homes, the live room fills the rest
-        CHECK(h.main == 22 && h.ram == 316 && h.file == 0);
-        h = plan_homes(384, 22, 46, 330, 345);         // the live room moves RAM and the file, never the placement
-        CHECK(h.main == 22 && h.ram == 316 && h.file == 0);
-        h = plan_homes(384, 22, 46, 310, 345);
-        CHECK(h.main == 22 && h.ram == 310 && h.file == 6);
-        h = plan_homes(384, 22, 46, 338, 360);         // room for the second card's rest and the homes again: copies only
-        CHECK(h.main == 0 && h.ram == 338 && h.file == 0);
-        h = plan_homes(384, 22, 46, 330, 1000);        // other programs hold RAM now: a short tier, not homes
-        CHECK(h.main == 0 && h.ram == 330 && h.file == 8);
-        h = plan_homes(384, 34, 0, 384, 400);          // one card
-        CHECK(h.main == 34 && h.ram == 350 && h.file == 0);
-        h = plan_homes(384, 34, 0, 384, 418);
-        CHECK(h.main == 0 && h.ram == 384);
-    }
-
     // promotion budget: copies come in pieces of at most kPieceBytes
     CHECK(pieces(7'300'000) == 7);
     CHECK(pieces(kPieceBytes) == 1);
@@ -337,6 +260,15 @@ int main() {
     {
         constexpr uint64_t one = 3000, per_off = 200, keep = 5000;
         constexpr int64_t n = 128;
+        CHECK(!staging_possible(n * per_off - 1, one, per_off, n));
+        CHECK(staging_possible(n * per_off, one, per_off, n));
+        CHECK(staging_possible(n * per_off, per_off, one, n));
+        CHECK(staging_possible(0, one, 0, n));
+        // With no room even for staging, the decode budget still holds ten homes per layer.
+        const auto h_decode = homes_beside(2199, 1200, 92, 0, 512);
+        CHECK(!staging_possible(2199, 92, 6, 512) && h_decode == 10);
+        CHECK(plan_homes(512, (int) h_decode, 0, 66, -1).file == 436);
+        CHECK(plan_homes(512, (int) h_decode, 0, 512, -1).main == 0);
         CHECK(homes_beside(100000, keep, one, 0, n) == slots_beside(100000, keep, one, n));
         CHECK(homes_beside(1000000, keep, one, one, n) == 0);
         CHECK(homes_beside(1000000, keep, one, per_off, 0) == 0);

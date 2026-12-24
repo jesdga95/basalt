@@ -111,6 +111,15 @@ int main() {
         CHECK(ok);
         if (ok) {
             CHECK(tier.ram_bytes() == 0);
+            // The shared RAM reserve can raise the opening floor without an external loan.
+            const uint64_t start = tier.free_floor();
+            CHECK(start > ((uint64_t) s.vram_reserve_mib << 20));
+            CHECK(!tier.above_start_floor());
+            tier.set_free_floor((int64_t) (start >> 20) + 1);
+            CHECK(tier.above_start_floor());
+            tier.set_free_floor(-1);
+            CHECK(tier.free_floor() == start);
+            CHECK(!tier.above_start_floor());
             const int64_t full_slots = tier.slots();
             CHECK(full_slots >= (int64_t) kLayers * kSlots && full_slots <= (int64_t) kLayers * 12);
             auto verify_vram = [&](int64_t expect_slots) {
@@ -190,8 +199,22 @@ int main() {
     }
 
     // First use stays on the CPU. A repeat can replace an untouched slot alongside another CPU read.
+    // Shift the pack within the file: both paths must skip the leading bytes, even at a partial last page.
     {
         auto spec = s;
+        constexpr size_t prefix = 3840;
+        const std::string shifted = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_uma_shifted.bin";
+        {
+            std::ofstream f(shifted, std::ios::binary | std::ios::trunc);
+            f.write((const char*) data.data(), prefix);
+            f.write((const char*) data.data(), (std::streamsize) data.size());
+        }
+        spec.path = shifted;
+        spec.fd = platform::open_fd_utf8(shifted);
+        CHECK(spec.fd >= 0);
+        spec.range = core::FileRange(shifted, prefix, data.size());
+        const int layer = kLayers - 1;
+        const auto* expected = data.data() + (size_t) layer * kExperts * blob;
         spec.admit_margin = 2;
         auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
         core::LoadPlan plan;
@@ -206,22 +229,25 @@ int main() {
         // Abandon a CPU-only batch before await_reads(). The next lookup must drain it.
         const int32_t abandoned = kExperts - 3;
         tier.begin_token(1);
-        CHECK(tier.lookup(0, &abandoned, 1, lk, err));
-        CHECK(tier.fetch(0, lk) == 0 && lk.reading[0]);
+        CHECK(tier.lookup(layer, &abandoned, 1, lk, err));
+        CHECK(tier.fetch(layer, lk) == 0 && lk.reading[0]);
         for (int n : {1, 2}) {
             tier.begin_token(1);
-            CHECK(tier.lookup(0, ids, n, lk, err));
-            CHECK(tier.fetch(0, lk) == n - 1);
+            CHECK(tier.lookup(layer, ids, n, lk, err));
+            CHECK(tier.fetch(layer, lk) == n - 1);
             if (n == 2) CHECK(tier.await_fetch(st, err));
-            CHECK(tier.await_reads(err));
-            CHECK(lk.reading[n - 1] && !lk.dev[n - 1] && !tier.locate(0, ids[n - 1]).dev);
-            CHECK(lk.host[n - 1] && !std::memcmp(lk.host[n - 1], data.data() + ids[n - 1] * blob, blob));
+            float input[kDim] = {};
+            CHECK(tier.run_reading_cpu(layer, input, lk, nullptr, nullptr, nullptr, h_rows, err));
+            CHECK(lk.reading[n - 1] && !lk.dev[n - 1] && !tier.locate(layer, ids[n - 1]).dev);
+            CHECK(lk.host[n - 1] && !std::memcmp(lk.host[n - 1], expected + ids[n - 1] * blob, blob));
         }
         CHECK(cudaStreamSynchronize(st) == cudaSuccess);
         std::vector<uint8_t> back(blob);
-        CHECK(lk.dev[0] && !lk.reading[0] && tier.locate(0, ids[0]).dev == lk.dev[0]);
+        CHECK(lk.dev[0] && !lk.reading[0] && tier.locate(layer, ids[0]).dev == lk.dev[0]);
         CHECK(cudaMemcpy(back.data(), lk.dev[0], blob, cudaMemcpyDeviceToHost) == cudaSuccess);
-        CHECK(!std::memcmp(back.data(), data.data() + ids[0] * blob, blob));
+        CHECK(!std::memcmp(back.data(), expected + ids[0] * blob, blob));
+        tier_p.reset();
+        platform::close_fd(spec.fd);
     }
 
     // 2. Frozen placement on UMA direct: fetch() must not evict or modify resident slots.

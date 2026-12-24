@@ -32,11 +32,13 @@ download or any re-quantizing.
 - **EXL3 expert types, no version change:** `experts.layout` v5 types `160 + 2K`
   (K = 1 to 8, 1.5, 2.5, 3.5; [model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them
   refuses such a pack as an expert format it has no kernels for.
-- **`experts.layout` v8 and STQ PAIR1 expert types (`192 + (n - 24) / 2`), no version change:** `# experts v8` stores
+- **`experts.layout` v8 and STQ PAIR1 expert types (`192..212` and `213..216`), no version change:** `# experts v8` stores
   per-expert `(gu_type, d_type, offset, blob_bytes)` records so mixed-rate packs pack each expert tightly in the file
   and RAM tier without padding to the widest expert. STQ PAIR1 trellis experts use type ids `192..212` (`192 + (n - 24) / 2`
-  for even `n` in `24..64`, `1.50` to `4.00` bpw in `0.125`-bpw steps) over the same Hadamard-128 rotated 16 x 16 tile
-  layout as EXL3, with a LUT-free bit-arithmetic codebook (`tools/convert/stq_pack.py`). An engine from before v8 / PAIR1
+  for even `n` in `24..64`, `1.50` to `4.00` bpw in `0.125`-bpw steps) and appended sub-24 type ids `213..216`
+  (`213 + (n - 16) / 2` for even `n` in `16..22`, `1.00` to `1.375` bpw, reusing the `n=24/26` codebook row while leaving
+  `192..212` unchanged) over the same Hadamard-128 rotated 16 x 16 tile layout as EXL3, with a LUT-free bit-arithmetic
+  codebook (`tools/convert/stq_pack.py`). An engine from before v8 / PAIR1 (or before `213..216` for sub-24 packs)
   refuses such a pack.
 - **Dense STQ `PAIR1` (`stq` section and `stq.layout`), no version change:** dense models (Muse Glimmer 1.5) store
   per-projection `STQ_PAIR1` blobs in the `stq` section under type ids `192..212` (`rate_n = 24..64`, 1.50 to 4.00 bpw)

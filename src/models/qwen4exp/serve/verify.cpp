@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
@@ -300,6 +301,18 @@ int Engine::init_verify() {
     if (pipe_batch_on) chains_[1] = Chain{&ver_b, &stages[0]->ver_b};
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (g.adapters != nullptr && (o.batch <= 0 || turns)) {
+        basalt::log::error("basalt serve", "--adapter: no slot fits beside the model, and an adapter needs one (a smaller --max-context)");
+        return 1;
+    }
+    if (g.adapters != nullptr) {
+        const basalt::core::NativeHead& head = n_stages > 1 ? stages.back()->head : native_head;
+        if (g.adapters->touches(head_place(g)) && (!head.loaded() || n_vocab < kVocabRows)) {
+            basalt::log::error("basalt serve", "--adapter: an adapter on the output head needs the model file's own head over its whole vocabulary");
+            return 1;
+        }
+        slot_adapter.assign((size_t) o.batch, -1);
+    }
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
                           o.kv.c_str(), o.batch);

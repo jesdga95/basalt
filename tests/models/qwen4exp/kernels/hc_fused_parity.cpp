@@ -731,6 +731,13 @@ int main(int argc, char** argv) {
                     }
                     {
                         K::PdlScope ps(true);
+                        // Without the residual update, replay a short prefix before the
+                        // full read to force queue and Q8 counter reuse across widths.
+                        if (!cfg.apply && !cfg.router && W > 1) {
+                            for (int rep = 0; rep < 16; ++rep)
+                                K::hc_fused_read(make_args(1 + rep % (W - 1), 0), s);
+                            cudaMemsetAsync(gxq, 0xee, (size_t) W * (wn_embd / 32) * 36, s);
+                        }
                         K::hc_fused_read(make_args(W, 0), s);
                     }
                     if (cudaStreamSynchronize(s) != cudaSuccess) {
