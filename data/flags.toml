@@ -635,6 +635,9 @@ penalty-last-n.doc_in = "temperature"
 seed.flag = {value = "N", type = "sampling", scope = "entry"}
 seed.help = "default seed for requests that leave it out, over the model file's: fix the random draw, an integer"
 seed.doc_in = "temperature"
+no-think-sampling.flag = {value = "KEY=VALUE,...", type = "no-think-sampling", scope = "entry"}
+no-think-sampling.help = "default sampling for a reply with thinking off, over the entry's: comma-separated KEY=VALUE of temperature, top-p, top-k, min-p, presence-penalty, frequency-penalty, repetition-penalty; a request's own fields win (empty = none)"
+no-think-sampling.doc = {type = "string `key=value,...` or an object", default = "unset", text = "Sampling defaults for a request with thinking off, over the entry's `temperature` and the rest. See [sampling](sampling.md#thinking-off)."}
 tfs.flag = {value = "N", type = "sampling"}
 tfs.help = "default tfs for requests that leave it out, over the model file's: tail-free cutoff 0..1 (0 or 1 = off)"
 tfs.doc = {type = "number", default = "the model file's `sampling`, else off", text = "Default for a request that leaves the field out; needs `more-samplers` `on` when it switches the sampler on. Ranges: [sampling](sampling.md)."}
