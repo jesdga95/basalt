@@ -1,9 +1,10 @@
 // src/models/hy4flash/dfly_real.cpp - the drafter's block pass on the real weights against a reference's outputs: the target's last
 // hidden state, the target's KV rows of layers 25, 29, .. and the expected block (vLLM's forward
-// in fp32). usage: hy4flash_dfly_real DIR DFLY.safetensors DENSE.safetensors
+// in fp32). usage: hy4flash_dfly_real DIR DFLY.safetensors HEAD.safetensors [EMBED.safetensors] [stream]
 //        hy4flash_dfly_real --pack PACK.basalt DFLY.safetensors: the pack's dfly section as the loader places it, byte for byte against the file
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/hy4flash/dfly.hpp"
 #include "models/hy4flash/pack.hpp"
@@ -54,10 +55,8 @@ bool open_st(const std::string& path, St& s, const std::string& prefix) {
 
 std::vector<uint8_t> read_at(const std::string& path, uint64_t off, uint64_t n) {
     std::vector<uint8_t> b(n);
-    FILE* f = std::fopen(path.c_str(), "rb");
-    std::fseek(f, (long) off, SEEK_SET);
-    if (std::fread(b.data(), 1, n, f) != n) b.clear();
-    std::fclose(f);
+    std::ifstream f(path, std::ios::binary);
+    if (!f.seekg((std::streamoff) off).read((char*) b.data(), (std::streamsize) n)) b.clear();
     return b;
 }
 
@@ -121,26 +120,41 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s DIR DFLY.safetensors DENSE.safetensors\n       %s --pack PACK DFLY.safetensors\n", argv[0], argv[0]);
+        std::fprintf(stderr, "usage: %s DIR DFLY.safetensors HEAD.safetensors [EMBED.safetensors] [stream]\n"
+                             "       %s --pack PACK DFLY.safetensors\n", argv[0], argv[0]);
         return 2;
     }
     if (std::string(argv[1]) == "--pack") return check_pack(argv[2], argv[3]);
     const std::string dir = argv[1];
     const std::string dfly_path = argv[2];
     const std::string dense_path = argv[3];
-    St dfly, dense;
+    St dfly, dense, embeddings;
     if (!open_st(dfly_path, dfly, "model.dfly_layers.") || !open_st(dense_path, dense, "")) return 1;
+    const bool stream = std::string(argv[argc - 1]) == "stream";
+    const bool split = argc - (int) stream > 4;
+    if (split && !open_st(argv[4], embeddings, "")) return 1;
+    const St& embed = split ? embeddings : dense;
     DflyDims d;
     d.layers = 5; d.vocab = 120832; d.mask_id = 120009; d.rms_eps = 1e-5f; d.rope_base = 1e7f; d.topk = 2048;
     if (dfly.t.count("logit_correction.slot_scale")) d.lc_rank = 128;
     d.kv_layers = d.idx_layers = {25, 29, 33, 37, 41};
     std::string err;
     if (!dfly_check_shapes(dfly.t, d, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    const std::vector<uint64_t> shape = {(uint64_t) d.vocab, (uint64_t) d.E};
+    const auto matrix = [&](const St& file, const char* key) {
+        const auto it = file.t.find(key);
+        return it != file.t.end() && it->second.shape == shape && it->second.bytes == shape[0] * shape[1] * 2;
+    };
+    if (!matrix(dense, "lm_head.weight") || !matrix(embed, "model.embed_tokens.weight")) {
+        std::fprintf(stderr, "expected the target's head and embedding weights in HEAD and optional EMBED\n");
+        return 1;
+    }
     DflyWeights w;
     if (!w.allocate(d, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     for (const DflySpec& s : dfly_specs(d)) {
         const DflyTensor& t = dfly.t.at(s.name);
         const std::vector<uint8_t> raw = read_at(dfly_path, t.offset, t.bytes);
+        if (raw.size() != t.bytes) return 1;
         if (s.f32) {
             std::vector<float> v(raw.size() / 2);
             for (size_t i = 0; i < v.size(); ++i) v[i] = bf(((const uint16_t*) raw.data())[i]);
@@ -156,6 +170,7 @@ int main(int argc, char** argv) {
     void* head = nullptr;   // the head as the engine loads it: BF16 rounded to Q8_0
     {
         const std::vector<uint8_t> raw = read_at(dense_path, hw.offset, hw.bytes);
+        if (raw.size() != hw.bytes) return 1;
         std::vector<uint8_t> q(raw.size() / 2 / 32 * 34);
         basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), raw.size() / 2, q.data());
         cudaMalloc(&head, q.size());
@@ -163,19 +178,23 @@ int main(int argc, char** argv) {
     }
     w.head_q8 = head;
     if (!w.pack_screen(nullptr, err)) { std::printf("%s\n", err.c_str()); return 1; }
-    const DflyTensor& ew = dense.t.at("model.embed_tokens.weight");
+    const DflyTensor& ew = embed.t.at("model.embed_tokens.weight");
     const int E = d.E;
 
     const std::vector<uint8_t> hidb = slurp(dir + "/hid.f32");
     std::vector<uint8_t> anc = slurp(dir + "/anchor.npy");
+    if (anc.size() < 136 || hidb.size() != (size_t) E * 4) return 1;
     const int32_t anchor = (int32_t) *(const int64_t*) (anc.data() + anc.size() - 8);
     std::vector<uint8_t> ids = slurp(dir + "/ids.npy");
+    if (ids.size() < 136 || ids.size() > 128 + 2048 * 8) return 1;
     const int T = (int) ((ids.size() - 128) / 8);
     std::vector<uint8_t> et = slurp(dir + "/exp_tok.npy"), ec = slurp(dir + "/exp_conf.npy");
+    if (et.size() < 136 || et.size() > 128 + (size_t) d.max_drafts() * 8 || ec.size() != et.size()) return 1;
     const int n = (int) (et.size() - 128) / 8;
-    std::vector<float> ez(slurp(dir + "/exp_z.f32").size() / 4);
+    std::vector<float> ez((size_t) d.query_rows(n) * E);
     {
         const std::vector<uint8_t> b = slurp(dir + "/exp_z.f32");
+        if (b.size() != ez.size() * sizeof(float)) return 1;
         std::memcpy(ez.data(), b.data(), b.size());
     }
 
@@ -189,6 +208,7 @@ int main(int argc, char** argv) {
     std::vector<uint16_t*> dkv;
     for (int i = 0; i < 5; ++i) {
         const std::vector<uint8_t> b = slurp(dir + "/kv" + std::to_string(i) + ".u16");
+        if (b.size() < (size_t) T * kDflyRowWidth * 2) return 1;
         uint16_t* p = nullptr;
         cudaMalloc(&p, b.size());
         basalt::core::device_copy(p, b.data(), b.size(), cudaMemcpyHostToDevice);
@@ -197,16 +217,18 @@ int main(int argc, char** argv) {
     DflyRunner::Env env;
     env.w = &w;
     env.embed = [&](int32_t t, float* o) {
-        const std::vector<uint8_t> raw = read_at(dense_path, ew.offset + (uint64_t) t * E * 2, (uint64_t) E * 2);
+        if (t < 0 || t >= d.vocab) return false;
+        const std::vector<uint8_t> raw = read_at(embed.path, ew.offset + (uint64_t) t * E * 2, (uint64_t) E * 2);
+        if (raw.empty()) return false;
         for (int i = 0; i < E; ++i) o[i] = bf(((const uint16_t*) raw.data())[i]);
-        return !raw.empty();
+        return true;
     };
     auto run = DflyRunner::create(env, err);
     if (!run) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     std::vector<const void*> caches(dkv.begin(), dkv.end());
     int bad = 0;
     cudaStream_t st = nullptr;
-    if (argc > 4 && std::string(argv[4]) == "stream") cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);   // as the session's
+    if (stream) cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);   // as the session's
     for (int rep = 0; rep < 3; ++rep) {
         const auto t0 = std::chrono::steady_clock::now();
         if (!run->begin(anchor, T, n, *tap, 0, caches.data(), st, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
@@ -220,9 +242,8 @@ int main(int argc, char** argv) {
         std::printf("block %.2f ms (enqueue), heads %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count(),
                     std::chrono::duration<double, std::milli>(t2 - t1).count());
         std::vector<float> z((size_t) d.query_rows(n) * E);
-        if (ez.size() != z.size()) return 1;
         run->copy_block(z.data(), d.query_rows(n), st);
-        for (int r = 0; r <= n; ++r) {
+        for (int r = 0; r < d.query_rows(n); ++r) {
             double num = 0, den = 0, mx = 0;
             for (int i = 0; i < E; ++i) {
                 const double a = z[(size_t) r * E + i], b = ez[(size_t) r * E + i];
@@ -230,11 +251,16 @@ int main(int argc, char** argv) {
                 den += b * b;
                 mx = std::max(mx, std::fabs(a - b));
             }
-            std::printf("z row %d: relative rms error %.3e, max abs %.3e\n", r, std::sqrt(num / den), mx);
+            if (!std::isfinite(num) || !std::isfinite(den)) return 1;
+            if (den == 0)
+                std::printf("z row %d: zero reference, max abs %.3e\n", r, mx);
+            else
+                std::printf("z row %d: relative rms error %.3e, max abs %.3e\n", r, std::sqrt(num / den), mx);
         }
         for (int j = 0; j < n; ++j) {
             const int64_t want = ((const int64_t*) (et.data() + 128))[j];
             const double wc = ((const double*) (ec.data() + 128))[j];
+            if (!std::isfinite(conf[j]) || !std::isfinite(wc)) return 1;
             std::printf("draft %d: token %d (reference %lld) confidence %.4f (reference %.4f)%s\n", j, tok[j], (long long) want, conf[j], wc,
                         tok[j] == want ? "" : "  DIFFERS");
             bad += tok[j] != want;
