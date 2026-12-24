@@ -326,8 +326,12 @@ const BTBar = (function () {
     else if (a === "hidereq") {
       open = null;
       setRequestsHidden(!requestsHidden());
-      // hiding it while it is on screen sends the bar back to the Console, the way Back would
-      if (requestsHidden() && page === "requests") { history.pushState(null, "", "./"); window.dispatchEvent(new PopStateEvent("popstate")); }
+      // hiding it while it is on screen sends the bar back to the Console, the way Back would; the api-monitor segment,
+      // with or without its trailing slash, comes off and the deployment prefix stays
+      if (requestsHidden() && page === "requests") {
+        history.pushState(null, "", BTShell.consolePath(location.pathname));
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }
       render();
     }
     else if (a === "config") { open = null; render(); BTConfig.open(); }

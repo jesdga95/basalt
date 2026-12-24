@@ -146,11 +146,16 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
 }
 
 // a hidden Requests page: a cold load of its URL lands on the Console, and hiding it while it is on screen sends the bar back
-{
-  const t = boot("/api-monitor", { hidden: true });
-  assert.equal(t.n.console.start, 1);
-  assert.equal(t.n.requests.start, 0);
-  assert.equal(t.loc.pathname, "/", "the URL goes back to the Console");
+assert.equal(BTShell.consolePath("/api-monitor"), "/", "without a prefix and slash");
+assert.equal(BTShell.consolePath("/api-monitor/"), "/", "without a prefix and with a trailing slash");
+assert.equal(BTShell.consolePath("/proxy/api-monitor"), "/proxy/", "the deployment prefix stays, no trailing slash");
+assert.equal(BTShell.consolePath("/proxy/api-monitor/"), "/proxy/", "the deployment prefix stays, trailing slash");
+assert.equal(BTShell.consolePath("/other"), "/other", "any other path is its own Console URL");
+for (const [url, want] of [["/api-monitor", "/"], ["/api-monitor/", "/"], ["/proxy/api-monitor", "/proxy/"], ["/proxy/api-monitor/", "/proxy/"]]) {
+  const t = boot(url, { hidden: true });
+  assert.equal(t.n.console.start, 1, url);
+  assert.equal(t.n.requests.start, 0, url);
+  assert.equal(t.loc.pathname, want, `${url} goes back to the Console`);
   assert.equal(t.els["view-requests"].hidden, true);
 }
 {

@@ -19,7 +19,8 @@ the icons: Chat, Share, the cogwheel and the `...` menu.
 - **`...`:** the server's address, with a copy button, the language, one of the console's languages, and Hide Requests. The
   language choice changes every label, the chat's included, and nothing the model reads. Hide Requests takes the Requests page
   out of the bar and sends it back to the Console; the choice is kept in this browser, and while it is hidden a direct visit to
-  the page's address lands on the Console.
+  the page's address lands on the Console. It only controls navigation in this browser: the Requests page and its data are
+  still served at their address, and the server's access settings (`host`, `api-key`) are what restrict access to them.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
