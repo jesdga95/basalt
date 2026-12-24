@@ -420,7 +420,7 @@ public:
 };
 
 /// Whether a batch round follows SpecPolicy's measured whole-round draft switch: a measured_rounds model's bandit path, or
-/// a model that asks for adaptive drafting (Qwen4/Flash-Next, DeepSeek). Not with --reproducible (fixed
+/// a model whose session asks for adaptive drafting. Not with --reproducible (fixed
 /// rules) nor on a round that also reads prompt rows (its time is not a decode round's).
 inline bool adaptive_draft_round(bool bandits, bool adaptive_model, bool reproducible, bool any_reading) {
     return bandits || (!reproducible && !any_reading && adaptive_model);
