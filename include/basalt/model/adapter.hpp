@@ -12,6 +12,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
@@ -155,6 +156,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
+    int64_t output_remaining = 0;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -235,6 +238,9 @@ public:
     /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
     /// that must not run beside a window (state the windows also use) runs it here.
     virtual void beside_service() {}
+    /// The prompt tokens such a read may take between two rounds of the running slots (beside.hpp). A model whose chunk holds the
+    /// card long for its tokens returns fewer than the default, so that the slots do not wait for it.
+    virtual int64_t beside_step_tokens() const { return kStepTokens; }
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }

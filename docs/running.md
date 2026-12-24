@@ -435,6 +435,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 identical embeddings. All of them read the projector in place from the model file's `vision/mmproj` section. The text can still
 differ between modes: the sidecar's VRAM cost shrinks the expert cache, and which experts run on the GPU or the CPU shifts the
 last bits of the logits, so a greedy answer can fork after some tokens (`dynamic` does the same with a different cache size).
+The Qwen models read a picture's transparent pixels over white.
 
 | Mode | Encoder runs | VRAM cost | Fresh-image latency |
 | --- | --- | --- | --- |

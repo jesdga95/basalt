@@ -782,7 +782,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.deepEqual(items, [["Alpha", "", false], ["Beta", ' aria-label="Beta, Asleep"', true]],
       "the loaded models, the asleep one marked by the sleep icon and named asleep; not parked or unloaded");
     assert.doesNotMatch(pk.innerHTML, />Asleep</, "no asleep text under the name");
-    assert.match(pk.innerHTML, /aria-checked="true" data-pm="Alpha"/);
+    assert.match(pk.innerHTML, /title="Alpha" aria-checked="true" data-pm="Alpha"/);
+    assert.match(pk.innerHTML, /title="Beta" aria-checked="false" data-pm="Beta"/);
     h.click([], { pm: "Beta" });
     assert.equal(stored(), "Beta", "the pick is kept with the chat");
     assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a pick shuts the menu");

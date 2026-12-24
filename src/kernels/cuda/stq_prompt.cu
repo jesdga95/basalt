@@ -1,9 +1,9 @@
-// src/models/museglimmer/kernels/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path for Muse Glimmer (M = 1..kChunk):
+// src/kernels/cuda/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path (M = 1..kChunk):
 //   - Default prompt mode Mxfp8All: block-scaled MXFP8 (mxf8f6f4) for both Attention and MLP;
 //     Hybrid (FP16 Attention + MXFP8 MLP) and Fp16 (FP16->FP32 reference) are retained for parity tests.
 //   - Fused FP32 RMS norm + gate/up Hadamard-128 + FP16 block scaling (Fp16 path).
 //   - Row-invariant across M, chunk splits, and multi-GPU splits with zero persistent weight dequantization buffer.
-#include "basalt/models/museglimmer/stq_dense.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
@@ -17,7 +17,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::museglimmer {
+namespace basalt::kernels {
 namespace {
 
 namespace bk = basalt::kernels;
@@ -25,7 +25,7 @@ using namespace stq_detail;
 
 void check_cuda(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
@@ -156,8 +156,8 @@ __global__ void __launch_bounds__(kNormThreads) stq_prompt_norm_fp16_in_kernel(
 }
 
 // ---- Stage 2: fused on-the-fly PAIR1 decode + row-invariant FP16 tensor-core GEMM (64 rows x 128 tokens/CTA) ---------
-// ACC_F16 = false: FP16->FP32 exact block accum; ACC_F16 = true: 2x GeForce sm_120 rate FP16->FP16 per-128-K-block
-// partial accum folded into FP32 outer accum (overflow-proof because split128_hi_t scales amax <= 64).
+// ACC_F16 = false: FP16->FP32 exact block accum; ACC_F16 = true: FP16->FP16 per-128-K-block partial accum
+// folded into FP32 outer accum (overflow-proof because split128_hi_t scales amax <= 64).
 
 struct PromptGemmArgs {
     const uint32_t* w0;
@@ -168,6 +168,8 @@ struct PromptGemmArgs {
     int64_t ld_y;
     int K, M, row0, strip_rows, n, n_mat;
     uint32_t mult, mask0, mask1;
+    // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
+    uint32_t cw_mask, cw_mask1;
 };
 
 constexpr int kPromptWarps = 8;
@@ -177,9 +179,9 @@ struct StaticPromptPolicy {
     using LW = StaticPairWin<N>;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const PromptGemmArgs&) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PromptGemmArgs&,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, af);
+        lw.frag(w, pp.cw_mask, af);
     }
 };
 
@@ -188,9 +190,9 @@ struct DynPromptPolicy {
     using LW = DynPairWin<KIND>;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
     static __device__ __forceinline__ int rate_n(const PromptGemmArgs& a) { return a.n; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PromptGemmArgs& a,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, a.mult, a.mask0, a.mask1, af);
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, pp.cw_mask, af);
     }
 };
 
@@ -208,6 +210,7 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
 
     const int n_tiles = a.strip_rows / 64;
     const int m = (int) bx / n_tiles;
+    const PairParams pp{a.mult, a.mask0, a.mask1, (m == 0) ? a.cw_mask : a.cw_mask1};
     const int block_n = (int) bx % n_tiles;
     const int block_m = (int) by;
     const int kt_n = a.K / 16, nb = a.K / kHad;
@@ -279,12 +282,12 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                         uint32_t w0[LW::NW], af[4];
 #pragma unroll
                         for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
-                        Policy::frag(lw, w0, a, af);
+                        Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816_f16(dh0[g], af, bv[g].x, bv[g].y);
 #pragma unroll
                         for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
-                        Policy::frag(lw, w0, a, af);
+                        Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816_f16(dh1[g], af, bv[g].x, bv[g].y);
                     }
@@ -336,12 +339,12 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                         uint32_t w0[LW::NW], af[4];
 #pragma unroll
                         for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
-                        Policy::frag(lw, w0, a, af);
+                        Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816(dh0[g], af, bv[g].x, bv[g].y);
 #pragma unroll
                         for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
-                        Policy::frag(lw, w0, a, af);
+                        Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816(dh1[g], af, bv[g].x, bv[g].y);
                     }
@@ -440,6 +443,9 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
         throw std::invalid_argument("stq_prompt: shape not divisible by 128");
     if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
         throw std::invalid_argument("stq_prompt: invalid PAIR1 rate_n");
+    if (m.window != 16 && m.window != 18) throw std::invalid_argument("stq_prompt: window must be 16 or 18");
+    if (m.window == 18 && (m.rate_n < 44 || m.rate_n > 64))
+        throw std::invalid_argument("stq_prompt: W18 rate_n outside 44..64");
     if (M < 1 || M > sc.max_rows) throw std::invalid_argument("stq_prompt: M outside 1..max_rows");
 }
 
@@ -479,6 +485,8 @@ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, co
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
+    a.cw_mask = pair_cw_mask(m0.window);
+    a.cw_mask1 = pair_cw_mask(m1 ? m1->window : m0.window);
     return a;
 }
 
@@ -618,4 +626,4 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     check_cuda("stq_prompt_norm_down_out");
 }
 
-}  // namespace basalt::models::museglimmer
+}  // namespace basalt::kernels

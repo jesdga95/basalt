@@ -88,6 +88,23 @@ int main() {
         }
         check(ordered, "only wait on submitted producers, including the return to the main card");
     }
+    {
+        constexpr int64_t p = 65536;
+        check(!share_head_window(8, p, 0, 0) && !share_head_window(8, p, 0, 256) &&
+                  !share_head_window(8, p, 0, 511) && share_head_window(8, p, 0, 512),
+              "a short or unknown reply does not seed a cold mirror");
+        check(!share_head_window(8, p, p / 2 - 1, 256) && share_head_window(8, p, p / 2, 256) &&
+                  share_head_window(8, p, p, 0),
+              "only the missing prefix counts against the reply budget");
+        check(!share_head_window(8, p - 1, 0, 1200) && !share_head_window(1, 4 * p, 4 * p, 1200) &&
+                  !share_head_window(4, 4 * p - 1, 0, 1200) && share_head_window(4, 4 * p, 0, 1200),
+              "sharing keeps the position and width limits");
+        int64_t through = p + 16;
+        through = std::min(through, p + 3);   // rejected tail, then two ordinary rows
+        check(!share_head_window(2, p + 3, through, 8) && share_head_window(6, p + 5, through, 6),
+              "a rewind and a narrow window leave the warm prefix usable");
+    }
+
     split_check(cudaSuccess, "copy");
     try {
         split_check(cudaErrorInvalidValue, "peer copy");
