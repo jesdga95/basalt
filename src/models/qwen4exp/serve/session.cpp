@@ -785,9 +785,7 @@ Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& k
     return e_.slot_restore_cells(b_, kv, positions);
 }
 
-bool Session::copies_cells() const {
-    return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec);
-}
+bool Session::copies_cells() const { return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec); }
 
 bool Session::can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const {
     const auto* f = dynamic_cast<const Session*>(&from);
@@ -894,6 +892,14 @@ int Session::prefill_alone_rows() const {
 int64_t Session::prompt_checkpoint_rows() const {
     if (!e_.stages.empty() || e_.split_ready || e_.xcache.slots() < e_.g.n_layers * e_.g.n_expert) return 0;
     return std::max<int64_t>(e_.o.prompt_cache_every, 0);
+}
+
+// Gate mid-prompt shared-prefix cuts to full expert residency so short tails do not switch routed experts to CPU/MMQ.
+bool Session::shares_prompt_prefixes() const {
+    if (e_.g.n_expert <= 0 || e_.tp.active) return true;
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    return !e_.split_ready && ((int64_t) e_.host_res.size() == experts ? experts_home(e_.host_res, 0, experts)
+        : (e_.stages.empty() && e_.xcache.slots() >= experts && e_.xcache.resident() >= experts));
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are

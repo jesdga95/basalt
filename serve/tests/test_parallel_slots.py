@@ -117,7 +117,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         # the slot holds the prompt and every token fed: all of the reply but its last token. The engine says which
         # slot covers the next turn's prompt, and the pick follows it
         nxt = a + first[:-1] + [10, 11]
-        handle, n = self.engine._hold_prompt(nxt, None)
+        handle, n, _ = self.engine._hold_prompt(nxt, None)
         with self.engine.ctl:
             meet, _ = self.engine._meet(handle, self.engine.gen)
         self.engine._send(f"PFREE {handle}")
@@ -161,7 +161,7 @@ class ParallelSlots(test_parallel.ParallelCase):
             reply.close()
         slot = next(b for b, owner in e.slot_owner.items() if owner == "a")
         host = e.slot_held[slot]  # PMATCH also refreshes the host's idle-slot counts.
-        handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
+        handle, _, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
         try:
             with e.ctl:
                 match, _ = e._meet(handle, e.gen)

@@ -150,6 +150,7 @@ void SessionRuntime::print_info() {
     std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
                 slots.c_str(), resident.c_str());
+    std::printf("INFO prefix_min=%lld\n", (long long) prefix_min());
 }
 
 bool SessionRuntime::prompt_window_ready() {

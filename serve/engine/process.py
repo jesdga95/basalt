@@ -35,6 +35,8 @@ Protocol (one line each):
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
+    With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
+    exact token starts of held prompts, independent of slots and control lines.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
     no active slot can run beside a disk write (the scheduler waits for room, not hung); `BWAIT <slot>` instead of BADM: the KV pool has no
@@ -96,6 +98,7 @@ from serve.engine.process_control import EngineControl
 from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa: F401
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
+from serve.engine.process_prefix import EnginePrefixes
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
 
@@ -138,7 +141,7 @@ def _run_field(name):
                     lambda engine, value: setattr(engine._run, name, value))
 
 
-class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
+class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EnginePrefixes):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
     silence_s = ENGINE_SILENCE_S         # kept across restart()
