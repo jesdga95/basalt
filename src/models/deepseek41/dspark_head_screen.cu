@@ -143,23 +143,18 @@ __device__ __forceinline__ void finalize_screen_thr(ScreenWs* __restrict__ ws, i
             if (lane == 0) ws->thr[s] = gmax > ninf ? (gmax - kDeltaGreedy) : ninf;
             continue;
         }
-        unsigned v[kScreenHist / 32], tot[kScreenHist / 32];
-#pragma unroll
-        for (int i = 0; i < kScreenHist / 32; ++i) v[i] = __ldcg(&ws->hist[s][i * 32 + lane]);
-#pragma unroll
-        for (int i = 0; i < kScreenHist / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
         unsigned run = 0u, row_v = 0u;
         int row = -1;
-#pragma unroll
+#pragma unroll 1
         for (int i = kScreenHist / 32 - 1; i >= 0; --i) {
-            if (row < 0) {
-                if (run + tot[i] >= (unsigned) kScreenKeep) {
-                    row = i;
-                    row_v = v[i];
-                } else {
-                    run += tot[i];
-                }
+            const unsigned vi = __ldcg(&ws->hist[s][i * 32 + lane]);
+            const unsigned tot = __reduce_add_sync(0xffffffffu, vi);
+            if (run + tot >= (unsigned) kScreenKeep) {
+                row = i;
+                row_v = vi;
+                break;
             }
+            run += tot;
         }
         int bin = -1;
         if (row >= 0) {
