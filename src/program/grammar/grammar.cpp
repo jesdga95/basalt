@@ -477,6 +477,9 @@ GrammarState::GrammarState(std::shared_ptr<const Grammar> g, Triggers triggers)
         for (const std::string& p : triggers_.patterns) {
             set->re.emplace_back(p);
             set->src.push_back(p);
+            std::string lp = pattern_literal_prefix(p);
+            if (lp.empty()) set->all_have_prefix = false;
+            set->literal_prefix.push_back(std::move(lp));
             const size_t mb = pattern_max_match_bytes(p);
             set->max_bytes.push_back(mb);
             if (mb == 0) set->all_bounded = false;
