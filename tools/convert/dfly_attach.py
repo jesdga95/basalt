@@ -76,8 +76,14 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
         if text.get(k) is None:
             die(f"the pack's meta.hf_config has no {k}: the pack was made without --hf-dir, or not from Hy4-flash")
     layers = int(text["dfly_num_hidden_layers"])
+    if text.get("dfly_use_mtp_fuse012") is True:
+        text.setdefault("dfly_mtp_fusion", "fuse012")
     logit = bool(text.get("dfly_enable_logit_correction") or text.get("dfly_mtp_fusion") == "fuse012")
     if logit:
+        # As in vLLM, an omitted confidence input flag can be inferred from the
+        # projection width. The shape check below requires hidden + rank (3200).
+        text.setdefault("dfly_enable_hidden_correction", False)
+        text.setdefault("dfly_confidence_head_with_lc", True)
         required = {
             "dfly_mtp_fusion": "fuse012", "dfly_enable_hidden_correction": False, "dfly_enable_logit_correction": True,
             "dfly_sample_from_anchor": True, "dfly_confidence_head_with_lc": True, "dfly_has_own_lm_head": False,
@@ -86,7 +92,7 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
             "hidden_size": 3072, "vocab_size": 120832, "dfly_attn_causal": True, "dfly_enable_ihc": False,
         }
         for key, value in required.items():
-            if text.get(key) != value:
+            if type(text.get(key)) is not type(value) or text[key] != value:
                 die(f"DFly2.1 requires {key}={value!r}; convert without --dfly for a target-only pack")
     elif text.get("dfly_mtp_fusion", "slot0") != "slot0" or text.get("dfly_enable_hidden_correction", True) is not True:
         die("the engine requires DFly2 slot0 fusion with hidden correction")

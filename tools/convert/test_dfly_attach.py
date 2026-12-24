@@ -110,13 +110,22 @@ class DflyAttachTest(unittest.TestCase):
         write()
         rec = dfly_attach.dfly_record(self.st, cfg)
         self.assertEqual((rec["logit_correction_rank"], rec["vocab_size"], len(rec["tensors"])), (128, 120832, 91))
-        for key, value in (("dfly_sample_from_anchor", False), ("dfly_logit_correction_num_slots", 6)):
+        fallback = dict(cfg, dfly_use_mtp_fuse012=True)
+        for key in ("dfly_mtp_fusion", "dfly_enable_hidden_correction", "dfly_confidence_head_with_lc"):
+            del fallback[key]
+        self.assertEqual(dfly_attach.dfly_record(self.st, fallback), rec)
+        self.assertNotIn("dfly_mtp_fusion", fallback)
+        for key, value in (("dfly_sample_from_anchor", False), ("dfly_logit_correction_num_slots", 6),
+                           ("dfly_confidence_head_with_lc", False), ("dfly_enable_hidden_correction", True),
+                           ("dfly_enable_logit_correction", 1), ("dfly_logit_correction_rank", 128.0)):
             with self.assertRaisesRegex(SystemExit, key):
                 dfly_attach.dfly_record(self.st, {**cfg, key: value})
         shapes["confidence_head.proj.weight"] = [1, 3072]
         write()
         with self.assertRaisesRegex(SystemExit, "confidence_head"):
             dfly_attach.dfly_record(self.st, cfg)
+        with self.assertRaisesRegex(SystemExit, "confidence_head"):
+            dfly_attach.dfly_record(self.st, fallback)
 
     def test_a_missing_tensor_a_wrong_dtype_and_a_second_drafter_are_refused(self):
         write_safetensors(self.st, self.names[:-1])
