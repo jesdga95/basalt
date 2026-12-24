@@ -35,6 +35,8 @@ fresh.
   thinking folds into a Thinking row above the answer.
 - **Salty on or off:** the console's assistant (below). Off, a request carries no system message and no tools, only the
   conversation's user and assistant text.
+- **Reply statistics:** when the server reports the prompt size, the line under the reply shows input and output tokens
+  for the last request, alongside the generation rate and time to first token.
 - **The context meter:** `~used / context`, a rough estimate from the characters of the conversation, the draft and, with
   Salty on, his prompt and tools.
 - **Several models loaded:** the header is a menu of them. The chat talks to the one picked while it stays loaded, else the
@@ -190,7 +192,7 @@ read it:
   first token, how much of it went to reading the prompt, the tokens from cache, then the decode rate).
 - **Tools:** the tools the request offered, with their parameters.
 - **Request:** the body as it arrived.
-- **Response:** the JSON body the server replied with; a streamed reply has none, its text is under Read.
+- **Response:** the JSON body the server replied with; a streamed reply has one only if it failed, and its text is under Read.
 
 Keys: `j`/`k` or the arrows step through the list, the number keys pick the view, `c` copies it, `/` filters by id, path or model.
 All, Active and Errors filter the list. The server keeps each model's recent requests in memory until it restarts, long

@@ -219,12 +219,19 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
-    const bool all_devices = !peers_.empty();
+    // the mapping reaches the model's own cards only: an offloaded encoder/drafter card visible after them is no
+    // reader of the RAM tier (mapping a host VMM arena into it pressures its residency for nothing).
+    std::vector<int> host_devices;
+    host_devices.reserve(s_.gpus.cards.size());
+    for (const auto& c : s_.gpus.cards) host_devices.push_back(c.device);
+    const bool scoped = !host_devices.empty();
+    const bool all_devices = scoped ? host_devices.size() > 1 : !peers_.empty();
+    const std::vector<int>* scope = scoped ? &host_devices : nullptr;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }

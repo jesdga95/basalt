@@ -12,6 +12,12 @@ from serve.handler_body import BadBody
 from serve.security import may_save, on_this_machine, own_page
 
 
+CONFIG_ROUTES = {
+    "/api/config/read": "the config can be read",
+    "/api/config/check": "a config can be checked",
+    "/api/config/merge": "a config edit can be merged",
+    "/api/config/save": "the config can be changed",
+}
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
@@ -236,6 +242,8 @@ def page_routes(router, shared):
             if what == "merge":
                 change = (req["target"], req.get("changes"), req.get("remove") is True) if "target" in req else None
                 return self._json(200, editor.merge(req.get("base"), req.get("text"), req.get("picks"), local, change))
+            if what != "save":
+                return self._json(404, {"error": {"message": "not found"}})
             if not local:
                 return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
                                                              "browser on the server's own machine or its private network"}})

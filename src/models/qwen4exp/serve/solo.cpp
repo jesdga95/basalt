@@ -344,7 +344,8 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     // A sampled solo window verifies against the dedicated solo proposal bank.
     // Only draft() writes that bank. The batch graph writes the session's proposal instead.
     // Restrict the default to native WDDM (StayAwake::supported() is false on Linux and WSL2).
-    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported();
+    // A solo miss can still reuse the session-independent graphs between attention calls.
+    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported() && dflash2.solo_batch_ready(sess, pos);
     uint64_t batch_gen = 0;
     if (use_batch_graph) {
         if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))

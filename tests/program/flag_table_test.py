@@ -34,6 +34,11 @@ CASES = [
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
+    ("museglimmer", [], None, "prompt_cache_every=0"),
+    ("museglimmer", ["--prompt-cache-every", "4096"], None, "prompt_cache_every=4096"),
+    ("museglimmer", ["--prompt-cache-every", "2049"], 2, "--prompt-cache-every must be a multiple of 2048"),
+    ("qwen4exp", ["--prompt-cache-every", "2049"], None, "prompt_cache_every=2049"),
+    ("-", ["--prompt-cache-every", "4096"], 2, "unknown argument: --prompt-cache-every"),
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
