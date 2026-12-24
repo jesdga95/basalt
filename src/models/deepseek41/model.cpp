@@ -302,8 +302,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.ring_pieces = prefillp::kRingPieces;
     // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
     if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&
-        core::current_device_integrated() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3))
+        core::current_device_integrated() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3)) {
         s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
+        s.keep_direct = true;
+    }
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;

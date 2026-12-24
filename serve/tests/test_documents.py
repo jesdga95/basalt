@@ -556,6 +556,40 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(DOCX, name="spec.docx"),
                          '<document name="spec.docx">\nSpec\nPort 9473\tfixed\nkey | value\nworkers | 6\n</document>')
 
+    def test_word_text_arrives_once_and_in_place(self):
+        def p(text: str) -> str:
+            return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+        def control(inner: str) -> str:
+            return f"<w:sdt><w:sdtPr/><w:sdtContent>{inner}</w:sdtContent></w:sdt>"
+
+        def table(*rows) -> str:
+            return "<w:tbl>" + "".join(r if r.startswith("<w:sdt>") else f"<w:tr>{r}</w:tr>" for r in rows) + "</w:tbl>"
+
+        def tc(inner: str) -> str:
+            return f"<w:tc>{inner}</w:tc>"
+
+        def box(inner: str) -> str:            # a text box as Word writes it: the drawing, and again for old readers
+            return (f"<w:r><mc:AlternateContent><mc:Choice><w:drawing><w:txbxContent>{inner}</w:txbxContent></w:drawing></mc:Choice>"
+                    f"<mc:Fallback><w:pict><w:txbxContent>{inner}</w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r>")
+        run = "<w:r><w:t>Revenue fell.</w:t></w:r>"
+        for name, body, want in (
+                ("a control", p("a") + control(p("in")) + p("b"), "a\nin\nb"),
+                ("a control in a control, around a table", control(control(table(tc(p("k")) + tc(p("v"))))), "k | v"),
+                ("a control around a row and a cell", table(tc(p("k")) + tc(p("v")), control(f"<w:tr>{control(tc(p('x')))}{tc(p('y'))}</w:tr>")),
+                 "k | v\nx | y"),
+                ("a text box before the paragraph's text", "<w:p>" + box(p("one") + p("two")) + run + "</w:p>", "one\ntwo\nRevenue fell."),
+                ("a text box in a cell", table(tc("<w:p>" + run + box(p("note")) + "</w:p>") + tc(p("z"))), "Revenue fell.\nnote | z"),
+                ("a table in a cell", table(tc(p("outer") + table(tc(p("q1")) + tc(p("10")), tc(p("q2")) + tc(p("20")))) + tc(p("done"))),
+                 "outer q1 10; q2 20 | done"),
+                ("tracked changes", "<w:p><w:del><w:r><w:delText>old</w:delText><w:br/></w:r>" + box(p("gone")) + "</w:del><w:ins><w:r><w:t>new"
+                 "</w:t></w:r></w:ins></w:p><w:p><w:moveFrom><w:r><w:t>moved</w:t></w:r></w:moveFrom></w:p>" + p("b")
+                 + "<w:p><w:moveTo><w:r><w:t>moved</w:t></w:r></w:moveTo></w:p>", "new\n\nb\nmoved")):
+            with self.subTest(name):
+                data = office({"word/document.xml": f'<w:document {W} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+                                                    f"<w:body>{body}</w:body></w:document>"})
+                self.assertEqual(self.read(data, name="d.docx"), f'<document name="d.docx">\n{want}\n</document>')
+
     def test_powerpoint_in_presentation_order(self):
         self.assertEqual(self.read(PPTX, name="deck.pptx"), '<document name="deck.pptx" slides="2">\n[slide 1]\n'
                          'Roadmap\nShip documents\n\n[slide 2]\nSecond in order\n</document>')

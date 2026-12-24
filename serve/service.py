@@ -23,6 +23,7 @@ from serve.service_status import ServiceStatus
 from serve.service_prompt import ServicePrompt, continued_reply
 from serve.service_raw import ServiceRaw
 from serve.service_sleep import ServiceSleep
+from serve.service_stream import ServiceStream
 from serve.service_think import ServiceThink, ThinkWatch, phase_sampling
 from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
@@ -35,8 +36,8 @@ UNOPENED = ("between", "header")
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
-class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn, ServiceFinish, ServiceThink,
-              ServiceSleep, ServiceCore):
+class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStream, ServiceTurn, ServiceFinish,
+              ServiceThink, ServiceSleep, ServiceCore):
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""
         self.pool_gpu = self.gpu_index
@@ -98,6 +99,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         thinking_n = 0                                 # tokens written while thinking
         wrap_up = None                                 # why the server closed the thinking itself: "budget" or "loop"
         answered = False                               # any content or tool event emitted (for block-structured dialects)
+        call_start = None                              # first buffered call in this reply, across passes
         rejected = []                                  # earlier rejected calls and their logprobs, in wire order
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -338,6 +340,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
                                 evs = cut(parser.feed(piece))
+                                if retry_call and call_start is None and parser.state == "call":
+                                    call_start = len(raw_ids) - 1
                                 # A buffered parser can reject a call at the next opener, before EOS. Hold
                                 # that fallback, not the progress text before the first call. A valid call
                                 # commits the whole turn: release earlier rejections before sending it.
@@ -574,7 +578,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     eos_dropped = max(0, (n - n_pass0) - len(seg))
                                     # the note replaces any uncounted EOS with its leading turn marker
                                     max_new -= len(extra) - (eos_dropped if rest_of_ctx else 0)
-                                    prompt = prompt + seg + extra
+                                    # Keep the reasoning and progress, without giving the model the broken calls to copy.
+                                    if rewrite and call_start is not None:
+                                        prompt = ids + raw_ids[:call_start] + extra
+                                    else:
+                                        prompt = prompt + seg + extra
                                     parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
                                     if not rewrite:    # the markup note already closed the thinking block

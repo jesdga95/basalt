@@ -341,7 +341,7 @@ bool Session::init(std::string& err) {
         return false;
     }
     if (!dspark_.init(m_.dspark(), g_, m_.context(), call_rows, sh_->tap, m_.flags().diag_dump,   // DSPARK HOOKS
-                      m_.cache_int8(), err))
+                      m_.drafter_int8(), err))
         return false;
     count_backed();
     if (heat_tally_) sh_->heat_sessions.push_back(this);
