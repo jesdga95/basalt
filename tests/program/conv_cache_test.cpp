@@ -29,6 +29,7 @@ using basalt::program::conv_cache::pool_checkpoints;
 using basalt::program::conv_cache::pool_most;
 using basalt::program::conv_cache::pool_victim;
 using basalt::program::conv_cache::pool_only_fits_roots;
+using basalt::program::conv_cache::slot_checkpoints;
 
 namespace {
 int g_fail = 0;
@@ -151,12 +152,14 @@ int run_conv_cache_test() {
         const uint64_t mib = 1ull << 20;
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 64) == 31, "a 4 GiB pool of 128 MiB checkpoints: 32 fit, one for the save");
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 0) == 6, "one chain: never past --prompt-cache");
-        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 1) == 9, "one slot: the solo chain and slot 0's three, no chain set aside");
-        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 18, "two slots: two chains of --prompt-cache, three per slot");
-        check(pool_most(6, 0) == 6 && pool_most(6, 1) == 9 && pool_most(6, 2) == 18 && pool_most(0, 1) == 0,
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 1) == 12, "one slot: the solo chain and slot 0's six, no chain set aside");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 24, "two slots: two chains of --prompt-cache, six per slot");
+        check(slot_checkpoints(1) == 3 && slot_checkpoints(6) == 6 && slot_checkpoints(12) == 12,
+              "a slot keeps at least three checkpoints, and up to --prompt-cache");
+        check(pool_most(6, 0) == 6 && pool_most(6, 1) == 12 && pool_most(6, 2) == 24 && pool_most(0, 1) == 0,
               "the chains' limit: more slots never hold fewer");
         check(pool_checkpoints(200 * mib, 128 * mib, 6, 8) == 0, "a pool of fewer than two checkpoints: 0");
-        check(pool_checkpoints(0, 0, 6, 4) == 24, "checkpoints of no bytes: the chains' own limit");
+        check(pool_checkpoints(0, 0, 6, 4) == 36, "checkpoints of no bytes: the chains' own limit");
         check(pool_checkpoints(4096 * mib, 128 * mib, 0, 4) == 0, "--prompt-cache 0: none");
     }
     {
