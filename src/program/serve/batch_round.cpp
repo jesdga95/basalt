@@ -797,6 +797,13 @@ bool Runtime::batch_round() {
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (adaptive_spec && !round_cold && round_capture_ms <= 0.0)
         spolicy.observe(round_tokens, round_ms, round_offered, round_accepted);
+    if (adaptive_spec && n_act > 1 && spolicy.used()) {
+        bool any_active = false;
+        for (const BSlot& sl : bs) any_active = any_active || sl.active;
+        if (!any_active)
+            basalt::log::info("basalt batch", "draft policy (requests done): tokens a ms by slot class with drafts and "
+                              "without, round/window/draft counts and retry costs:%s", spolicy.describe().c_str());
+    }
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

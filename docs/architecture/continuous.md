@@ -192,8 +192,8 @@ locked out by an old estimate. Graph-capture and uncaptured-first-run rounds are
 that reads prompt rows on the fixed rule. The engine logs the policy's measured tokens/ms and diagnostic counters under
 `basalt batch`: per slot class and arm (drafted/plain) the rounds, windows, warm-up rounds and draft tokens
 accepted/offered, plus retry runs, retry rounds, retry windows, fresh retry observations, discarded warm-up observations,
-retry draft tokens and fresh retry milliseconds (every 256 multi-slot rounds, when the last active slot ends, and at
-shutdown).
+retry draft tokens and fresh retry milliseconds (every 256 multi-slot rounds, when the round leaves no active slot,
+and at shutdown).
 While a round drafts, a `measured_rounds()` model with non-zero `routed_experts()` has `DraftCost` fit
 `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts across `R` rows, and `R` the batch window's rows) plus
 the drafter pass time and pick draft rows across slots in descending order of acceptance probability while expected tokens
