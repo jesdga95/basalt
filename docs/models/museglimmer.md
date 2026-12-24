@@ -162,9 +162,9 @@ each card holds half the attention heads, KV heads and MLP width, and half of ev
 and the attention's output projection are whole on both. The embedding, head, final norm and drafter stay on the main card, but
 for half of the drafter's MLPs and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB);
 the image encoder runs on the main card. Decode windows run both cards (the drafter's tree is verified over both halves) and
-prompt chunks run two at a time over the sharded W4A4 projections. Partial sums cross as int8 rows with a BF16 scale per 32
-values, a prompt's attention as NVFP4 rows: straight into the other card's memory when CUDA peer access works both ways,
-through page-locked memory otherwise. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
+prompt chunks run two at a time over the sharded W4A4 projections. A decode window's partial sums cross as 10-bit codes, a
+prompt's MLP sums as int8 ones, both with a BF16 scale per 32 values, and a prompt's attention as NVFP4 rows: straight into the
+other card's memory when CUDA peer access works both ways, through page-locked memory otherwise. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
 values (`fp16`, `int8`, `fp8` and
 `nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
 projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query

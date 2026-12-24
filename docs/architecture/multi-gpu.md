@@ -190,7 +190,7 @@ It splits each layer's attention heads, KV heads and MLP width in half (each mus
 on both cards, and gives each card its half of every layer's KV cache. Every sharded projection must be NVFP4 on its tile
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
 multiples of 256 for the prompt products; other shapes are refused. Decode windows (a tree draft's too) launch their kernels
-directly, a layer on both cards at a time, and exchange partial sums as int8 rows with a BF16 scale per 32 values; an exchange
+directly, a layer on both cards at a time, and exchange partial sums as 10-bit codes with a BF16 scale per 32 values; an exchange
 starts while the product that makes its values still runs. Prompts run two chunks at once over the sharded W4A4 projections,
 one computing while the other's rows cross: the attention's heads as the NVFP4 rows its output product reads, for which each
 card holds that whole projection (0.37 GiB more a card), and the MLP's partial sums as int8 rows, in four parts. With CUDA peer
