@@ -295,7 +295,7 @@ print("READY 4096 stop", flush=True)
 for raw in sys.stdin:
     if raw.startswith("ENCV "):
         w = raw.split()
-        if "bad" in w[1]:
+        if "bad.mp4" in w[1]:
             print("ENC ERR FFmpeg cannot open the video: Invalid data found when processing input", flush=True)
         else:
             open(w[2], "wb").write(b"rows")
