@@ -44,6 +44,9 @@ int main() {
     CHECK(hc_read_step(rows, slice, true, true) == rows);
     CHECK(hc_read_step(rows, slice, true, false) == slice);
     CHECK(hc_read_step(rows, slice, false, true) == slice);
+    CHECK(hc_read_step(rows, slice, false, true, 256, 256) == slice);
+    CHECK(hc_read_step(640, 640, false, true, 320, 512) == 640);
+    CHECK(hc_read_step(1024, 640, false, true, 256, 64) == 1024);
     CHECK(hc_read_step(rows, slice, false, false) == slice);
     if (bad) return 1;
     std::printf("prefill_tap_slot_test: ok\n");

@@ -3,10 +3,10 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+#include "sm_count_cache.hpp"
 
 #include <cuda.h>
 
-#include <atomic>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -123,16 +123,19 @@ using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFa
 using Narrow64 = Fp8A8TmaMmaSchedule<64, 64, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
 int device_sm_count() {
-    static std::atomic<int> sms[64];
+    static SmCountCache<> cache;
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return 0;
-    int n = sms[dev].load(std::memory_order_relaxed);
-    if (!n) {
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev].store(n, std::memory_order_relaxed);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
     }
-    return n;
+    return cache.get(dev, [](int d, int& n) {
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    });
 }
 
 template <class Output>
