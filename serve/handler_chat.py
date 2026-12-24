@@ -33,7 +33,7 @@ class ChatRoutes:
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         session = self._session_id(req)
-        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools)
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
@@ -198,7 +198,7 @@ class ChatRoutes:
         tools, names, skipped = responses_api.request_tools(req)
         tools, choice = responses_api.allowed_tool_choice(req.get("tool_choice"), tools, names)
         try:
-            prompt_tools, tools, force = self.svc.chat_tools(choice, tools)
+            prompt_tools, tools, force = self.svc.chat_tools(choice, tools, req.get("tools"))
         except ValueError as e:
             raise ResponsesError(str(e), "tool_choice") from None
         kw = responses_api.template_kwargs(req)
@@ -265,7 +265,7 @@ class ChatRoutes:
     def _anthropic(self, req):
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         session = self._session_id(req)
-        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools)
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs
         kw.update(self.svc.dialect.format_kwargs(response_format))
