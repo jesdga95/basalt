@@ -547,6 +547,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     static const float wait_draft = std::getenv("LAB_WAIT_DRAFT") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_DRAFT")) : 0.f;   // lab: for the drafts' rows (1: they never wait)
     t.wait_draft = wait_draft;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];
+    if (care_fast_ >= 0.0f) t.wait = care_fast_, t.wait_draft = 0.0f, t.care = care_rows_, t.wait_care = care_slow_;
     return t;
 }
 

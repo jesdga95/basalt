@@ -68,6 +68,8 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
 
 /// out[r] = index of the first largest of x[r][0..n) for r < n_rows; `ws` is device scratch of argmax_workspace_bytes().
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);
+/// lab: out[r] = the chance of row r's best token (softmax over its n logits); `out` may be mapped host memory.
+void row_sure(const float* x, int n_rows, int n, float* out, void* stream);
 
 /// *out = index of the first largest of x[0..n); `ws` is device scratch of argmax_workspace_bytes().
 void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream);

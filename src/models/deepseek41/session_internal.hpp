@@ -158,6 +158,18 @@ public:
         }
     };
     model::Result decode_window(const model::DecodeRequest& r) override;
+    /// lab: LAB_LOOK=p: the lossy flags' second look. A row whose best token has less than the chance p is computed once more with its missing
+    /// experts awaited (those from LAB_LOOK_WAIT of its weight on; all without it), before its pick counts: the window's first row at
+    /// once, a later one as the next window's first row. The other rows wait from LAB_WAIT on.
+    static float look_limit();
+    void set_care(uint32_t rows, int64_t pos);   ///< bit r: the window's row r is computed with care; `pos`: the window's first position
+    static const std::vector<std::pair<float, int>>& wait_start();
+    int64_t reply_from_ = -1;     ///< where the reply began: the first window behind a prompt
+    void look_report(bool again);
+    int64_t careful_pos_ = -1;    ///< the next window's first row is that second look
+    float* h_sure_ = nullptr;     ///< [kMaxWindow] mapped: the last window's rows' chances
+    int64_t looks_[5] = {};       ///< windows, their rows, first rows computed again at once, as the next window's first row, rows with care by the drafter's doubt
+    DsparkDraft last_block_;      ///< the drafter's last guesses with their chances
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;

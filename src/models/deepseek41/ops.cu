@@ -178,6 +178,34 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
     k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
+// lab: one block a row; the row's largest value, then the sum of the others' chances against it.
+__global__ void k_row_sure(const float* x, int n, float* out) {
+    __shared__ float s[32];
+    const int r = (int) blockIdx.x, tx = (int) threadIdx.x, nt = (int) blockDim.x, warps = nt / 32;
+    const float* v = x + (size_t) r * n;
+    float m = -INFINITY;
+    for (int i = tx; i < n; i += nt) m = fmaxf(m, v[i]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, o));
+    if (tx % 32 == 0) s[tx / 32] = m;
+    __syncthreads();
+    m = s[0];
+    for (int w = 1; w < warps; ++w) m = fmaxf(m, s[w]);
+    __syncthreads();
+    float z = 0.0f;
+    for (int i = tx; i < n; i += nt) z += expf(v[i] - m);
+    for (int o = 16; o; o >>= 1) z += __shfl_down_sync(0xffffffffu, z, o);
+    if (tx % 32 == 0) s[tx / 32] = z;
+    __syncthreads();
+    if (tx != 0) return;
+    z = 0.0f;
+    for (int w = 0; w < warps; ++w) z += s[w];
+    out[r] = 1.0f / z;
+}
+
+void row_sure(const float* x, int n_rows, int n, float* out, void* stream) {
+    if (n_rows > 0) k_row_sure<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(x, n, out);
+}
+
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
     if (n_rows <= 0) return;
     if (n_rows == 1) {

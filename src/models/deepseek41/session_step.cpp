@@ -532,6 +532,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         head_vstate_.record(false, T);
     }
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+    if (lossy_ && look_limit() > 0.0f) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
     if (T > 1) {
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0)

@@ -118,31 +118,141 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {model::Status::Error, err};
     }
     last_drawn_ = d;
+    last_block_ = d;   // lab
     n = std::min(max_n, d.n);
     std::copy(d.token, d.token + n, ids);
     std::copy(d.conf, d.conf + n, conf);
     return {};
 }
 
+float Session::look_limit() {
+    static const float p = [] { const char* v = std::getenv("LAB_LOOK"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
+    return p;
+}
+
+// LAB_WAIT_START=x:N[,x:N...]: a reply's first N tokens wait from x on (the first pair whose N is not reached yet), the rest from LAB_WAIT on.
+const std::vector<std::pair<float, int>>& Session::wait_start() {
+    static const std::vector<std::pair<float, int>> list = [] {
+        std::vector<std::pair<float, int>> v;
+        for (const char* p = std::getenv("LAB_WAIT_START"); p != nullptr && *p != 0;) {
+            char* end = nullptr;
+            const float x = std::strtof(p, &end);
+            if (*end != ':') break;
+            v.push_back({std::max(1e-6f, x), (int) std::strtol(end + 1, &end, 10)});
+            p = *end == ',' ? end + 1 : nullptr;
+        }
+        return v;
+    }();
+    return list;
+}
+
+void Session::set_care(uint32_t rows, int64_t pos) {
+    static const float usual = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
+    float fast = usual;
+    for (const auto& [x, n] : wait_start())
+        if (pos - reply_from_ < n) { fast = std::min(x, usual); break; }
+    static const float slow = [] { const char* v = std::getenv("LAB_LOOK_WAIT"); return v != nullptr ? std::max(1e-6f, (float) std::atof(v)) : 1e-6f; }();
+    const int was = card_;
+    for (int i = 0; i < nc_; ++i) {
+        set_card(i);
+        if (lossy_) lossy_->set_care(rows, fast, slow);
+    }
+    set_card(was);
+}
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     LossyWindow lossy(*this);
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+    const float limit = lossy_ ? look_limit() : 0.0f;   // lab
+    const bool cares = lossy_ && (limit > 0.0f || !wait_start().empty());
+    if (reply_from_ < 0 || r.pos < reply_from_) reply_from_ = r.pos;
+    const bool again = careful_pos_ == r.pos;
+    careful_pos_ = -1;
+    // LAB_LOOK_GUESS=c: a row behind which the drafter gives its own guess less than the chance c is computed with care at once, when it
+    // is likely enough to be reached (LAB_LOOK_REACH, 0.5)
+    static const float guess = [] { const char* v = std::getenv("LAB_LOOK_GUESS"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
+    static const float reach_from = [] { const char* v = std::getenv("LAB_LOOK_REACH"); return v != nullptr ? (float) std::atof(v) : 0.5f; }();
+    static std::FILE* const log = [] { const char* v = std::getenv("LAB_LOOK_LOG"); return v != nullptr ? std::fopen(v, "w") : nullptr; }();   // a line a pass: position, rows, rows with care, ms, then for each row its best token's chance and the drafter's (-1: none)
+    const DsparkDraft& d = last_block_;
+    uint32_t care = again ? 1u : 0u;
+    int known = 0;   // rows whose next token the drafter guessed
+    if (limit > 0.0f && d.n > 0 && d.pos == r.pos && d.anchor == r.tokens[0]) {
+        float reach = 1.0f;
+        for (int i = 0; i < std::min(r.n_tokens, d.n) && i < 32 && (i == 0 || d.token[i - 1] == r.tokens[i]); ++i, ++known) {
+            if (d.conf[i] < guess && reach >= reach_from && !(care >> i & 1u)) care |= 1u << i, ++looks_[4];
+            reach *= d.conf[i];
+        }
+    }
+    const auto noted = [&](int rows, int64_t pos, std::chrono::steady_clock::time_point t0) {
+        if (log == nullptr || limit <= 0.0f) return;
+        std::fprintf(log, "%lld %d %x %.2f", (long long) pos, rows, care, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        for (int i = 0; i < rows; ++i) std::fprintf(log, " %.4f:%.4f", (double) h_sure_[i], i < known ? (double) d.conf[i] : -1.0);
+        std::fputc('\n', log);
+        std::fflush(log);
+    };
     if (r.row_tokens) {
         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
         if (!prepare_draw(r, err)) return {model::Status::Error, err};
-        if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
+        // a window whose rows all count whatever they say (a prompt's tail) is computed with care as a whole
+        if (r.most_accepted == nullptr && r.n_tokens > 1) care = ~0u;
+        for (;;) {
+            if (cares) set_care(care, r.pos);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
+            noted(r.n_tokens, r.pos, t0);
+            if (limit <= 0.0f || (care & 1u) || h_sure_[0] >= limit) break;
+            care |= 1u;
+            ++looks_[2];
+        }
+        if (limit > 0.0f) {
+            ++looks_[0], looks_[1] += r.n_tokens;
+            for (int i = 1; i < r.n_tokens && r.most_accepted != nullptr; ++i) {
+                if (h_sure_[i] >= limit || (i < 32 && (care >> i & 1u))) continue;
+                *r.most_accepted = i - 1;
+                careful_pos_ = r.pos + i;
+                break;
+            }
+            look_report(again);
+        }
         return {};
     }
     for (int i = 0; i < r.n_tokens; ++i) {
         const bool last = i + 1 == r.n_tokens;
         std::string err;
         if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
-        if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
-            return {model::Status::Error, err};
+        if (r.n_tokens > 1) care = ~0u;
+        for (;;) {
+            if (cares) set_care(care, r.pos);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
+                return {model::Status::Error, err};
+            noted(1, r.pos + i, t0);
+            if (limit <= 0.0f || (care & 1u) || h_sure_[0] >= limit) break;
+            care |= 1u;
+            ++looks_[2];
+        }
+        if (limit > 0.0f) ++looks_[0], ++looks_[1], look_report(again);
     }
     return {};
+}
+
+void Session::look_report(bool again) {
+    looks_[3] += again;
+    static ngram::ReaderStats was;   // the small reads of the n-gram table since the last line
+    if (looks_[0] % 100 == 0) {
+        const ngram::ReaderStats& s = m_.engram_reader().stats();
+        const double n = std::max(1.0, (double) (s.reads - was.reads));
+        basalt::log::info("basalt deepseek41", "lab small reads: %.1f rows a window asked, %.0f%% at hand, %.1f reads, %.2f ms each, the decode waited %.2f ms a window for them",
+                          (double) (s.requests - was.requests) / 100, 100.0 * (double) (s.cache_hits - was.cache_hits) / std::max(1.0, (double) (s.requests - was.requests)),
+                          (double) (s.reads - was.reads) / 100, (s.read_us_sum - was.read_us_sum) / n / 1000, (s.wait_us - was.wait_us) / 100 / 1000);
+        was = s;
+        was.read_us.clear();
+    }
+    if (looks_[0] % 100 == 0)
+        basalt::log::info("basalt deepseek41", "lab look: %lld windows of %lld rows; second looks: %lld at once, %lld as the next window's first row; %lld rows with care by the drafter's doubt",
+                          (long long) looks_[0], (long long) looks_[1], (long long) looks_[2], (long long) looks_[3], (long long) looks_[4]);
 }
 
 bool Session::can_use_vhead(int ncols, bool want_logits) const {

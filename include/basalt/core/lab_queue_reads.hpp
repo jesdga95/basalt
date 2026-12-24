@@ -4,6 +4,7 @@
 
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/lab_small_reads.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
@@ -32,10 +33,25 @@ public:
         int out = 0;
         bool ok = true;
         bool slack = false;         ///< up to 4095 bytes before and after dst are the reader's too (see FileReads::Blob)
+        bool low = false;           ///< nobody waits for it soon: only while no other read is out or asked for (LAB_LEARN_BESIDE)
         bool begun = false;          ///< under the queue's lock: its first piece is out, or about to be
     };
     static std::atomic<int>& blocking() {   ///< reads the decode waits for right now, of every store
         static std::atomic<int> n{0};
+        return n;
+    }
+
+    static std::atomic<int>& needed() {   ///< a layer waits for the drive right now: no low read starts
+        static std::atomic<int> n{0};
+        return n;
+    }
+    static std::atomic<int>& quiet() {   ///< the window's end and the next one's start: its small reads of the n-gram table find the drive idle
+        static std::atomic<int> n{0};
+        return n;
+    }
+    /// LAB_LOW_DEPTH=N: pieces of low reads in flight at once (2): a read that is needed all of a sudden waits behind them
+    static int low_depth() {
+        static const int n = [] { const char* v = std::getenv("LAB_LOW_DEPTH"); return v != nullptr ? std::max(1, std::atoi(v)) : 2; }();
         return n;
     }
 
@@ -78,7 +94,22 @@ public:
         j->first.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> g(mu_);
-            q_.push_back(j);
+            (j->low ? low_ : q_).push_back(j);
+        }
+        cv_.notify_all();
+        file_.wake();
+    }
+    /// A low job is wanted after all: by a layer that waits (`now`: ahead of every other job) or by the look ahead (behind them).
+    void raise(Job* j, bool now) {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (!j->low) return;
+            j->low = false;
+            const auto it = std::find(low_.begin(), low_.end(), j);
+            if (it == low_.end()) return;   // all its pieces are out
+            low_.erase(it);
+            if (now) q_.push_front(j);
+            else q_.push_back(j);
         }
         cv_.notify_all();
         file_.wake();
@@ -88,6 +119,7 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         if (j->state.load(std::memory_order_acquire) != 0 || j->begun) return false;
         q_.erase(std::remove(q_.begin(), q_.end(), j), q_.end());
+        low_.erase(std::remove(low_.begin(), low_.end(), j), low_.end());
         j->state.store(3, std::memory_order_release);
         return true;
     }
@@ -113,6 +145,7 @@ private:
         uint8_t* dst = nullptr;
         uint64_t off = 0;
         bool direct = false;
+        bool low = false;
     };
     void landed(Piece& p, bool ok, const uint8_t* from) {
         if (ok) {
@@ -120,6 +153,7 @@ private:
         } else ok = platform::pread_all(fd_, p.dst, p.copy, p.off);
         Job* j = p.j;
         p.j = nullptr;
+        low_out_ -= p.low;
         j->ok = j->ok && ok;
         if (--j->out > 0 || j->next < j->bytes) return;
         {
@@ -129,10 +163,10 @@ private:
         cv_.notify_all();
     }
     /// The next piece of the job at the head of the queue (the urgent one first); null when nothing may start.
-    Job* pick(int out) {
+    Job* pick(int out, bool& low) {
         std::lock_guard<std::mutex> g(mu_);
         Job* const j = choose(out);
-        if (j != nullptr) j->begun = true;
+        if (j != nullptr) j->begun = true, low = j->low;
         return j;
     }
     Job* choose(int out) {   // under mu_
@@ -142,7 +176,11 @@ private:
                 if (j->first.load(std::memory_order_relaxed) && j->next < j->bytes) return j;
         if (blocking().load(std::memory_order_relaxed) > 0 && out >= std::max(0, beside())) return nullptr;
         while (!q_.empty() && q_.front()->next >= q_.front()->bytes) q_.pop_front();
-        return q_.empty() ? nullptr : q_.front();
+        if (!q_.empty()) return q_.front();
+        while (!low_.empty() && low_.front()->next >= low_.front()->bytes) low_.pop_front();
+        const bool held = low_out_ >= low_depth() || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0 ||
+                          platform::lab_small_reads().load(std::memory_order_relaxed) > 0;
+        return low_.empty() || held ? nullptr : low_.front();
     }
     void run() {
         Piece at[kMost];
@@ -152,13 +190,15 @@ private:
         for (;;) {
             for (int b = 0; b < depth_; ++b) {
                 if (at[b].j != nullptr) continue;
-                Job* j = pick(out);
+                bool low = false;
+                Job* j = pick(out, low);
                 if (j == nullptr) break;
                 const uint64_t lo = j->off + j->next, from = lo / kAlign * kAlign, hi = std::min(from + kPiece, j->off + j->bytes);
                 const uint64_t len = (hi - from + kAlign - 1) / kAlign * kAlign;
                 uint8_t* const to = j->dst + j->next;
                 const bool direct = j->slack && reinterpret_cast<uintptr_t>(to - (lo - from)) % kAlign == 0;
-                at[b] = {j, (uint32_t) (lo - from), (uint32_t) (hi - lo), to, lo, direct};
+                at[b] = {j, (uint32_t) (lo - from), (uint32_t) (hi - lo), to, lo, direct, low};
+                low_out_ += low;
                 j->next += hi - lo;
                 ++j->out;
                 if ((direct || buf_ != nullptr) && file_.submit(from, direct ? to - (lo - from) : buf_ + (size_t) b * kBuf, (uint32_t) len, (uint64_t) b, err)) ++out;
@@ -168,7 +208,8 @@ private:
                 std::unique_lock<std::mutex> lk(mu_);
                 if (quit_) return;
                 while (!q_.empty() && q_.front()->next >= q_.front()->bytes) q_.pop_front();
-                if (q_.empty()) cv_.wait(lk, [&] { return quit_ || !q_.empty(); });
+                while (!low_.empty() && low_.front()->next >= low_.front()->bytes) low_.pop_front();
+                if (q_.empty() && low_.empty()) cv_.wait(lk, [&] { return quit_ || !q_.empty() || !low_.empty(); });
                 else cv_.wait_for(lk, std::chrono::microseconds(150));   // held back by a read the decode waits for
                 continue;
             }
@@ -188,7 +229,8 @@ private:
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<Job*> q_;
+    std::deque<Job*> q_, low_;
+    int low_out_ = 0;   // the reader's own: pieces of low jobs in flight
     Job* urgent_ = nullptr;
     bool quit_ = false;
 };

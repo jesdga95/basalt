@@ -59,6 +59,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         reopen_plan_ = 0;
     }
     in_prompt_ = r.more;
+    reply_from_ = -1;   // lab
     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
         const int batched = r.n_tokens;
@@ -315,6 +316,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
+    reply_from_ = -1;   // lab
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {

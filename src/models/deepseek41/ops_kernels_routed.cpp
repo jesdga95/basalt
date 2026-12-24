@@ -64,6 +64,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (il == 0) lab.window(T);
     auto lap = lab::Clock::C::now();
     await_ids(st, T * K);
+    if (tier_ && tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
     lab_trace(il, T, K, n, h_ids_, h_x_, g_.n_expert, sc_->h_logits);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
@@ -348,6 +349,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         tier_->promote(tl, lk);
         tier_->mark_gap(st);
         tier_->pump(-1, 2 + T);
+        if (tier_->learning()) learn_wants(tl, T, uniq, nu);
         lab.lap(lab::kRest, lap);
         return true;
     }
@@ -397,17 +399,31 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
 // lab: the window's missing experts by the plain routing, the first choices of all rows before the second ones. They were
 // written before the ids; a window without the lossy flags writes none.
 void KernelOps::learn_wants(int tl, int T, const int32_t* ids, int k) {
+    if (n_want_ != T * g_.n_used) return;
+    n_want_ = 0;
+    tier_->learn(tl, want_, T * g_.n_used, ids, k);
+}
+
+// lab: from the last layer to the second no background read starts: the next window's n-gram rows are read meanwhile, and layer 1 waits for them.
+// LAB_QUIET=N: the last layers it goes for (what is out has to land by then: one, and one more for every 3 pieces in flight).
+void KernelOps::lab_quiet(int il) const {
+    static const int last = [] { const char* v = std::getenv("LAB_QUIET"); return v != nullptr ? std::atoi(v) : 1 + core::LabQueueReads::low_depth() / 3; }();
+    core::LabQueueReads::quiet().store(il == 0 || il >= g_.n_layers - last, std::memory_order_relaxed);
+}
+
+// Right behind the ids: a look ahead routes the next layers into the same words.
+void KernelOps::take_wants(int T) {
     volatile int32_t* const w = sc_->h_wants;
     const int K = g_.n_used;
+    n_want_ = 0;
     if (w[0] == kIdPending) return;
-    int32_t want[kLookupK];
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < K; ++r) {
             const int32_t e = w[t * K + r];
-            want[r * T + t] = e == kIdPending ? -1 : e;
+            want_[r * T + t] = e == kIdPending ? -1 : e;
             w[t * K + r] = kIdPending;
         }
-    tier_->learn(tl, want, T * K, ids, k);
+    n_want_ = T * K;
 }
 
 // lab: layer il's rows were shown to the router of the layer LAB_EARLY further on. The experts it would choose there (their biased score at
@@ -783,8 +799,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     auto& lab = lab::Clock::get();
     if (il == 0) lab.window(1);
     auto lap = lab::Clock::C::now();
-    if (shared_out) await_ids(st, K);
-    else core::window_sync::host_sync(st);
+    if (shared_out) {
+        await_ids(st, K);
+        if (tier_ && tier_->learning()) take_wants(1), lab_quiet(il);
+    } else {
+        core::window_sync::host_sync(st);
+    }
     lab.lap(lab::kIds, lap);
     lab_trace(il, 1, K, g_.n_embd, h_ids_, h_x_, g_.n_expert, sc_->h_logits);
     const bool late_hc = lab_late().layers > 0 && lab_late_hc() && ghost_ && ghost_->coef_a && shared_out;
@@ -1003,6 +1023,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         tier_->promote(tl, lk);
         tier_->mark_gap(st);
         tier_->pump(-1, 3);
+        if (tier_->learning()) learn_wants(tl, 1, lk.experts, K);
         lab.lap(lab::kRest, lap);
         return true;
     }

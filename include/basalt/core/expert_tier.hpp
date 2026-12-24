@@ -32,6 +32,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <chrono>
 #include <functional>
@@ -333,7 +334,12 @@ public:
     /// lab: LAB_LEARN=N: the experts the routing wanted and a lossy flag left out are read behind the decode, up to N at once, so
     /// that the next word finds them in RAM. Called after the layer's own reads; `wants` [n]: experts of `layer` or -1, the
     /// weightiest first; `ids` [k]: the experts of the layer's lookup, whose places stay.
-    bool learning() const { return !later_.empty() && !looks_ahead(); }
+    /// LAB_LEARN_BESIDE=N: the same beside the look ahead, N more at once, behind every read a layer waits for or will soon
+    static int learn_beside();
+    /// lab: LAB_LOOK: from which part of its token's weight on a missing expert is waited for (as LAB_WAIT), from now on: `slow` for the
+    /// window's rows whose bit is set in `rows`, `fast` for the others.
+    void set_care(uint32_t rows, float fast, float slow) { care_rows_ = rows, care_fast_ = fast, care_slow_ = slow; }
+    bool learning() const { return !later_.empty() && (!looks_ahead() || learn_beside() > 0); }
     /// lab: LAB_EARLY=D: a layer's router input is also shown to the router of the layer D further on; the experts it names there and
     /// that only the file holds are read in the drive's idle time. `early` starts one such read into a RAM place, never one of `busy`
     /// (experts of `layer`); it counts as used now, or the next such read would take its place before the layer comes. False when it
@@ -864,7 +870,23 @@ private:
     }
     void pool_open();
     /// A RAM place for an expert of `layer`: a vacant one or its victim's, never one of `busy` or the source of a copy on its way; -1: none.
-    int32_t take_place(int layer, const int32_t* busy, int n_busy, bool keep_twice = false);
+    /// `busy_layer`: the layer `busy` are experts of (-1: `layer`).
+    int32_t take_place(int layer, const int32_t* busy, int n_busy, bool keep_twice = false, int busy_layer = -1);
+    /// lab: LAB_HOT=N: up to N experts the routing wanted and the lossy rule left out wait in a list; whenever a background read is free, the
+    /// one used most of late (a count that halves every 128 tokens) is read next, whatever its layer.
+    struct Wish {
+        int layer = -1, expert = -1;
+    };
+    static int lab_hot();
+    std::vector<Wish> wishes_;
+    std::vector<uint8_t> wished_;            ///< [layer * n_expert + e] in wishes_
+    std::vector<float> hot_;                 ///< [layer * n_expert + e] uses, as of token hot_at_
+    std::vector<uint64_t> hot_at_;
+    float hot_now(size_t id) const { return hot_[id] * std::exp2(-(float) (token_ - hot_at_[id]) / 128.0f); }
+    void warm(size_t id, float by) { hot_[id] = hot_now(id) + by, hot_at_[id] = token_; }
+    void learn_hot(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
+    uint32_t care_rows_ = 0;
+    float care_fast_ = -1.0f, care_slow_ = -1.0f;
     int64_t learned_ = 0, unlearned_ = 0;
     Later* early_[kMaxK] = {};               ///< [read of the last lookup] the early read it waits for (their entries are the last ones)
     int n_early_ = 0;
@@ -888,6 +910,8 @@ private:
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
     int64_t heated_ = 0, heated_card_ = 0;
     void later_land(bool wait);
+    bool lands_late() const;                   ///< lab: LAB_LAZY
+    bool on_its_way(int layer, int e) const;   ///< lab: a copy of the expert to the card is queued or running
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card

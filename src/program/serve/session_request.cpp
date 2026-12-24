@@ -136,7 +136,8 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.history_len = hist_n;
     forced_ = e0;
     req_sp.counter = window_counter(draws_, e0);
-    tree_acc_ = -1;
+    tree_acc_ = most_acc_ = -1;
+    if (T > 1 && e0 == 0) d.most_accepted = &most_acc_;   // lab
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
     const basalt::model::Result r = rt_.session().decode_window(d);
     if (r.ok() && tree_acc_ >= 0)
@@ -148,10 +149,11 @@ bool SessionRequest::run_window(int T, int e0, int&) {
 }
 
 int SessionRequest::accept_drafts(int T) {
-    if (tree_acc_ >= 0) return tree_acc_;
+    const int most = most_acc_ >= 0 ? most_acc_ : T;
+    if (tree_acc_ >= 0) return std::min(tree_acc_, most);
     int a = 0;
     while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-    return a;
+    return std::min(a, most);
 }
 
 bool SessionRequest::resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e) {

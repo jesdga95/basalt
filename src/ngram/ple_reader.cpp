@@ -3,6 +3,7 @@
 
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/lab_small_reads.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -454,6 +455,7 @@ struct PleReader::Impl {
         for (;;) {
             // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
             while (!(stop || !queue.empty() || busy())) {
+                platform::lab_small_reads().store(0, std::memory_order_relaxed);
                 const double now = now_us();
                 const double due = keepalive_due(now);
                 if (due < 0) cv_work.wait(lk);
@@ -714,6 +716,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     // the ticket is known before its reads are planned; it completes once every page it counts is read
     m.tickets[id].pending = 1;
+    platform::lab_small_reads().store(1, std::memory_order_relaxed);   // lab: the drive is wanted; the worker clears it once nothing is out
     lk.unlock();
     // Expand every missed row into its 1 (or 2, when straddling a 4 KiB boundary) page slices, then sort and group
     // by page offset so any second page of a straddling row coalesces with rows starting on that same page.
@@ -773,6 +776,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         if (failed) {
             ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) n_batch);
         } else {
+            platform::lab_small_reads().store(1, std::memory_order_relaxed);
             for (size_t p = p0; p < p1; ++p) {
                 const uint32_t a = start[order[p]], b = start[order[p] + 1];
                 Job& j = m.queue.emplace_back();

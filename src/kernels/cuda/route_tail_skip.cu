@@ -25,7 +25,8 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
         const bool draft = held.wait_draft > 0.f && tid >= k;
         if (held.wait > 0.f || draft) {
             const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
-            const float from = at == 0 ? 0.f : at == 1 ? held.wait_ram : draft ? held.wait_draft : held.wait;
+            const bool careful = k > 0 && tid / k < 32 && ((held.care >> (tid / k)) & 1u);
+            const float from = at == 0 ? 0.f : at == 1 ? held.wait_ram : careful ? held.wait_care : draft ? held.wait_draft : held.wait;
             float sum = 0.f;
             for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
             s_tail[tid] = w[tid] < from * sum;

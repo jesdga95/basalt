@@ -31,6 +31,7 @@ Session::~Session() {
     }
     for (float* h : erow_h_) cudaFreeHost(h);
     if (h_next_) cudaFreeHost(h_next_);
+    if (h_sure_) cudaFreeHost(h_sure_);
     if (h_emb_) cudaFreeHost(h_emb_);
     if (h_drawn_) cudaFreeHost(h_drawn_);
 }
@@ -99,6 +100,7 @@ bool Session::init(std::string& err) {
         erow_h_.push_back(h);
     }
     if (cudaHostAlloc((void**) &h_next_, (size_t) W * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_sure_, (size_t) W * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
         cudaHostAlloc((void**) &h_emb_, (size_t) g_.n_embd * W * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
         err = "out of pinned host memory for the session";
         return false;

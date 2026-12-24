@@ -149,6 +149,9 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// lab: optional: the most drafts of this window that may count (-1: all). The session wants the row behind them again, with more care
+    /// (LAB_LOOK): the next window then starts with that row's token.
+    int* most_accepted = nullptr;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`

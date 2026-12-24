@@ -303,6 +303,10 @@ public:
     bool launch_share(int il, const kernels::NativeExpertLayout& L, const core::ExpertTier::Lookup& lk, const void* act, int& nhits, void* stream,
                       std::string& err);
     void learn_wants(int tl, int T, const int32_t* ids, int k);   // lab
+    void take_wants(int T);
+    void lab_quiet(int il) const;
+    int32_t want_[kLookupK] = {};   // the window's wishes, taken before a look ahead writes its own
+    int n_want_ = 0;
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {
