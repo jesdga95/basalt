@@ -111,6 +111,27 @@ Compare `ms_per_window` with `mix_verify_ms` and check `window_share_by_t` in th
 difference includes host work as well as drafting. A high window cap does not imply that the
 target verified that many rows. For serving throughput, measure again with promotions enabled.
 
+### Comparing expert offload
+
+Hy4.1-flash and Hy4-flash share the expert tier. Their standard packs give it different amounts
+of work. Each routed expert has three 1,536 × 1,536 matrices.
+
+| Expert format | Bytes per expert | All 41 × 512 experts |
+| --- | ---: | ---: |
+| Hy4.1-flash Q6_K | 5,806,080 | 113.5 GiB |
+| Hy4-flash NVFP4 | 3,981,328 | 77.8 GiB |
+
+Q6_K uses 210 bytes per 256 weights. NVFP4 uses 36 per 64 plus 16 bytes of scales per expert.
+At the same cache budget, fewer Q6_K experts fit and each miss that requires a full transfer moves
+about 46% more data. The actual CPU share depends on which experts the router selects.
+See [the Hy4.1 precision comparison](../precision/hy4-flash.md#hy41-flash) before changing formats.
+
+To compare worker counts, keep both GPU reserves fixed and check the starting placement in each
+engine log. With promotions enabled, compare the `TIER final` shares for the main card, second card,
+bus copies and CPU. The CPU pool's GB/s measures its own expert batches. Check the generated
+tokens per second too, since the CPU and GPUs work concurrently. The [original Hy4-flash speed
+figures](#speed) use a warmed server, so use the same benchmark and warm-up for both packs.
+
 ### Original Hy4-flash
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
