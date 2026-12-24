@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -116,7 +117,7 @@ inline bool document_pass(int64_t pos, int64_t end) {
     return pos >= 32768 && end - pos >= 8192 && end - pos <= 49152;
 }
 
-/// A short question on the last line of a long first user turn. Only suggest where to save fresh state.
+/// A short question or labeled request on the last line of a long first user turn. Only suggest where to save fresh state.
 /// Restore still compares every token of the prefix, including the token that ends the preceding line.
 template <class Bytes>
 int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes, int64_t from = 0) {
@@ -128,7 +129,18 @@ int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t
         if (text.empty()) return -1;
         if (text.find('\n') != std::string_view::npos) {
             const int64_t split = i + 1;
-            if (split <= from || !question || text.back() != '\n' || turn - split < shortest) return -1;
+            if (split <= from || text.back() != '\n' || turn - split < shortest) return -1;
+            if (!question) {
+                // A label can span tokens. Include the first byte after its space.
+                constexpr size_t limit = 10;  // "Request: " plus one
+                std::string lead;
+                for (int64_t j = split; j < turn && lead.size() < limit; ++j)
+                    lead.append(std::string_view(bytes(ids[(size_t) j])).substr(0, limit - lead.size()));
+                for (std::string_view label : {"Task: ", "Query: ", "Request: "})
+                    if (lead.starts_with(label) && lead.find_first_not_of(" \t\r", label.size()) == label.size())
+                        question = true;
+                if (!question) return -1;
+            }
             const auto end = ids.begin() + turn;
             const auto user = std::find(ids.begin(), end, marker);
             if (user == end || split - (user - ids.begin()) < prefix) return -1;
