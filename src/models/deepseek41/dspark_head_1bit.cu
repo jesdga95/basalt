@@ -244,17 +244,30 @@ k_score_1bit_narrow(const uint4* __restrict__ bits, const float* __restrict__ sc
     score_1bit_narrow_dev<NC, KEEP_L2>(bits, scales, x, y, n_vocab);
 }
 
-int stream_device(cudaStream_t s) {
-    int dev = 0;
+int stream_device(cudaStream_t stream) {
+    int dev = -1;
 #if CUDART_VERSION >= 12080
-    if (s == nullptr || cudaStreamGetDevice(s, &dev) != cudaSuccess) {
-        cudaGetLastError();
-        cudaGetDevice(&dev);
+    if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
+        // cudaStreamGetDevice is disallowed on a capturing stream (even under Relaxed mode) and invalidates the
+        // capture; fall through to cudaGetDevice while capturing.
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
+        if (ce == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            if (cudaStreamGetDevice(stream, &dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev = -1;
+            }
+        } else if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
     }
 #else
-    (void) s;
-    cudaGetDevice(&dev);
+    (void) stream;
 #endif
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
     return (dev >= 0 && dev < 64) ? dev : 0;
 }
 
@@ -264,8 +277,10 @@ int score_grid_of(cudaStream_t s, int n_vocab) {
     int g = gm[dev].load(std::memory_order_acquire);
     if (g == 0) {
         int sms = 0, per_sm = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_score_1bit_narrow<5>, kScoreThreads, 0);
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) (void) cudaGetLastError();
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_score_1bit_narrow<5>, kScoreThreads, 0) !=
+            cudaSuccess)
+            (void) cudaGetLastError();
         g = (sms > 0 ? sms : 1) * std::max(1, per_sm);
         gm[dev].store(g, std::memory_order_release);
     }
