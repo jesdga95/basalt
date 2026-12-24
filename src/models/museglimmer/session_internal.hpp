@@ -179,21 +179,13 @@ public:
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    // A short series can displace a longer exact copy or a full block of neural drafts.
+    bool full_series_only() const override { return m_.cut().split(); }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override {
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
     }
-    int window_limit(int64_t pos) const override {
-        if (max_lookup_window() <= kRows) return 0;
-        // The next neural window already needs its pages. Check the same budget before that
-        // reservation, when deciding whether a full lookup can replace the draft pass.
-        const auto& kv = pooled_[0];
-        const uint64_t wide = kv.growth(pos + kLookupRows);
-        if (!wide) return 0;
-        const uint64_t budget = kv.growth(pos + kRows);
-        if (wide <= budget) return 0;
-        return kv.growth(pos + 2 * kRows) <= budget ? 2 * kRows : kRows;
-    }
+    int window_limit(int64_t pos) const override { return max_lookup_window() > kRows ? lookup_limit(pooled_, pos) : 0; }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
@@ -230,6 +222,7 @@ public:
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }

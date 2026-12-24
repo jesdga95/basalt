@@ -67,12 +67,14 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 
 /// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
 /// (`Auto` or `P-cores`) takes its P-cores less the host thread and then (`Auto`) every E-core, and a cgroup CPU quota
-/// caps the workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool
-/// without the program layer.
-int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
+/// caps the workers and the host thread together.  `cpus`: the logical CPUs of all cores (0: not known); `Auto` leaves an
+/// eighth of them, at least two, free beside the host thread as long as half the E-cores stay (a CPU with SMT siblings has
+/// them free anyway).
+/// A pure function of the machine's counts, so a model sizes its pool without the program layer.
+int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity, int cpus);
 /// The smaller count the auto affinity's pool measures against auto_pool_workers on a hybrid CPU (ExpertPool's tuning):
 /// half the E-cores, under the same caps.  0 when the two are equal (not hybrid, or the caps bind both).
-int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota);
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, int cpus);
 /// A pool's start-up size: the threads it starts, and `low` (0: none), a smaller count it measures against them.
 struct PoolCount {
     int workers = 1;
@@ -80,15 +82,17 @@ struct PoolCount {
 };
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
 /// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  With neither flag given, a hybrid
-/// CPU's pool measures the count with half the E-cores (`low`) against the one with all of them (ExpertPool's tuning).
+/// CPU's pool measures the count with half the E-cores (`low`) against auto_pool_workers' (ExpertPool's tuning).
 /// It holds whatever the quant and the cards, so no model decides it.
 PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are never
-    /// pinned to single cores (on multi-L3 non-hybrid hosts they are balanced across multi-core L3 groups while the OS
-    /// places each worker within its group), and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// pinned to single cores: on hybrid CPUs with `PCores`, each worker's processor mask is restricted to the
+    /// performance cores while the OS places workers inside them (`Auto` and `All` stay unpinned); on multi-L3
+    /// non-hybrid hosts they are balanced across multi-core L3 groups.  Each worker owns one `ExpertScratch`, so
+    /// nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.

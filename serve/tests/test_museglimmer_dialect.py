@@ -12,6 +12,7 @@ from serve.models.museglimmer import (CALLS, CALLS_END, EOM, EOT, END_TEXT, FRAM
 from serve.tests.support import merged
 
 TEMPLATE = (Path(__file__).resolve().parent / "fixtures" / "museglimmer_chat_template.jinja").read_text(encoding="utf-8")
+REPLIES = Path(__file__).resolve().parents[2] / "tests" / "data" / "museglimmer" / "replies.json"
 WEATHER = [{"name": "get_weather", "description": "w", "parameters": {"type": "object", "properties": {
     "city": {"type": "string"}, "n": {"type": "integer"}, "opts": {"type": "object"}}, "required": ["city"]}}]
 
@@ -69,6 +70,24 @@ class Template(unittest.TestCase):
         self.assertIn('<|start|>tool get_weather<|message|><tool_output name="get_weather">\nsunny\n</tool_output><|eot|>'
                       "<|start|>assistant", text)
 
+    def test_invoke_in_a_string_argument_round_trips_as_text(self):
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}},
+                 {"name": "list_files", "parameters": {"type": "object", "properties": {}}}]
+        args = {"content": 'Example: <atem:invoke name="list_files"></atem:invoke>\nEnd.'}
+        call = {"id": "c1", "function": {"name": "write_file", "arguments": args}}
+        msgs = [{"role": "user", "content": "Write the example."},
+                {"role": "assistant", "content": "", "tool_calls": [call]}]
+        text = MuseGlimmer().template(TEMPLATE).render(msgs, tools=tools, add_generation_prompt=False)
+        reply = text.rsplit(START + "assistant", 1)[1]
+        for stream in (True, False):
+            for chunk in (None, 1):
+                for body in (reply, reply.removesuffix(EOT)):
+                    events = parse(body, chunk, tools, stream_tools=stream)
+                    self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                     [("write_file", args)])
+                cut = reply.split("</atem:parameter>")[0]
+                self.assertFalse(any(e.kind == "tool_call" for e in parse(cut, chunk, tools, stream_tools=stream)))
+
     def test_openai_messages_render_the_tool_round(self):
         body = {"messages": [{"role": "user", "content": "hi"},
                              {"role": "assistant", "content": "",
@@ -125,6 +144,16 @@ class Parse(unittest.TestCase):
         for chunk in (None, 1, 3, 7, 13):
             events = parse(reply, chunk, WEATHER)
             self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "Paris", "n": 3, "opts": {"a": 1}}), chunk)
+
+    def test_an_unfinished_invoke_cannot_take_the_next_calls_arguments(self):
+        reply = (" to=get_weather" + MESSAGE + '<atem:function_calls><atem:invoke name="other">'
+                 '<atem:invoke name="get_weather"><atem:parameter name="city">Paris</atem:parameter>'
+                 '</atem:invoke></atem:function_calls>' + EOT)
+        for stream in (True, False):
+            for chunk in (None, 1):
+                events = parse(reply, chunk, WEATHER, stream_tools=stream)
+                calls = [e for e in merged(events) if e[0] == "call"]
+                self.assertEqual(calls, [("call", "get_weather", {"city": "Paris"})])
 
     def test_tool_call_flushed_without_the_turn_end(self):
         reply = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
@@ -191,11 +220,13 @@ class Parse(unittest.TestCase):
                  "<atem:invoke name=\"get_weather\">\n"
                  "<atem:parameter name=\"n\">3</atem:parameter>\n"
                  "</atem:invoke>\n</atem:function_calls>" + EOT)
+        expected = [{"city": "A \"quoted\" \\ path\nnext", "maybe": None}, {"n": 3}]
+        buffered = parse(reply, tools=tools, stream_tools=False)
+        self.assertEqual([e.call.arguments for e in buffered if e.kind == "tool_call"], expected)
         for chunk in (None, *range(1, len(reply) + 1)):
             events = parse(reply, chunk, tools)
             calls = [e.call for e in events if e.kind == "tool_call"]
-            self.assertEqual([c.arguments for c in calls],
-                             [{"city": "A \"quoted\" \\ path\nnext", "maybe": None}, {"n": 3}], chunk)
+            self.assertEqual([c.arguments for c in calls], expected, chunk)
             streamed = {}
             for e in events:
                 if e.kind == "tool_start":
@@ -315,6 +346,41 @@ class Parse(unittest.TestCase):
                 emitted += p.feed(ch)
             self.assertEqual(merged(emitted), [("content", "Hi.")], partial)
             self.assertEqual(merged(p.finish()), [("content", partial)], partial)
+
+    def test_a_header_names_what_stands_after_to(self):
+        """The recipient without the blanks around it and up to a note: the grammar holds a reply to the same one
+        (tests/program/grammar_guard_calls_test.cpp)."""
+        call = CALLS + '\n<atem:invoke name="get_weather">\n<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n' + CALLS_END
+        for head in (" to=get_weather ", " to= get_weather", "  to=get_weather\n ", "to=get_weather", " to=get_weather\u00a0",
+                     " to=get_weather constrain=json", " to=get_weather  constrain=json"):
+            for chunk in (None, 1, 3, 7):
+                reply = " to=user" + MESSAGE + "Hi." + EOM + START + "assistant" + head + MESSAGE + call + EOT
+                events = [e for e in merged(parse(reply, chunk, WEATHER)) if e[0] != "args"]
+                self.assertEqual(events, [("content", "Hi."), ("call", "get_weather", {"city": "Paris"})], (head, chunk))
+        for head in (" to=", " to= ", " to=\u00a0\n", " to= constrain=json", " to=  constrain=json"):
+            self.assertEqual(merged(parse(head + MESSAGE + "plan" + EOT, None, WEATHER)), [("content", "plan")], head)
+        # in the middle of a text a blank after the name makes it text there too
+        text = "plan to=get_weather " + MESSAGE + "plan"
+        self.assertEqual(merged(parse(" to=user" + MESSAGE + text + EOT, None, WEATHER)), [("content", text)])
+
+    def test_replies_the_grammar_guard_reads_as_well(self):
+        """Split headers, quoted tags and calls that are cut: the file says how each ends here and at the guard."""
+        file = json.loads(REPLIES.read_text(encoding="utf-8"))
+        tools = [{"name": "fact", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+                 {"name": "ping", "parameters": {"type": "object", "properties": {}}}]
+        for case in file["replies"]:
+            reply = case["reply"]
+            for part in ("call", "nosuch", "opened"):
+                reply = reply.replace("{" + part + "}", file[part])
+            tokens = [written(t) for t in reply.split("\u00b7")]
+            text = "".join(tokens)
+            for chunk in (0, 1, 3, 7, len(text)):   # 0: token by token
+                parser = GlimmerParser(True, tools)
+                events = []
+                for piece in tokens if chunk == 0 else (text[i:i + chunk] for i in range(0, len(text), chunk)):
+                    events += parser.feed(piece)
+                ends = [list(e) for e in merged(events + parser.finish()) if e[0] != "args"]
+                self.assertEqual(ends, case["parser"], (case["name"], chunk))
 
     def test_quoted_bare_header_stays_in_reasoning(self):
         quoted = "Literal to=user" + MESSAGE + " secret"
