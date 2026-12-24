@@ -77,9 +77,10 @@ class ServiceStream:
                 prompt_obj = PromptText(self.tok, context, (), clip=cap <= 0 or self.fit_max_tokens)
             chunk_sampling = {**(sampling or {}), **own} if own else sampling
             reply: list[str] = []
+            gen_ids: list[int] = []
             chunk_done = None
             for rkind, rx in self.run_raw(prompt_obj, cap, chunk_sampling, cancel, session=session, live=live,
-                                          pin_session=pin_session):
+                                          pin_session=pin_session, generated=gen_ids):
                 if rkind == "done":
                     chunk_done = rx
                     yield "chunk", (index, rx)
@@ -90,6 +91,9 @@ class ServiceStream:
             if mode == "text":
                 context += "".join(reply)      # the session's context holds what the model wrote, as in
                                                # vLLM's resumable request: the next chunk reads after it
+            else:
+                ids_so_far += gen_ids          # ... and in ids mode the reply's own token ids; retokenizing the
+                                               # decoded pieces could shift the sequence, so the ids are carried
             index += 1
             total += (chunk_done or {}).get("completion_tokens", 0) or 0
             reused += (chunk_done or {}).get("reused", 0) or 0
