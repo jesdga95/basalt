@@ -159,6 +159,29 @@ void unit_tests() {
         check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
         check(d.last_match() >= 12, "its match is the whole quoted stretch");
     }
+    {   // a common trigram keeps its WAYS most recent positions through table growth, a copy and a reset
+        SuffixDrafter d;
+        for (const int earlier : {SuffixDrafter::WAYS - 1, SuffixDrafter::WAYS}) {
+            d.reset();
+            const int32_t oldest[] = {7, 8, 1, 2, 3, 100};
+            d.append(oldest, 6);
+            int32_t next = 1000;
+            for (int i = 1; i < earlier; ++i) {
+                for (int j = 0; j < 1000; ++j) d.append(next++);
+                const int32_t again[] = {1, 2, 3, 200 + i};
+                d.append(again, 4);
+            }
+            const int32_t suffix[] = {7, 8, 1, 2, 3};   // takes one of the positions itself
+            d.append(suffix, 5);
+            SuffixDrafter copy = d;
+            for (SuffixDrafter* s : {&d, &copy}) {
+                int32_t out[1] = {};
+                const bool kept = earlier < SuffixDrafter::WAYS;
+                check(s->propose(1, out) == 1 && out[0] == (kept ? 100 : 200 + earlier - 1) && s->last_match() == (kept ? 5 : 3),
+                      kept ? "the oldest kept position wins with the longer match" : "an older position gives way to the latest");
+            }
+        }
+    }
     {   // a reset forgets the whole history
         SuffixDrafter d;
         std::vector<int32_t> doc;

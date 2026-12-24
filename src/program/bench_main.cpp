@@ -286,6 +286,10 @@ int main(int argc, char** argv) {
     Hardware hw;
     if (o.community) {
         hw = measure_hardware();
+        if (const auto why = community_power_preflight(hw, nvml, o.community_power_w); !why.empty()) {
+            basalt::log::error("basalt-bench", "cannot write the community row: %s", why.c_str());
+            return 1;
+        }
         if (hw.cpu.empty()) basalt::log::warn("basalt-bench", "the CPU could not be read; the row has no cpu");
         if (hw.ram_gbps <= 0) basalt::log::warn("basalt-bench", "the RAM read speed could not be measured (needs 3 GiB free); the row has no ram_gbps");
         if (hw.h2d.empty()) basalt::log::warn("basalt-bench", "the host-to-device copy speed could not be measured; the rows' gpus have no h2d_gbps");
