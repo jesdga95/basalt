@@ -306,6 +306,22 @@ int main() {
         CHECK(!state.active() && state.protected_experts.empty() && uploads == 1);
         CHECK(failed_wait.joins >= 1);
 
+        // Same instance, second finish: the failure is latched in place — no value, no re-upload,
+        // no re-join, and the published prefix does not move. (Engine::finish_loan_return re-reports
+        // job.failed from exactly this state on every later full wait.) A fresh instance then
+        // recovers and publishes the whole return.
+        const int joins_after_first = failed_wait.joins;
+        const size_t queries_after_first = failed_wait.queries;
+        CHECK(!state.finish(true, failed_wait, residency, upload));
+        check_prefix(kLoanReturnBatch);
+        CHECK(uploads == 1 && failed_wait.joins == joins_after_first &&
+              failed_wait.queries == queries_after_first && !state.active());
+        begin();
+        FakeLoanEvents recovered{{LoanEvent::Landed, LoanEvent::Landed, LoanEvent::Landed}};
+        CHECK(state.finish(true, recovered, residency, upload) == lent.size());
+        check_prefix(lent.size());
+        CHECK(uploads == 1 && !state.active() && state.protected_experts.empty());
+
         begin();
         FakeLoanEvents partial_submit{{LoanEvent::Pending}, true};
         CHECK(state.finish(false, partial_submit, residency, upload) == kLoanReturnBatch);
