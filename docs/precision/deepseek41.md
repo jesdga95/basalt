@@ -9,8 +9,10 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 ## Summary
 
 - **Placement decides rounding.** A GPU expert and a CPU expert differ by about 1% of a layer's routed output, so a different RAM
-  tier size can change the text. For repeatable prompt routing across restarts, pin placement and use `--reproducible`.
-- **Drafting does not change output.** With placement fixed, every row of a verify window equals plain decode's, bit for bit.
+  tier size or request history can change the text. For repeatable prompt routing across restarts, pin placement
+  and use `--reproducible`.
+- **Verification uses the target.** With identical expert placement, each row in the [verify window tests](#verify-windows)
+  matched plain decode bit for bit.
 - **Against BF16:** the published pack scores KLD 0.2779 and top-1 83.88% ([table](#against-the-bf16-reference)).
 
 ## Where each stage rounds
@@ -50,8 +52,10 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
   (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.
   These are paired standard errors over 100 WikiText-2 chunks with FP8 KV and speculation off
   ([measurement and revisions](https://github.com/jesdga95/basalt/pull/2293)).
-- **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly; for repeatable prompt routing across restarts when heterogeneous CPU+GPU prefill is active, pin placement and use `--reproducible`.
-  A different RAM tier size can change the text.
+- **SSD-backed experts.** `--diag-tier-frozen` prevents GPU promotions, but file reads can still replace experts in RAM.
+  Short prompts use the current RAM contents to divide work between CPU and GPU. When comparing drafters, run the same
+  prompt first in each fresh process and check the GPU placement. Test a sequence of requests separately to measure
+  the effect of prior routing.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
 - **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding. W16 type ids `192..212` and `213..216` decode a 16-bit PAIR1 window and W18 type ids `217..227` an 18-bit window (rates 44..64); a mixed `16+18` pack selects the window per expert, with decode bit-exact against the CPU reference for both windows.
 
@@ -110,7 +114,13 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 
 ## Verify windows
 
-`--spec` runs up to 8 rows at once (the default; 6 with `--suffix-draft 0`). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
+DSpark's routed experts affect the proposals. The loader copies the selected MXFP4 or IQ2_XXS rows as stored. IQ2_XXS
+uses the native grouped kernels with Q8_1 activations. Changing the drafter can change acceptance and the space left for
+target experts. The target still verifies each proposal with its own weights. Hold tier placement fixed when comparing logits.
+
+`--spec` defaults to 8 rows, or 6 with `--suffix-draft 0`. In a fixed-placement test with `--diag-tier-frozen --diag-tier-ram 304`,
+every row's logits matched plain decode bit for bit in windows of 2, 3, 5 and 8 rows, including the drafter.
+With a different memory budget, check for SSD-backed experts and match the request history as described above. Sampled text at
 temperature 1 matches plain decode. With tiers moving, rows round as under any placement: forced through the plain text, 15 to 25 prose
 picks and 1 to 6 code picks differ over 800 tokens.
 

@@ -65,7 +65,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         const auto got_pos = dpos_b.down(), got_sel = dsel_b.down(), got_live = dlive_b.down(),
                    got_tok = dtok_b.down();
         const auto got_x = dx_b.down(), ref_x = dx_ref.down(), got_cur = dcur_b.down(), ref_cur = dcur_ref.down();
-        bool ok = got_meta == ref_meta && got_x == ref_x && got_cur == ref_cur;
+        bool ok = got_meta == ref_meta && same_bits(got_x, ref_x) && same_bits(got_cur, ref_cur);
         for (int s = 0; s < kS && ok; ++s) {
             const int32_t* m = hmeta.data() + (size_t) s * kMetaStride;
             for (int t = 0; t < kT; ++t) ok = ok && got_pos[(size_t) s * kT + t] == m[t];
@@ -117,7 +117,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         }
         check(cudaStreamSynchronize(qs), "batch moe live");
         const auto bo = bdout.down(), so = sdout.down();
-        bool mok = bo == so;
+        bool mok = same_bits(bo, so);
         // Also verify grouped cp.async MoE with per-slot live_stride (S=4, pairs=60 -> block grouping path)
         Dev<uint8_t> bgws(dspark_moe_group_workspace_bytes()), gdhq(bdhq.n);
         Dev<float> gdout(bdout.n);
@@ -126,7 +126,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dbxq.p, bgws.p, kMS * kT * kK, 10.f, gdhq.p, qs);
         dspark_moe_down_grouped(dd.p, kFF, kOut, gdhq.p, bgws.p, kMS * kT * kK, true, gdout.p, qs);
         check(cudaStreamSynchronize(qs), "batch grouped moe live");
-        mok = mok && gdout.down() == so;
+        mok = mok && same_bits(gdout.down(), so);
         std::printf("%-22s %s\n", "batch moe live_stride", mok ? "bitwise" : "FAIL");
         if (!mok) ++failures;
     }

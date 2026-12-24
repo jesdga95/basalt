@@ -1,9 +1,12 @@
-// src/models/deepseek41/dspark_kernels.hpp - device kernels of the DSpark drafter that no shared kernel covers:
-// MXFP4 routed experts, the window-latent rotation without a ring write, the Markov head and the confidence dot.
+// src/models/deepseek41/dspark_kernels.hpp - DSpark drafter kernels and adapters.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+
+namespace basalt::kernels {
+struct NativeExpertLayout;
+}  // namespace basalt::kernels
 
 namespace basalt::models::deepseek41 {
 
@@ -30,11 +33,11 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
                      const int32_t* live_rows, float* d, void* stream, int live_stride = 0);
 
-/// Workspace bytes required by `dspark_moe_group` (holds up to 256 grouped expert pairs).
+/// Device workspace bytes for grouping and grouped execution (holds up to 256 expert pairs).
 size_t dspark_moe_group_workspace_bytes();
 
-/// Groups active routed expert pairs (`n_tokens * k <= 256`) by expert id on-device for `dspark_moe_gate_up_grouped`
-/// and `dspark_moe_down_grouped`, recording inactive pairs (per `live_rows` / `live_stride`) for zeroing.
+/// Groups active routed expert pairs (`n_tokens * k <= 256`) by expert id on-device, recording inactive pairs
+/// (per `live_rows` / `live_stride`) for zeroing by the grouped execution path.
 void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
                       void* workspace, void* stream);
 
@@ -48,6 +51,14 @@ void dspark_moe_gate_up_grouped(const void* gate_w, const void* up_w, int n_in, 
 /// `n_ff == 2304`, `n_out` a multiple of 16.
 void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const void* group_ws,
                              int max_pairs, bool has_live, float* d, void* stream);
+
+/// Runs a supported native expert layout with q8_1 input and `swiglu_limit = 10` after `dspark_moe_group`
+/// on the same workspace and stream. `experts` is the device array of [gate | up | down] blobs at stride `layout.bytes`.
+/// `n_tokens * k <= max_pairs <= 256`, and `scratch` holds `native_expert_scratch_bytes(layout, max_pairs)` bytes.
+/// Writes `layout.n_embd` FP32 values per original pair in `d`. Set `has_live` when grouping used `live_rows`
+/// so all inactive pairs get exact zeros.
+void dspark_moe_native_grouped(const kernels::NativeExpertLayout& layout, const void* experts, const void* x_q8_1,
+                              void* group_ws, int max_pairs, bool has_live, void* scratch, float* d, void* stream);
 
 /// out[t][i] = sum_k w[t*K + k] * d[(t*K + k)][i] + shared[t][i].
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,

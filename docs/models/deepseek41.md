@@ -208,9 +208,14 @@ size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one toke
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
 
+A standalone `dflash` GGUF can pair MXFP8 projections with IQ2_XXS routed experts, or use Q6_K and Q8_0 projections as
+in the [1214 MRE drafter](https://huggingface.co/MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE). Match the drafter to the
+target release. The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
+all use IQ2_XXS within that stage. [Replace the drafter](../model-file/deepseek.md#deepseek-pack) to change formats.
+
 ### What it costs
 
-Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:
+Measured on the UD-IQ1_M pack with MXFP4 drafter experts, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:
 
 - The drafter takes 2.41 GiB of the main card with 32 experts per stage, 7.47 GiB with all 128 (which leaves 28 to 29 experts per
   layer in the file). A block takes 1.4 ms. On `Q6_K`-head packs, the drafter reuses the main model's ~197 MiB `q6k_vhead` proxy in place when on the head card (0 extra VRAM), or packs its own ~197 MiB proxy copy after expert-tier attachment when placed off the head card in `split` mode and that card has full expert residency plus spare headroom (0 bytes and 0 displaced slots on tight cards).

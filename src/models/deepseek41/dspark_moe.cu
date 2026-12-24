@@ -1,7 +1,8 @@
-// src/models/deepseek41/dspark_moe.cu - grouped cp.async MXFP4 MoE kernels for the DSpark drafter
+// src/models/deepseek41/dspark_moe.cu - grouped routed experts for the DSpark drafter
 // (see dspark_kernels.hpp).
 #include "models/deepseek41/dspark_kernels.hpp"
 
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
@@ -32,6 +33,7 @@ struct MoeGroupWs {
     int32_t ent_pair[kMaxGroupPairs];
     int32_t ent_tok[kMaxGroupPairs];
     int32_t dead_pair[kMaxGroupPairs];
+    unsigned long long grp_ptr[kMaxGroupPairs];   // filled only by the native path
 };
 
 // E2M1 values doubled to signed bytes via register prmt.b32, matching e2m1x4 bit-for-bit.
@@ -498,6 +500,26 @@ __global__ void __launch_bounds__(256, 4) k_down_cpasync(const uint8_t* __restri
     }
 }
 
+__device__ __forceinline__ void moe_native_prepare_stage(int block, int thread, const uint8_t* __restrict__ experts,
+                                                        size_t expert_bytes, MoeGroupWs* __restrict__ ws,
+                                                        int64_t n_out, bool has_live, float* __restrict__ d) {
+    // Block zero resolves expert addresses. Each block also clears one masked pair when present.
+    if (block == 0 && thread < ws->n_groups) {
+        const uint8_t* blob = experts + (size_t) ws->grp_exp[thread] * expert_bytes;
+        ws->grp_ptr[thread] = reinterpret_cast<unsigned long long>(blob);
+    }
+    if (has_live && block < ws->n_dead) {
+        float* row = d + (size_t) ws->dead_pair[block] * n_out;
+        for (int64_t i = thread; i < n_out; i += kMaxGroupPairs) row[i] = 0.f;
+    }
+}
+
+__global__ void __launch_bounds__(kMaxGroupPairs) k_moe_native_prepare(const uint8_t* __restrict__ experts,
+                                                                     size_t expert_bytes, MoeGroupWs* __restrict__ ws,
+                                                                     int64_t n_out, bool has_live, float* __restrict__ d) {
+    moe_native_prepare_stage((int) blockIdx.x, (int) threadIdx.x, experts, expert_bytes, ws, n_out, has_live, d);
+}
+
 }  // namespace
 
 size_t dspark_moe_group_workspace_bytes() { return sizeof(MoeGroupWs); }
@@ -544,6 +566,18 @@ void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void
                         static_cast<const uint8_t*>(down_w), n_out, static_cast<const Q81*>(h_q8_1),
                         static_cast<const MoeGroupWs*>(group_ws), has_live, d);
     check_cuda("dspark_moe_down_grouped");
+}
+
+void dspark_moe_native_grouped(const kernels::NativeExpertLayout& layout, const void* experts, const void* x_q8_1,
+                              void* group_ws, int max_pairs, bool has_live, void* scratch, float* d, void* stream) {
+    if (max_pairs <= 0 || max_pairs > kMaxGroupPairs)
+        throw std::invalid_argument("dspark_moe_native_grouped: pairs out of range");
+    auto* ws = static_cast<MoeGroupWs*>(group_ws);
+    k_moe_native_prepare<<<has_live ? max_pairs : 1, kMaxGroupPairs, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(experts), layout.bytes, ws, layout.n_embd, has_live, d);
+    check_cuda("dspark_moe_native_grouped/prepare");
+    kernels::native_expert_grouped(layout, ws->grp_ptr, ws->grp_start, &ws->n_groups, ws->ent_pair, ws->ent_tok,
+                                   max_pairs, max_pairs, x_q8_1, scratch, d, stream);
 }
 
 }  // namespace basalt::models::deepseek41

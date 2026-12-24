@@ -4,6 +4,18 @@
 
 namespace basalt::models::deepseek41 {
 
+// Choose the stage's kernel while capturing the graph. The group table and all scratch stay on the device.
+void DsparkDrafter::Impl::run_routed(const Stage& s, int rows, const int32_t* live_rows, int live_stride) {
+    const int pairs = rows * kUsed;
+    dspark_moe_group(ids, rows, kUsed, live_rows, live_stride, moe_gws, st);
+    if (s.native_experts) {
+        dspark_moe_native_grouped(s.layout, s.native_experts, sh_q1, moe_gws, pairs, live_rows != nullptr, moe_scratch, moe_d, st);
+    } else {
+        dspark_moe_gate_up_grouped(s.mx_gate, s.mx_up, kN, kFF, sh_q1, moe_gws, pairs, kExpertClamp, moe_scratch, st);
+        dspark_moe_down_grouped(s.mx_down, kFF, kN, moe_scratch, moe_gws, pairs, live_rows != nullptr, moe_d, st);
+    }
+}
+
 // The block's stages: its inputs (the metadata and the anchor's row, read from the mapped staging by a kernel: copy
 // nodes start a graph late; the mask rows), then every stage over all rows.
 void DsparkDrafter::Impl::run_body() {
@@ -74,10 +86,7 @@ void DsparkDrafter::Impl::run_body() {
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
-        const int32_t* live = l == kStages - 1 ? dlive : nullptr;
-        dspark_moe_group(ids, kT, kUsed, live, 0, moe_gws, st);
-        dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, kT * kUsed, 10.f, moe_hq, st);
-        dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, kT * kUsed, live != nullptr, moe_d, st);
+        run_routed(s, kT, l == kStages - 1 ? dlive : nullptr, 0);
         {
             const kernels::PdlScope pdl_sh(true, true);
             if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
@@ -196,11 +205,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
     kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
     after(st, br_st, ev_br[0]);
-    const int32_t* live_ptr = l == kStages - 1 ? dlive_b : nullptr;
-    const int live_stride = l == kStages - 1 ? kT : 0;
-    dspark_moe_group(ids, rows, kUsed, live_ptr, live_stride, moe_gws, st);
-    dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, rows * kUsed, 10.f, moe_hq, st);
-    dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, rows * kUsed, live_ptr != nullptr, moe_d, st);
+    run_routed(s, rows, l == kStages - 1 ? dlive_b : nullptr, kT);
     {
         const kernels::PdlScope pdl_sh(true, true);
         if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
