@@ -110,7 +110,7 @@ DSpark's routed experts affect the proposals. The loader copies the selected MXF
 uses the native grouped kernels with Q8_1 activations. Changing the drafter can change acceptance and the space left for
 target experts. The target still verifies each proposal with its own weights. Hold tier placement fixed when comparing logits.
 
-`--spec` runs up to 8 rows at once (the default is 6). In a fixed-placement test with `--diag-tier-frozen --diag-tier-ram 304`,
+`--spec` defaults to 8 rows, or 6 with `--suffix-draft 0`. In a fixed-placement test with `--diag-tier-frozen --diag-tier-ram 304`,
 every row's logits matched plain decode bit for bit in windows of 2, 3, 5 and 8 rows, including the drafter.
 With a different memory budget, check for SSD-backed experts and match the request history as described above. Sampled text at
 temperature 1 matches plain decode. With tiers moving, rows round as under any placement: forced through the plain text, 15 to 25 prose
