@@ -503,6 +503,25 @@ bool WeightTable::set_i8(const std::string& name, const void* codes, const void*
     return true;
 }
 
+bool WeightTable::set_stq(const std::string& name, const uint8_t* trellis, const uint16_t* suh, const uint16_t* svh,
+                          int rate_n, int window, const void* decode_scratch) {
+    const auto it = table_.find(name);
+    if (it == table_.end()) return false;
+    WeightRef& r = it->second;
+    if (r.stq_trellis != nullptr || r.i8 != nullptr || r.native_data != nullptr) return false;
+    if (trellis == nullptr || suh == nullptr || svh == nullptr) return false;
+    const bool form_ok = (window == 16 && rate_n >= 24 && rate_n <= 64 && (rate_n & 1) == 0) ||
+                         (window == 18 && rate_n >= 44 && rate_n <= 64 && (rate_n & 1) == 0);
+    if (!form_ok) return false;
+    r.stq_trellis = trellis;
+    r.stq_suh = suh;
+    r.stq_svh = svh;
+    r.stq_rate_n = rate_n;
+    r.stq_window = window;
+    r.stq_scratch = decode_scratch;
+    return true;
+}
+
 bool WeightTable::set_native(const std::string& name, const void* data, int type, void* q8_1_scratch) {
     const auto it = table_.find(name);
     if (it == table_.end() || data == nullptr || it->second.native_data != nullptr) return false;

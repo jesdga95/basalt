@@ -44,6 +44,32 @@ int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
 bool g_adapted_experts = false;
+
+// see layout.hpp: the dense STQ-Trellis tensors of this card's weight table, in this stage's layer range (a tensor
+// outside every layer at lb == 0, the card CUDA0 holds).  The gate/up rows (the fused prompt MLP's down input
+// width) come from the names holding "_gate" and ending in "weight" - attn_gate matches too, a harmless over-
+// approximation of max_ff.
+StqBounds stq_scan(const core::WeightTable& wt, int64_t lb, int64_t le) {
+    StqBounds b;
+    for (const auto& [name, r] : wt.all()) {
+        if (!r.has_stq()) continue;
+        int64_t layer = -1;
+        if (name.rfind("blk.", 0) == 0) {
+            const size_t dot = name.find('.', 4);
+            layer = dot == std::string::npos ? -1 : std::strtoll(name.c_str() + 4, nullptr, 10);
+        }
+        if (layer < 0) {
+            if (lb != 0) continue;
+        } else if (layer < lb || layer >= le) continue;
+        b.any = true;
+        b.max_in = std::max(b.max_in, r.ne0);
+        b.max_out = std::max(b.max_out, r.ne1);
+        if (name.find("_gate") != std::string::npos && name.size() >= 6 && name.ends_with("weight"))
+            b.max_ff = std::max(b.max_ff, r.ne1);
+    }
+    b.max_ff = std::max<int64_t>(b.max_ff, kStqPromptChunk);
+    return b;
+}
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
     if (!fused::enabled() || g_adapted_experts) return false;   // (an adapted chunk's layers run MMQ: Experts::fused_nat)

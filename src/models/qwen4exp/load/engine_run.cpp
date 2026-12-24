@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
+#include "dense_stq.hpp"
 #include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
@@ -153,32 +154,48 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             basalt::core::hc8_set_table(std::move(table));
         }
-        // the projections the pack holds as int8 copies (meta.dense_i8) are served from those, never from their
-        // GGUF blocks
+        // the projections the pack holds as int8 copies (meta.dense_i8) or dense STQ-Trellis copies (meta.dense_stq)
+        // are served from those, never from their GGUF blocks; a tensor holds one form, never both
         std::set<std::string> i8_names;
         if (const basalt::core::Json* di = model_file.meta().get("dense_i8"))
             if (const basalt::core::Json* t = di->get("tensors"))
                 for (const auto& kv : t->members) i8_names.insert(kv.first);
-        // the prompt path's readers follow the forms the pack holds: int8 rows (dense_i8) or native GGUF blocks for the
-        // dense projections; FP8 rows (hc_fp8), int8 rows or BF16 matrices for the hyper-connections
+        std::set<std::string> stq_names;
+        if (const basalt::core::Json* ds = model_file.meta().get("dense_stq"))
+            if (const basalt::core::Json* t = ds->get("tensors"))
+                for (const auto& kv : t->members) {
+                    if (i8_names.count(kv.first) != 0)
+                        return fatal_start_error(o.model + ": " + kv.first +
+                                                 " is in both meta.dense_i8 and meta.dense_stq; a projection holds one form");
+                    stq_names.insert(kv.first);
+                }
+        std::set<std::string> served_names = i8_names;
+        served_names.insert(stq_names.begin(), stq_names.end());
+        // the prompt path's readers follow the forms the pack holds: int8 rows (dense_i8), dense STQ-Trellis rows
+        // (dense_stq) or native GGUF blocks for the dense projections; FP8 rows (hc_fp8), int8 rows or BF16 matrices
+        // for the hyper-connections
         const auto holds = [&](const char* tail) {
-            for (const std::string& n : i8_names)
+            for (const std::string& n : served_names)
                 if (n.ends_with(tail)) return true;
             return false;
         };
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
         o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
-        basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
+        basalt::core::NativeDense::set_served_elsewhere(std::move(served_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
-    // the int8 projections by layer: each card holds its own layers' (the main load and each split stage place theirs)
+    // the int8 projections by layer: each card holds its own layers' (the main load and each split stage place theirs);
+    // the dense STQ-Trellis projections (meta.dense_stq) the same
     DenseI8 dense_i8;
+    DenseStq dense_stq;
     {
         std::set<std::string> index_names;
         for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
         std::string i8err;
         if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
+        std::string stqerr;
+        if (!dense_stq.open(model_file.meta().get("dense_stq"), index_names, stqerr)) return fatal_start_error(o.model + ": " + stqerr);
     }
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
@@ -195,6 +212,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("gpu-mode tensor runs Qwen4 with --serve");
         if (dense_i8.empty() || !basalt::core::hc_fp8_loaded())
             return fatal_start_error("gpu-mode tensor requires a pack with dense_i8 and hc_fp8 (e.g. Qwen4-35B-A3B-NVFP4)");
+        if (!dense_stq.empty())
+            return fatal_start_error("gpu-mode tensor does not support meta.dense_stq packs yet");
         tp.active = true;
         tp.dev = o.gpus.cards[1].device;
         // both halves run the main card's kernels: any two cards of the build's architecture
@@ -593,6 +612,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split = &split;
     context.tp = &tp;
     context.dense_i8 = &dense_i8;
+    context.dense_stq = &dense_stq;
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;
     context.kPairMib0 = &kPairMib0;

@@ -75,6 +75,10 @@ struct PeerOptions {
 
 class Prefill {
 public:
+    /// The device state (src/models/qwen4exp/prefill/state.hpp).  Publicly named: the prompt path's internal headers
+    /// (common.hpp's dense_proj) take a `const Prefill::Impl*` for the dense STQ-Trellis rows.
+    struct Impl;
+
     /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
     /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another
@@ -340,7 +344,6 @@ private:
 
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
-    struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
 };

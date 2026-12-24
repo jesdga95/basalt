@@ -65,6 +65,14 @@ void Prefill::release() {
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
+    // the dense STQ-Trellis rows live in `owned` above; the fields go with them (init re-scans and re-allocates)
+    impl_->has_dense_stq = false;
+    impl_->stq_bounds = StqBounds{};
+    impl_->stq_scr = basalt::kernels::StqPromptScratch{};
+    impl_->stq_out = nullptr;
+    impl_->stq_x = nullptr;
+    impl_->stq_chunk = 0;
+    impl_->yn = nullptr;
     impl_->tok_dev = nullptr;
     impl_->hist = nullptr;
     impl_->ident_table = nullptr;
@@ -225,6 +233,45 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     if (!carve(T, &o)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
+    }
+    // dense STQ-Trellis (meta.dense_stq): the pack's dense projections in that form run through the prompt STQ
+    // kernels.  The scan reads this card's weight table (the loan's bytes_needed cannot - it runs before init,
+    // without one), and the scratch, the product rows, the widened input rows and the GDN norm's rows are
+    // cudaMalloc'd beside the loan - the region is sized without them - and freed with `owned` in release.
+    m.stq_bounds = stq_scan(wt, stage_lb_, stage_le_);
+    m.has_dense_stq = m.stq_bounds.any;
+    if (m.has_dense_stq) {
+        m.stq_chunk = kStqPromptChunk;
+        if (m.yn == nullptr) {   // carved above only for a native out projection or an adapter
+            if (cudaMalloc((void**) &m.yn, (size_t) m.T_max * ZV * sizeof(uint16_t)) != cudaSuccess) {
+                err = "prefill: the dense STQ-Trellis GDN norm rows";
+                return false;
+            }
+            m.owned.push_back(m.yn);
+        }
+        const size_t out_bytes = (size_t) kStqPromptChunk * m.stq_bounds.max_out * sizeof(float);
+        if (cudaMalloc((void**) &m.stq_out, out_bytes) != cudaSuccess) {
+            err = "prefill: the dense STQ-Trellis product rows";
+            return false;
+        }
+        m.owned.push_back(m.stq_out);
+        const size_t x_bytes = (size_t) kStqPromptChunk * m.stq_bounds.max_in * sizeof(float);
+        if (cudaMalloc((void**) &m.stq_x, x_bytes) != cudaSuccess) {
+            err = "prefill: the dense STQ-Trellis widened input rows";
+            return false;
+        }
+        m.owned.push_back(m.stq_x);
+        const size_t sc_bytes = basalt::kernels::stq_prompt_scratch_bytes((int) kStqPromptChunk, m.stq_bounds.max_in,
+                                                                          m.stq_bounds.max_ff);
+        void* sc_base = nullptr;
+        if (cudaMalloc(&sc_base, sc_bytes) != cudaSuccess) {
+            err = "prefill: the dense STQ-Trellis prompt scratch";
+            return false;
+        }
+        m.owned.push_back(sc_base);
+        basalt::kernels::stq_prompt_scratch_init(m.stq_scr, sc_base, (int) kStqPromptChunk, m.stq_bounds.max_in,
+                                                 m.stq_bounds.max_ff);
+        basalt::kernels::stq_dense_prepare_device();
     }
     return true;
 }
