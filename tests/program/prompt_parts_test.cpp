@@ -166,6 +166,26 @@ int run_prompt_parts_test() {
         check(cut() < 0, "a 65-token question stays with the document");
     }
     {
+        using basalt::program::serve::document_question;
+        std::vector<int32_t> ids(384, kText);
+        ids.front() = kTurn;
+        ids.insert(ids.end(), {0, 1, 2, 3, kText});
+        const auto cut = [&](std::string_view a, std::string_view b, std::string_view c, std::string_view d) {
+            const std::string_view line[]{a, b, c, d};
+            return document_question(ids, 388, kTurn, [&](int32_t id) -> std::string_view {
+                return id >= 0 && id < 4 ? line[id] : "\n";
+            });
+        };
+        check(cut("Task: Return", " the", " code", ".") == 384, "a labeled task needs no question mark");
+        check(cut("Query", ":", " code", ".") == 384, "a query can split before the colon and space");
+        check(cut("Re", "quest", ":", " code") == 384, "a request label can span several tokens");
+        check(cut("Re", "quest", ":", " ") < 0, "a label alone does not qualify");
+        check(cut("task: Return", " the", " code", ".") < 0, "a label is case sensitive");
+        check(cut("Query", ":", "code", ".") < 0, "a colon without a space does not start a query");
+        check(cut("Task", ":", " ", " code") < 0, "a label requires exactly one space");
+        check(cut("My ", "Task: ", "code", ".") < 0, "a label in the middle of a line is ordinary text");
+    }
+    {
         using basalt::program::serve::repeated_document_boundary;
         std::vector<int32_t> previous(1410, 5), prompt = previous;
         const auto cut = [&](int64_t root, int64_t end) {
