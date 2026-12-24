@@ -26,6 +26,7 @@
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/tier_policy.hpp"
 
@@ -817,6 +818,10 @@ private:
     uint64_t shared_region_bytes_ = 0;
     bool shared_try_open(uint64_t host_room);
     bool shared_pin(std::string& err);
+    void shared_probe(bool unified, int main_homes, int peer_slots, int ram_cap,
+                          const platform::HostMemory& hm, uint64_t usable,
+                          uint64_t ram_reserve, uint64_t plan_extra,
+                          const std::function<int()>& ram_slots_for);
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places

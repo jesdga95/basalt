@@ -1,0 +1,216 @@
+// src/core/expert_tier_shared_ram.cpp - the shared canonical RAM region of the routed-expert tier:
+// probing and opening it for --gpu-mode pool replicas, and pinning it for this card.
+#include "basalt/core/expert_tier.hpp"
+
+#include "basalt/core/device.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/pinned.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/shared_memory.hpp"
+#include "../kernels/cpu/sectors/async.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace basalt::core {
+
+// The shared canonical RAM region: one read-only backing copy of every expert for --gpu-mode pool
+// replicas, gated on the serve share token (BASALT_RAM_TABLE_SHARE) and a complete copies-only tier.
+// The owner populates the region and applies the in-place transforms once before publishing readiness;
+// attachers map the same region and register it for their own card. Canonical offsets (accumulated per
+// layer) make the layout independent of each replica's VRAM placement. Any refusal here leaves the
+// private tier path unchanged; a failure after the loader ran (owner never publishes) fails the start.
+bool ExpertTier::shared_try_open(uint64_t host_room) {
+    // The deferred rendezvous (owner populates after attacher maps) needs platform semantics not everywhere
+    // available yet; where unsupported the private tier path below is unchanged.
+    if (!platform::SharedMemoryRegion::deferred_rendezvous_supported()) return false;
+    if (!s_.shared_ram_ok || any_per_expert() || !peers_.empty()) return false;
+    // Registration rounds each per-layer span up to 2 MiB; canonical offsets advance by unpadded layer sizes,
+    // so a layer size that is not a 2 MiB multiple would make neighbouring registrations overlap.
+    for (int l = 0; l < n_layers_; ++l)
+        if (((uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes) % (2ull << 20) != 0) return false;
+    if (s_.gpus.mode != program::GpuMode::One || s_.gpus.cards.size() > 1) return false;
+    if ((s_.profile_layers > 0 && s_.profile_layers != n_layers_) || s_.mxfp4_sector_layers) return false;
+    // Diagnostic placement controls are refused only where they would break the complete-RAM requirement:
+    // a partial diag RAM tier leaves experts to the file, and a resident budget may cap below complete.
+    // A complete diag RAM tier, a VRAM copies cap (diag or --expert-cache) and a frozen tier all pin the
+    // placement without endangering completeness - they are exactly the controls a pinned-placement
+    // validation run needs, so sharing stays available under them.
+    if (s_.resident_budget != 0 || (s_.diag_tier_ram >= 0 && s_.diag_tier_ram < n_expert_)) return false;
+    const std::string group = core::SharedRamRegion::env_group();
+    if (group.empty()) return false;
+    uint64_t region = 0;
+    for (int l = 0; l < n_layers_; ++l)
+        region += (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
+    if (region == 0) return false;
+    uint64_t fp = 1469598103934665603ull;
+    const auto mix = [&](uint64_t v) { fp = core::fnv1a64((const uint8_t*) &v, sizeof(v), fp); };
+    mix(2);  // representation version: canonical pack bytes, sparse-down transformed by the owner before ready
+    mix((uint64_t) n_layers_);
+    mix((uint64_t) n_expert_);
+    mix(region);
+    mix(s_.sparse_down ? 1 : 0);
+    // Bind the effective transformed representation, not only the requested flag: mix exactly the capability
+    // gate init_sparse_down applies (avx512_novbmi or avx2) plus the geometry predicate, so two replicas whose
+    // transforms would run differently can never attach to one region.
+    mix((kernels::cpu::cpu_avx512_novbmi_ok() || kernels::cpu::cpu_avx2_ok()) ? 1 : 0);
+    mix(kernels::cpu::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff) ? 1 : 0);
+    mix((uint64_t) (uint32_t) s_.n_embd);
+    mix((uint64_t) (uint32_t) s_.n_ff);
+    // Bind the region to this pack file, not just its geometry: the platform file identity (device, inode,
+    // size, timestamps), plus sampled expert bytes (first and middle expert of every layer) so a swapped file
+    // with identical layout cannot attach. Sampled identity assumes the pack itself is immutable (M1).
+    std::string identity;
+    if (s_.fd < 0 || !platform::file_identity(s_.fd, identity)) return false;
+    fp = core::fnv1a64(reinterpret_cast<const uint8_t*>(identity.data()), identity.size(), fp);
+    for (int l = 0; l < n_layers_; ++l) {
+        for (int e : {0, n_expert_ / 2}) {
+            uint8_t buf[256];
+            const uint64_t want = std::min<uint64_t>(sizeof(buf), blob_bytes_at(l, e));
+            if (!platform::pread_all(s_.fd, buf, want, blob_off_at(l, e))) return false;
+            fp = core::fnv1a64(buf, (size_t) want, fp);
+        }
+    }
+    for (int l = 0; l < n_layers_; ++l) {
+        mix(s_.layers[(size_t) l].offset);
+        mix(s_.layers[(size_t) l].blob_bytes);
+        mix((uint64_t) (uint32_t) s_.layers[(size_t) l].gu_type);
+        mix((uint64_t) (uint32_t) s_.layers[(size_t) l].d_type);
+        // The remaining format predicates init_sparse_down checks are functions of the spec fields mixed here
+        // and above (types, dims, blob size) plus relu2/clamp, which set the gateless layout and down_off/tail:
+        // bind those two floats by bit pattern so a layout disagreement cannot attach either.
+        uint32_t relu2_bits = 0, clamp_bits = 0;
+        std::memcpy(&relu2_bits, &s_.layers[(size_t) l].relu2, sizeof(relu2_bits));
+        std::memcpy(&clamp_bits, &s_.layers[(size_t) l].clamp, sizeof(clamp_bits));
+        mix(relu2_bits);
+        mix(clamp_bits);
+    }
+    // Admission by role, inside open (H1/H2): the creator is charged the padded payload against host_room
+    // (already carrying the pin-tracking haircut from ram_tier_room) BEFORE anything attachable is published,
+    // so a refused owner fails this open and racing attachers fall back privately instead of committing to a
+    // region that never publishes. An attacher is charged only its registration tracking, so sharing still
+    // engages on a host too tight to create a second region - the saving is the point of the feature.
+    const uint64_t padded = core::ram_padded(region);
+    auto admit = [&](bool owner, uint64_t cap) {
+        return owner ? cap <= host_room : core::pin_tracking_bytes(cap) <= host_room;
+    };
+    const std::string key = core::SharedRamRegion::make_key(group, "exp-tier", fp);
+    if (!shared_ram_.open(key, padded, s_.name.c_str(), /*defer_attach=*/true, admit)) {
+        basalt::log::warn(s_.area.c_str(),
+                          "shared RAM expert tier: %.2f GiB region not admitted in %.2f GiB room, using a private tier",
+                          (double) padded / 1073741824.0, (double) host_room / 1073741824.0);
+        return false;
+    }
+    shared_layer_off_.assign((size_t) n_layers_, 0);
+    uint64_t at = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        shared_layer_off_[(size_t) l] = at;
+        at += (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
+    }
+    shared_region_bytes_ = region;
+    shared_held_ = true;
+    shared_owner_ = shared_ram_.is_owner();
+    basalt::log::info(s_.area.c_str(), "shared RAM expert tier: %s, %.2f GiB region, %d layers x %d experts",
+                      shared_owner_ ? "owner" : "attacher", (double) region / 1073741824.0, n_layers_, n_expert_);
+    return true;
+}
+
+// Register the shared region for this process's card (mapped registration of the shared mapping;
+// consumers DMA from the host pointers, as the private tier's mapped=false spans do).
+// Mirrors land_ram's private pinning: per-layer records, an unpinned warning, and the post-register
+// device health check, because over-pinning can leave the CUDA runtime unusable.
+bool ExpertTier::shared_pin(std::string& err) {
+    std::vector<uint8_t*> spans((size_t) n_layers_, nullptr);
+    std::vector<uint64_t> bytes((size_t) n_layers_, 0);
+    for (int l = 0; l < n_layers_; ++l) {
+        spans[(size_t) l] = ram_[(size_t) l];
+        bytes[(size_t) l] = (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
+    }
+    ram_pins_ = core::pin_ram_spans(spans, bytes, /*mapped=*/true);
+    uint64_t registered = 0;
+    int unpinned = 0, first_unpinned = -1;
+    for (int l = 0; l < n_layers_; ++l) {
+        registered += ram_pins_[(size_t) l].registered_bytes;
+        if (ram_pins_[(size_t) l].registered_bytes == 0) {
+            ++unpinned;
+            if (first_unpinned < 0) first_unpinned = l;
+        }
+    }
+    if (unpinned > 0)
+        basalt::log::warn(s_.area.c_str(),
+                          "shared RAM expert tier: %d of %d layers not pinned (first: layer %d, %.2f GiB registered), locked: %s, refused: %s",
+                          unpinned, n_layers_, first_unpinned, (double) registered / 1073741824.0,
+                          ram_pins_[(size_t) first_unpinned].lock_note.c_str(),
+                          ram_pins_[(size_t) first_unpinned].refused.c_str());
+    else
+        basalt::log::info(s_.area.c_str(), "shared RAM expert tier: %.2f GiB registered for this card",
+                          (double) registered / 1073741824.0);
+    std::vector<int> cards{-1};
+    std::string dead;
+    if (!core::devices_allocate(cards, dead)) {
+        err = s_.name + ": the device cannot allocate after pinning the shared RAM tier (" + dead +
+              "); pin less with a smaller --resident-budget-gib";
+        return false;
+    }
+    return true;
+}
+
+void ExpertTier::shared_probe(bool unified, int main_homes, int peer_slots, int ram_cap,
+                              const platform::HostMemory& hm, uint64_t usable,
+                              uint64_t ram_reserve, uint64_t plan_extra,
+                              const std::function<int()>& ram_slots_for) {
+    // Shared canonical RAM region (pool replicas): probed only once the placement is known complete
+    // copies-only (the tentative plan above with forced full RAM), so a replica never publishes a
+    // rendezvous it then rejects itself. Probe before the real placement commits so an attacher reuses
+    // the owner's region instead of shrinking its cover to the RAM the owner already pinned. Any probe
+    // refusal leaves the private planning below unchanged.
+    if (!unified) {
+        const core::policy::Homes tentative =
+            core::policy::plan_homes(n_expert_, main_homes, peer_slots, n_expert_, ram_cap);
+        if (tentative.main == 0 && tentative.peer == 0 && tentative.file == 0 && tentative.ram == n_expert_) {
+            // Room against the machine's total RAM *and* against what is free right now: a replacement owner
+            // after the first owner died must not mint a second region the box cannot hold (survivors keep the
+            // first), so generations stay bounded by current availability, not by nameplate capacity. This is an
+            // estimate from the snapshot at admission time - concurrent allocations can invalidate it before
+            // population completes, so the bound holds in the ordinary case, not as a guarantee under pressure. Both
+            // sides go through ram_tier_room (H2): the current side deducts the engine's own planned bytes
+            // and the pinned haircut exactly as private planning does, instead of comparing against raw
+            // usable RAM. Admission itself is enforced pre-open inside shared_try_open.
+            const uint64_t shared_room = std::min(core::ram_tier_room(hm.capacity(platform::total_physical_memory()),
+                                                                      ram_reserve, true, host_bytes_ + plan_extra),
+                                                  core::ram_tier_room(usable, host_bytes_ + plan_extra, true));
+            shared_try_open(shared_room);
+        }
+    }
+    int ram_slots = ram_slots_for();
+    if (shared_held_) ram_slots = n_expert_;
+    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    if (shared_held_ && !(homes_.main == 0 && homes_.peer == 0 && homes_.file == 0 && homes_.ram == n_expert_)) {
+        // Sharing needs the complete copies-only placement; anything else (device homes, file spill) would
+        // write back into RAM places. Close the region and re-plan privately with the locally budgeted
+        // slots, so the fallback never inherits the forced full-RAM coverage above.
+        basalt::log::warn(s_.area.c_str(),
+                          "shared RAM expert tier: placement is not complete copies-only (main %d, peer %d, RAM %d, file %d), using a private tier",
+                          homes_.main, homes_.peer, homes_.ram, homes_.file);
+        shared_ram_.close();
+        shared_held_ = false;
+        shared_owner_ = false;
+        ram_slots = ram_slots_for();
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    }
+}
+
+}  // namespace basalt::core

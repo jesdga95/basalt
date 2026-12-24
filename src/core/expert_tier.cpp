@@ -344,45 +344,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                         : p.unified ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    // Shared canonical RAM region (pool replicas): probed only once the placement is known complete
-    // copies-only (the tentative plan above with forced full RAM), so a replica never publishes a
-    // rendezvous it then rejects itself. Probe before the real placement commits so an attacher reuses
-    // the owner's region instead of shrinking its cover to the RAM the owner already pinned. Any probe
-    // refusal leaves the private planning below unchanged.
-    if (!p.unified) {
-        const core::policy::Homes tentative =
-            core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, n_expert_, ram_cap);
-        if (tentative.main == 0 && tentative.peer == 0 && tentative.file == 0 && tentative.ram == n_expert_) {
-            // Room against the machine's total RAM *and* against what is free right now: a replacement owner
-            // after the first owner died must not mint a second region the box cannot hold (survivors keep the
-            // first), so generations stay bounded by current availability, not by nameplate capacity. This is an
-            // estimate from the snapshot at admission time - concurrent allocations can invalidate it before
-            // population completes, so the bound holds in the ordinary case, not as a guarantee under pressure. Both
-            // sides go through ram_tier_room (H2): the current side deducts the engine's own planned bytes
-            // and the pinned haircut exactly as private planning does, instead of comparing against raw
-            // usable RAM. Admission itself is enforced pre-open inside shared_try_open.
-            const uint64_t shared_room = std::min(core::ram_tier_room(hm.capacity(platform::total_physical_memory()),
-                                                                      p.ram_reserve, true, host_bytes_ + plan_extra),
-                                                  core::ram_tier_room(usable, host_bytes_ + plan_extra, true));
-            shared_try_open(shared_room);
-        }
-    }
-    int ram_slots = ram_in();
-    if (shared_held_) ram_slots = n_expert_;
-    homes_ = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
-    if (shared_held_ && !(homes_.main == 0 && homes_.peer == 0 && homes_.file == 0 && homes_.ram == n_expert_)) {
-        // Sharing needs the complete copies-only placement; anything else (device homes, file spill) would
-        // write back into RAM places. Close the region and re-plan privately with the locally budgeted
-        // slots, so the fallback never inherits the forced full-RAM coverage above.
-        basalt::log::warn(s_.area.c_str(),
-                          "shared RAM expert tier: placement is not complete copies-only (main %d, peer %d, RAM %d, file %d), using a private tier",
-                          homes_.main, homes_.peer, homes_.ram, homes_.file);
-        shared_ram_.close();
-        shared_held_ = false;
-        shared_owner_ = false;
-        ram_slots = ram_in();
-        homes_ = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
-    }
+    shared_probe(p.unified, p.main_homes, p.peer_slots, ram_cap, hm, usable, p.ram_reserve, plan_extra, ram_in);
+    int ram_slots = shared_held_ ? n_expert_ : ram_in();
     core::policy::Homes homes = homes_;
     if (homes.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
