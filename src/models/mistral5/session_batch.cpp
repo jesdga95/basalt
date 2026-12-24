@@ -7,6 +7,7 @@
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -188,10 +189,50 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
         err = "the pick failed";
         return false;
     }
-    bk::sample_tokens(bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab, v.n, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-    if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
-        err = "the pick failed";
-        return false;
+    float* const logits = bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab;
+    const size_t cs_bytes = (size_t) bs.w.R * g_.n_embd * sizeof(float);
+    const bool compact = !(shared.greedy || shared.temperature <= 0.0f) &&
+                         bk::try_sample_compact(logits, v.n, g_.n_vocab, shared, bs.picks, bs.w.xa, cs_bytes, v.stream);
+    if (compact) {
+        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess ||
+            core::window_sync::host_sync(v.stream) != cudaSuccess) {
+            err = "the pick failed";
+            return false;
+        }
+        int bad = 0;
+        for (int i = 0; i < v.n; ++i)
+            if (bs.picks_h[i] < 0) ++bad;
+        if (bad > 0) {
+            if (bad <= 4) {
+                for (int i = 0; i < v.n; ++i) {
+                    if (bs.picks_h[i] >= 0) continue;
+                    bk::sample_tokens(logits + (size_t) i * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, own[i], bs.picks + i,
+                                      v.stream);
+                    if (cudaMemcpyAsync(bs.picks_h + i, bs.picks + i, sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                        v.stream) != cudaSuccess) {
+                        err = "the pick failed";
+                        return false;
+                    }
+                }
+            } else {
+                bk::sample_tokens(logits, v.n, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
+                if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) !=
+                    cudaSuccess) {
+                    err = "the pick failed";
+                    return false;
+                }
+            }
+            if (core::window_sync::host_sync(v.stream) != cudaSuccess) {
+                err = "the pick failed";
+                return false;
+            }
+        }
+    } else {
+        bk::sample_tokens(logits, v.n, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
+        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+            err = "the pick failed";
+            return false;
+        }
     }
     for (int i = 0; i < v.n; ++i) picks[i] = bs.picks_h + i;
     return true;
