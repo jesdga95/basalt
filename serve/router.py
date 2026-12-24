@@ -36,7 +36,7 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
-from serve.prometheus import Peaks, note_peaks
+from serve.prometheus import Peaks, note_sample
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.service_sleep import available_ram_mib
@@ -672,14 +672,9 @@ class Router(RouterStatus):
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=self.telemetry_tick)
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_sample(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
-
-    def telemetry_tick(self) -> None:
-        """What every hardware sample leaves behind: the high-water marks and the GPU energy the sample measured."""
-        note_peaks(self)
-        self.energy.tick()
 
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""

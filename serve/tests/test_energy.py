@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.totals import TOTALS_KEYS, totals_load_file, totals_write_file  # noqa: E402
+from serve.totals import TOTALS_KEYS, totals_load_file, totals_write_file, totals_zero  # noqa: E402
 from serve.util import telemetry as telemetry_mod  # noqa: E402
 from serve.util.energy import EnergyMeter  # noqa: E402
 from serve.util.telemetry import ENERGY_MAX_GAP_S, Telemetry  # noqa: E402
@@ -83,20 +83,25 @@ class CardEnergy(unittest.TestCase):
 
 
 class FakeSampler:
-    """The readings the meter sees: one card whose cumulative joules the test moves."""
+    """The readings the meter sees: the cards whose cumulative joules the test moves."""
 
-    def __init__(self, energy=0.0):
+    def __init__(self, energy=0.0, indices=(0,)):
         self.lock = threading.Lock()
-        self.now = {"gpus": [{"index": 0, "energy_j": energy}]}
+        self.now = {"gpus": [{"index": i, "energy_j": energy} for i in indices]}
 
 
 class FakeRouter:
+    """The meter's view of the server: one model per service, each on the cards it names."""
+
     def __init__(self, service, sampler):
         self.services = [service]
         self.shared = SimpleNamespace(telemetry=sampler)
 
     def replicas_for(self, service):
         return [service]
+
+    def cards(self, service):
+        return frozenset(getattr(service, "gpu_indices", None) or [getattr(service, "gpu_index", 0) or 0])
 
 
 class Split(unittest.TestCase):
@@ -161,6 +166,36 @@ class Split(unittest.TestCase):
         m.tick()
         m.tick()
         self.assertEqual(st["energy_j"], 0.0)
+
+    def test_a_second_card_with_nothing_running_on_it_charges_nothing(self):
+        """Two loaded models, one card each: a model pays for its own card's second, not for its neighbour's idle one."""
+        svc, other = self.service(), self.service()
+        svc.gpu_indices, other.gpu_indices = [0], [1]
+        sampler = FakeSampler(0.0, (0, 1))
+        m = EnergyMeter(FakeRouter(svc, sampler))
+        m.router.services = [svc, other]
+        st = self.start(svc)                                # the only request, on the first model's card
+        m.tick()                                            # baseline: the meter knows both cards' totals
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 40.0       # what its own card drew
+            sampler.now["gpus"][1]["energy_j"] = 90.0       # what the idle neighbour's card drew
+        m.tick()
+        self.assertEqual(st["energy_j"], 40.0)
+
+    def test_a_model_holding_two_cards_pays_for_both(self):
+        """A model spanning cards (a peer expert tier) is charged every one of them, since any of its requests may
+        have drawn from any."""
+        svc = self.service()
+        svc.gpu_indices = [0, 1]
+        sampler = FakeSampler(0.0, (0, 1))
+        m = EnergyMeter(FakeRouter(svc, sampler))
+        st = self.start(svc)
+        m.tick()                                            # baseline
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 30.0
+            sampler.now["gpus"][1]["energy_j"] = 50.0
+        m.tick()
+        self.assertEqual(st["energy_j"], 80.0)
 
     def test_a_turnover_between_the_sample_and_the_credit_charges_the_next_request_nothing(self):
         """The race the meter must not lose: request 1 settles and the service hands its status dict to request 2
@@ -256,6 +291,40 @@ class Settlement(unittest.TestCase):
                                      "prompt_ms": 1.0, "decode_ms": 2.0, "energy_j": 41.25})
             self.assertEqual(json.loads(path.read_text())["energy_j"], 41.25)
             self.assertEqual(totals_load_file(path)["energy_j"], 41.25)
+
+    def test_a_restarted_server_reads_back_the_energy_it_saved(self):
+        """The lifetime figure is read into the service on start, not just written out: a counter the start drops is
+        overwritten by the first request's own figures and gone for good."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x" * 20), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.addCleanup(lambda: svc.telemetry.stop() if getattr(svc, "telemetry", None) else None)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "totals.json"
+            totals_write_file(path, {"since": 1.0, "requests": 2, "prompt": 10, "reused": 4, "written": 8,
+                                     "prompt_ms": 1.0, "decode_ms": 2.0, "energy_j": 4125.5})
+            svc.totals_path = str(path)
+            svc.load_totals()
+            self.assertEqual(svc.totals["prompt"], 10)              # the counters beside it came back too
+            self.assertEqual(round(svc.totals["energy_j"], 6), 4125.5)
+            with svc.status_lock:
+                svc._save_totals()                                  # the first save after the start
+            self.assertEqual(json.loads(path.read_text())["energy_j"], 4125.5)
+
+    def test_a_finished_request_still_adds_after_the_totals_are_reset(self):
+        """Closing a costing window rebuilds the totals dict; a counter it leaves out is missing where the next
+        request's books add to it."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x" * 20), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.addCleanup(lambda: svc.telemetry.stop() if getattr(svc, "telemetry", None) else None)
+        st, rate = {}, collections.deque()
+        svc._start_request(st, rate, True, None, "/v1/chat/completions", [1, 2, 3], 10)
+        st["energy_j"] = 12.5
+        with svc.status_lock, contextlib.redirect_stdout(io.StringIO()):
+            svc.totals = totals_zero()                              # what POST /api/totals-reset does
+            svc._finish_request(st, "/v1/chat/completions", ids=[1, 2, 3], n=4, finish="stop",
+                                cancel=threading.Event(), last={}, before=getattr(svc.engine, "last", None),
+                                reused0=None, prompt_ms0=None, arrived=st["started"])
+        self.assertEqual(round(svc.totals["energy_j"], 6), 12.5)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 """The GPU energy of the work the server does, attributed to the requests that did it.
 
 The hardware sampler integrates each card's measured draw once a second (`serve/util/telemetry.py`); this takes each
-sample's joules and hands them to the requests the engine was working on while they were spent, split evenly because
-one card answers several requests at once when the batch is full. A request's share rides its own status dict and
-settles into the totals, the request's row and `/metrics` with it; seconds with nothing running belong to no request,
-so an idle server attributes nothing. What a card drew in total, idle included, is its own figure: `energy_j` on each
-hardware reading, independent of what anyone requested.
+card's joules of that sample and hands them to the requests of the model running on that card, split evenly because
+one card answers several requests at once when the batch is full. Joules never cross cards: two loaded models on two
+cards do not pay for each other's idle draw, and a model that spans cards (a peer expert tier, a numbered vision
+sidecar) pays for every card it holds. A request's share rides its own status dict and settles into the totals, the
+request's row and `/metrics` with it; seconds with nothing running belong to no request, so an idle server attributes
+nothing. What a card drew in total, idle included, is its own figure: `energy_j` on each hardware reading, independent
+of what anyone requested.
 
 Attribution is a snapshot estimate, one sample at a time: the meter splits each sample's joules across the requests
 running when it sampled, so a request that finished entirely between two samples is charged nothing, and a share
@@ -31,49 +33,55 @@ def request_generation() -> int:
 
 
 class EnergyMeter:
-    """Splits each hardware sample's GPU joules across the requests running when they were spent."""
+    """Splits each card's joules of one hardware sample across the requests that ran on that card."""
 
     def __init__(self, router):
         self.router = router
         self.seen: dict[int, float] = {}        # each card's cumulative joules at the previous sample
 
-    def joules(self, gpus: list[dict]) -> float:
-        """What every card drew since the previous call, in joules. A card that says nothing about its draw (an
-        integrated GPU) adds nothing; the first sample of a card has nothing to compare with."""
-        total = 0.0
+    def joules(self, gpus: list[dict]) -> dict[int, float]:
+        """What each card drew since the previous call, in joules, by card index. A card that says nothing about its
+        draw (an integrated GPU) is left out; the first sample of a card, and one whose total moved back (its sampler
+        restarted), only learn where the card started."""
+        drawn = {}
         for g in gpus:
             index, now = g.get("index"), g.get("energy_j")
             if index is None or now is None:
                 continue
             prev, self.seen[index] = self.seen.get(index), now
-            if prev is not None:
-                total += max(0.0, now - prev)
-        return total
+            if prev is not None and (joules := now - prev) > 0.0:
+                drawn[index] = joules
+        return drawn
 
     def tick(self) -> None:
-        """Attribute one sample's worth of GPU energy. The sampler's tick, once a second.
+        """Attribute one sample's worth of GPU energy, card by card. The sampler's tick, once a second.
 
         Each model's running requests come from its own status, taken one lock at a time and never the sampler's and a
         model's at once: `/metrics` takes a model's lock and then the sampler's, and the meter must not cross them.
         A request can settle, or its status dict be reused for the next one, between the snapshot here and the credit
         below; each carries its start's generation and the credit waits for the service's lock and checks it, so a
-        share never lands on a request that did not run in the interval it pays for."""
+        share never lands on a request that did not run in the interval it pays for.
+
+        A card's joules go only to the requests of a model that holds that card (`Router.cards`): within one model any
+        of its requests may have drawn from any of its cards, so they share them; a card no model worked on spends
+        its joules for nobody."""
         sampler = getattr(self.router.shared, "telemetry", None)
         if sampler is None:
             return
         with sampler.lock:
             drawn = self.joules(sampler.now.get("gpus") or [])
-        if drawn <= 0.0:
-            return
-        running = []        # (its model, its status, its generation) for every request the engines are working on
+        running = []        # (its model's cards, its replica, its status, its generation) for every request at work
         for svc in self.router.services:
+            cards = self.router.cards(svc)
             for replica in self.router.replicas_for(svc):
                 with replica.status_lock:
-                    running += [(replica, st, st.get("energy_gen")) for st in replica.running_states()]
-        if not running:
-            return
-        share = drawn / len(running)
-        for replica, st, gen in running:
-            with replica.status_lock:           # the same lock the turnover re-stamps under
-                if st.get("busy") and st.get("energy_gen") == gen:
-                    st["energy_j"] = (st.get("energy_j") or 0.0) + share
+                    running += [(cards, replica, st, st.get("energy_gen")) for st in replica.running_states()]
+        for index, joules in drawn.items():
+            takers = [t for t in running if index in t[0]]
+            if not takers:
+                continue                        # nothing ran on this card: its seconds belong to no request
+            share = joules / len(takers)
+            for _, replica, st, gen in takers:
+                with replica.status_lock:       # the same lock the turnover re-stamps under
+                    if st.get("busy") and st.get("energy_gen") == gen:
+                        st["energy_j"] = (st.get("energy_j") or 0.0) + share

@@ -125,9 +125,11 @@ def prom_entries(router, svcs: list) -> list[tuple[dict, dict]]:
     return entries
 
 
-def note_peaks(router) -> None:
-    """Raise every model's high-water marks to its figures now, counted as prom_entries counts them (a pool's
-    replicas summed, the router's turns waiting for the model added); the telemetry sampler's tick, once a second."""
+def note_sample(router) -> None:
+    """What every hardware sample leaves behind: every model's high-water marks raised to its figures now, counted as
+    prom_entries counts them (a pool's replicas summed, the router's turns waiting for the model added), and that
+    sample's GPU energy charged to the requests that ran on the cards it measured. The telemetry sampler's tick, once
+    a second."""
     for svc in router.services:
         replicas = router.replicas_for(svc)
         stats = [r.slot_stats() for r in replicas]
@@ -136,6 +138,7 @@ def note_peaks(router) -> None:
         router.peaks.note(svc.model, running=sum(x["active"] for x in stats),
                           waiting=sum(x["queue_depth"] for x in stats) + turns,
                           kv_used_tokens=sum(r.kv_cells()["used_tokens"] for r in replicas))
+    router.energy.tick()
 
 
 def wants_prometheus(accept: str | None, query_format: str | None) -> bool:
@@ -322,7 +325,8 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add("basalt_decode_seconds_total", "counter", "Total time spent in token generation in seconds.",
               ml, float(totals.get("decode_ms") or 0.0) / 1000.0)
         b.add("basalt_energy_joule_total", "counter", "GPU energy of this model's finished requests in joules: each "
-              "second of measured card draw split across the requests running in it; idle seconds are no request's. "
+              "second of its cards' measured draw split across the requests running on them; idle seconds and idle "
+              "cards are no request's. "
               "A snapshot estimate: a request that finished entirely between two samples is charged nothing, and a "
               "share whose request settled or whose status was reused before the credit lands is dropped.",
               ml, float(totals.get("energy_j") or 0.0))
@@ -523,8 +527,8 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                     b.add("basalt_gpu_power_watts", "gauge", "GPU power draw in Watts.", gl, float(g["power"]))
                 if g.get("energy_j") is not None:
                     b.add("basalt_gpu_energy_joule_total", "counter", "Energy this card drew since the server started, "
-                          "in joules, integrated from its measured draw; idle included, so it exceeds what any "
-                          "request was charged for.", gl, float(g["energy_j"]))
+                          "in joules, integrated from its measured draw; idle included, so it exceeds what the "
+                          "requests that ran on it were charged for.", gl, float(g["energy_j"]))
             if hw.get("ram_used") is not None:
                 b.add("basalt_ram_used_bytes", "gauge", "Host RAM used in bytes.", [], int(hw["ram_used"]))
             if hw.get("ram_total") is not None:
