@@ -722,15 +722,12 @@ class Router(RouterStatus):
                 # Rotate a local sequence so unseen sessions alternate across equal replicas.
                 cursor = self.pool_session_cursors[turn.svc] % len(pool)
                 replicas = pool[cursor:] + pool[:cursor]
-            # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one
-            # prompt at a time), then by how full it is (requests over slots, or pool weight when set).
+            # Least loaded: free slot, then not reading, then fullness (over slots, or pool weight when set).
             any_free = any(self.in_flight[x] < self._replica_slots(x) for x in replicas)
-            def _denom(r):
-                w = getattr(r, "pool_weight", None) if any_free else None
-                return w if isinstance(w, int) and w > 0 else self._replica_slots(r)
+            denom = lambda r: (lambda w: w if isinstance(w, int) and w > 0 else self._replica_slots(r))(getattr(r, "pool_weight", None) if any_free else None)
             reading = {r: self._reading(r) for r in replicas}
             least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
-                                                 self.in_flight[r] / _denom(r), -_denom(r)))
+                                                 self.in_flight[r] / denom(r), -denom(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
@@ -743,14 +740,9 @@ class Router(RouterStatus):
                     return (room, idle, -busy, length) if self.pool_spread else (length, idle, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
-                if self.pool_spread and any(isinstance(getattr(r, "pool_weight", None), int) and r.pool_weight > 0
-                                            for r in replicas):
-                    # spread by weighted fullness, as in the load selector above, prefix breaking ratio ties
-                    def spread_key(r):
-                        length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[r]), default=0)
-                        return (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
-                                self.in_flight[r] / _denom(r), -length, -_denom(r))
-                    least = min(replicas, key=spread_key)
+                if self.pool_spread and any(isinstance(getattr(r, "pool_weight", None), int) and r.pool_weight > 0 for r in replicas):
+                    least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
+                                                         self.in_flight[r] / denom(r), -max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[r]), default=0), -denom(r)))
                 elif self.pool_spread:
                     least = candidate
                 elif best[0] and not (reading[candidate] and not reading[least]):
