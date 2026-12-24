@@ -73,10 +73,9 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
-On one card with every other expert in RAM, the experts the card holds follow use, each giving way to one of its own size. That
-takes one free RAM place per layer for each size found both on the card and in RAM. Without the RAM for those, only the copies in
-the VRAM the prompt workspaces leave free follow use. The start picks one and logs it (`the main card's homes follow use`, or a
-warning that they `stay fixed` and why); no flag.
+On one card with every other expert in RAM, the card's homes follow use: in layers with per-expert sizes a home gives way to an
+expert of its own size, which takes one free RAM place per layer for each size found both on the card and in RAM. Without the
+RAM for those, such homes stay fixed and only the copy slots beside them adapt. The engine logs which at the start; no flag.
 
 ## Memory
 

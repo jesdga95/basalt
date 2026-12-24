@@ -45,7 +45,7 @@ struct Lcg {
 
 /// Host VMM commits the RAM as the tier opens, which takes it out of the plan.
 bool plan_counts(const core::LoadPlan& plan, uint64_t bytes) {
-    return platform::kPreferHostVmm || plan.planned_ram_bytes == bytes;
+    return platform::kPreferHostVmm ? plan.planned_ram_bytes <= bytes : plan.planned_ram_bytes == bytes;
 }
 
 }  // namespace
