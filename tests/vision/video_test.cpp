@@ -161,6 +161,43 @@ void uploads(const std::string& clip) {
     fs::remove_all(dir, ec);
 }
 
+// A phone stores a portrait clip on its side, with a matrix that says how to turn it. The clip with each quarter turn,
+// mirrored and not, written into its track header reads as the frames of the clip without one, turned.
+void upright(const std::string& clip) {
+    std::ifstream in(clip, std::ios::binary);
+    const std::string stored((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t matrix = stored.find("tkhd") + 44;   // a version 0 track header: 40 bytes of times, ids and volume first
+    Video lying, v;
+    std::string err;
+    if (matrix + 36 > stored.size() || !read_video(clip, VideoOptions{}, lying, err)) { check(false, "a clip to turn"); return; }
+    namespace fs = std::filesystem;
+    const fs::path turned = fs::temp_directory_path() /
+                            ("basalt_turned_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".mp4");
+    const int turns[8][4] = {{1, 0, 0, 1}, {0, 1, -1, 0}, {-1, 0, 0, -1}, {0, -1, 1, 0}, {-1, 0, 0, 1}, {1, 0, 0, -1}, {0, 1, 1, 0}, {0, -1, -1, 0}};
+    for (const auto& [a, b, c, d] : turns) {
+        std::string bytes = stored;
+        const int32_t m[9] = {a * 65536, b * 65536, 0, c * 65536, d * 65536, 0, 0, 0, 1 << 30};
+        for (int i = 0; i < 9; ++i)
+            for (int k = 0; k < 4; ++k) bytes[matrix + (size_t) (4 * i + k)] = (char) ((uint32_t) m[i] >> (24 - 8 * k));
+        std::ofstream(turned, std::ios::binary) << bytes;
+        const std::string what = "the matrix " + std::to_string(a) + " " + std::to_string(b) + " " + std::to_string(c) + " " + std::to_string(d);
+        const std::u8string path = turned.u8string();
+        if (!read_video(std::string(path.begin(), path.end()), VideoOptions{}, v, err)) { check(false, what + ": " + err); continue; }
+        const int w = lying.canvas.w, h = lying.canvas.h, W = v.canvas.w, H = v.canvas.h;
+        bool same = W == (a != 0 ? w : h) && H == (a != 0 ? h : w) && v.src_w == W && v.src_h == H && v.frames.size() == lying.frames.size();
+        for (size_t f = 0; same && f < v.indices.size(); ++f)
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {   // where the matrix puts the pixel, moved back into the picture
+                    const int X = a * x + c * y + (a + c < 0 ? W - 1 : 0), Y = b * x + d * y + (b + d < 0 ? H - 1 : 0);
+                    const size_t from = ((f * h + y) * w + x) * 3, to = ((f * H + Y) * W + X) * 3;
+                    for (size_t k = 0; k < 3; ++k) same &= v.frames[to + k] == lying.frames[from + k];
+                }
+        check(same, what + " turns the frames");
+    }
+    std::error_code ec;
+    fs::remove(turned, ec);
+}
+
 void fixture(const std::string& clip) {
     std::string why;
     if (ffmpeg(why) == nullptr) {
@@ -186,6 +223,7 @@ void fixture(const std::string& clip) {
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
     check(read_video(clip, VideoOptions{}, v, err) && v.groups() == 3 && err.empty(), "the clip decodes after a refusal left its reason");
     uploads(clip);
+    upright(clip);
     // Two 3 s browser recordings beside it: no frame count and no frame rate, and in the second no length either. Their
     // frames are counted and the rate is what their times say.
     for (const char* name : {"recording.webm", "recording_slices.webm"}) {

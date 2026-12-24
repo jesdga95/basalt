@@ -332,7 +332,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
-    const int64_t stage_cells = (kv_host_vmm || kv != KvType::F16) ? want : 0;
+    const int64_t stage_cells = kv_host_vmm ? want : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false), pool_rows = session_logit_rows((int) n_sess, rows);
     const uint64_t packed_w = packed_card_weight_bytes(pack, req, want) + adapter_bytes;
@@ -569,7 +569,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
-        const int64_t stage_cells = (kv_host_vmm_ || (!multi_card() && kv_ != KvType::F16)) ? want : 0;   // (as PromptPath::unpark lays them)
+        const int64_t stage_cells = kv_host_vmm_ ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "

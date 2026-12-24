@@ -91,6 +91,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
+  For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can
+  temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
+  Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.
+  Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
@@ -111,7 +115,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
   (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
-  server saves the prefix through the newline before a final line of 4 to 64 tokens containing `?`. The prefix must
+  server saves the prefix through the newline before a final line of 4 to 64 tokens that contains `?` or starts
+  with `Task:`, `Query:` or `Request:` followed by one space and text, as in `Task: Return the invoice total.` The prefix must
   span at least 384 tokens from the user marker and the newline must end a token. After restoring a system prompt of
   at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
   1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
