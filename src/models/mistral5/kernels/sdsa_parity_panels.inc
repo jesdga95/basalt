@@ -143,7 +143,11 @@ void test_idx_panels_parity(cudaStream_t st) {
         const auto h_ref = host(d_ref, sc_n);
         const auto h_got = host(d_got, sc_n);
         const PanelCmp cmp = compare_scores_bits(h_ref, h_got, pos_h, cs.rows, ld, cs.top_k, kSent);
-        const bool is_cs = (uint64_t) cs.rows * (uint64_t) ld * sizeof(float) > (32ull << 20);
+        int l2_bytes = 0, dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) != cudaSuccess)
+            l2_bytes = 32 << 20;
+        const uint64_t cs_thresh = (size_t) l2_bytes >= (96ull << 20) ? (68ull << 20) : (32ull << 20);
+        const bool is_cs = (uint64_t) cs.rows * (uint64_t) ld * sizeof(float) > cs_thresh;
         char msg[220];
         std::snprintf(msg, sizeof(msg),
                       "idx_panels R=%d keys=%lld ld=%lld top_k=%d pos0=%d strided=%d cs=%d (diffs=%zu/%zu oob=%zu max_abs=%.3e max_ulp=%u)",

@@ -665,8 +665,7 @@ int attn_chunks(int top_k, int64_t max_keys) {
     return (int) ((nk + kAttnChunk - 1) / kAttnChunk);
 }
 
-int multiprocessors(cudaStream_t stream) {
-    static std::atomic<int> known[64];
+int stream_device(cudaStream_t stream) {
     int dev = -1;
 #if CUDART_VERSION >= 12080
     if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
@@ -686,9 +685,15 @@ int multiprocessors(cudaStream_t stream) {
 #endif
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
-        return 1;
+        return -1;
     }
-    if (dev < 0 || dev >= 64) return 1;
+    return dev >= 0 && dev < 64 ? dev : -1;
+}
+
+int multiprocessors(cudaStream_t stream) {
+    static std::atomic<int> known[64];
+    const int dev = stream_device(stream);
+    if (dev < 0) return 1;
     int v = known[dev].load(std::memory_order_acquire);
     if (v == 0) {
         int sms = 0;
@@ -780,19 +785,6 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     check("idx_prepare");
 }
 
-// The multiprocessors of the current device, which size a wide score launch.
-static int score_sm_count() {
-    static std::atomic<int> cached[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 64;
-    int n = cached[dev].load(std::memory_order_relaxed);
-    if (n <= 0) {
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) return 64;
-        cached[dev].store(n, std::memory_order_relaxed);
-    }
-    return n;
-}
-
 #include "sdsa_panels.cuh"
 
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream) {
@@ -812,10 +804,11 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || live <= top_k) return;
     if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panel_scores: rows must be a multiple of 32");
-    const dim3 grid((unsigned) ((live + kKeyPanel - 1) / kKeyPanel), (unsigned) (rows / 32));
-    const bool cs = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);
-    bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, grid, dim3(256), 0,
-                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{});
+    const int n_tiles = (live + kKeyPanel - 1) / kKeyPanel;
+    const bool cs = panel_use_stream_stores(rows, ld, stream);
+    bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, panel_score_grid(rows, n_tiles, stream),
+                   dim3(256), 0, (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores,
+                   ld, PanelScreen{}, 0, n_tiles);
     check("idx_panel_scores");
 }
 
@@ -835,7 +828,7 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
         // the MMAs of this one), but a launch with few tiles still gets a block each, up to two a multiprocessor.
         const int64_t tiles = (max_keys + kScoreKeys - 1) / kScoreKeys, groups = (rows + kScoreRows - 1) / kScoreRows;
         const int64_t workers = std::max<int64_t>((tiles + kScoreTilesPerBlock - 1) / kScoreTilesPerBlock,
-                                                  (2 * score_sm_count() + groups - 1) / groups);
+                                                  (2 * multiprocessors(st) + groups - 1) / groups);
         const dim3 grid((unsigned) std::min(tiles, workers), (unsigned) groups);
         const bool stream = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);   // more scores than L2 keeps
         bk::launch_pdl(stream ? idx_scores_kernel<true> : idx_scores_kernel<false>, grid, dim3(kScoreWarps * 32), 0, st, qf,
