@@ -44,6 +44,18 @@ check that both pages still render.
   end ends the input. The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
   at each chunk's end, `{"done": ...}` for the session); `"stream": false` answers the whole session as one
   JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing.
+
+  ```bash
+  { printf '%s\n' '{"max_tokens": 64}'
+    printf '%s\n' '{"prompt": "The capital of France is"}'
+    printf '%s\n' '{"prompt": " and its largest city is"}'
+  } | curl -N -X POST http://127.0.0.1:8080/v1/completions/stream \
+        -H 'Content-Type: application/x-ndjson' -H "Authorization: Bearer $KEY" --data-binary @-
+  # data: {"chunk": 0, "text": "..."} per piece, {"chunk": 0, "done": {...}} at the chunk's end,
+  # {"done": {...}} for the session, data: [DONE] last. curl sends stdin whole (Content-Length);
+  # the chunks continue the session either way. A client that streams the body (chunked) instead
+  # feeds the session while it runs - the route reads both encodings alike.
+  ```
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
