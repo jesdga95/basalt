@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -638,7 +639,9 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
     // chunks and E-core stragglers do not stall the per-layer barrier.
-    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    // Q6_K also benefits from shorter tails on hybrid CPUs when both projections use the K-quant kernel.
+    const bool hybrid_q6 = topo_.is_hybrid && f.gu_type == GGML_TYPE_Q6_K && f.d_type == GGML_TYPE_Q6_K;
+    const int tpt = any_exl3 || hybrid_q6 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.

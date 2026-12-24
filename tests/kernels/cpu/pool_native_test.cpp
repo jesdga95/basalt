@@ -58,7 +58,7 @@ void fill_nvfp4_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
     std::memcpy(p + f.bytes - cpu::kNvfp4Tail, tail, sizeof tail);
 }
 
-// Random bytes with a valid small fp16 scale at the start of every block of the gate/up and down parts.
+// Random bytes with a valid small fp16 scale in each block of the gate/up and down parts.
 void fill_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
     if (f.gu_type == GGML_TYPE_NVFP4) { fill_nvfp4_blob(p, f, seed); return; }
     std::mt19937_64 rng(seed);
@@ -75,6 +75,8 @@ void fill_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
                 std::memcpy(sc, p + off + b + bs - 8, 8);
                 for (int k = 0; k < 4; ++k) sc[k] = (uint16_t) ((sc[k] & 0x0fffu) | (((d >> (4 * k)) & 0xfu) << 12));
                 std::memcpy(p + off + b + bs - 8, sc, 8);
+            } else if (type == GGML_TYPE_Q6_K) {
+                std::memcpy(p + off + b + bs - sizeof(d), &d, sizeof(d));
             } else {
                 std::memcpy(p + off + b, &d, 2);
             }
@@ -110,7 +112,7 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < FF; ++r) ff[t][r] = (gate[t][r] / (1.f + std::exp(-gate[t][r]))) * up[t][r];
     } else {
-        cpu::native_gu_rows(f, blob, act, nt, ffp, 0, FF);
+        cpu::native_gu_rows(f, blob, act, nt, ffp, 0, (int) f.n_ff);
     }
     if (cpu::q2_native_kernels(f.d_type)) {
         cpu::ActQ a2[MAXT];
@@ -138,12 +140,15 @@ int main(int argc, char** argv) {
         return 77;
     }
     std::vector<Format> formats;
-    for (auto g : {std::pair<int, int>{22, 20}, {18, 20}, {21, 20}, {23, 20}, {22, 42}, {21, 42}, {42, 20}, {42, 42}, {40, 40}}) {
+    for (auto g : {std::pair<int, int>{22, 20}, {18, 20}, {21, 20}, {23, 20}, {22, 42}, {21, 42}, {42, 20}, {42, 42}, {40, 40},
+                   {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K}}) {
         Format fm;
         fm.gu = g.first;
         fm.d = g.second;
         std::string err;
-        if (!cpu::native_fmt(fm.gu, fm.d, H, FF, fm.f, err)) {
+        // Q6_K needs a multiple of 256 for the down projection's input width.
+        const int width = fm.d == GGML_TYPE_Q6_K ? 512 : FF;
+        if (!cpu::native_fmt(fm.gu, fm.d, H, width, fm.f, err)) {
             std::printf("native_fmt(%d, %d): %s\n", fm.gu, fm.d, err.c_str());
             return 1;
         }
