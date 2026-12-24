@@ -59,6 +59,7 @@ bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, f
     if (!kvw) return false;
     const int n_cols = m_.pack().engram.hash.n_cols();
     dense_f32(*kvw, erow, q8, ekv, n_cols * 256, (int) (5 * g_.n_embd), T, s);
+    op_[(size_t) m_.card_of(il)]->adapt_chunk(il, At::Engram, erow, ekv, T, s);
     return true;
 }
 
@@ -132,7 +133,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     ra.k = g_.n_used;
     ra.weight_scale = g_.weight_scale;
     if (lossy_) {   // a decode window with the lossy routing flags: the experts the GPUs hold
-        ra.held = lossy_->held_tabs(il);
+        ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
         ra.prior = lossy_->route_prior();
     }
 
@@ -203,13 +204,14 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     }
     hc_post(fused_ ? ffn_sum_ : moe_out_, fused_ ? nullptr : sh_out_, x2_, coef_f_[il & 1],
             kHcCoef, T, (int) n, x_, st);
+    ops_->adapt_window(il, At::Stream, x_, x_, T, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
     return true;
 }
 
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
-    const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
-    return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
+    const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (adapter_ >= 0 ? 2 * set : 0);
+    return run_graph(head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
 
@@ -309,6 +311,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         std::string se;
         for (int c = 0; c < nc_; ++c)
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+        const std::vector<int32_t> rows((size_t) T, adapter_);
+        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->stage_adapters(rows, stream_on(c));
     }
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);

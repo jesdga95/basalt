@@ -675,7 +675,7 @@ function draw() {
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
-  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool);
+  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool, M.replicas || []);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 
@@ -764,7 +764,7 @@ function openSupport() {
     d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
     const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span data-i18n="${note}"></span>${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.oneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.monthlyOrOneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };
@@ -772,6 +772,25 @@ function openSupport() {
   d.showModal();
 }
 $("#support").onclick = openSupport;
+
+/* ---- a yes or no in the same dialog: `title`, `yes` and `no` are dictionary keys. Resolves to true for yes; no has the focus, and
+   Escape and a click outside mean no ---- */
+function confirm({ title, yes, no }) {
+  let d = $("#ask-dlg");
+  if (!d) {
+    d = document.createElement("dialog"); d.id = "ask-dlg"; d.className = "price ask";
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 id="ask-t"></h3></div><div class="price-foot"><span class="grow"></span>`
+      + `<button class="price-ghost" value="yes"></button><button class="price-save" value="" autofocus></button></div></form>`;
+    d.setAttribute("aria-labelledby", "ask-t");
+    document.body.append(d);
+    d.onclick = e => { if (e.target === d) d.close(""); };
+    d.onkeydown = e => e.stopPropagation();                 // what lies under it does not hear its Escape
+  }
+  [["h3", title], [".price-ghost", yes], [".price-save", no]].forEach(([sel, key]) => { d.querySelector(sel).textContent = BTI18N.t(key); });
+  d.returnValue = "";
+  d.showModal();
+  return new Promise(done => { d.onclose = () => done(d.returnValue === "yes"); });
+}
 
 let lastTotals = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };
@@ -918,5 +937,5 @@ function stop() {
 function state(data) { M = data; if (data) scheduleDraw(); }
 // the key was accepted: the log stream starts over with it
 function unlocked() { connectLogs(); }
-return { start, stop, state, unlocked };
+return { start, stop, state, unlocked, confirm };
 })();

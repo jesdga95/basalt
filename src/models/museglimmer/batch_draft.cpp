@@ -1,8 +1,9 @@
 // src/models/museglimmer/batch_draft.cpp - the DFlash 2 drafter for several sessions at once: their blocks side by side in
 // passes of as many blocks as the shared scratch's rows hold (the slots of a batch round), each block reading its own
 // session's rings. A block's rows come out as they would alone (every product and the attention are row-independent,
-// the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
-// draft_begin, which walks the block's best-first tree for a solo window (tree_window).
+// the attention's split set by the rings' cells alone), so its drafts are those of the same block alone; a batch's blocks
+// have the rows its asks need. A pass of one block is draft_begin, which walks the block's best-first tree for a solo
+// window (tree_window).
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -25,9 +26,15 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
-    const int B = dg.block, E = g_.n_embd;
+    const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     const bool tree = count == 1 && !m_.cut().split();
+    // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
+    // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
+    // (DFlash, arXiv 2602.06036, table 8); the drafts change, never the output.
+    constexpr int kBlockStep = 2;
+    const int ask = count == 1 ? dg.block - 1 : *std::max_element(n, n + count);
+    const int B = std::min(dg.block, (std::max(ask, 1) + kBlockStep) / kBlockStep * kBlockStep);
     struct Block {
         int slot, drafts, row;
     };
@@ -84,8 +91,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int Rh = limit - base;
         {
             bk::PdlScope pdl(true, true);
-            const Mat& em = m_.embedding();
-            embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+            embed_tokens(m_, d.tok, R, d.x, s, false);
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
@@ -105,11 +111,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {hm.w, hm.rows, hm.scale, sh.hraw, hm.rows};
-            wg::gemm(c, packed, Rh, sh.ws, s);
+            product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the

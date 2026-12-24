@@ -60,7 +60,10 @@ void dequant_row(const uint8_t* row, int bpr, float* out) {
     }
 }
 
-int level(float w, float sh) { return std::min(3, std::max(0, (int) std::floor(w / sh + 2.0f))); }
+int level(float w, float sh) {
+    if (sh == 0.0f) return 2;   // A rounded-zero step reconstructs every level as zero.
+    return std::min(3, std::max(0, (int) std::floor(w / sh + 2.0f)));
+}
 
 // head_proxy.cuh's fit_group<true> on the CPU: the levels and the stored scale
 float fit_group(const float* w, int* q) {
@@ -262,6 +265,9 @@ int main(int argc, char** argv) {
         }
         for (int nc : widths) {
             k::native_mmvq(14, w, xq, y0, n_in, rows, nc, s);
+            // Force a different grid to finish on this scratch immediately before the checked launch.
+            k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc == 1 ? MT : 1, scratch, s);
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) nc * rows * sizeof(float), s), "poison scores");
             k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
             ck(cudaStreamSynchronize(s), "sync");
             std::vector<float> a((size_t) nc * (size_t) rows), b((size_t) nc * (size_t) rows);

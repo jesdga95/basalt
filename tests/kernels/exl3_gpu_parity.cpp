@@ -89,7 +89,7 @@ bool fmt_of(int k2, cpu::NativeFmt& f, int dk2 = 0) {
 }
 
 // a PAIR1 type id from its rate n
-inline int pair_type(int n) { return cpu::kStqPairTypeBase + (n - cpu::kStqPairMinN) / 2; }
+inline int pair_type(int n) { return cpu::stq_pair_type_from_n(n); }
 inline std::string pair_lab(int n) {
     char b[24];
     std::snprintf(b, sizeof b, "PAIR1 n%d", n);
@@ -228,7 +228,7 @@ int pair_reference_checks() {
         std::vector<uint8_t> w((size_t) (ot / 2) * it * 2 * tile);
         for (auto& b : w) b = (uint8_t) rng();
         std::vector<float> got((size_t) n_in * n_out), want(got.size());
-        cpu::stq_dequant_inner(cpu::kStqPairTypeBase + (n - 24) / 2, w.data(), n_in, n_out, got.data());
+        cpu::stq_dequant_inner(pair_type(n), w.data(), n_in, n_out, got.data());
         const cpu::StqPair& p = cpu::stq_pair_row(n);
         auto bit = [&](const uint8_t* tb, int i) {   // MSB first, word 0 earliest, words little-endian
             i %= 16 * n;   // one tile is 2*n bytes = 16*n bits
@@ -263,7 +263,7 @@ int pair_reference_checks() {
             ++failures;
         }
     }
-    std::printf("PAIR1 reference decoder vs an independent bit-ring decode (21 rates): %s\n", failures ? "DIFFER" : "equal");
+    std::printf("PAIR1 reference decoder vs an independent bit-ring decode (25 rates): %s\n", failures ? "DIFFER" : "equal");
     return failures;
 }
 
@@ -712,9 +712,9 @@ int pair_v8_grouped_check(cudaStream_t s) {
                 kG, gu_b.size(), d_b.size(), exact ? "BIT-EXACT ok" : "DIFFER FAIL");
 
     // Band-pair cp.async (>= 512 blocks) and small-grid rows fallback (< 512 blocks on BOTH gu & down):
-    // covers all 21 PAIR1 rates (static + dynamic, KIND=1/2), nc=1..10 (NARROW/WIDE/multi-chunk), and NWARP=4/5/8.
+    // covers all 25 PAIR1 rates (static + dynamic, KIND=1/2), nc=1..10 (NARROW/WIDE/multi-chunk), and NWARP=4/5/8.
     bool exact_bp = true;
-    const int cases[4][3] = {{H, FF, 24}, {1024, 384, 24}, {H, FF, 4}, {1024, 384, 4}};
+    const int cases[4][3] = {{H, FF, 25}, {1024, 384, 25}, {H, FF, 4}, {1024, 384, 4}};
     constexpr int kNR = (cpu::kStqPairMaxN - cpu::kStqPairMinN) / 2 + 1;
     constexpr int kSmGu[4] = {24, 40, 48, 64}, kSmDn[4] = {64, 48, 40, 24}, kSmCnt[4] = {3, 6, 8, 9};
     for (int ci = 0; ci < 4; ++ci) {

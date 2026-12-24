@@ -536,7 +536,7 @@ void Runtime::end_slot(int b, const char* fin) {
         image.live.state_a.assign(sl.swap_state.begin(), sl.swap_state.end());
         image.kv = std::move(sl.swap);
         image.checkpoints = std::move(sl.checks);
-        image.cvec = sl.cvec;
+        image.adapter = sl.adapter;
         const size_t bytes = image.bytes();
         const size_t tokens = image.live.ids.size();
         if (conversations->put(std::move(image), 0)) {

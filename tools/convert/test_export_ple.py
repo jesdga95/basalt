@@ -1,9 +1,12 @@
+import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 from export_ple import ConvertError, export, read_safetensors_header
 
@@ -40,6 +43,24 @@ class ExportPleTest(unittest.TestCase):
         self.assertEqual([v["data_offsets"] for v in header.values()], [[4*i, 4*i+4] for i in range(12)])
         with self.assertRaises(ConvertError):
             export(self.src, self.dest)
+
+    def test_failed_publish_keeps_the_finished_table(self):
+        self.shard("a.safetensors", 0, bytes(4))
+        failure = OSError(errno.EIO, "disk error")
+        with mock.patch.multiple(os, link=mock.Mock(side_effect=failure), rename=mock.Mock(side_effect=failure),
+                                 replace=mock.Mock(side_effect=failure)):
+            with self.assertRaisesRegex(SystemExit, "disk error"):
+                export(self.src, self.dest)
+        self.assertFalse(self.dest.exists())
+        kept, = (p for p in self.dest.parent.iterdir() if p != self.src)
+        self.assertEqual(read_safetensors_header(kept)[0]["layers.1.ple.ngram_embedding.shard_0.weight"]["shape"], [1, 2])
+
+    def test_failed_write_leaves_no_partial_table(self):
+        self.shard("a.safetensors", 0, bytes(4))
+        with mock.patch("export_ple.write_table", side_effect=OSError(errno.ENOSPC, "disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                export(self.src, self.dest)
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.src])
 
     def test_missing_weight_map(self):
         self.shard("a.safetensors", 0, bytes(4))

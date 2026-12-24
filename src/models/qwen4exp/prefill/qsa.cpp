@@ -131,6 +131,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    using basalt::models::qwen4exp::Proj;
+    const int64_t KVW = s.n_head_kv * s.head_dim;
     // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
     const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
     auto indexer_bf16 = [&]() {
@@ -147,6 +149,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
+        adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -162,11 +165,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
+        adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
     // KV streaming: this layer's cells [0, p0) come in from the host copy (or disk backing) to the staging pool
-    // (overlapped on history_copy during the preceding GDN layers or sparsely after selection on deep host-backed
+    // (overlapped on history_copy during the preceding GDN layers or sparsely after selection on deep
     // continuations), and the chunk's cells go to the staging pool, VRAM resident slots, and either disk backing or
     // async bulk D2H to the host copy when page-aligned.
     const bool staged = st.kv_mode == 1;
@@ -174,6 +178,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const HistoryStage mode = history_stage;
     history_stage = HistoryStage::Undecided;
     const bool sparse_history = staged && !disk_kv && mode == HistoryStage::Sparse;
+    // Disk backing: a chunk that is short against its history (at least 3 history blocks a token) reads only the
+    // selected blocks, after the selection.  A longer one selects nearly every block, so it reads them all here, while
+    // the GPU still projects the chunk.  The block the chunk starts inside is always read here: the append completes
+    // it.  --exp kv_stage_mode=1 reads all.
+    static const bool disk_full = basalt::core::exp_flag("kv_stage_mode", 0) == 1;
+    const int64_t disk_blocks = disk_kv ? p0 / s.page_size : 0;
+    const bool disk_selected = disk_blocks >= 3 * T && !disk_full &&
+                               (uint64_t) ((disk_blocks + 31) / 32) * sizeof(uint32_t) <= m.attn_bytes;
     if (staged && m.history_busy) {
         if (cudaStreamWaitEvent(m.cs, m.history_done, 0) != cudaSuccess) {
             err = "prefill: waiting for history stream";
@@ -184,7 +196,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (staged && mode != HistoryStage::AsyncFull && !sparse_history) {
         if (disk_kv) {
             if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(m.stage, m.ident_table),
-                                             (p0 + s.page_size - 1) / s.page_size, m.cs, err))
+                                             (p0 + s.page_size - 1) / s.page_size, m.cs, err,
+                                             disk_selected ? disk_blocks : 0))
                 return false;
         } else if (p0 > 0) {
             if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
@@ -240,7 +253,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
         }
         if (b_complete > b0) {
-            // stage[0..b_complete) holds blocks [0, b_complete); flush only the newly completed range [b0, b_complete).
+            // flush the blocks this chunk completed, [b0, b_complete), from the stage
             basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
             const int64_t row_off = b0 * s.n_head_kv * s.page_size;
             src.k_q += row_off * s.head_dim;
@@ -423,6 +436,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             return false;
         }
     }
+    if (disk_selected &&
+        !st.kv_disk->stage_selected(st.kv_disk_layer, pools_of(m.stage, m.ident_table), core::qsa_attn_pools(st),
+                                    disk_blocks, T, m.cap, m.sel_ids, m.steps_dev, reinterpret_cast<uint32_t*>(m.attn),
+                                    m.cs, err))
+        return false;
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
@@ -477,6 +495,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
                     err, out_epi()))
         return false;
+    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     ++qsa_index;
     return true;
 }

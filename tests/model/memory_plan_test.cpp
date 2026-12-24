@@ -286,6 +286,23 @@ int main() {
         CHECK(dense.verdict == "fits");
     }
 
+    // A peer can hold copies of the main card's experts. A short profile leaves unranked experts on the CPU.
+    {
+        MemoryPlan p;
+        p.experts_total = 4;
+        p.cards.resize(2);
+        p.cards[0].experts = p.cards[0].experts_full = 3;
+        p.cards[1].experts = p.cards[1].experts_full = 2;
+        p.host.experts = 1;
+        settle(p);
+        CHECK(!p.fits_full());
+        CHECK(p.verdict == "ram");
+        p.host.experts = 0;   // one of the peer's slots now holds the fourth expert
+        settle(p);
+        CHECK(p.fits_full());
+        CHECK(p.verdict == "fits");
+    }
+
     const Planner planner;
     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
     {
@@ -619,7 +636,7 @@ int main() {
         t.host_total = 16 * kGiB;
         t.host_available = 4 * kGiB;   // reserve (2 GiB) + kPostPlanHostBytes (2 GiB): no RAM places left
         TierFit f = plan_tier(t);
-        CHECK(f.ram == 0 && f.file == 64);
+        CHECK(f.ram == 0 && f.main == 38 && f.file == 26);   // no place free now: the homes keep what they hold off the file
         t.host_available = 7 * kGiB;   // 3 GiB past plan_reserve(2 GiB): holds all 64 experts (2.56 GiB) + spare
         f = plan_tier(t);
         CHECK(f.ram == 64 && f.file == 0);

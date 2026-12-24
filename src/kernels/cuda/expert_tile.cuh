@@ -404,8 +404,9 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
 /// first weights before its wait; without it the caller has waited for gate/up's h. Every thread of the block calls it;
 /// a caller that runs items in a loop puts a __syncthreads() between them.
 template<int TY, int K, class C, class F, bool PDL>
+// A fused finish reads out through its row view, so out may alias storage in f.
 __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ H,
-                                          float* __restrict__ out, const F& f, bool fin, uint8_t* smem, int tile, int rblk) {
+                                          float* out, const F& f, bool fin, uint8_t* smem, int tile, int rblk) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
     __shared__ const uint8_t* s_rowp[C::ROWS];
@@ -481,13 +482,13 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
             for (int cb = n0 / kTicketCh; cb < (n0 + C::ROWS) / kTicketCh; ++cb) {
                 const int old = atomicAdd(&f.tickets[sg * ncb + cb], m);
                 if (old + m == tgt) {
-                    f.tickets[sg * ncb + cb] = 0;
+                    // Acquire the other runs in the lane that won this ticket.
+                    __threadfence();
+                    atomicExch(&f.tickets[sg * ncb + cb], 0);
                     s_fin[atomicAdd(&s_nfin, 1)] = sg << 8 | cb;
                 }
             }
         }
-        __syncwarp();
-        if (lane == 0 && s_nfin) __threadfence();
     }
     __syncthreads();
     const int nf = s_nfin;
@@ -497,7 +498,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 /// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
 template<int TY, int K, class C, class F, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
-                                                        float* __restrict__ out, F f, bool fin) {
+                                                        float* out, F f, bool fin) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = (int) L.n_embd / C::ROWS;
