@@ -150,8 +150,18 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
 
     const int K = g_.n_used;
     const int Ldim = g_.n_latent;
+    const int global_l = moe_l + m_.tier_lo(card_);
+    const ExpertLayer& el = m_.pack().experts[(size_t) global_l];
+    const bool exl3 = layer_is_exl3(el);
     const auto L = [&]() {
-        auto lay = kernels::native_expert_layout(kTypeMXFP4, kTypeMXFP4, Ldim, g_.n_ff_exp, 0.0f);
+        auto lay = exl3 ? kernels::NativeExpertLayout{}
+                        : kernels::native_expert_layout(kTypeMXFP4, kTypeMXFP4, Ldim, g_.n_ff_exp, 0.0f);
+        if (exl3) {
+            lay.gu_type = el.gu_type;
+            lay.d_type = el.d_type;
+            lay.n_embd = Ldim;
+            lay.n_ff = g_.n_ff_exp;
+        }
         lay.gate_softcap = g_.gate_softcap;
         lay.up_softcap = g_.up_softcap;
         return lay;
@@ -193,7 +203,7 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
             ++u.nt;
         }
 
-        kernels::native_quantize_q8_1(x_lat_w, d_xq_, Ldim, tw, stream_);
+        if (!exl3) kernels::native_quantize_q8_1(x_lat_w, d_xq_, Ldim, tw, stream_);
 
         std::vector<int> cpu_rows;
         cpu_rows.reserve((size_t) entries);
@@ -261,17 +271,83 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
             h_grp_start_[(size_t) n_gpu_grp] = n_gpu_ent;
             if (n_gpu_grp > 0) {
                 if (!tier->await_fetch(stream_, err)) return false;
-                cudaMemcpyAsync(d_grp_ptr_, h_grp_ptr_.data(), (size_t) n_gpu_grp * sizeof(unsigned long long),
-                                cudaMemcpyHostToDevice, stream_);
-                cudaMemcpyAsync(d_grp_start_, h_grp_start_.data(), (size_t) (n_gpu_grp + 1) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, stream_);
-                cudaMemcpyAsync(d_n_groups_, &n_gpu_grp, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-                cudaMemcpyAsync(d_ent_dst_, h_ent_dst_.data(), (size_t) n_gpu_ent * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, stream_);
-                cudaMemcpyAsync(d_ent_tok_, h_ent_tok_.data(), (size_t) n_gpu_ent * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, stream_);
-                kernels::native_expert_grouped(L, d_grp_ptr_, d_grp_start_, d_n_groups_, d_ent_dst_, d_ent_tok_,
-                                               n_gpu_grp, n_gpu_ent, d_xq_, d_exp_scratch_, exp_out_w, stream_);
+                if (exl3) {
+                    uint32_t words[kMaxV8Words];
+                    unsigned long long ptr[kLookupK];
+                    int32_t gstart[kLookupK + 1];
+                    uint32_t vec_off[kLookupK], dn_off[kLookupK];
+                    int gu_t_of[kLookupK], d_t_of[kLookupK];
+                    size_t up_off_of[kLookupK];
+                    int ng = 0, ne = 0;
+                    for (int i = 0; i < batch; ++i) {
+                        if (!lk.dev[i]) continue;
+                        const int e = uniq[(size_t) (offset + i)];
+                        const int gut = el.gu_type_of(e), dt = el.d_type_of(e);
+                        const kernels::NativeExpertLayout Lb =
+                            kernels::exl3_expert_layout(gut, dt, Ldim, g_.n_ff_exp);
+                        ptr[ng] = (unsigned long long) lk.dev[i];
+                        gstart[ng] = ne;
+                        vec_off[ng] = (uint32_t) (Lb.bytes - kernels::cpu::exl3_vec_bytes(Ldim, g_.n_ff_exp));
+                        dn_off[ng] = (uint32_t) Lb.down_off;
+                        gu_t_of[ng] = gut;
+                        d_t_of[ng] = dt;
+                        up_off_of[ng] = Lb.up_off;
+                        ne += uses[(size_t) (offset + i)].nt;
+                        ++ng;
+                    }
+                    gstart[ng] = ne;
+                    int32_t gu_idx[kLookupK], d_idx[kLookupK];
+                    kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
+                    int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+                    bool gdone[kLookupK] = {}, ddone[kLookupK] = {};
+                    for (int g0i = 0; g0i < ng; ++g0i) {
+                        if (!gdone[g0i]) {
+                            const int t = gu_t_of[g0i], off = gpos;
+                            for (int g = g0i; g < ng; ++g)
+                                if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+                            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0i]};
+                        }
+                        if (!ddone[g0i]) {
+                            const int t = d_t_of[g0i], off = dpos;
+                            for (int g = g0i; g < ng; ++g)
+                                if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+                            d_b[n_d++] = {t, off, dpos - off, 0};
+                        }
+                    }
+                    const int off_start = 2 * ng, off_ng = off_start + ng + 1, off_dst = off_ng + 1,
+                              off_tok = off_dst + ne, off_vec = off_tok + ne, off_dn = off_vec + ng,
+                              off_gui = off_dn + ng, off_di = off_gui + ng, total_words = off_di + ng;
+                    std::memcpy(words, ptr, (size_t) ng * 8);
+                    std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+                    words[off_ng] = (uint32_t) ng;
+                    std::memcpy(words + off_dst, h_ent_dst_.data(), (size_t) ne * 4);
+                    std::memcpy(words + off_tok, h_ent_tok_.data(), (size_t) ne * 4);
+                    std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+                    std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+                    std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+                    std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+                    put_words_chunked(words, d_v8_plan_, total_words, stream_);
+                    auto* dp = (uint32_t*) d_v8_plan_;
+                    kernels::exl3_expert_grouped_v8(Ldim, g_.n_ff_exp, (const unsigned long long*) dp,
+                                                    (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                    (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                                    dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b,
+                                                    n_gu, (const int32_t*) (dp + off_di), d_b, n_d, ne, x_lat_w,
+                                                    d_exp_scratch_, exp_out_w, stream_, 0.f, g_.gate_softcap,
+                                                    g_.up_softcap);
+                } else {
+                    cudaMemcpyAsync(d_grp_ptr_, h_grp_ptr_.data(), (size_t) n_gpu_grp * sizeof(unsigned long long),
+                                    cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(d_grp_start_, h_grp_start_.data(), (size_t) (n_gpu_grp + 1) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(d_n_groups_, &n_gpu_grp, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(d_ent_dst_, h_ent_dst_.data(), (size_t) n_gpu_ent * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(d_ent_tok_, h_ent_tok_.data(), (size_t) n_gpu_ent * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                    kernels::native_expert_grouped(L, d_grp_ptr_, d_grp_start_, d_n_groups_, d_ent_dst_, d_ent_tok_,
+                                                   n_gpu_grp, n_gpu_ent, d_xq_, d_exp_scratch_, exp_out_w, stream_);
+                }
                 tier->release_fetch(stream_);
             }
             if (peer && !peer->run_fetched(err)) return false;
@@ -403,11 +479,23 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     pend_.tl = moe_l;
     pend_.tier = tier;
     pend_.stream = stream_;
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    const bool exl3 = layer_is_exl3(el);
     core::PeerExperts* peer = tier->peer_for(moe_l);
     if (peer) {
         if (!peer->prepare_for_copy_pump(err)) return false;
         tier->pump(moe_l, 2 + T);
-        if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err)) return false;
+        kernels::NativeExpertLayout arm_L = dec_layout_;
+        if (exl3) {
+            arm_L = kernels::NativeExpertLayout{};
+            arm_L.gu_type = el.gu_type;
+            arm_L.d_type = el.d_type;
+            arm_L.n_embd = L;
+            arm_L.n_ff = g_.n_ff_exp;
+            arm_L.gate_softcap = g_.gate_softcap;
+            arm_L.up_softcap = g_.up_softcap;
+        }
+        if (!peer->arm(arm_L, st.h_x, T, K, core::policy::peer_groups(T), err)) return false;
         pend_.peer = peer;
     } else {
         tier->pump(moe_l, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
@@ -488,31 +576,119 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
         kernels::native_expert_grouped(dec_layout_, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ng, ne, d_xq_lat_,
                                        d_exp_scratch_, d_exp_out_, stream_);
     };
+    const auto dispatch_v8 = [&](bool fetched, void* dev_plan) {
+        uint32_t words[kMaxV8Words];
+        unsigned long long ptr[kLookupK];
+        int32_t gstart[kLookupK + 1];
+        uint32_t vec_off[kLookupK], dn_off[kLookupK];
+        int gu_t_of[kLookupK], d_t_of[kLookupK];
+        size_t up_off_of[kLookupK];
+        int ng = 0, ne = 0;
+        for (int i = 0; i < nu; ++i) {
+            if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+            const int e = uniq[i];
+            const int gut = el.gu_type_of(e), dt = el.d_type_of(e);
+            const kernels::NativeExpertLayout Lb = kernels::exl3_expert_layout(gut, dt, L, g_.n_ff_exp);
+            ptr[ng] = (unsigned long long) lk.dev[i];
+            gstart[ng] = ne;
+            vec_off[ng] = (uint32_t) (Lb.bytes - kernels::cpu::exl3_vec_bytes(L, g_.n_ff_exp));
+            dn_off[ng] = (uint32_t) Lb.down_off;
+            gu_t_of[ng] = gut;
+            d_t_of[ng] = dt;
+            up_off_of[ng] = Lb.up_off;
+            ne += use[i].nt;
+            ++ng;
+        }
+        if (ng == 0) return;
+        gstart[ng] = ne;
+        int32_t gu_idx[kLookupK], d_idx[kLookupK];
+        kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
+        int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+        bool gdone[kLookupK] = {}, ddone[kLookupK] = {};
+        for (int g0i = 0; g0i < ng; ++g0i) {
+            if (!gdone[g0i]) {
+                const int t = gu_t_of[g0i], off = gpos;
+                for (int g = g0i; g < ng; ++g)
+                    if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+                gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0i]};
+            }
+            if (!ddone[g0i]) {
+                const int t = d_t_of[g0i], off = dpos;
+                for (int g = g0i; g < ng; ++g)
+                    if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+                d_b[n_d++] = {t, off, dpos - off, 0};
+            }
+        }
+        const int off_start = 2 * ng, off_ng = off_start + ng + 1, off_dst = off_ng + 1, off_tok = off_dst + ne,
+                  off_vec = off_tok + ne, off_dn = off_vec + ng, off_gui = off_dn + ng, off_di = off_gui + ng,
+                  total_words = off_di + ng;
+        std::memcpy(words, ptr, (size_t) ng * 8);
+        std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+        words[off_ng] = (uint32_t) ng;
+        {
+            auto* dst = (int32_t*) (words + off_dst);
+            auto* tok_i = (int32_t*) (words + off_tok);
+            int idx = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                for (int j = 0; j < use[i].nt; ++j) {
+                    dst[idx] = use[i].row[j];
+                    tok_i[idx] = use[i].tok[j];
+                    ++idx;
+                }
+            }
+        }
+        std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+        std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+        std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+        std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+        put_words_chunked(words, dev_plan, total_words, stream_);
+        auto* dp = (uint32_t*) dev_plan;
+        kernels::exl3_expert_grouped_v8(L, g_.n_ff_exp, (const unsigned long long*) dp,
+                                        (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                        (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                        dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                        (const int32_t*) (dp + off_di), d_b, n_d, ne, d_x_lat_, d_exp_scratch_,
+                                        d_exp_out_, stream_, 0.f, g_.gate_softcap, g_.up_softcap);
+    };
     WindowPut put;
     int ne = 0;
-    const int nhits = make_plan(put.plan, false, ne);
     for (int r = 0; r < entries; ++r)
         put.rows[r] = (unsigned long long) (uidx[r] < 0 || lk.dropped[uidx[r]]
                                                 ? tier->zero_row()
                                                 : lk.dev[uidx[r]] ? d_exp_out_ + (size_t) r * L
                                                                   : d_rows_ + (size_t) r * L);
-    put_words(&put, d_ex_plan_, (int) ((offsetof(WindowPut, rows) + (size_t) entries * 8) / 4), stream_);
-    if (nhits) launch(d_ex_plan_, nhits, ne);
+    if (exl3) {
+        put_words_chunked(put.rows, d_rowptr_, entries * 2, stream_);
+        dispatch_v8(false, d_v8_plan_);
+    } else {
+        const int nhits = make_plan(put.plan, false, ne);
+        put_words(&put, d_ex_plan_, (int) ((offsetof(WindowPut, rows) + (size_t) entries * 8) / 4), stream_);
+        if (nhits) launch(d_ex_plan_, nhits, ne);
+    }
     if (pend_.word) read_ahead(l, pend_.word, stream_);
     if (n_fetched) {
-        WindowPlan p2;
-        const int ng = make_plan(p2, true, ne);
-        if (ng > 0) {
+        if (exl3) {
             if (!tier->await_fetch(stream_, err)) return false;
-            put_words(&p2, d_ex_plan2_, (int) (sizeof(WindowPlan) / 4), stream_);
-            launch(d_ex_plan2_, ng, ne);
+            dispatch_v8(true, d_v8_plan2_);
             tier->release_fetch(stream_);
+        } else {
+            WindowPlan p2;
+            const int ng = make_plan(p2, true, ne);
+            if (ng > 0) {
+                if (!tier->await_fetch(stream_, err)) return false;
+                put_words(&p2, d_ex_plan2_, (int) (sizeof(WindowPlan) / 4), stream_);
+                launch(d_ex_plan2_, ng, ne);
+                tier->release_fetch(stream_);
+            }
         }
     }
     if (peer && !peer->run_fetched(err)) return false;   // theirs run once their copies land, long after these
     if (pend_.word) wait_word_mark(d_words_ + 1, pend_.word, ra_mark_, stream_);
     after_join();   // the sum starts plainly: it follows a wait for another thread's writes
-    const float* const* rows = (const float* const*) ((uint8_t*) d_ex_plan_ + offsetof(WindowPut, rows));
+    const float* const* rows =
+        exl3 ? (const float* const*) d_rowptr_
+             : (const float* const*) ((uint8_t*) d_ex_plan_ + offsetof(WindowPut, rows));
     rms_norm_q8_ptrs(rows, lat_norm, T, L, g_.rms_eps, nullptr, d_xq_, stream_, d_exp_w_, K);
     if (!peer && !pend_.reading) {   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
         tier->mark_gap(stream_);

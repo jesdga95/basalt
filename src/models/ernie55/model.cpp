@@ -9,11 +9,14 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "models/ernie55/stq_peer_prefill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -100,9 +103,38 @@ size_t ErnieModel::expert_stride() const {
     for (const ExpertLayer& el : pack_.experts) {
         blob = std::max<size_t>(blob, el.blob_bytes);
         if (!el.present) continue;
-        for (int t : {el.gu_type, el.d_type}) unit = std::lcm(unit, ggml_type_size((ggml_type) t));
+        std::vector<int> types{el.gu_type, el.d_type};
+        for (size_t i = 0; i < el.expert_gu_type.size(); ++i) {
+            types.push_back(el.expert_gu_type[i]);
+            types.push_back(el.expert_d_type[i]);
+        }
+        for (int t : types) {
+            if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) continue;
+            const size_t ts = ggml_type_size((ggml_type) t);
+            if (ts > 0) unit = std::lcm(unit, ts);
+        }
     }
     return (blob + unit - 1) / unit * unit;
+}
+
+bool ErnieModel::has_stq_layers() const {
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!el.present) continue;
+        if (kernels::cpu::exl3_supported(el.gu_type) || kernels::cpu::stq_pair_supported(el.gu_type) ||
+            kernels::cpu::exl3_supported(el.d_type) || kernels::cpu::stq_pair_supported(el.d_type))
+            return true;
+    }
+    return false;
+}
+
+bool ErnieModel::all_stq_layers() const {
+    bool any = false;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!el.present) continue;
+        any = true;
+        if (!kernels::cpu::exl3_supported(el.gu_type) && !kernels::cpu::stq_pair_supported(el.gu_type)) return false;
+    }
+    return any;
 }
 
 core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
@@ -126,7 +158,14 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
         lay.clamp = 0.0f;
         lay.gate_softcap = g.gate_softcap;
         lay.up_softcap = g.up_softcap;
-        s.layers.push_back(lay);
+        if (e.has_per_expert()) {
+            lay.expert_gu_type = e.expert_gu_type;
+            lay.expert_up_type = e.expert_gu_type;
+            lay.expert_d_type = e.expert_d_type;
+            lay.expert_offset = e.expert_off;
+            lay.expert_bytes = e.expert_bytes;
+        }
+        s.layers.push_back(std::move(lay));
     }
     s.path = path_;
     s.fd = fd_;
@@ -176,6 +215,24 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
         s.layer_weights.assign(kLayerSlotWeights + (lo - g.n_dense), kLayerSlotWeights + (lo - g.n_dense) + n);
     s.share_max_tokens = 32768;
     s.share_stride = expert_stride();
+    if (has_stq_layers() && s.share_max_tokens > 0) {
+        uint64_t max_stq_blob = 0;
+        for (const auto& tl : s.layers) {
+            const bool layer_stq =
+                kernels::cpu::exl3_supported(tl.gu_type) || kernels::cpu::stq_pair_supported(tl.gu_type) ||
+                kernels::cpu::exl3_supported(tl.d_type) || kernels::cpu::stq_pair_supported(tl.d_type);
+            if (!layer_stq) continue;
+            max_stq_blob = std::max(max_stq_blob, tl.blob_bytes);
+            for (uint64_t b : tl.expert_bytes) max_stq_blob = std::max(max_stq_blob, b);
+        }
+        StqPeerPrefill::Dims sp;
+        sp.n_embd = g.n_latent;
+        sp.n_ff = g.n_ff_exp;
+        sp.max_tokens = s.share_max_tokens;
+        sp.max_rows = (int64_t) s.share_max_tokens * g.n_used;
+        sp.max_blob_bytes = max_stq_blob;
+        s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
+    }
     s.lend_segment = kExpertLendSegment;
     s.fetch_scratch = 24;   // non-evicting PCIe fetch scratch (24 x 6.38 MiB = 153 MiB/card): fetches cold RAM misses without thrashing LRU
     if (dspark_ && card == 0) {   // the drafter's host RAM counts once, on the card whose tier gives it the pool
@@ -222,6 +279,13 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
                                                           // (plan_load's own gate: --spec-oracle keeps draft off and loads it)
         head_side += ErnieDsparkDrafter::device_weight_bytes(pack_, std::max(0, req_->draft_experts));   // auto: as if none
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
+    if (has_stq_layers()) {
+        // Per-card STQ prompt scratch: FP16 dequant ring (2x gate/up + 2x down), gate/up FP32 buffer, FP16 x staging & fused scratch.
+        const uint64_t stq_room =
+            6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull +
+            2048ull * (uint64_t) g.n_latent * 4ull + (64ull << 20);
+        for (uint64_t& f : s.fixed) f += stq_room;
+    }
     split_room_.clear();
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
@@ -251,7 +315,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
         int moe_i = 0;
         for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
             if (l < g.n_dense || !pack_.experts[(size_t) l].present) continue;
-            const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
+            const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
             if (full_e > 0) {
                 const double w = n_moe > 1 ? (1.30 - 0.60 * ((double) moe_i / denom)) : 1.0;
                 const uint64_t share = (uint64_t) ((double) expert_pool * (w / (double) n_moe));

@@ -105,8 +105,8 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
                                 std::string& err, float* out_override) {
     if (groups <= 0 || rows <= 0) return true;
-    if (armed_L_.gate_softcap > 0.f || armed_L_.up_softcap > 0.f || armed_L_.gelu) {
-        err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
+    if (armed_L_.gelu) {
+        err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
         return false;
     }
     if (groups > cap || (int) experts.size() != groups) {
@@ -186,7 +186,8 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
     }
     basalt::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, dm.ptr, dm.start, dm.count, dm.dst, dm.tok,
                                             dm.vec_off, dm.dn_off, dm.gu_idx, gu_b, n_gu, dm.d_idx, d_b, n_d,
-                                            rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit);
+                                            rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit,
+                                            armed_L_.gate_softcap, armed_L_.up_softcap);
     if (out_override != nullptr) {
         try {
             basalt::kernels::scatter_rows_f32(d_out_, out_override, dm.out_row, rows, n_embd_, s);
@@ -293,8 +294,8 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     }
     const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
     if (stq) {
-        if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
-            err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
+        if (L.gelu) {
+            err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
             return false;
         }
         if (!ensure_stq_scratch(err)) return false;

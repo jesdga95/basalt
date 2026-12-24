@@ -9,6 +9,7 @@
 #pragma once
 
 #include "models/ernie55/session.hpp"
+#include "models/ernie55/stq_peer_prefill.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -25,9 +26,11 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -95,13 +98,39 @@ constexpr size_t kCublasWorkspace = 4ull << 20;
 constexpr size_t kMmqHeadroom = 160ull << 20;   ///< free VRAM a prompt chunk leaves for MMQ's own buffers
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMXFP4 = 39;
+constexpr int kStqFusedRows = 24;       ///< experts with <= this many rows run fused exl3_expert_grouped (no FP16 materialization)
+constexpr int kStqChunkRows = 256;      ///< FP16 GEMM sub-chunk width for dequantized STQ prompt experts
+constexpr int kStqMaxBuckets = 32;      ///< max distinct PAIR1/EXL3 rate buckets per decode window (21 PAIR1 + 7 EXL3)
+static_assert(kLaunchRows >= kStqChunkRows, "STQ prompt sub-chunk fits stage.tok and big.gu");
 
 // A decode layer's host plan for the grouped expert kernel and every routed row's output pointer (the card's own
 // expert rows or the mapped host rows), put into a fixed device buffer with one put_words launch between the two
 // graphs of the layer (their contents change per window, their address never does).
 constexpr int kLookupK = core::ExpertTier::kMaxWindow * 16;   // a window's distinct experts at most (its rows * k)
+constexpr int kMaxV8Words = 9 * kLookupK + 16;                // max u32 words in a v8 grouped decode plan
 static_assert(kMaxDecodeWindow <= core::ExpertTier::kMaxWindow,
               "a decode window fits the tier's per-expert row lists");
+
+struct StqFusedPlan {
+    unsigned long long ptr;
+    int32_t start[2];
+    int32_t ng;
+};
+
+inline bool layer_is_exl3(const ExpertLayer& el) noexcept {
+    return kernels::cpu::exl3_supported(el.gu_type) || kernels::cpu::stq_pair_supported(el.gu_type);
+}
+
+inline void put_words_chunked(const void* src, void* dst, int n_words, cudaStream_t stream) {
+    const auto* s = static_cast<const uint32_t*>(src);
+    auto* d = static_cast<uint32_t*>(dst);
+    int off = 0;
+    while (off < n_words) {
+        const int take = std::min(kPutWords, n_words - off);
+        put_words(s + off, d + off, take, stream);
+        off += take;
+    }
+}
 
 struct WindowPlan {
     unsigned long long ptr[kLookupK];
@@ -226,14 +255,41 @@ struct PromptBufs {
     MmqStage stage[2]{};
     cudaEvent_t ev_route = nullptr, ev_ids = nullptr, ev_xlat = nullptr, ev_map = nullptr;
 
+    // STQ / EXL3 prompt dequant + fused scratch (allocated only when model has STQ layers)
+    uint16_t* stq_x_f16 = nullptr;
+    uint16_t* stq_dq_gu[2] = {nullptr, nullptr};
+    uint16_t* stq_dq_dn[2] = {nullptr, nullptr};
+    void* stq_fused_scr = nullptr;
+    StqFusedPlan* stq_fused_plan = nullptr;
+    StqFusedPlan* h_stq_fused_plan = nullptr;
+    uint8_t* stq_stage_host[2] = {nullptr, nullptr};
+    cudaStream_t stq_dq_stream = nullptr;
+    cudaEvent_t stq_dq_done[2] = {nullptr, nullptr};
+    cudaEvent_t stq_dq_free[2] = {nullptr, nullptr};
+    cudaEvent_t stq_h_done[2] = {nullptr, nullptr};
+    uint64_t stq_dq_seq = 0, stq_stage_seq = 0, stq_launch_seq = 0;
+
     std::vector<void*> dev_owned;
     std::vector<void*> host_owned;
 
     void release() {
+        if (stq_dq_stream) cudaStreamSynchronize(stq_dq_stream);
         for (int i = 0; i < 2; ++i) {
             if (stage[i].copied) { cudaEventDestroy(stage[i].copied); stage[i].copied = nullptr; }
             if (stage[i].done) { cudaEventDestroy(stage[i].done); stage[i].done = nullptr; }
+            if (stq_dq_done[i]) { cudaEventDestroy(stq_dq_done[i]); stq_dq_done[i] = nullptr; }
+            if (stq_dq_free[i]) { cudaEventDestroy(stq_dq_free[i]); stq_dq_free[i] = nullptr; }
+            if (stq_h_done[i]) { cudaEventDestroy(stq_h_done[i]); stq_h_done[i] = nullptr; }
+            stq_dq_gu[i] = nullptr;
+            stq_dq_dn[i] = nullptr;
+            stq_stage_host[i] = nullptr;
         }
+        if (stq_dq_stream) { cudaStreamDestroy(stq_dq_stream); stq_dq_stream = nullptr; }
+        stq_x_f16 = nullptr;
+        stq_fused_scr = nullptr;
+        stq_fused_plan = nullptr;
+        h_stq_fused_plan = nullptr;
+        stq_dq_seq = stq_stage_seq = stq_launch_seq = 0;
         auto destroy_ev = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
         destroy_ev(ev_route);
         destroy_ev(ev_ids);
@@ -314,6 +370,7 @@ public:
         unsigned long long* d_grp_ptr = nullptr;
         void* d_ex_plan = nullptr;                // the WindowPut the host's moe_group puts between the two graphs
         void* d_ex_plan2 = nullptr;               // the fetched experts' plan, put behind their copies' wait
+        void *d_v8_plan = nullptr, *d_v8_plan2 = nullptr, *d_rowptr = nullptr;
         float *d_res_a = nullptr, *d_res_b = nullptr, *d_x_in = nullptr, *d_x_norm = nullptr, *d_sub_out = nullptr;
         float *d_mhc_ws = nullptr, *d_mhc_coef = nullptr;
         unsigned* d_mhc_cnt = nullptr;
@@ -440,6 +497,9 @@ private:
                         int64_t main_rows, double main_bytes, int64_t peer_rows) const;
     void open_split_shares(int total);
     void close_split_shares();
+    StqPeerPrefill* stq_peer_for(int moe_l) const;
+    void open_stq_peers(int total);
+    void close_stq_peers();
     bool open_prompt(int total, std::string& err);
     bool open_prompt_card(int total, std::string& err);
     void open_prompt_ring(int total, int R);
@@ -482,6 +542,8 @@ private:
     void matmul_f32(const float* w, const float* x, float* y, int n_in, int n_out, int T);
     void prepare_peer(int moe_l, core::ExpertTier* tier);
     // session_moe_prompt.cpp
+    bool moe_prompt_stq(int l, int moe_l, int T, const float* x_lat, const float* exp_w, float* lat_sum,
+                        std::string& err);
     bool moe_prompt(int l, int moe_l, int T, const float* x_lat, const float* exp_w, float* lat_sum,
                     std::string& err);
     // session_moe.cpp
@@ -673,6 +735,7 @@ private:
     std::vector<L2Ranges> ra_;          ///< [global layer] the read ahead's ranges, built once
     void* d_ex_plan_ = nullptr;         ///< the WindowPut moe_group puts between a layer's two graphs
     void* d_ex_plan2_ = nullptr;        ///< the fetched experts' plan, put behind their copies' wait
+    void *d_v8_plan_ = nullptr, *d_v8_plan2_ = nullptr, *d_rowptr_ = nullptr;
     int peer_prepared_ = -1;
     int last_mmq_bounds_t_ = -1;
 
@@ -755,6 +818,7 @@ private:
     std::vector<unsigned long long> h_grp_ptr_;
     std::unique_ptr<prefill::PeerShare> split_share_[2];
     prefill::ShareRates split_share_rates_[2]{};
+    std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;
 };
 
 }  // namespace basalt::models::ernie55
