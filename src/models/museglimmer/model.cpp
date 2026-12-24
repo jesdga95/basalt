@@ -109,29 +109,6 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
     }
 }
 
-core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran, int l0, int l1,
-                                  bool main, bool kv_host_vmm) {
-    const Geometry& g = pack.geo;
-    std::vector<uint64_t> full, ring;
-    int64_t ring_cap = 0;
-    pool_cells(g, kv, full, ring, ring_cap, l0, l1);
-    const auto stride = [](const std::vector<uint64_t>& v) {   // add_cells: each cache at a 16-byte offset
-        uint64_t n = 0;
-        for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
-        return n;
-    };
-    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter, rows) : 0, full_b = kv_host_vmm ? 0 : stride(full),
-                   ring_b = stride(ring);
-    core::KvFloorShape s;
-    s.plan.slots = std::max(sessions, 1);
-    s.plan.context = context;
-    s.plan.conv = [=](int64_t p) {
-        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
-               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
-    };
-    return s;
-}
-
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8) {
     namespace wg = basalt::kernels::wgemm;
     partial = tickets = 0;
@@ -677,6 +654,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     pools_.clear();
     for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
     if (cut_.split()) {
+        if (req.kv_host_vmm_auto)
+            return fail("--kv-resident auto is not supported with --gpu-mode split; use --kv-resident host");
         const bool can_retry = split_auto_cut(split_cards);
         for (int attempt = 0;; ++attempt) {
             core::LoadPlan layer_reads;
@@ -689,6 +668,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 fit = split_fit(want, vision_extra, vision_modules, &miss);
             }
             if (fit.ok()) {
+                host_vmm_layer_.assign((size_t) g.n_layers, 0);
+                if (kv_host_vmm_) {
+                    for (int l = 0; l < g.n_layers; ++l)
+                        if (!g.swa[(size_t) l]) host_vmm_layer_[(size_t) l] = 1;
+                }
                 reads.append(layer_reads);
                 return fit;
             }
@@ -757,20 +741,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
-    if (host_embedding_bytes_ > 0) {
-        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (token_embd mapped); "
-                          "context %lld x %llu sessions, %s KV%s",
-                          (double) weight_bytes_ / (double) kGiB,
-                          pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4",
-                          (double) host_embedding_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_),
-                          kv_host_vmm_ ? " (global layers in host NUMA VMM)" : "");
-    } else {
+    std::string mix_err;
+    assign_host_vmm_layers(pack_, want, kv_, has_drafter(), verify_rows(), gran, (int) n_sess, free_b, one_conv,
+                           req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto, host_vmm_layer_, floor_shape_,
+                           floor_shapes_, floor_extras_[0], mix_err);
+    if (!mix_err.empty()) return {model::Status::Error, mix_err};
+    const char* fmt = pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
+    const char* kv_note = kv_host_vmm_ ? " (global layers in host NUMA VMM)" : "";
+    if (host_embedding_bytes_ > 0)
+        basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (token_embd mapped); context %lld x %llu sessions, %s KV%s",
+                          (double) weight_bytes_ / (double) kGiB, fmt, (double) host_embedding_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note);
+    else
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV%s",
-                          (double) weight_bytes_ / (double) kGiB,
-                          pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them",
-                          (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_),
-                          kv_host_vmm_ ? " (global layers in host NUMA VMM)" : "");
-    }
+                          (double) weight_bytes_ / (double) kGiB, fmt, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note);
     return {};
 }
 
@@ -847,16 +830,28 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     return {};
 }
 
+int MuseGlimmerModel::host_vmm_layers() const {
+    if (!kv_host_vmm_) return 0;
+    int n = 0;
+    for (uint8_t h : host_vmm_layer_) n += h ? 1 : 0;
+    return n;
+}
+
 uint64_t MuseGlimmerModel::position_bytes(int card) const {
-    if (kv_host_vmm_) return 0;
-    return host_position_bytes(card);
+    const Geometry& g = pack_.geo;
+    uint64_t n = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l] && !layer_host_vmm(l) && (card < 0 || card_of(l) == card))
+            n += 2 * cell_bytes(g, kv_, false);
+    return n;
 }
 
 uint64_t MuseGlimmerModel::host_position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
+        if (!g.swa[(size_t) l] && (!kv_host_vmm_ || layer_host_vmm(l)) && (card < 0 || card_of(l) == card))
+            n += 2 * cell_bytes(g, kv_, false);
     return n;
 }
 
