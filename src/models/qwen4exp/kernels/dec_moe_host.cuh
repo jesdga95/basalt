@@ -4,6 +4,21 @@
 #include <atomic>
 
 namespace basalt::kernels {
+// Runtime mirror of down_sub8<TD>(L)'s eligibility set for the shared launch_down guards: TD==40 at n_ff 512 or
+// 1152; Q8_0-family types at 1152 x 2304; Fmt-multiple widths whose calls fill kDownSub8Calls. The sub-120 build
+// floors never take the sub8 kernel, matching !g_grouped_v1 && BASALT_CUDA_CC >= 120 && down_sub8<TD>(L).
+inline bool dm_down_sub8(int d_type, int64_t n_ff, int64_t n_embd) {
+    if (d_type == 40) return n_ff == 1152 || n_ff == 512;
+    if (d_type == 8 || d_type == 46) return n_ff == 1152 && n_embd == 2304;
+    if (kDown40Type(d_type) || d_type == 42) return false;
+    switch (d_type) {
+#define DM_SB(T) case T: return n_ff % Fmt<T>::qk == 0 && (n_ff / Fmt<T>::qk) * Fmt<T>::ipb == kDownSub8Calls;
+        DM_D_FMTS(DM_SB)
+#undef DM_SB
+        default: return false;
+    }
+}
+
 
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
 
@@ -92,7 +107,10 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                      (const float*) up, (const int32_t*) P->start, (const int32_t*) P->counts, (int) L.n_ff, hq);
     check("dec_moe_glue/swiglu");
-    const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
+    // launch_down<T> takes its sub8 block-row stride only above the audited 120 floor; mirror that rule so the
+    // grid covers every row on earlier floors, where it runs native_down_multi_kernel's 8-row blocks instead
+    const bool sub8 = BASALT_CUDA_CC >= 120 && dm_down_sub8(L.d_type, L.n_ff, L.n_embd);
+    const int d_rows = sub8 ? 32 : (L.d_type == 42 ? 16 : 8);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     switch (L.d_type) {
 #define DM_DOWN(T) case T: launch_down<T>(gd, s, P->ptr, P->start, P->counts, P->dst, hq, L, out, true); break;
@@ -436,7 +454,9 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         const long long nh = (long long) cap * L.n_ff;
         swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, plan->start, plan->counts,
                                                                                 (int) L.n_ff, hq);
-        const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
+        // see dec_moe_glue: the shared launch_down floors sub8 below CC 120; keep the grid stride in step
+        const bool sub8 = BASALT_CUDA_CC >= 120 && dm_down_sub8(L.d_type, L.n_ff, L.n_embd);
+        const int d_rows = sub8 ? 32 : (L.d_type == 42 ? 16 : 8);
         const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) cap);
         switch (L.d_type) {
 #define DM_DOWN(T) case T: launch_down<T>(gd, s, plan->ptr, plan->start, plan->counts, plan->dst, hq, L, out); break;
