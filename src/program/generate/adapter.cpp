@@ -317,6 +317,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.tokens = window.data();
         dr.n_tokens = T;
         dr.pos = pos;
+        dr.output_remaining = max_new - made;
         dr.sampling = &window_sp;
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
@@ -449,6 +450,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.reproducible = o.reproducible;
     lreq.kv_host_vmm = o.kv_host_vmm;
+    lreq.kv_host_vmm_auto = o.kv_host_vmm_auto;
     lreq.mmap_experts = o.mmap_experts;
     lreq.kv = o.kv;
     lreq.adapters = o.adapters;

@@ -107,6 +107,22 @@ struct Shared {
     bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
 };
 
+// The second KV head of each shared layer lives on the opposite card. The original cache
+// stays complete and is the only one saved or restored.
+struct PeerHeads {
+    struct Side {
+        int device = -1;
+        void* data = nullptr;
+        unsigned* packet = nullptr;
+        cudaEvent_t done[2] = {};
+        ~Side();
+    } side[2];
+    std::vector<SegKv> mirror;
+    void* host = nullptr;
+    ~PeerHeads();
+    bool init(const MuseGlimmerModel& m);
+};
+
 class Session final : public model::BatchSession {
 public:
     explicit Session(MuseGlimmerModel& m) : m_(m), g_(m.geo()) {}
@@ -211,6 +227,13 @@ public:
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
+    bool reuses_restored_cells() const override {
+        return alone() && !m_.cut().split() && m_.kv_type() == KvType::I8 &&
+               m_.kv_host_vmm() && !m_.flags().kv_host_vmm_auto;
+    }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
@@ -221,6 +244,8 @@ public:
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
+    // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
+    int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
@@ -243,7 +268,7 @@ private:
     bool touched(int l, At at) const { return adapted_ && m_.adapters()->touches(place_of(l, at)); }
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
-                 bool tree = false);
+                 bool tree = false, int64_t remaining = 0);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
@@ -252,7 +277,8 @@ private:
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0);
+    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
+                SplitGraph* share = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -270,9 +296,17 @@ private:
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0);
-    void split_card_body(int card, int rows, int64_t dma_prefix = 0);
-    void split_main_body(int rows, int64_t dma_prefix = 0);
+    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0,
+                      bool share = false);
+    void split_card_body(int card, int rows, int64_t dma_prefix, SplitGraph* share);
+    void split_main_body(int rows, int64_t dma_prefix, SplitGraph* share);
+    // split_heads.cpp
+    bool prepare_heads(int64_t pos);
+    void capture_heads(SplitGraph& graph, const Attn& a, int layer, int rows, cudaStream_t stream);
+    bool run_heads(const SplitGraph& graph, int card, std::string& err);
+    std::unique_ptr<PeerHeads> heads_;
+    bool tried_heads_ = false;
+    int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
@@ -293,7 +327,7 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
-    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
+    std::map<uint64_t, std::vector<SplitGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
@@ -302,6 +336,15 @@ private:
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
+    // The server can return the buffers just restored by this session. A write, trim or
+    // rewind invalidates everything from that position on, including speculative rows.
+    uintptr_t restored_image_ = 0;
+    int64_t restored_tokens_ = 0;
+    void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
+    int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
+                              core::ConversationKvReuse* reuse, size_t* reused_bytes);
+
     std::vector<int32_t> hist_;
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows

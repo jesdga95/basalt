@@ -1,4 +1,4 @@
-// src/models/museglimmer/kernels/stq_dense_internal.cuh - internal declarations shared between stq_dense.cu
+// src/kernels/cuda/stq_dense_internal.cuh - internal declarations shared between stq_dense.cu
 // (T = 1..8 decode + input/output/SwiGLU stages) and stq_dense_ws.cu (T = 9..64 weight-stationary decode).
 #pragma once
 
@@ -10,7 +10,7 @@
 #include <atomic>
 #include <cstdint>
 
-namespace basalt::models::museglimmer::stq_detail {
+namespace basalt::kernels::stq_detail {
 
 constexpr int kDecodeWarps = 4;
 
@@ -44,14 +44,11 @@ struct DenseRowsArgs {
     // matrix at its own rate. Appended last so w0/w1 keep their parameter offsets.
     int n1;
     uint32_t mult1, mask0_1, mask1_1;
-};
-
-/// One matrix's PAIR1 decode parameters (a mixed-rate dual's two matrices differ).
-struct PairParams {
-    uint32_t mult, mask0, mask1;
+    // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
+    uint32_t cw_mask, cw_mask1;
 };
 
 /// Launches the T = 9..64 weight-stationary dense STQ decode kernels (implemented in stq_dense_ws.cu).
 void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st);
 
-}  // namespace basalt::models::museglimmer::stq_detail
+}  // namespace basalt::kernels::stq_detail
