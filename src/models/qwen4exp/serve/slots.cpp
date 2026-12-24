@@ -308,9 +308,10 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
             for (int j = 0; j <= k; ++j) {
                 if (before[(size_t) j] < 0) continue;
                 basalt::core::SessionState& uj = stage_state((size_t) j, b);
-                if (!basalt::core::session_kv_usable(uj)) continue;
+                const bool poisoned = !basalt::core::session_kv_usable(uj);
+                const int64_t back_to = poisoned ? 0 : before[(size_t) j];
                 std::string re;
-                if (!kv_release_side(kv_side(j), uj, before[(size_t) j], re, false, before[(size_t) j] == 0 && b > 0))
+                if (!kv_release_side(kv_side(j), uj, back_to, re, false, back_to == 0 && (poisoned || b > 0)) && !poisoned)
                     basalt::log::warn("basalt serve", "elastic KV: %s", re.c_str());
             }
             if (!stages.empty()) regrow_due_ = true;   // a split side that fell short is mapped again later
@@ -849,7 +850,14 @@ Result Engine::slot_copy_cells(int from, int to, int64_t positions) {
         const bool was_empty = !t.kv_extra.empty() && basalt::core::session_kv_cells(t) == 0;
         const uint64_t was_bytes = basalt::core::session_kv_mapped_bytes(t);
         const uint64_t shared = basalt::core::session_kv_share_prefix(t, s, positions, e);
-        if (!e.empty()) return {Status::Error, e};
+        if (!e.empty()) {
+            for (size_t j = 0; j <= k; ++j) {
+                const basalt::core::OnDevice on_j(j == 0 ? 0 : stages[j - 1]->dev);
+                std::string re;
+                (void) basalt::core::session_kv_unmap(stage_state(j, to), 0, re);
+            }
+            return {Status::Error, e};
+        }
         if (basalt::core::session_kv_mapped_bytes(t) < was_bytes && kv_floor > 0) regrow_due_ = true;
         if (was_empty && shared > 0 && basalt::core::session_kv_cells(t) > 0) basalt::core::slot_state_remap(t);
     }

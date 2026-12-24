@@ -136,6 +136,7 @@ private:
     };
     uint64_t need(const Array& a, int64_t cells) const;
     void recount();
+    void release_all_mappings();
     std::vector<Array> arrays_;
     int64_t pages_ = 0;
     int64_t page_cells_ = 0;

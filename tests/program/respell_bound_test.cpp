@@ -22,6 +22,8 @@ int g_fail = 0;
     } while (0)
 
 struct FakeSession final : basalt::model::ModelSession {
+    int trim_zero_calls = 0;
+    void kv_trim(int64_t pos) override { if (pos == 0) ++trim_zero_calls; }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
 };
@@ -41,7 +43,8 @@ struct TestRuntime final : Runtime {
     Flow run_request() override { return Flow::quit; }
     bool park_current(size_t, int64_t) override { return true; }
     int64_t slot_ctx = 4096;
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
+    std::function<bool(int, const ConvCheckpoint*, std::string&)> on_copy;
+    bool copy_from_slot(int s, const ConvCheckpoint* ck, std::string& e) override { return on_copy ? on_copy(s, ck, e) : false; }
     int64_t slot_context(int) const override { return slot_ctx; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
     bool solo0 = false;
@@ -58,6 +61,7 @@ struct TestRequest final : Request {
     using Request::prepare_prompt;
     using Request::respell_prompt;
     using Request::restore;
+    using Request::leave_in_slot;
     using Request::geni;
     using Request::ppl;
     using Request::ids;
@@ -422,14 +426,14 @@ int main() {
         h.rt.solo0 = true;
         h.rt.bs.resize(2);
         h.rt.bs[0].cached = true;
-        h.rt.bs[0].cvec = false;
+        h.rt.bs[0].adapter = 0;
         h.rt.bs[0].ids = {1, 2, 3, 9};
         ConvCheckpoint ck;
         ck.ids = {1, 2, 3};
         ck.state_a.resize(64, 1);
         h.rt.bs[0].checks = {ck};
         h.rt.bs[1].cached = true;
-        h.rt.bs[1].cvec = false;
+        h.rt.bs[1].adapter = 0;
         h.rt.bs[1].ids = {9, 9};
         h.rt.admit_slot = 1;
         h.rt.admit_max_new = 4;
@@ -453,7 +457,7 @@ int main() {
         h.rt.solo0 = true;
         h.rt.bs.resize(2);
         h.rt.bs[1].cached = true;
-        h.rt.bs[1].cvec = false;
+        h.rt.bs[1].adapter = 0;
         h.rt.bs[1].ids = {1, 2, 3, 9};
         ConvCheckpoint ck;
         ck.ids = {1, 2, 3};
@@ -476,6 +480,138 @@ int main() {
         CHECK(h.req.restore() == Flow::error);
         CHECK(admit_calls == 2);
         CHECK(h.req.resume == 0);
+        CHECK(h.rt.checks.empty());
+    }
+    {   // Slot 0 failed checkpoint_mount followed by Refused -> Flow::next must clear runtime_.checks before
+        // returning so release_unheld_slots() drops slot 0, a follow-up request excludes the failed checkpoint,
+        // and a fresh slot can reuse cleanly.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.admit_slot = 0;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0, mount_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::next : Flow::proceed;
+        };
+        h.req.on_mount = [&](const ConvCheckpoint&) {
+            ++mount_calls;
+            h.rt.err = "injected mount failure";
+            return false;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::next);
+        CHECK(admit_calls == 2 && mount_calls == 1);
+        CHECK(h.req.resume == 0 && h.rt.checks.empty() && !h.rt.live_ok);
+        CHECK(h.req.leave_in_slot());
+        h.rt.release_unheld_slots();
+        CHECK(h.rt.sess.trim_zero_calls >= 1 && !h.rt.bs[0].cached && h.rt.checks.empty() && !h.rt.live_ok);
+        // Follow-up request on slot 0 must not match the failed checkpoint.
+        TestRequest req2(h.rt);
+        req2.ids = {1, 2, 3, 4};
+        req2.ids32 = {1, 2, 3, 4};
+        req2.n = 4;
+        req2.max_new = 4;
+        req2.on_admit = [&] { h.rt.admit_backed = req2.n + 4; return Flow::proceed; };
+        req2.on_mount = [&](const ConvCheckpoint&) { ++mount_calls; return true; };
+        CHECK(req2.prepare_prompt() == Flow::proceed);
+        CHECK(req2.restore() == Flow::proceed);
+        CHECK(req2.resume == 0 && mount_calls == 1);
+        CHECK(req2.leave_in_slot());
+        // Fresh slot 1 admits and proceeds cleanly.
+        h.rt.admit_slot = 1;
+        TestRequest req3(h.rt);
+        req3.ids = {1, 2, 3, 4};
+        req3.ids32 = {1, 2, 3, 4};
+        req3.n = 4;
+        req3.max_new = 4;
+        req3.on_admit = [&] { h.rt.admit_backed = req3.n + 4; return Flow::proceed; };
+        CHECK(req3.prepare_prompt() == Flow::proceed);
+        CHECK(req3.restore() == Flow::proceed);
+        CHECK(req3.resume == 0);
+        CHECK(req3.leave_in_slot());
+    }
+    {   // Cross-slot copy_from_slot failure followed by Refused -> Flow::next drops the destination slot without
+        // retaining stale live_ok/checks, leaves the source intact, and lets a fresh slot reuse the source.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(3);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].adapter = 0;
+        h.rt.bs[1].ids = {9, 9};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::next : Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::next);
+        CHECK(admit_calls == 2 && h.req.resume == 0 && h.rt.sess.trim_zero_calls >= 1);
+        CHECK(h.req.leave_in_slot());
+        h.rt.release_unheld_slots();
+        CHECK(h.rt.bs[0].cached && !h.rt.bs[0].checks.empty() && !h.rt.bs[1].cached);
+        // Fresh slot 2 reuses slot 0's intact checkpoint cleanly.
+        h.rt.admit_slot = 2;
+        int copied_from = -1;
+        h.rt.on_copy = [&](int src, const ConvCheckpoint*, std::string&) { copied_from = src; return true; };
+        TestRequest req_fresh(h.rt);
+        req_fresh.ids = {1, 2, 3, 4};
+        req_fresh.ids32 = {1, 2, 3, 4};
+        req_fresh.n = 4;
+        req_fresh.max_new = 4;
+        req_fresh.on_admit = [&] { h.rt.admit_backed = req_fresh.n + 4; return Flow::proceed; };
+        CHECK(req_fresh.prepare_prompt() == Flow::proceed);
+        CHECK(req_fresh.restore() == Flow::proceed);
+        CHECK(copied_from == 0 && req_fresh.resume == 3);
+        CHECK(req_fresh.leave_in_slot());
+        // Mirror case: slot 0 receives from slot 1, copy fails, Refused -> Flow::next drops slot 0 cleanly.
+        h.rt.bs[0].cached = false;
+        h.rt.bs[0].checks.clear();
+        h.rt.live = {8, 8};
+        h.rt.live_ok = true;
+        h.rt.checks.clear();
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].adapter = 0;
+        h.rt.bs[1].ids = {1, 2, 3, 9};
+        h.rt.bs[1].checks = {ck};
+        h.rt.admit_slot = 0;
+        h.rt.on_copy = [&](int, const ConvCheckpoint*, std::string& e) { e = "injected copy fail"; return false; };
+        int admit0 = 0;
+        TestRequest req0(h.rt);
+        req0.ids = {1, 2, 3, 4};
+        req0.ids32 = {1, 2, 3, 4};
+        req0.n = 4;
+        req0.max_new = 4;
+        req0.on_admit = [&] { ++admit0; h.rt.admit_backed = req0.n + 4; return admit0 == 2 ? Flow::next : Flow::proceed; };
+        CHECK(req0.prepare_prompt() == Flow::proceed);
+        CHECK(req0.restore() == Flow::next);
+        CHECK(admit0 == 2 && req0.resume == 0 && !h.rt.live_ok && h.rt.checks.empty());
+        CHECK(req0.leave_in_slot());
+        h.rt.release_unheld_slots();
+        CHECK(!h.rt.live_ok && h.rt.checks.empty() && h.rt.bs[1].cached && !h.rt.bs[1].checks.empty());
     }
     {   // Deferred empty second slot at 131072 context with +749-token growing respell: admit_room() must see and
         // back the full post-respell length.

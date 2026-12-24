@@ -470,6 +470,7 @@ Flow Request::restore() {
             runtime_.slot_held = SlotHeld{};
             runtime_.live.clear();
             runtime_.live_imgs.clear();
+            runtime_.live_ok = false;
             runtime_.checks.clear();
             resume = 0;
             from_live = false;
@@ -530,6 +531,7 @@ Flow Request::restore() {
                 runtime_.slot_session(slot_b).kv_trim(0);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
+                runtime_.live_ok = false;
                 runtime_.checks.clear();
                 resume = 0;
                 from_live = false;
@@ -613,8 +615,10 @@ Flow Request::restore() {
             runtime_.err.clear();
             runtime_.live.clear();
             runtime_.live_imgs.clear();
+            runtime_.live_ok = false;
+            runtime_.checks.clear();
             resume = 0;
-            from_live = false;   // the reset below clears the checkpoints with it
+            from_live = false;
             // Re-verify admitted KV backing (and fail closed if a failed mount trimmed or poisoned an arena).
             if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         }
