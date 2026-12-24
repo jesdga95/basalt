@@ -228,9 +228,9 @@ int main() {
 
     // A retained window can save behind a completed read. Both settings preserve the turn checkpoint
     // and the prefill calls. Explicit intervals have their own cuts and take precedence.
-    enum class Mode { Off, On, Periodic, NoRoom, Tier, Device, Split, Reproducible, LowRam };
-    for (Mode mode : {Mode::Off, Mode::On, Mode::Periodic, Mode::NoRoom, Mode::Tier, Mode::Device, Mode::Split,
-                      Mode::Reproducible, Mode::LowRam}) {
+    enum class Mode { Off, On, Periodic, NoRoom, Tier, Device, Auto, Split, Reproducible, LowRam };
+    for (Mode mode : {Mode::Off, Mode::On, Mode::Periodic, Mode::NoRoom, Mode::Tier, Mode::Device, Mode::Auto,
+                      Mode::Split, Mode::Reproducible, Mode::LowRam}) {
         Harness h(false, -1, 4);
         h.opts.late_edit_checkpoint = mode != Mode::Off;
         h.opts.max_context = 32768;
@@ -238,6 +238,7 @@ int main() {
         h.opts.turn_token = 3;
         h.opts.reply_role_token = 4;
         h.opts.kv_host_vmm = mode != Mode::Device;
+        h.opts.kv_host_vmm_auto = mode == Mode::Auto;
         h.opts.prompt_cache_every = mode == Mode::Periodic ? 2048 : 0;
         h.opts.reproducible = mode == Mode::Reproducible;
         h.opts.conversation_cache_min_free_mib = mode == Mode::LowRam ? INT32_MAX : 0;

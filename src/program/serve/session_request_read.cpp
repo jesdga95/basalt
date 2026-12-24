@@ -511,7 +511,8 @@ Flow SessionRequest::read_to(int64_t to) {
     mark_first_phase(FirstTokenTiming::Other);
     // A model with a retained prompt window can save the preceding grid boundary without
     // interrupting the read. An explicit interval owns all periodic checkpoints when set.
-    if (runtime_.o.late_edit_checkpoint && runtime_.o.kv_host_vmm && !runtime_.o.prompt_cache_every &&
+    if (runtime_.o.late_edit_checkpoint && runtime_.o.kv_host_vmm && !runtime_.o.kv_host_vmm_auto &&
+        !runtime_.o.prompt_cache_every &&
         ck_to > 0 && ck_to == turn_at && ck_to != root_at && at == to && at == n - 1 &&
         runtime_.o.batch == 1 && runtime_.o.prompt_cache > 0 && !runtime_.o.reproducible &&
         !geni && !ppl && req_score < 0 && !reply_drawn() && !req_decode_only && !req_bias_present &&

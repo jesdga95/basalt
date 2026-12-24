@@ -118,7 +118,8 @@ and prefix IDs using spare checkpoint capacity. It adds no prompt stop. An edit 
 whole saved prefix matches. The ordinary turn and root checkpoints have priority.
 
 This applies to single-slot text on one card with `--kv-resident host`, prompt caching enabled and no RAM or
-disk conversation tier. A nonzero `--prompt-cache-every` takes precedence. At 2,048 that interval can stop the
+disk conversation tier. Automatic KV placement keeps the normal checkpoint schedule.
+A nonzero `--prompt-cache-every` takes precedence. At 2,048 that interval can stop the
 read up to four times and covers earlier edits, but skips boundaries within 1,024 tokens of the turn.
 For example, with a turn at position 66,558, the single late save can keep 65,536 and the interval ends at 63,488.
 
