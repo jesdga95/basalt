@@ -47,6 +47,7 @@ class GlmParser:
         self.buf = ""
         self.stream_tools = stream_tools
         self.props = {t.get("name"): frontend._tool_properties(t) for t in tools or []}
+        self.forced_name = ""
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.key, self.schema = "", None
@@ -71,9 +72,16 @@ class GlmParser:
             self.lead = False                       # the answer has begun: from here on, text is text
         self._text(out, self.state, upto)
 
+    def set_forced_opening(self, opening: str) -> None:
+        # The name has no closing marker until the model opens a key or ends the call.
+        self.forced_name = opening.removeprefix(CALL)
+
+    def _allowed(self) -> bool:
+        return self.call is not None and (not self.forced_name or self.call.name == self.forced_name)
+
     def _start(self, out: list) -> None:
         """The call as it begins: the client gets its index before the argument pieces stream into it."""
-        if self.stream_tools:
+        if self.stream_tools and self._allowed():
             out.append(Event("tool_start", call=self.call))
 
     def _frag(self, out: list, name: str, value) -> None:
@@ -86,17 +94,15 @@ class GlmParser:
 
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
-        text = "".join(self._raw_parts)
-        if isinstance(self.schema, dict) and self.schema:
-            value = frontend._decode_param(text, self.schema)
-        else:
-            value = text
-        self.args[self.key] = value
-        self._frag(out, self.key, value)
+        if self._allowed():
+            text = "".join(self._raw_parts)
+            value = frontend._decode_param(text, self.schema) if isinstance(self.schema, dict) and self.schema else text
+            self.args[self.key] = value
+            self._frag(out, self.key, value)
         self.key, self.schema, self._raw_parts = "", None, []
 
     def _end_call(self, out: list) -> None:
-        if self.call is not None:
+        if self._allowed():
             if self.stream_tools:
                 out.append(Event("tool_args", "}" if not self.first else "{}", call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=self.args,
@@ -261,7 +267,7 @@ class GlmParser:
         while self.state == "call" and self._call(out):
             pass
         if self.state == "call":
-            if self.stream_tools and self.call is not None and not self.first:
+            if self.stream_tools and self._allowed() and not self.first:
                 out.append(Event("tool_args", "}", call=self.call))
             self.call, self.args, self.key, self.schema, self._raw_parts, self.first = None, {}, "", None, [], True
             self.buf = ""
