@@ -398,21 +398,26 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             index.cs = kIdxRowBytes;
             idx_gather(sc, (int) prompt_end, index.idx, stream_);
         }
-        const bool screen = panels && kb == (1 << 20) && prompt_end <= backed_ && prompt_end - nrows >= kb / 2 &&
-                            nrows % 32 == 0 && g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer();
+        const bool screen = panels && (kb == (1 << 20) || (kb == (1 << 19) && w.pass >= 128)) &&
+                            prompt_end <= backed_ && prompt_end - nrows >= kb / 2 && nrows % 32 == 0 &&
+                            g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer();
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
         for (int g0 = row0; g0 < row0 + nrows; g0 += group) {
             const int gn = std::min(group, row0 + nrows - g0);
-            for (int r0 = g0; r0 < g0 + gn; r0 += pass) {   // the scores' scratch holds a pass
-                const int n = std::min(pass, g0 + gn - r0);
-                const int64_t live = prompt_end - rows + r0 + n;
+            for (int r0 = g0, n = 0; r0 < g0 + gn; r0 += n) {
+                n = std::min(pass, g0 + gn - r0);
+                const int64_t base = prompt_end - rows + r0;
                 int32_t* selected = w.sel + (size_t) (r0 - g0) * g_.top_k;
-                const bool screened = screen && n == 32 &&
-                    idx_panel_select(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, panels,
-                                     (int) live, w.scores, (int) kb, selected, w.top_scr, stream_);
-                if (!screened) {
+                // The selector can share one score tile across four panels. A declined group
+                // must fall back to a single pass so its scores still fit.
+                const int take = g0 + gn - r0 >= 128 ? 128 : n;
+                if (screen && idx_panel_select(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, panels,
+                                               take, (int) (base + take), w.scores, (int) kb, selected, w.top_scr, stream_)) {
+                    n = take;
+                } else {
+                    const int64_t live = base + n;
                     if (panels && n % 32 == 0)
                         idx_panel_scores(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, n, g_.top_k,
                                          panels, (int) live, w.scores, kb, stream_);

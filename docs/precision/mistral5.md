@@ -52,8 +52,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   intermediate quantization. The implementation declines a nonzero group outside its scale or finite
   range. The correspondence is empirical on this device and build. Other GPU architectures bypass it.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
-  itself reads the FP8 key and value rows. Above 524,288 visible keys, eligible prompt panels estimate a
-  cutoff from a sample, score every key and keep a prefix of the score order, breaking ties by position.
+  itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
+  queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
+  Each query scores every visible key and keeps a prefix of the score order, breaking ties by position.
   A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
 - **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
   `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.

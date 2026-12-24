@@ -28,6 +28,14 @@ inline bool lag_turn_checkpoint(int64_t to, int64_t turn, int64_t last, int64_t 
     return to == turn && turn > 0 && turn < last && last - turn <= lag;
 }
 
+/// Save behind a completed read only while the model still holds that state. Staying on the
+/// absolute chunk grid lets a shortened edit use the same prompt arithmetic as a fresh read.
+inline int64_t late_edit_boundary(int64_t from, int64_t at, int64_t turn, int64_t chunk, int64_t lag) {
+    if (chunk <= 0 || lag <= 0 || from < 0 || turn <= from || at < turn) return -1;
+    const int64_t pos = (turn - 1) / chunk * chunk;
+    return pos - from >= 8192 && at - pos <= lag ? pos : -1;
+}
+
 /// Forced rows stop exactly at the turn checkpoint, then go on up to the last prompt token.
 inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, int width) {
     if (checkpoint > pos) pending = std::min(pending, checkpoint - pos);

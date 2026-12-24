@@ -29,6 +29,23 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 
 int run_prompt_parts_test() {
     {
+        using basalt::program::serve::late_edit_boundary;
+        using basalt::program::serve::stride_stops;
+        check(late_edit_boundary(0, 66559, 66558, 2048, 2048) == 65536 &&
+                  stride_stops(0, 66558, -1, 2048, 4) == std::vector<int64_t>({57344, 59392, 61440, 63488}),
+              "the last complete chunk is inside the interval's half-stride exclusion");
+        check(late_edit_boundary(57344, 67584, 67584, 2048, 2048) == 65536 &&
+                  late_edit_boundary(57345, 67584, 67584, 2048, 2048) < 0,
+              "a distinct save must cover at least 8192 new tokens even after a restore");
+        check(late_edit_boundary(0, 67585, 67584, 2048, 2048) < 0 &&
+                  late_edit_boundary(0, 66559, 66558, 2048, 1022) < 0,
+              "reading through the turn can overwrite the last distinct boundary by one row");
+        check(late_edit_boundary(0, 66559, 66558, 0, 2048) < 0 &&
+                  late_edit_boundary(0, 66559, 66558, 2048, 0) < 0 &&
+                  late_edit_boundary(0, 65536, 66558, 2048, 2048) < 0,
+              "no grid, no retained window or an incomplete read means no extra checkpoint");
+    }
+    {
         using basalt::program::serve::document_prefix;
         std::vector<int32_t> ids(50000, kText);
         const auto bytes = [](int32_t t) -> std::string_view { return t == 28 ? "data\n" : t == 27 ? "\nabc" : "x"; };
