@@ -40,7 +40,6 @@ ROLES = ("gate", "up", "down")
 ENGRAM_VALUES_PER_JOB = 1 << 22
 ROWS_VALUES_PER_JOB = 1 << 22
 EXPERTS_PER_JOB = 4
-DEFAULT_NAME = "Hy4-flash NVFP4"
 
 # BF16 tensors the --dense-q6k variant rounds to Q6_K (when their rows are whole 256-value blocks); every other BF16
 # tensor, the token embedding included, is Q8_0
@@ -363,7 +362,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         if head[:4] != b"GGUF" or ARCH.projector_type.encode() not in head:
             raise SystemExit(f"convert: {mmproj} is not a {ARCH.projector_type} projector GGUF")
     dfly_meta = dfly_record(dfly, hf_meta["hf_config"]) if dfly is not None else None
-    name = a.name or DEFAULT_NAME + (" Q6K" if q6k else "")
+    name = a.name or ARCH.family_name(paths[0], kv) + " NVFP4" + (" Q6K" if q6k else "")
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     hist = [None]

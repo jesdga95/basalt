@@ -6,7 +6,9 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 ## Pack
 
 **Hy4.1-flash** uses the same `hy_v4_flash` architecture identifier. For experimental target-only conversion
-use its own BF16 GGUF and matching `--hf-dir`, and omit `--dfly`. Its DFly2.1 drafter combines three slots and
+use its own BF16 GGUF and matching `--hf-dir`, and omit `--dfly`. The converter recognizes a `Hy4.1-flash`
+prefix in the GGUF name or filename. For generic names set `--name` explicitly.
+Its DFly2.1 drafter combines three slots and
 applies logit correction. The Hy4-flash drafter path expects slot 0 and hidden correction. Hy4.1 inference
 and image processing have yet to be validated.
 

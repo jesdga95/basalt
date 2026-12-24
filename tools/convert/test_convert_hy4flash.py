@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
 import verify_pack  # noqa: E402
+from arch.hy4flash import Hy4Flash  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
 
@@ -117,6 +118,12 @@ class Hy4FlashTest(unittest.TestCase):
     def build(self):
         convert.convert(self.args())
         return ModelFile(str(self.t / "out.basalt"))
+
+    def test_hy41_pack_name(self):
+        arch = Hy4Flash()
+        self.assertEqual(arch.default_name("Hy4.1-flash-Q4_K_M-00001-of-00004.gguf", {}), "Hy4.1-flash Q4_K_M")
+        self.assertEqual(arch.default_name("model.gguf", {"general.name": "Hy4.1 Flash"}), "Hy4.1-flash")
+        self.assertEqual(arch.default_name("Hy4-flash-Q4_K_M.gguf", {}), "Hy4-flash Q4_K_M")
 
     def test_sections_and_meta(self):
         m = self.build()

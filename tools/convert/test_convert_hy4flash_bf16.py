@@ -167,6 +167,23 @@ class Hy4FlashBf16Test(unittest.TestCase):
         e = meta["tensors"][name]
         return m.read("gguf")[e["offset"]:e["offset"] + e["bytes"]], e
 
+    def test_hy41_target_without_drafter(self):
+        self.gguf = self.gguf.rename(self.t / "Hy4.1-flash-BF16.gguf")
+        cfg = self.hf / "config.json"
+        conf = json.loads(cfg.read_text())
+        conf.update(dfly_mtp_fusion="fuse012", dfly_enable_hidden_correction=False,
+                    dfly_enable_logit_correction=True, dfly_block_size=8)
+        cfg.write_text(json.dumps(conf))
+        with self.assertRaisesRegex(SystemExit, "DFly2.1"):
+            self.build()
+        m = self.build(dfly=None)
+        meta = json.loads(m.read("meta"))
+        self.assertEqual(meta["name"], "Hy4.1-flash NVFP4")
+        self.assertEqual(meta["arch"], "hy4flash")
+        self.assertEqual(meta["hf_config"], conf)
+        self.assertIsNone(meta["dfly2"])
+        self.assertNotIn("dfly", m.names())
+
     def test_sections_and_meta(self):
         m = self.build()
         self.assertEqual(set(m.names()), {

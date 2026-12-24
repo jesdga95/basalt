@@ -73,10 +73,17 @@ class Hy4Flash(Arch):
         return {"license": {"name": "Tencent Hy License, Version 1.0", "text": lic.read_text(encoding="utf-8")},
                 "hf_config": conf, "rope": {"mrope_section": section, "interleaved": interleaved}}
 
+    @staticmethod
+    def family_name(first_gguf, kv):
+        for label in (kv.get("general.name", ""), Path(first_gguf).name):
+            if re.match(r"hy4\.1[-_ ]flash(?:[-_ .]|$)", label, re.I):
+                return "Hy4.1-flash"
+        return "Hy4-flash"
+
     def default_name(self, first_gguf, kv, sections_from=False):
-        stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", Path(first_gguf).name)
-        base = "Hy4-flash"
-        tail = stem[len(base):].strip("-_ ") if stem.startswith(base) else ""
+        stem = re.sub(r"-\d{5}-of-\d{5}$", "", Path(first_gguf).stem)
+        base = self.family_name(first_gguf, kv)
+        tail = stem[len(base):].strip("-_ ") if stem.lower().startswith(base.lower()) else ""
         return f"{base} {tail}" if tail else base
 
     def check(self, kv, own):
