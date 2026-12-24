@@ -22,6 +22,9 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// The loops over a block's rows run to MAXT with a test against T, so they unroll and a thread's row arrays (x, y, o) stay
+// in registers: an index the compiler cannot see would put them on the stack.
+
 // row t of a channel: the causal conv over [hist | x] plus the rows to its right, then SiLU
 template <int MAXT>
 __device__ __forceinline__ float conv_block(const float (&h)[3], const float (&w)[4], const float (&r)[3], const float (&x)[MAXT],
@@ -31,7 +34,7 @@ __device__ __forceinline__ float conv_block(const float (&h)[3], const float (&w
     for (int j = 0; j < 3; ++j) {
         const int src = t + j;
         sum = fmaf(src < 3 ? h[src] : x[src - 3], w[j], sum);
-        if (t + 1 + j < T) sum = fmaf(x[t + 1 + j], r[j], sum);
+        if (t + 1 + j < MAXT && t + 1 + j < T) sum = fmaf(x[t + 1 + j], r[j], sum);
     }
     return sum / (1.0f + __expf(-sum));
 }
@@ -51,21 +54,20 @@ __global__ void __launch_bounds__(NT) block_draft_kernel(DecRecArgs a, const Gdn
     __shared__ DraftSmem<MAXT> sm;
     pdl_wait();
     pdl_launch_dependents();
-    if (segs) {
-        const size_t r0 = (size_t) blockIdx.y * T;
-        a.state = segs[blockIdx.y].gdn + state_off;
-        a.x += r0 * a.n_embd;
-        a.qkv += r0 * a.C;
-        a.z += r0 * a.h_v * S;
-        if (a.y) a.y += r0 * a.h_v * S;
-        if (a.y16) a.y16 += r0 * a.h_v * S;
-    }
+    // a segment's rows and state; `a` itself is only read (a written argument block would be copied to the stack)
+    const size_t r0 = segs ? (size_t) blockIdx.y * T : 0, v0 = r0 * a.h_v * S;
+    const float* const state = segs ? segs[blockIdx.y].gdn + state_off : a.state;
+    const float* const xn = a.x + r0 * a.n_embd;
+    const float* const qkv = a.qkv + r0 * a.C;
+    const float* const zg = a.z + v0;
+    float* const out = a.y ? a.y + v0 : nullptr;
+    uint16_t* const out16 = a.y16 ? a.y16 + v0 : nullptr;
     const int head = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, col = tid % S, half = tid / S;
     const int qh = head % a.h_k, vd = S * a.h_v;
     // ---- the history's decay: exp(ssm_a softplus(x . w_alpha + dt))
     for (int t = 0; t < T; ++t) {
         float u = 0.0f;
-        const float* x = a.x + (size_t) t * a.n_embd;
+        const float* x = xn + (size_t) t * a.n_embd;
         const uint16_t* w = a.w_alpha + (size_t) head * a.n_embd;
         for (int i = tid; i < a.n_embd; i += NT) u = fmaf(__uint_as_float((uint32_t) w[i] << 16), x[i], u);
         u = warp_sum(u);
@@ -79,7 +81,7 @@ __global__ void __launch_bounds__(NT) block_draft_kernel(DecRecArgs a, const Gdn
         sm.decay[tid] = __expf(sp * a.ssm_a[head]);
     }
     // ---- half 0 the head's q channels, half 1 its k channels; half 0 also its v columns
-    const float* hist = a.state + (size_t) S * a.h_v * S;
+    const float* hist = state + (size_t) S * a.h_v * S;
     const auto channel = [&](int c, float (&y)[MAXT]) {
         float h[3], w[4], r[3], x[MAXT];
 #pragma unroll
@@ -87,26 +89,32 @@ __global__ void __launch_bounds__(NT) block_draft_kernel(DecRecArgs a, const Gdn
 #pragma unroll
         for (int j = 0; j < 3; ++j) { h[j] = hist[(size_t) c * 3 + j]; r[j] = bw.conv_right[(size_t) c * 3 + j]; }
 #pragma unroll
-        for (int t = 0; t < MAXT; ++t) x[t] = t < T ? a.qkv[(size_t) t * a.C + c] : 0.0f;
+        for (int t = 0; t < MAXT; ++t) x[t] = t < T ? qkv[(size_t) t * a.C + c] : 0.0f;
 #pragma unroll
         for (int t = 0; t < MAXT; ++t) y[t] = t < T ? conv_block<MAXT>(h, w, r, x, t, T) : 0.0f;
     };
     float y[MAXT];
     channel((half ? S * a.h_k : 0) + qh * S + col, y);
     __syncthreads();   // red is read
-    for (int t = 0; t < T; ++t) {
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= T) continue;
         const float ss = warp_sum(y[t] * y[t]);
         if (lane == 0) sm.red[warp][t] = ss;
     }
     __syncthreads();
-    for (int t = 0; t < T; ++t) {
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= T) continue;
         const int w0 = half * (NW / 2);
         const float ss = sm.red[w0][t] + sm.red[w0 + 1][t] + sm.red[w0 + 2][t] + sm.red[w0 + 3][t];
         (half ? sm.kn : sm.qn)[t][col] = y[t] * rsqrtf(ss + 1e-6f);
     }
     if (half == 0) {
         channel(2 * S * a.h_k + head * S + col, y);
-        for (int t = 0; t < T; ++t) sm.v[t][col] = y[t];
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t)
+            if (t < T) sm.v[t][col] = y[t];
     }
     __syncthreads();
     // ---- a thread per (query, key) pair of the block, then a thread per query's softmax
@@ -129,32 +137,39 @@ __global__ void __launch_bounds__(NT) block_draft_kernel(DecRecArgs a, const Gdn
     // ---- the committed state's readout, half the key dimension in each half
     float o[MAXT] = {};
     for (int i = half * (S / 2); i < (half + 1) * (S / 2); ++i) {
-        const float s = a.state[((size_t) i * a.h_v + head) * S + col];
+        const float s = state[((size_t) i * a.h_v + head) * S + col];
 #pragma unroll
         for (int t = 0; t < MAXT; ++t)
             if (t < T) o[t] = fmaf(s, sm.qn[t][i], o[t]);
     }
-    for (int t = 0; t < T; ++t) sm.part[half][t][col] = o[t];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t)
+        if (t < T) sm.part[half][t][col] = o[t];
     __syncthreads();
-    if (half == 0)
-        for (int t = 0; t < T; ++t) {
+    if (half == 0) {
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= T) continue;
             float r = sm.wl[t][T] * (sm.part[0][t][col] + sm.part[1][t][col]);
             for (int s = 0; s < T; ++s) r = fmaf(sm.wl[t][s], sm.v[s][col], r);
             o[t] = r;
             r = warp_sum(r * r);
             if (lane == 0) sm.red[warp][t] = r;
         }
+    }
     __syncthreads();
     if (half == 0) {   // the window's gated RMS norm
         const float gam = a.gamma[col];
-        for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= T) continue;
             const float ss = sm.red[0][t] + sm.red[1][t] + sm.red[2][t] + sm.red[3][t];
             const size_t at = (size_t) t * vd + head * S + col;
-            const float z = a.z[at];
+            const float z = zg[at];
             const float act = a.gate_act == GdnGate::Silu ? z / (1.0f + __expf(-z)) : 1.0f / (1.0f + __expf(-z));
             const float yv = o[t] * rsqrtf(ss / (float) S + a.eps) * gam * act;
-            if (a.y) a.y[at] = yv;
-            if (a.y16) a.y16[at] = __bfloat16_as_ushort(__float2bfloat16_rn(yv));
+            if (out) out[at] = yv;
+            if (out16) out16[at] = __bfloat16_as_ushort(__float2bfloat16_rn(yv));
         }
     }
 }
