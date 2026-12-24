@@ -214,6 +214,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `prefill-cpu-share` | entry or engine | 0 to 1 | 0.6 | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | entry or engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
+| `prompt-replay` | entry or engine | switch | off | DeepSeek only. **Changes output.** A prompt read runs layers 20 to 39 on its last 128 tokens only (and 8 more, which the window rings can step back), with windows clipped there. [precision](../precision/deepseek41.md#prompt-replay) |
 
 ## Drafting
 

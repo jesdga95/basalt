@@ -326,6 +326,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.rope = rope_;
     c.adapter = &adapter_;
     batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    if (batch_) batch_->window_floor(floor_, floor_layer_);
     return batch_ != nullptr;
 }
 
@@ -539,7 +540,8 @@ bool KernelOps::stage_positions(int64_t pos0, int T, void* stream) {
         int32_t* h = h_pos_ + il * kPosStride;
         for (int t = 0; t < T; ++t) {
             const int32_t p32 = (int32_t) (pos0 + t);
-            const int32_t start = std::max<int32_t>(0, p32 - (kWindow - 1));
+            int32_t start = std::max<int32_t>(0, p32 - (kWindow - 1));
+            if (il >= floor_layer_ && p32 >= floor_) start = (int32_t) std::max<int64_t>(start, floor_);
             h[t] = p32;
             h[kMaxT + t] = start;
             h[2 * kMaxT + t] = p32 - start + 1;

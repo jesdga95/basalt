@@ -219,6 +219,7 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
 bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                         const std::function<bool()>& stop, std::string& err) {
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // these rows run every layer, from pos on
     const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? kMaxWindow : 1;
@@ -261,6 +262,7 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
 // than `pos` drops out of the n-gram history.
 void Session::sync_rewind(int64_t pos) {
     last_drawn_.drawn = false;
+    ring_top_ = pos == 0 ? 0 : std::max(ring_top_, (int64_t) hist_.size());   // a save shortens what is held too
     if (pos == 0) {
         whole_from_ = 0;
         kv_valid_ = 0;
@@ -286,10 +288,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     } end_on_first{*this};
     set_card(0);
     void* st = stream_;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
+    if (!may_go(pos)) return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // 0 at the start of a conversation
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();

@@ -4,7 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    if (!may_go(r.pos)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
     {
@@ -68,11 +68,20 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
+            const int64_t stop = r.rows_after >= 0 ? r.pos + r.n_tokens + r.rows_after : -1;
+            const int yl = prefill_->skip_layer();
+            const int64_t from = yl > 0 && stop >= 0
+                ? prefillp::replay_from(stop, m_.tiers().prompt_replay ? kWindow : 0, kWindowSlots - kWindow,
+                                        prefillp::far_below(stop, g_.n_layers, yl, kWindow)) : 0;
+            if (yl > 0) replay_layer_ = yl;
+            prefill_->set_replay_from(from);
+            set_replay_floor(prefillp::replay_floor(replay_floor_, r.pos, from));
             kv_valid_ = std::min(kv_valid_, r.pos);
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
-                return prompt_failed(err);
+            const bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n);
+            if (prefill_->left_rows() && (ran || replay_floor_ > 0))   // a failed replayed read's rows are short as well
+                whole_from_ = prefillp::whole_from(stop, kWindow, replay_floor_, kWindowSlots - kWindow);
+            if (!ran) return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
-            if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
                 close_prompt_path();
             } else if (r.between) {   // the windows run on the whole tier between the chunks
@@ -220,7 +229,7 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    if (!may_go(pos)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;
@@ -243,6 +252,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
     kv_valid_ = std::min(kv_valid_, pos);
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
@@ -472,6 +482,7 @@ void Session::tap_features() {
         const int slot = drafter_->feature_slot(il);
         if (slot < 0) return;
         tap_rows_ = std::min(T, kDsparkWindow);
+        if (!tap_rows_) return;
         const size_t n = (size_t) g_.n_embd;
         dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
                        dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);

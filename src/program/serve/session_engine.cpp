@@ -37,6 +37,8 @@ int SessionRuntime::init_before_input() {
         const auto t0 = Clock::now();
         std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+        // a replayed read's rows are not a full read's: a server without the option must not resume them
+        if (o.prompt_replay) text += " prompt-replay";
         disk.set_row_cells(session().disk_row_cells());
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");

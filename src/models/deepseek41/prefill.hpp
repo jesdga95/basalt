@@ -30,6 +30,10 @@ public:
                      const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
+    /// The layer rows before the cut stop at (its compressor), -1 where the model or --no-prompt-skip runs every row.
+    virtual int skip_layer() const { return -1; }
+    /// --prompt-replay: the next run() cuts no earlier than `from` (0 = the exact cut).
+    virtual void set_replay_from(int64_t from) { (void) from; }
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
     /// rows take the image router bias and no Engram; they enter `hist` as -1 (a dead id for the n-gram hash).
     virtual bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
