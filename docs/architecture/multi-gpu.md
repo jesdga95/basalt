@@ -193,7 +193,7 @@ multiples of 256 for the prompt products; other shapes are refused. Decode windo
 directly, a layer on both cards at a time, and exchange partial sums as 10-bit codes with a BF16 scale per 32 values; an exchange
 starts while the product that makes its values still runs. Prompts run two chunks at once over the sharded W4A4 projections,
 one computing while the other's rows cross: the attention's heads as the NVFP4 rows its output product reads, for which each
-card holds that whole projection (0.37 GiB more a card), and the MLP's partial sums as int8 rows, in four parts. With CUDA peer
+card holds that whole projection (0.37 GiB more a card), and the MLP's partial sums as 10-bit codes too, in four parts. With CUDA peer
 access both ways each card writes into the other card's VRAM; otherwise the rows go through page-locked memory. At the start it
 copies test data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory.
 The embedding, the head of the model's own rows, the final norm and the drafter's attention stay on the main card, and the image

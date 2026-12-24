@@ -71,7 +71,7 @@ Eight prompts as above, against A16:
 
 ## Tensor parallel
 
-Tensor on two cards is not bitwise against one card: the halves' partial sums cross as int8 rows with a BF16 scale per 32
+Tensor on two cards is not bitwise against one card: the halves' partial sums cross as 10-bit codes with a BF16 scale per 32
 values, in decode windows as in prompt chunks, and both cards take the same FP32 sum of the two. A prompt's attention
 crosses as the NVFP4 rows its output product reads, each card's half with its own per-token scale, and each card runs that
 whole product. With CUDA peer access both ways the cards write their rows straight into each other's VRAM, through
