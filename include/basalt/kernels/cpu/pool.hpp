@@ -86,8 +86,10 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
 class ExpertPool {
 public:
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are never
-    /// pinned to single cores (on multi-L3 non-hybrid hosts they are balanced across multi-core L3 groups while the OS
-    /// places each worker within its group), and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// pinned to single cores: on hybrid CPUs with `PCores`, each worker's processor mask is restricted to the
+    /// performance cores while the OS places workers inside them (`Auto` and `All` stay unpinned); on multi-L3
+    /// non-hybrid hosts they are balanced across multi-core L3 groups.  Each worker owns one `ExpertScratch`, so
+    /// nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
