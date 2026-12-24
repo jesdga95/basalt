@@ -19,19 +19,17 @@ void check(const char* what) {
 
 constexpr int kRingThreads = 256;
 
-// One block: the rows with a pair off the card, then (when any) the ticket, the choices, those rows' inputs and the ring.
-__global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
-                                                                const unsigned long long* __restrict__ tab,
-                                                                const float* __restrict__ xr, const float* __restrict__ w,
-                                                                int width, int layer, float* x_m, int32_t* ids_m, MoeBell* bell,
-                                                                uint32_t* seq) {
-    pdl_wait();
-    pdl_launch_dependents();
+// Thread `t` of the ring's kRingThreads: the rows with a pair off the card, then (when any) the ticket, the choices, those
+// rows' inputs and the ring.
+__device__ __forceinline__ void moe_ring_stage(const int32_t* __restrict__ ids, int rows, int k,
+                                               const unsigned long long* __restrict__ tab, const float* __restrict__ xr,
+                                               const float* __restrict__ w, int width, int layer, float* x_m, int32_t* ids_m,
+                                               MoeBell* bell, uint32_t* seq, int t) {
     __shared__ uint32_t off_rows, stopped;
     const int n = rows * k;
-    if (threadIdx.x == 0) off_rows = 0;
+    if (t == 0) off_rows = 0;
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += kRingThreads) {
+    for (int i = t; i < n; i += kRingThreads) {
         const int e = ids[i];
         if (e >= 0 && !tab[e]) atomicOr(&off_rows, 1u << (i / k));
     }
@@ -39,7 +37,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     const uint32_t m = off_rows;
     if (!m) return;
     uint32_t ticket = 0;
-    if (threadIdx.x == 0) {
+    if (t == 0) {
         ticket = *seq + 1;
         if (!ticket) ticket = 1;
         *seq = ticket;
@@ -47,15 +45,25 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     }
     __syncthreads();
     if (stopped) return;
-    for (int i = threadIdx.x; i < n; i += kRingThreads) ids_m[i] = ids[i];
+    for (int i = t; i < n; i += kRingThreads) ids_m[i] = ids[i];
     for (int r = 0; r < rows; ++r)
         if (m >> r & 1)
-            for (int c = threadIdx.x; c < width; c += kRingThreads)
+            for (int c = t; c < width; c += kRingThreads)
                 x_m[(size_t) r * width + c] = w ? xr[(size_t) r * width + c] * w[c] : xr[(size_t) r * width + c];
-    if (threadIdx.x == 0) doorbell_store_relaxed(&bell->ticket, ticket);
+    if (t == 0) doorbell_store_relaxed(&bell->ticket, ticket);
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) doorbell_store_release(&bell->ring, 1u | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+    if (t == 0) doorbell_store_release(&bell->ring, 1u | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+}
+
+__global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
+                                                                const unsigned long long* __restrict__ tab,
+                                                                const float* __restrict__ xr, const float* __restrict__ w,
+                                                                int width, int layer, float* x_m, int32_t* ids_m, MoeBell* bell,
+                                                                uint32_t* seq) {
+    pdl_wait();
+    pdl_launch_dependents();
+    moe_ring_stage(ids, rows, k, tab, xr, w, width, layer, x_m, ids_m, bell, seq, (int) threadIdx.x);
 }
 
 constexpr int kMergeThreads = 256;
