@@ -278,7 +278,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        last = atomicAdd(&vs->done, 1u) == gridDim.x - 1;
+        last = atomicInc(&vs->done, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -313,7 +313,6 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
             vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
         for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
     }
-    if (tid == 0) vs->done = 0u;
 }
 
 // One resident wave of each kernel: the screen's for eight columns at every column count (its blocks, so its
