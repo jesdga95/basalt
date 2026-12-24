@@ -222,9 +222,9 @@ class TlsServer(unittest.TestCase):
 
 
 class SettingsView(unittest.TestCase):
-    """What the console's /api/salty/config sees of a TLS start: the key's path and the flag's value stay out."""
+    """What the console's /api/salty/config sees of a TLS start: the key's value hidden, the cert's path readable."""
 
-    def test_the_key_file_and_flag_stay_out_of_the_view(self):
+    def test_the_key_value_is_hidden_and_the_cert_stays_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "basalt_config.json"
             cfg.write_text(json.dumps({"version": 2,
@@ -236,9 +236,9 @@ class SettingsView(unittest.TestCase):
                 text = json.dumps(view)
                 self.assertNotIn("s3cret", text)
                 self.assertNotIn("k.pem", text)
-                self.assertNotIn("tls-key", view["config"]["server"])
+                self.assertEqual(view["config"]["server"]["tls-key"], "(hidden)")
                 self.assertEqual(view["config"]["server"]["tls-cert"], "c.pem")
-                self.assertFalse(any("tls-key" in w for w in view["command_line"]))
+                self.assertTrue(any(w.startswith("--tls-key") for w in view["command_line"]))
                 self.assertTrue(any("tls-cert" in w for w in view["command_line"]))
 
 
