@@ -317,7 +317,8 @@ int sessions(Context& context) {
             if (ss.kv_disk != nullptr) {
                 const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
                 const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
-                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks());
+                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks(),
+                    basalt::core::qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16);
                 const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
                 basalt::log::info("basalt generate", "KV streaming (disk): %lld of %lld cells per QSA layer in VRAM, "
                                   "dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",

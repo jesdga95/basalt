@@ -37,8 +37,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
-            open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            const bool kept = open_prompt_path(plan_tokens);
+            if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
@@ -290,6 +290,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
+    const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
+    const bool retained = direct && direct->keeping_for_prompt();
+    if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t).chunk) return false;
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
@@ -317,6 +321,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         prefill_.reset();
         if (!e.empty()) err = e;
+        if (retained) return false;
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
@@ -379,17 +384,24 @@ model::Result Session::positions_failed(const std::string& err) {
     return prompt_failed(err);
 }
 
-void Session::open_prompt_path(int n_tokens) {
+bool Session::open_prompt_path(int n_tokens) {
     std::string e;
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
-    if (!t || prefill_) return;
+    if (!t || prefill_) return t && t->keeping_for_prompt();
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
-    if (short_prompt_) return;
+    if (short_prompt_) return false;
+    // Leave room for the original chunk size and KV growth. A failed fit can still release the whole extension.
+    if (!split_ && t->can_keep_for_prompt()) {
+        uint64_t free_b = 0, total = 0;
+        if (core::device_memory(m_.card_device(0), free_b, total, e) &&
+            t->keep_for_prompt(prefill_lend_bytes(n_tokens) + m_.context_bytes(), free_b)) return true;
+    }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
     }
+    return false;
 }
 
 void Session::settle_tier() {
