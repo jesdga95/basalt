@@ -78,11 +78,13 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
     };
     for (int s = 0; s < a.steps; ++s) {
         const uint32_t ring = (uint32_t) s + 1u;
+#ifdef DM_PEER_EXL3
         if (a.stage_stamps_m != nullptr && blockIdx.x == 0 && tid == 0) {
             unsigned long long t;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
             a.stage_stamps_m[s * 16 + 7] = t;
         }
+#endif
         uint8_t* xq = warm && (s & 1) ? xq2 : xq0;
         w.ring = ring; w.layer = -1; w.n_tok = 0; w.n = 0;
         if (a.mix != nullptr && a.mix[s]) {   // the layer's mixer doorbell, ahead of its MoE ring
@@ -178,7 +180,11 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
             if (v == 0xffffffffu) {
                 if (tid == 0) hdr->n_tok = -1;
             } else if ((v >> 28) & 3u) {         // the header and the ring's rows, in one pass
+#ifdef DM_PEER_EXL3
                 const int nt = min((int) ((v >> 16) & 0xffu), kVerifyDmMaxRows);
+#else
+                const int nt = (int) ((v >> 16) & 0xffu);
+#endif
                 const uint4* src = (const uint4*) (a.rings_m + s);
                 const uint4* xs = (const uint4*) ((TILE ? a.xh_m + (size_t) s * a.xh_stride : a.xq_m + (size_t) s * a.xq_stride));
                 constexpr int h16 = (int) (sizeof(DmRing) / 16);
@@ -187,10 +193,10 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
                 // EXL3/STQ rings (bit 27: float rows published) cross as the header alone; every block copies the
                 // ring's float rows after this barrier
                 const bool skip_rows = EXL && (v & (1u << 27)) != 0;
-#else
-                const bool skip_rows = false;
-#endif
                 const int n16 = h16 + (skip_rows ? 0 : nt * row16);
+#else
+                const int n16 = h16 + min(nt, kVerifyDmMaxRows) * row16;
+#endif
                 // a thread's loads all go out before its first store: one round trip over the link, not one a pass
                 constexpr int kLd = 4;
                 for (int i0 = tid; i0 < n16; i0 += kLd * kDmThreads) {
@@ -215,11 +221,13 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
         }
         if (!dm_grid_sync(w, bar, ++bars * (unsigned int) nb, &s_ok)) return;
         stamp(s, 1);
+#ifdef DM_PEER_EXL3
         if (a.stage_stamps_m != nullptr && blockIdx.x == 0 && tid == 0) {
             unsigned long long t;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
             a.stage_stamps_m[s * 16 + 8] = t;
         }
+#endif
         if (hdr->n_tok < 0) return;              // released: the window is being abandoned
         const bool warm_next = warm && s + 1 < a.steps && blockIdx.x != 0;
         const int w_tok = min(hdr->n_tok, kVerifyDmMaxRows), w_layer = hdr->layer;
