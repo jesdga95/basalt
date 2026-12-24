@@ -41,6 +41,10 @@ struct FakeSession final : basalt::model::ModelSession {
     std::vector<RecordedEmbed> mixed_spans;
     int prefill_calls = 0;
     int decode_calls = 0;
+    std::vector<int> text_parts;
+    int pass_callbacks = 0;
+
+    bool document_checkpoints() const override { return true; }
 
     bool prefill_mixed_images() const override { return mixed; }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
@@ -54,6 +58,11 @@ struct FakeSession final : basalt::model::ModelSession {
 
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& req) override {
         ++prefill_calls;
+        text_parts.push_back(req.n_tokens);
+        if (req.checkpoint) {
+            CHECK(req.pos == 0 && req.n_tokens == 40960);
+            ++pass_callbacks;
+        }
         for (int i = 0; i < req.n_images; ++i) {
             const auto& sp = req.images[i];
             mixed_spans.push_back({sp.pos, sp.n_rows, sp.rows && sp.n_rows > 0 ? sp.rows[0] : 0.0f});
@@ -179,6 +188,29 @@ int main() {
         std::filesystem::path p;
         ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
     } cleanup{dir};
+
+    // A text document keeps the same cuts with either setting. Without a callback, a model cannot
+    // hand off an intermediate state for transfer. The final question never receives the callback.
+    for (bool enabled : {false, true}) {
+        Harness h(false, -1, 4);
+        CHECK(!h.opts.late_edit_checkpoint);
+        h.opts.late_edit_checkpoint = enabled;
+        h.opts.max_context = 65536;
+        h.opts.batch = 1;
+        h.opts.prompt_cache_root = 256;
+        h.opts.turn_token = 3;
+        h.rt->bs.resize(1);
+        h.rt->check_pool = 5;
+        h.rt->conversations.emplace(0, 0);
+        CHECK(h.rt->text_tokenizer.load(R"({"a":1,"?":5,"\n":6})", "", "[1,1,1,1,1,1,1]", h.err));
+        h.rt->line = "GEN 1 temperature=0 1,3";
+        for (int i = 2; i < 40959; ++i) h.rt->line += ",1";
+        h.rt->line += ",6,1,1,1,5,4";
+        SessionRequest req(*h.rt);
+        CHECK(req.execute() == Flow::next);
+        CHECK(h.sess->text_parts == std::vector<int>({40960, 4}));
+        CHECK(h.sess->pass_callbacks == (enabled ? 1 : 0));
+    }
 
     // 1. Legacy .sve: two adjacent images with no separator token between them.
     {

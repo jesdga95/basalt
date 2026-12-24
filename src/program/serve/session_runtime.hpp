@@ -146,13 +146,18 @@ public:
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
     int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
-    bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
-    bool slot_copy_possible(int b, int64_t positions) override {
-        return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+    bool slots_copy_checkpoints() const override {
+        return sessions_[0]->copies_cells() || (conversations && conversations->enabled());
     }
+    bool slots_share_prefixes() const override {
+        return slots_copy_checkpoints() && sessions_[0]->shares_prompt_prefixes();
+    }
+    bool slot_copy_possible(int b, int64_t positions) override;
     bool checkpoint_copies(int b, int64_t positions) const override {
-        return bs.size() > 1 && !bs[(size_t) b].swapped &&
-               sessions_[b == 0 ? 1 : 0]->can_copy_cells_from(*sessions_[(size_t) b], positions);
+        if (b < 0 || (size_t) b >= bs.size() || bs.size() <= 1 || bs[(size_t) b].swapped || positions <= 0) return false;
+        const auto& src = *sessions_[(size_t) b];
+        return sessions_[b == 0 ? 1 : 0]->can_copy_cells_from(src, positions) ||
+               (conversations && conversations->enabled() && src.cells_bytes(positions) > 0);
     }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }

@@ -300,6 +300,7 @@ if(BUILD_TESTING)
     tests/core/conversation_cache_test.cpp
     tests/core/conversation_cache_slots_test.cpp
     tests/core/host_vmm_limit_test.cpp
+    tests/core/cell_copy_layout_test.cpp
     tests/core/resident_pack_room_test.cpp)
   target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
