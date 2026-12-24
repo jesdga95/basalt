@@ -670,9 +670,7 @@ void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs)
     }
 }
 
-// The routing order from the profile file: per layer, the order its pairs come in.  A tier that owns a SLICE of the
-// model's layers (ExpertTierSpec::profile_*, a gpu-mode split card) reads the full profile and keeps the ranking of
-// its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.
+// Read the full profile, keeping experts in file order within each layer owned by this tier.
 bool ExpertTier::load_rank(std::string& err) {
     const std::string& path = s_.expert_profile;
     if (path.empty()) return true;
