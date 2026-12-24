@@ -107,8 +107,8 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                      (const float*) up, (const int32_t*) P->start, (const int32_t*) P->counts, (int) L.n_ff, hq);
     check("dec_moe_glue/swiglu");
-    // launch_down<T> takes its sub8 block-row stride only above the audited 120 floor; mirror that rule so the
-    // grid covers every row on earlier floors, where it runs native_down_multi_kernel's 8-row blocks instead
+    // launch_down<T> takes its sub8 block-row stride only at CC >= 120; mirror that condition so the grid covers
+    // every row at the lower floor, where native_down_multi_kernel's 8-row blocks run instead
     const bool sub8 = BASALT_CUDA_CC >= 120 && dm_down_sub8(L.d_type, L.n_ff, L.n_embd);
     const int d_rows = sub8 ? 32 : (L.d_type == 42 ? 16 : 8);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);

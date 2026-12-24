@@ -53,8 +53,7 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
 #else
-    // sub-sm_120: bit-exact four-sub-block f16 mma emulation (validated on sm_110a by the
-    // loop-adapter evidence bundle).
+    // sub-sm_120: bit-exact four-sub-block f16 emulation of the block-scaled mma.
     basalt::prefill::detail::mma_fp4_emulated(c, a, b0, b1, sfa, sfb);
 #endif
 }
