@@ -445,7 +445,8 @@ Flow Request::restore() {
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->adapter == runtime_.adapter_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
-    const bool keep_document = untiered && !incoming && !from_live && !resumed_partial && !resumed_from0 &&
+    const bool keep_document = runtime_.o.keep_parked_document && untiered && !incoming && !from_live &&
+        !resumed_partial && !resumed_from0 &&
         slot_source < 0 && !resume && !parked.tokens && runtime_.live_ok && runtime_.adapter_cached == want_adapter &&
         runtime_.o.batch == 1 && runtime_.o.prompt_cache >= 6 && runtime_.check_pool >= 4 &&
         runtime_.o.prompt_cache_root == 256 && runtime_.o.reply_role_token < 0 && !runtime_.o.reproducible &&

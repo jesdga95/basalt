@@ -40,6 +40,10 @@ CASES = [
     ("mistral5", ["--serve"], None, "late_edit_checkpoint=false"),
     ("mistral5", ["--serve", "--late-edit-checkpoint"], None, "late_edit_checkpoint=true"),
     ("museglimmer", ["--late-edit-checkpoint"], 2, "unknown argument: --late-edit-checkpoint"),
+    ("mistral5", ["--serve"], None, "keep_parked_document=false"),
+    ("mistral5", ["--serve", "--keep-parked-document"], None, "keep_parked_document=true"),
+    ("mistral5", ["--serve", "--late-edit-checkpoint"], None, "keep_parked_document=false"),
+    ("museglimmer", ["--keep-parked-document"], 2, "unknown argument: --keep-parked-document"),
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only

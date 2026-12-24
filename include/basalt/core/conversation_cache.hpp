@@ -555,27 +555,17 @@ public:
         entries_[index].last_hit = conversation_monotonic_ns();
     }
 
-    /// A parked conversation is the engine's one large host region that nothing else pins: the expert arena and the
-    /// checkpoint pool are page-locked, the parked K/V is not, so the OS writes it to swap and a restore pays for
-    /// that back in major faults - a GiB a second of them on a box with a full RAM tier.  `rl` locks a parked
-    /// image's K/V pages for as long as the image stays parked, and `cap` (or `cap_of`, read again for every park)
-    /// is the most bytes held locked at once: the tier's own size is the ceiling, since `budget_` already promises
-    /// no more can be parked, and what the machine has to spare can only lower it.  Without a hook nothing is
-    /// locked, and a range the OS refuses stays ordinary memory, so a box that cannot afford the lock behaves as it
-    /// did.  A ceiling fixed at construction is fixed at the machine's most crowded instant - an engine starting
-    /// beside the one it replaces - so a served cache wants `cap_of`, not a number.
+    /// Page-lock parked K/V to avoid faults on restore. The ceiling is fixed or read again for each park,
+    /// so it can track spare RAM up to the tier budget. A missing hook or a refused lock leaves ordinary memory.
     void set_lock(const HostRangeLock* rl, size_t cap) { cap_of_ = [cap] { return cap; }; range_lock_ = rl; }
     /// The same with a callable ceiling, so a numeric `cap` and a lambda pick the right one without a cast.
     template <class CapOf, class = std::enable_if_t<std::is_invocable_r_v<size_t, CapOf>>>
     void set_lock(const HostRangeLock* rl, CapOf&& cap_of) { cap_of_ = std::forward<CapOf>(cap_of); range_lock_ = rl; }
-    /// `set_lock` with the OS page lock and the ceiling every serving cache wants, read at each park: the tier's own
-    /// size, less whatever `platform::ram_budget()` will not spare right now.  Both places that build a cache for a
-    /// served model call this, so the policy is in one spot.  Nothing happens unless the cache is enabled.
+    /// For enabled caches, use the OS page lock and bound the tier by the available RAM at each park.
     void enable_default_lock();
     /// The bytes of parked K/V page-locked now.
     size_t locked_bytes() const { return locked_; }
-    /// Bytes parks have asked to page-lock and not got since startup: the lock cap's leftover or the OS's refusal.
-    /// The image parks either way, only slower to bring back; without this count the difference is invisible.
+    /// Bytes left unlocked by the ceiling or a lock refusal since startup.
     size_t lock_skipped_bytes() const { return skipped_; }
 
     // Retain restored K/V (including later split stages) for this session without evicting parked conversations.
@@ -709,16 +699,14 @@ public:
         return true;
     }
 
-    /// The longest parked conversation `leaves` accepts, out of the cache (an idle slot's or a budgeted one alike);
-    /// none when it accepts no entry.
+    /// Take the oldest parked conversation accepted by `leaves`, including idle slots.
     template<class Fn> std::optional<SavedConversation> take_oldest(Fn leaves) {
         for (size_t i = 0; i < entries_.size(); ++i)
             if (leaves(std::as_const(entries_[i]))) return take(i);
         return std::nullopt;
     }
 
-    /// Whether the budgeted tier could take an image of `incoming` bytes beside `held` at all,
-    /// eviction aside.
+    /// Whether a budgeted park fits beside `held` after all possible evictions.
     bool holds(size_t incoming, size_t held = 0, size_t warm_credit = 0) const {
         return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
     }

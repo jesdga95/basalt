@@ -115,9 +115,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
   The context budget and VRAM floor still apply. With `--vision dynamic`, the planner keeps the staging reserve
   because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
-- **Returning to a long document.** With one running slot, `--prompt-cache` at least 6, `--prompt-cache-root 256`
-  and no configured RAM or disk cache, the server can keep a parked document through three more switches between
-  unrelated short questions. All three inputs must be single-turn text with the same adapter and short system prompt.
+- **Returning to a long document.** By default a single slot with no RAM or disk conversation tier parks the
+  conversation you just left. Use `--keep-parked-document` to keep a long document parked through up to three
+  switches between unrelated short questions instead. This requires `--prompt-cache` of at least 6 and
+  `--prompt-cache-root 256`. All three inputs must be single-turn text with the same adapter and short system prompt.
   The saved checkpoint must cover at least 65,536 tokens, end within 4,096 tokens of the saved conversation's end
   and be at least 16 times as long as either short history. Each short history is limited to 8,192 tokens.
   The document occupies the existing RAM slot longer, so revisiting a skipped short question can cost a reread.

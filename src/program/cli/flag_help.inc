@@ -127,6 +127,8 @@
 "                       tokens (Muse Glimmer: multiples of 2048, default 0: off)\n"
 "  --late-edit-checkpoint  --serve: keep one extra checkpoint for edits near the end of a long\n"
 "                       document (requires --prompt-cache-root 1 to 256, off by default)\n"
+"  --keep-parked-document  --serve: keep a long document in the single RAM slot across short\n"
+"                       questions, at the cost of rereading them on return (default off)\n"
 "  --turn-token ID      --serve: the token that opens a chat turn (default the pack's)\n"
 "  --tail-role-token ID --serve: a turn of this role right before the last turn is left out of\n"
 "                       the conversation checkpoint (a trailing effort turn; default -1 = off)\n"

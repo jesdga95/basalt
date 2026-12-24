@@ -186,6 +186,8 @@ struct CommonOptions {
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --serve: keep a completed prompt pass for edits near the end of a long document.
     bool late_edit_checkpoint = false;
+    /// --serve: let a parked document outlast short side questions in the single RAM slot.
+    bool keep_parked_document = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
