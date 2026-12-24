@@ -653,7 +653,7 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             return false;
         }
         tok = *p.h_tok;
-        chance = 1.0f / (1.0f + std::exp(-(*p.h_conf + p.bias)));
+        if (!need) chance = 1.0f / (1.0f + std::exp(-(*p.h_conf + p.bias)));
         return true;
     };
     if (!dfly_draft_loop(p.n, p.anchor, step, ids, conf, made)) {

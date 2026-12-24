@@ -584,9 +584,14 @@ void test_block(bool lc) {
         CHECK(began);
         int32_t ids[kDflyMaxDrafts];
         float conf[kDflyMaxDrafts];
-        int made = 0;
+        int made = 0, issued = 0;
+        const auto on_row = [&](int j, int32_t token) {
+            ++issued;
+            CHECK(j == issued && j < n && token == ids[j - 1]);
+        };
         reads = 0;
-        CHECK(run->finish(ids, conf, made, st, err) && made == n);
+        CHECK(run->finish(ids, conf, made, st, err, on_row) && made == n);
+        CHECK(issued == n - 1);
         CHECK(reads == n - 1);  // the anchor embedding is already on the device
         // End before the last pick, including rejection of the first slot for a one-row block.
         // The accepted prefix and all requested confidence values must be bit-identical.
@@ -595,11 +600,8 @@ void test_block(bool lc) {
             int32_t ids2[kDflyMaxDrafts];
             ids2[n - 1] = -1;
             float conf2[kDflyMaxDrafts];
-            int asked = 0, made2 = 0, issued = 0;
-            const auto on_row = [&](int j, int32_t token) {
-                ++issued;
-                CHECK(j == issued && j < n && token == ids[j - 1]);
-            };
+            int asked = 0, made2 = 0;
+            issued = 0;
             const auto need = [&](const float* c, int j) {
                 CHECK(c == conf2 && j == asked);
                 // Draft j-1 is known before the decision on j, even if j is rejected.
