@@ -79,6 +79,11 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
+        if (o.prompt_cache_every % kChunk != 0) {
+            basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kChunk);
+            return 2;
+        }
         if (o.kv_resident > 0) {
             basalt::log::error("basalt museglimmer", "--kv-resident %lld: museglimmer supports 0 or host",
                                (long long) o.kv_resident);

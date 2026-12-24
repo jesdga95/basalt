@@ -147,6 +147,7 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards, boo
     if (cards != Cards::One) {
         req.gpus.mode = cards == Cards::Split ? program::GpuMode::Split : program::GpuMode::Tensor;
         if (cards == Cards::Split) req.gpus.given = {0.5, 0.5};
+    req.prompt_cache_every = 2 * models::museglimmer::kChunk;
         for (int i = 0; i < 2; ++i) {
             model::GpuCards::Card c;
             c.device = c.index = i;
@@ -165,6 +166,8 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards, boo
     need(s.kv_back(kContext), "kv_back");
     const std::string at_kv = std::string(" (") + (cards == Cards::Tensor ? "tensor, " : "") + "--kv " + kv +
                               (kv_host_vmm ? " --kv-resident host)" : ")");
+    check(s.prompt_checkpoint_rows() == (cards == Cards::One ? req.prompt_cache_every : 0),
+          "periodic prompt checkpoints follow the requested interval only on a single card" + at_kv);
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
