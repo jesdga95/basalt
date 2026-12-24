@@ -241,6 +241,13 @@ int main() {
         if (cudaMemcpy(h.array(1), dev, n, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(h.array(1), got.data(), n) != 0)
             return fail("VRAM to RAM across mappings");
         cudaFree(dev);
+        // RAM is never shared between arenas: a copy-on-write prefix is VRAM's
+        basalt::core::KvArena to(true);
+        if (!to.open(page_bytes, kPages, kPage, err)) return fail("open a second arena in RAM", err);
+        to.set_extent_cells(kGrid);
+        if (to.share_prefix_from(h, 6 * kGrid, err) != 0 || !err.empty() || to.mapped_bytes() != 0 || h.has_read_only() ||
+            h.needs_privatize(0) || h.reclaimable_bytes(0) != h.mapped_bytes())
+            return fail("RAM is not shared", err);
         const uint64_t held = h.mapped_bytes(), back = h.unmap_bytes(2 * kGrid + 1);
         if (back == 0 || !h.unmap(2 * kGrid + 1, err) || held - h.mapped_bytes() != back || h.cells() < 2 * kGrid + 1)
             return fail("trim in RAM", err);

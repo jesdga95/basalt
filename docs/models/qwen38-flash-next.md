@@ -101,7 +101,8 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 
 - **Template and calls:** the checkpoint's template (`serve/chat_template.jinja` shape) with
   `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn. A
-  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking.
+  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking. When the request offers no
+  tools (including `tool_choice: "none"`), a call stays in the thinking or answer as text.
 - **A call inside the thinking:** the model may write the call before its own `</think>`. A call there ends the thinking
   and is a call, as Qwen's own parsers take one: at the start of a line, outside code. A tag the thinking mentions in a
   sentence, on a line with no name behind it, or inside a code fence or an inline span stays thinking text, so a turn
@@ -112,7 +113,8 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
   its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
   on, so the answer is not cut in the middle of a sentence. A quote that closes one, as at the end of an answer wrapped
   in quotes, opens nothing, so the marker after it ends the turn. An apostrophe inside a word is no quote at all:
-  `It's called 'strata'` ends after its pair of quotes, and the marker there ends the turn.
+  `It's called 'strata'` ends after its pair of quotes, and the marker there ends the turn. A `'` or `"` right after a
+  digit is a measure (`6'9"`), so the marker after it ends the turn, also where the model did open a quote there.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 

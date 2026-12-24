@@ -703,6 +703,22 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
+// The blocks of a quantizer that reads a row once per reduction (its RMS, its largest value) and once more for its codes.
+// When the chunk outgrows a small L2 and all its rows are in flight, the rereads go to memory again: there, smaller blocks
+// that ask for unused shared memory bound the blocks resident on an SM, and so the rows in flight, until a reread hits.
+struct RereadShape {
+    unsigned grid, threads;
+    size_t smem;
+};
+RereadShape reread_shape(int64_t rows, int64_t cols) {
+#if BASALT_CUDA_CC == 121
+    constexpr int64_t kL2Bytes = 20 << 20;
+    if (rows * cols * (int64_t) sizeof(float) > kL2Bytes)
+        return {(unsigned) (padded(rows) / 2), 64, 48 << 10};   // the most shared memory a kernel gets without an attribute
+#endif
+    return {(unsigned) (padded(rows) / 8), 256, 0};
+}
+
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
@@ -765,8 +781,9 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows);
+    const RereadShape b = reread_shape(rows, cols);
+    quantize_kernel<false><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
+        x, codes, scales, gs, (int) cols, ld, rows);
     ck(cudaGetLastError(), "quantize");
 }
 
@@ -794,9 +811,9 @@ void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps,
-                                                                   (float*) nullptr, nullptr, input_scale);
+    const RereadShape b = reread_shape(rows, cols);
+    quantize_kernel<true><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
+        x, codes, scales, gs, (int) cols, cols, rows, w, eps, (float*) nullptr, nullptr, input_scale);
     ck(cudaGetLastError(), "rms_norm_quantize_static");
 }
 
@@ -825,8 +842,9 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
+    const RereadShape b = reread_shape(rows, cols);
+    quantize_kernel<true><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
+        x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
     ck(cudaGetLastError(), "rms_norm_quantize");
 }
 
