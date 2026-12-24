@@ -188,13 +188,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (!peerless) most = std::max(most, (int) held.size());
     }
     cover_ = most;
+    ram_held_ = cover_ > 0 || std::any_of(held_count.begin(), held_count.end(), [](int64_t h) { return h > 0; });
     for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
-    if (cover_ <= 0 && device_home.empty()) return true;
+    if (!ram_held_ && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (cover_ > 0) {
+    if (ram_held_) {
         for (int l = 0; l < n_layers_; ++l) {
+            if (cover_ <= 0 && held_count[(size_t) l] <= 0) continue;   // a layer with no RAM place keeps no spare
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
             // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
             // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
@@ -261,7 +263,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
     // Bounded registrations need the whole tier's ordered budget. Otherwise register each
     // completed layer while the other workers are already reading the following layers.
-    const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
+    const bool pipeline = device_known && ram_held_ && !platform::kBoundHostRegistration && huge;
     if (pipeline) ram_pins_.resize(ram_allocations_.size());
     for (int l = 0; l < n_layers_; ++l) {
         core::LoadItem::Completion ready;
@@ -619,7 +621,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
-    if (cover_ > 0) {
+    if (ram_held_) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
