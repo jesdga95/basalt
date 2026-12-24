@@ -219,6 +219,7 @@ bool ExpertTier::load_shared_ram(core::LoadPlan& plan) {
     // falls through to the private tier with the placement already planned.
     if (homes_.main == 0 && homes_.peer == 0 && homes_.file == 0 && homes_.ram == n_expert_ && peers_.empty()) {
         cover_ = n_expert_;
+        ram_held_ = true;   // ram_bytes() and the RAM gates as for a private tier that holds every expert
         ram_.assign((size_t) n_layers_, nullptr);
         ram_idx_.assign((size_t) n_layers_ * (size_t) n_expert_, -1);
         last_miss_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);        // lookup() derefs this unguarded

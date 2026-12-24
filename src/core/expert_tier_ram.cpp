@@ -170,13 +170,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     cover_ = most;
     ram_n_ = held_count;
+    ram_held_ = cover_ > 0 || std::any_of(held_count.begin(), held_count.end(), [](int64_t h) { return h > 0; });
     for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
-    if (cover_ <= 0 && device_home.empty()) return true;
-    if (cover_ > 0) {
+    if (!ram_held_ && device_home.empty()) return true;
+    if (ram_held_) {
         int n_tiered = 0, first_tiered = -1;
         int64_t tiered_experts = 0, uniform_experts = 0;
         uint64_t tiered_bytes = 0;
         for (int l = 0; l < n_layers_; ++l) {
+            if (held_places(l) <= 0) continue;   // a layer with no RAM place keeps no free one
             // A v8 layer with nothing in the file packs its RAM experts at their exact sizes, with a free place of each
             // size a home can leave in where there is RAM for them; without, the main card's homes stay pinned and only
             // the ext_ copies follow use. A RAM tier that also holds the lead copies is packed the same way, as its layers
@@ -309,7 +311,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         });
     // Bounded registrations need the whole tier's ordered budget. Otherwise register each
     // completed layer while the other workers are already reading the following layers.
-    const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
+    const bool pipeline = device_known && ram_held_ && !platform::kBoundHostRegistration && huge;
     if (pipeline) ram_pins_.resize(ram_allocations_.size());
     for (int l = 0; l < n_layers_; ++l) {
         core::LoadItem::Completion ready;
@@ -607,7 +609,7 @@ bool ExpertTier::land_ram(std::string& err) {
         ram_backing_.join();
         for (int l = 0; l < n_layers_; ++l) ram_[(size_t) l] = ram_allocations_[(size_t) l].data();   // where each landed
     }
-    if (cover_ > 0) {
+    if (ram_held_) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();

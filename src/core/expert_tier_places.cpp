@@ -45,6 +45,22 @@ bool ExpertTier::ram_moves(int layer) const {
     return ram_moves() || (held_places(layer) > cover_ && (homes_.file > 0 || homes_.main > 0));
 }
 
+core::policy::Homes ExpertTier::homes_at(int layer) const {
+    core::policy::Homes h = homes_;
+    if (h.peer > 0 && layer >= peer_layer_end()) h.peer = 0, h.ram = std::max(0, n_expert_ - h.main - h.file);
+    return h;
+}
+
+uint64_t ExpertTier::peerless_ram_bytes() const {
+    uint64_t n = 0;
+    for (int l = peer_layer_end(); l < n_layers_; ++l) {
+        const int extra = homes_at(l).ram - homes_.ram;
+        const bool spare = extra > 0 && !ram_moves() && (homes_.file > 0 || homes_.main > 0);   // as ram_moves(l)
+        n += (uint64_t) (extra + (spare ? 1 : 0)) * s_.layers[(size_t) l].blob_bytes;
+    }
+    return n;
+}
+
 uint64_t ExpertTier::held_bytes(int layer) const {
     if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) held_places(layer);
     const bool exact = exact_places(layer);

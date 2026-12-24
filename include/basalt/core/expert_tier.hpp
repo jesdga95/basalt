@@ -574,6 +574,10 @@ private:
     /// and whether experts move through them there (ram_moves(), or that layer's own share beside main homes or a file).
     int held_places(int layer) const;
     bool ram_moves(int layer) const;
+    /// `layer`'s homes as load_ram places them: a peerless layer holds the second card's share in RAM; and the RAM that
+    /// share (with its free place where the tier gives none) adds to the start's estimate.
+    core::policy::Homes homes_at(int layer) const;
+    uint64_t peerless_ram_bytes() const;
     /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
     uint64_t held_bytes(int layer) const;
     uint64_t ram_span(int layer) const;
@@ -798,6 +802,7 @@ private:
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int64_t> ram_n_;            ///< [layer] experts the layer holds in RAM (above cover_ only in a peerless layer)
+    bool ram_held_ = false;                 ///< a layer holds RAM places: cover_ > 0, or a peerless layer its own
     int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
     bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
     std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty

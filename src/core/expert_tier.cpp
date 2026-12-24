@@ -443,6 +443,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         : use_tiered_est  ? tiered_ram_bytes_for(homes, base_counts_for(homes.main > 0 ? homes.main : p.copies, homes.main == 0))
                           : ((uint64_t) homes.ram + ram_extra) * p.one_each_ram;
     homes_ = homes;
+    if (!use_compact_est) est_ram_bytes += peerless_ram_bytes();   // a layer no second card takes holds its share in RAM
     p.swap_ram_room = core::ram_tier_room(ram_avail_for(usable, p.main_homes), plan_extra + tier_extra, true);
     if (s_.resident_budget > 0) p.swap_ram_room = std::min(p.swap_ram_room, s_.resident_budget);
     const uint64_t planned_before = reads.planned_ram_bytes;
@@ -538,11 +539,11 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             const uint64_t ram_extra_fb = (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) ? 0 : 1;
             update_est_ram(homes_.ram == 0 ? 0
                            : compact_fb ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : p.compact_ram_total)
-                                        : ((uint64_t) homes_.ram + ram_extra_fb) * p.one_each_ram);
+                                        : ((uint64_t) homes_.ram + ram_extra_fb) * p.one_each_ram + peerless_ram_bytes());
         }
     }
     if (!shared_held_ && homes_.ram > 0 && homes_.file > 0 && !ram_class_caps_.empty())
-        update_est_ram(tiered_ram_bytes_for(homes_, base_counts_for(per_layer_, homes_.main == 0)));
+        update_est_ram(tiered_ram_bytes_for(homes_, base_counts_for(per_layer_, homes_.main == 0)) + peerless_ram_bytes());
     if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     update_est_ram(plan_home_swaps(p.any_per_expert, est_ram_bytes, p.swap_ram_room));
@@ -557,7 +558,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         uint64_t own = 0;
         for (int l = 0; l < n_layers_; ++l)
             for (int r = 0; r < n_expert_; ++r)
-                if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
+                if (core::policy::place_of_rank(homes_at(l), (int) base_n(l), r) == core::policy::Place::Ram)
                     own += blob_bytes_at(l, ranked(l, r));
         // ram_cap > homes_.ram implies a discrete (non-unified) tier, so ram_avail_for(usable, homes_.main) is usable.
         const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
@@ -594,7 +595,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         ram_home_.assign((size_t) n_layers_ * n_expert_, 0);
         for (int l = 0; l < n_layers_; ++l)
             for (int r = 0; r < n_expert_; ++r)
-                if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
+                if (core::policy::place_of_rank(homes_at(l), (int) base_n(l), r) == core::policy::Place::Ram)
                     ram_home_[(size_t) l * n_expert_ + (size_t) ranked(l, r)] = 1;
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
@@ -697,7 +698,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.
     const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
-    if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
+    if (homes_.file > 0 && (ram_held_ || direct_vram_ssd_)) {
         // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills
         // that bypass the file cache so cache growth between requests does not trip the RAM guard.
         // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
@@ -935,7 +936,7 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
 }
 
 uint64_t ExpertTier::ram_bytes() const {
-    if (ram_.empty() || cover_ <= 0) return 0;
+    if (ram_.empty() || !ram_held_) return 0;   // a peerless layer holds its own places also when cover_ is 0
     uint64_t n = 0;
     for (int l = 0; l < n_layers_; ++l) n += ram_span(l);
     return n;

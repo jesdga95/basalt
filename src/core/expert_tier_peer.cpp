@@ -38,8 +38,10 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
     int32_t slot = -1;
     best_stamp = ~0ull;
     best_looks = std::numeric_limits<uint16_t>::max();
+    if (layer >= peer_layer_end()) return -1;   // a layer no second card takes (ExpertTierSpec::peer_layers) has no slot there
     for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
         const int32_t po = peer_owner_[(size_t) s];
+        if (po < 0) continue;   // a slot that never held an expert has no stamp to compare
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
         if (!looks_.empty()) {
