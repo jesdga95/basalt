@@ -75,6 +75,11 @@ class Dialect:
         the model's prompt states the schema."""
         return {}
 
+    def session_date(self) -> tuple[str, str] | None:
+        """(template kwarg name, today's formatted date), or None when the template writes no clock-dependent text.
+        The handler pins today's date per session for the named kwarg, so a conversation's prefix survives midnight."""
+        return None
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):

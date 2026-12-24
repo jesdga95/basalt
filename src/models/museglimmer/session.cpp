@@ -6,6 +6,12 @@
 namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
+    if (kv_copy) cudaStreamSynchronize(kv_copy);
+    for (int i = 0; i < 2; ++i) {
+        if (kv_copy_ready[i]) cudaEventDestroy(kv_copy_ready[i]);
+        if (kv_copy_done[i]) cudaEventDestroy(kv_copy_done[i]);
+    }
+    if (kv_copy) cudaStreamDestroy(kv_copy);
     if (draft_done) cudaEventDestroy(draft_done);
     for (void* p : bufs) cudaFree(p);
 }
@@ -13,11 +19,11 @@ Shared::~Shared() {
 namespace {
 
 // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
-// Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
-// later card runs no head).
+// Shared::init allocates and what attach_bytes counts. A split's later card runs no head.
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
-                bool mx8 = false) {
+void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
+                bool mx8 = false, size_t kv_stage_bytes = 0, int kv_stage_slots = 0) {
+    const bool blog = head && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -50,6 +56,16 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
         stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
     }
+    if (kv_stage_bytes > 0 && kv_stage_slots > 0) {
+        // Ping-pong alternates layers. Each plane must hold every segment of the batch.
+        if (kv_stage_slots == 2 && sessions > 1) kv_stage_bytes *= (size_t) sessions;
+        for (int i = 0; i < kv_stage_slots; ++i) {
+            s.kv_k[i] = a(kv_stage_bytes);
+            s.kv_v[i] = a(kv_stage_bytes);
+        }
+        s.kv_cap_bytes = kv_stage_bytes;
+        s.kv_stage_slots = kv_stage_slots;
+    }
 }
 
 // A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its drafts (its rings are in
@@ -70,7 +86,8 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm,
+                      int kv_stage_slots) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
@@ -79,12 +96,18 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
         sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
         return mark;
     };
+    const int slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0);
+    const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, true, use_draft, pack.has_stq, pack.mx8, kv_stage,
+                   slots);
+        if (sessions > 1)
+            lay_shared(s, g, kRows, 1, count, true, use_draft, pack.has_stq, pack.mx8, 0, 0);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
+    const int64_t stage_cells = (kv_host_vmm || kv != KvType::F16) ? context : 0;
+    const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -92,7 +115,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows, int64_t stage_cells,
+                          size_t kv_stage_bytes, int kv_stage_slots) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -100,8 +124,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, std::max(rows, window_rows(sessions)), false, count, false, false, has_stq, mx8);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8));
+    lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, false, false, has_stq, mx8, kv_stage_bytes, kv_stage_slots);
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
@@ -116,9 +140,29 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8);
+    const int n_slots = (m.kv_host_vmm() && (main || !head)) ? m.kv_stage_slots() : 0;
+    const bool alias = main && m.kv_alias_prompt();
+    const int alloc_slots = alias ? 0 : n_slots;
+    const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
+    const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
+    lay_shared(*this, m.geo(), R, main || !head ? m.sessions() : 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
+               alloc_slots);
+    if (alias && m.kv_host_vmm()) {
+        kv_alias_prompt = true;
+        kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
+        kv_stage_slots = n_slots;
+        kv_cap_bytes = (size_t) m.context() * cell_b;
+    }
+    const bool ping_pong = m.kv_host_vmm() && (main || !head) && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && ping_pong) {
+        if (cudaStreamCreateWithFlags(&kv_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        for (int i = 0; i < 2 && ok; ++i)
+            if (cudaEventCreateWithFlags(&kv_copy_ready[i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&kv_copy_done[i], cudaEventDisableTiming) != cudaSuccess)
+                ok = false;
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the forward's scratch";
@@ -164,12 +208,21 @@ bool Session::init(std::string& err) {
         core::PooledKv& pooled = pooled_[(size_t) card];
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
-        {
-            std::vector<uint64_t> full, ring;
-            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
-            if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
-            if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
+        std::vector<uint64_t> full, ring;
+        pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+        if (!full.empty()) {
+            if (m_.kv_host_vmm()) {
+                full_at.reserve(full.size());
+                for (const uint64_t cb : full) {
+                    void* p = pooled.add(cb, m_.context(), err, /*host_vmm=*/true);
+                    if (!p) return false;
+                    full_at.push_back(p);
+                }
+            } else if ((full_cs = pooled.add_cells(full, m_.context(), full_at, err, false)) == 0) {
+                return false;
+            }
         }
+        if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err, false)) == 0) return false;
         size_t full_next = 0, ring_next = 0;
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
             SegKv& c = caches_[(size_t) l];
@@ -179,10 +232,11 @@ bool Session::init(std::string& err) {
                 c.v = ring_at[ring_next++];
                 c.cs = c.vcs = ring_cs;
             } else {
+                const int64_t cb = (int64_t) full[full_next];
                 c.cap = m_.context();
                 c.k = full_at[full_next++];
                 c.v = full_at[full_next++];
-                c.cs = c.vcs = full_cs;
+                c.cs = c.vcs = full_cs ? full_cs : cb;
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
