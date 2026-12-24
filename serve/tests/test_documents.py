@@ -75,6 +75,42 @@ def make_pdf(pages: list) -> bytes:
     return out.getvalue()
 
 
+def make_scans(pages: list, xobjects: dict | None = None) -> bytes:
+    """A PDF of scans. Each page is its content stream (bytes), and every page names the one resource dictionary that
+    holds `xobjects`, name -> a whole XObject (its dictionary and stream), as writers that keep one dictionary for the
+    file do."""
+    objects = {1: b"<< /Type /Catalog /Pages 2 0 R >>"}
+    names = sorted(xobjects or {})
+    for k, name in enumerate(names):
+        objects[4 + k] = xobjects[name]
+    objects[3] = ("<< /XObject << " + " ".join(f"/{name} {4 + k} 0 R" for k, name in enumerate(names)) + " >> >>").encode()
+    n, kids = 4 + len(names), []
+    for stream in pages:
+        objects[n] = f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream"
+        objects[n + 1] = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {n} 0 R /Resources 3 0 R >>").encode()
+        kids.append(n + 1)
+        n += 2
+    objects[2] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
+    out, offsets = io.BytesIO(), {}
+    out.write(b"%PDF-1.4\n")
+    for k in sorted(objects):
+        offsets[k] = out.tell()
+        out.write(f"{k} 0 obj\n".encode() + objects[k] + b"\nendobj\n")
+    xref = out.tell()
+    out.write(f"xref\n0 {n}\n0000000000 65535 f \n".encode())
+    for k in range(1, n):
+        out.write(f"{offsets[k]:010d} 00000 n \n".encode())
+    out.write(f"trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return out.getvalue()
+
+
+def jpeg_xobject(picture: bytes) -> bytes:
+    from PIL import Image
+    w, h = Image.open(io.BytesIO(picture)).size
+    return (f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+            f"/Filter /DCTDecode /Length {len(picture)} >>\nstream\n").encode() + picture + b"\nendstream"
+
+
 def jpeg(w: int = 160, h: int = 120) -> bytes:
     from PIL import Image
     out = io.BytesIO()
@@ -269,6 +305,188 @@ class Scans(unittest.TestCase):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
             anthropic_doc(make_pdf([jpeg(16, 16)]))]}]})
         self.assertEqual(messages[0]["content"], '<document name="paper.pdf" pages="1">\n[page 1: no text]\n</document>')
+
+    def pictures(self, pdf: bytes) -> list[str]:
+        return [i["image_url"] for i in documents.expand_documents([anthropic_doc(pdf, "scan.pdf")]) if i["type"] == "image_url"]
+
+    def test_a_page_is_read_from_the_pictures_it_draws(self):
+        """A file whose pages share one resource dictionary: each page's scan is its own, not the file's largest."""
+        scans = [jpeg(200, 150), jpeg(640, 480), jpeg(320, 240)]
+        pdf = make_scans([f"q 612 0 0 792 0 0 cm /Im{k} Do Q".encode() for k in range(3)],
+                         {f"Im{k}": jpeg_xobject(scan) for k, scan in enumerate(scans)})
+        self.assertEqual(self.pictures(pdf), ["data:image/jpeg;base64," + b64(scan) for scan in scans])
+        # the page that draws none of them has no scan, and one that draws two has the larger
+        pdf = make_scans([b"", b"q 300 0 0 300 0 0 cm /Im0 Do Q q 300 0 0 300 300 0 cm /Im2 Do Q"],
+                         {f"Im{k}": jpeg_xobject(scan) for k, scan in enumerate(scans)})
+        items = documents.expand_documents([anthropic_doc(pdf, "scan.pdf")])
+        self.assertTrue(items[0]["text"].endswith("[page 1: no text]\n\n[page 2: scanned, as an image]\n"), items[0]["text"])
+        self.assertEqual(self.pictures(pdf), ["data:image/jpeg;base64," + b64(scans[2])])
+
+    def test_a_picture_inside_a_form_or_written_into_the_page_is_found(self):
+        scans = {"Im0": jpeg_xobject(jpeg(320, 240)), "Im1": jpeg_xobject(jpeg(640, 480))}
+        form = lambda content: (f"<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources 3 0 R /Length {len(content)} >>\n"  # noqa: E731
+                                "stream\n").encode() + content + b"\nendstream"
+        # Fm0 draws Fm1, which draws Im0 and itself; nothing draws Im1
+        pdf = make_scans([b"q 1 0 0 1 72 100 cm /Fm0 Do Q"], {**scans, "Fm0": form(b"/Fm1 Do"), "Fm1": form(b"q 400 0 0 300 0 0 cm /Im0 Do Q /Fm1 Do")})
+        self.assertEqual(self.pictures(pdf), ["data:image/jpeg;base64," + b64(jpeg(320, 240))])
+        grey = bytes(range(256)) * 16                                        # 64 x 64, one byte a pixel
+        inline = b"q 400 0 0 400 100 200 cm BI /W 64 /H 64 /CS /G /BPC 8 ID " + grey + b" EI Q"
+        from PIL import Image
+        got = self.pictures(make_scans([inline], scans))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(Image.open(io.BytesIO(base64.b64decode(got[0].split(",", 1)[1]))).size, (64, 64))
+
+
+def pdf_object(value):
+    """A Python value as a PDF object: a dict, a list, a number, a name (a str that starts with /) or a text string; a
+    PDF object, such as a reference, stays as it is."""
+    from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, NumberObject, PdfObject, TextStringObject
+    if isinstance(value, PdfObject):
+        return value
+    if isinstance(value, dict):
+        return DictionaryObject({NameObject(k): pdf_object(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return ArrayObject(pdf_object(v) for v in value)
+    if isinstance(value, int):
+        return NumberObject(value)
+    if isinstance(value, float):
+        return FloatObject(value)
+    return NameObject(value) if value.startswith("/") else TextStringObject(value)
+
+
+class FormPdf:
+    """A one-page PDF with form fields: `add` stores a widget (or, with on_page false, a field that widgets name as their
+    parent) and returns its reference."""
+
+    def __init__(self, page="Application\nName:\nMember:"):
+        from pypdf import PdfReader, PdfWriter
+        self.writer, self.annots = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf([page])))), []
+
+    def add(self, entries: dict, on_page: bool = True):
+        ref = self.writer._add_object(pdf_object(entries))
+        if on_page:
+            self.annots.append(ref)
+        return ref
+
+    def widget(self, top: float, left: float = 200, **entries):
+        """A form field's widget, 20 high and 100 wide, its top edge `top` above the page's foot."""
+        return self.add({"/Type": "/Annot", "/Subtype": "/Widget", "/Rect": [left, top - 20, left + 100, top], **entries})
+
+    def read(self) -> str:
+        from pypdf.generic import ArrayObject, NameObject
+        self.writer.pages[0][NameObject("/Annots")] = ArrayObject(self.annots)
+        out = io.BytesIO()
+        self.writer.write(out)
+        documents._cache.clear()
+        items = documents.expand_documents([anthropic_doc(out.getvalue(), "form.pdf")])
+        return "".join(i["text"] for i in items if i["type"] == "text")
+
+
+class FormFields(unittest.TestCase):
+    """A filled form: the values a viewer draws in its fields are no part of the page's text."""
+    HEAD = '<document name="form.pdf" pages="1">\n[page 1]\nApplication\nName:\nMember:\n'
+
+    def test_a_filled_form_reads_as_filled(self):
+        pdf = FormPdf()
+        pdf.widget(700, **{"/FT": "/Tx", "/T": "name", "/TU": "Full name", "/V": "Marta Okonkwo"})
+        pdf.widget(660, **{"/FT": "/Tx", "/T": "member", "/V": "QX-48213"})
+        pdf.widget(620, **{"/FT": "/Tx", "/T": "phone", "/TU": "Telephone"})
+        pdf.widget(580, **{"/FT": "/Btn", "/T": "owner", "/TU": "Owns the house", "/V": "/Yes", "/AS": "/Yes"})
+        pdf.widget(540, **{"/FT": "/Btn", "/T": "tenant", "/V": "/Off", "/AS": "/Off"})
+        pdf.widget(500, **{"/FT": "/Ch", "/T": "pay", "/TU": "Payment", "/Ff": 1 << 17, "/V": "bank",
+                           "/Opt": [["cheque", "By cheque"], ["bank", "By bank transfer"]]})
+        pdf.widget(460, **{"/FT": "/Ch", "/T": "days", "/V": ["Mon", "Thu"], "/Opt": ["Mon", "Tue", "Thu"]})
+        self.assertEqual(pdf.read(), self.HEAD + "[page 1: filled form fields]\nFull name: Marta Okonkwo\nmember: QX-48213\n"
+                         "Owns the house: checked\nPayment: By bank transfer\ndays: Mon, Thu\n</document>")
+
+    def test_a_blank_form_reads_as_its_page_alone(self):
+        pdf = FormPdf()
+        pdf.widget(700, **{"/FT": "/Tx", "/T": "name"})
+        pdf.widget(660, **{"/FT": "/Tx", "/T": "member", "/V": ""})
+        pdf.widget(620, **{"/FT": "/Btn", "/T": "owner", "/V": "/Off", "/AS": "/Off"})
+        pdf.widget(580, **{"/FT": "/Btn", "/Ff": 1 << 15, "/T": "shift", "/V": "/Off", "/AS": "/Off"})
+        pdf.widget(540, **{"/FT": "/Ch", "/T": "days", "/V": [], "/Opt": ["Mon", "Tue"]})
+        pdf.widget(500, **{"/FT": "/Sig", "/T": "signature"})
+        self.assertEqual(pdf.read(), self.HEAD + "</document>")
+
+    def test_a_radio_group_is_one_field_with_the_option_chosen(self):
+        for value, options, want in (("/evening", None, "evening"), ("/1", None, "1"),
+                                     ("/1", ["Morning shift", "Evening shift"], "Evening shift")):
+            with self.subTest(value=value, options=options):
+                pdf = FormPdf()
+                group = pdf.add({"/FT": "/Btn", "/Ff": 1 << 15, "/T": "shift", "/TU": "Shift",
+                                 "/V": value, **({"/Opt": options} if options else {})}, on_page=False)
+                for k in range(2):
+                    pdf.widget(700, 200 + 120 * k, **{"/Parent": group, "/AS": "/Off"})
+                self.assertEqual(pdf.read(), self.HEAD + f"[page 1: filled form fields]\nShift: {want}\n</document>")
+
+    def test_a_check_box_that_names_its_choice(self):
+        pdf = FormPdf()
+        pdf.widget(700, **{"/FT": "/Btn", "/T": "status", "/V": "/Married", "/AS": "/Married"})
+        pdf.widget(660, **{"/FT": "/Btn", "/T": "ticked", "/AS": "/On"})      # no /V: the widget's own state
+        self.assertIn("status: checked (Married)\nticked: checked\n", pdf.read())
+
+    def test_names_and_values_come_from_the_parents(self):
+        pdf = FormPdf()
+        address = pdf.add({"/T": "address", "/FT": "/Tx"}, on_page=False)
+        city = pdf.add({"/T": "city", "/Parent": address, "/V": "Oslo"}, on_page=False)
+        pdf.widget(700, **{"/Parent": city})
+        pdf.widget(700, 320, **{"/Parent": city})             # the same field shown twice on the page
+        pdf.widget(660, **{"/T": "street", "/Parent": address, "/V": "Storgata 4"})
+        self.assertEqual(pdf.read(), self.HEAD + "[page 1: filled form fields]\naddress.city: Oslo\naddress.street: Storgata 4\n"
+                         "</document>")
+
+    def test_fields_are_read_in_the_order_of_the_page(self):
+        pdf = FormPdf()                                  # stored out of order, and two rows of two
+        for name, top, left in (("d", 660, 320), ("a", 700, 200), ("c", 662, 200), ("b", 698, 320), ("e", 500, 200)):
+            pdf.widget(top, left, **{"/FT": "/Tx", "/T": name, "/V": name.upper()})
+        self.assertIn("[page 1: filled form fields]\na: A\nb: B\nc: C\nd: D\ne: E\n", pdf.read())
+
+    def test_what_a_reader_does_not_see_is_left_out(self):
+        pdf = FormPdf()
+        pdf.widget(700, **{"/FT": "/Btn", "/Ff": 1 << 16, "/T": "send"})                       # a push button
+        pdf.widget(660, **{"/FT": "/Tx", "/T": "internal", "/V": "X-0091", "/F": 2})           # hidden
+        pdf.widget(620, **{"/FT": "/Tx", "/T": "pin", "/Ff": 1 << 13, "/V": "4471"})           # a password field
+        self.assertEqual(pdf.read(), self.HEAD + "[page 1: filled form fields]\npin: (hidden)\n</document>")
+
+    def test_a_signed_field_says_by_whom_and_when(self):
+        pdf = FormPdf()
+        pdf.widget(700, **{"/FT": "/Sig", "/T": "sig", "/TU": "Signature",
+                           "/V": {"/Type": "/Sig", "/Name": "I. Solheim", "/M": "D:20261130101500+01'00'"}})
+        pdf.widget(660, **{"/FT": "/Sig", "/T": "witness", "/V": {"/Type": "/Sig"}})
+        self.assertIn("Signature: signed by I. Solheim on 2026-11-30\nwitness: signed\n", pdf.read())
+
+    def test_a_long_value_stored_as_a_stream(self):
+        from pypdf.generic import DecodedStreamObject
+        stream = DecodedStreamObject()
+        stream.set_data("line one\r\nline two".encode("utf-16"))
+        pdf = FormPdf()
+        pdf.widget(700, **{"/FT": "/Tx", "/T": "notes", "/V": pdf.writer._add_object(stream)})
+        self.assertIn("notes: line one\nline two\n", pdf.read())
+
+    def test_a_damaged_annotation_is_left_out_and_the_page_reads(self):
+        from pypdf.generic import NameObject
+        pdf = FormPdf()
+        pdf.add(7)                                            # not an annotation at all
+        loop = pdf.widget(700, **{"/FT": "/Tx"})              # no name anywhere: its parent is itself
+        loop.get_object()[NameObject("/Parent")] = loop
+        pdf.widget(660, **{"/FT": "/Tx", "/T": "ok", "/V": "fine", "/Rect": ["/x"]})
+        self.assertEqual(pdf.read(), self.HEAD + "[page 1: filled form fields]\nok: fine\n</document>")
+
+    def test_a_scanned_form_gives_its_fields_after_its_picture(self):
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import ArrayObject, NameObject
+        writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf([jpeg(), "Last page"]))))
+        ref = writer._add_object(pdf_object({"/Type": "/Annot", "/Subtype": "/Widget", "/Rect": [200, 680, 300, 700],
+                                            "/FT": "/Tx", "/T": "name", "/V": "Marta"}))
+        writer.pages[0][NameObject("/Annots")] = ArrayObject([ref])
+        out = io.BytesIO()
+        writer.write(out)
+        documents._cache.clear()
+        items = documents.expand_documents([anthropic_doc(out.getvalue(), "scan.pdf")])
+        self.assertEqual([i["type"] for i in items], ["text", "image_url", "text"])
+        self.assertTrue(items[0]["text"].endswith("[page 1: scanned, as an image]\n"), items[0]["text"])
+        self.assertEqual(items[2]["text"], "[page 1: filled form fields]\nname: Marta\n\n[page 2]\nLast page\n</document>")
 
 
 class TextDocuments(unittest.TestCase):

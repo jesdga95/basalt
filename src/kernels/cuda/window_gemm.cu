@@ -534,7 +534,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int64_t pr = part_rows(c, p.whole);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
-    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
+    const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window's blocks take the plan's slices (the same sums) at any width, their tiles the kernel's rows
     const bool wide = c.fmt == Format::Nvfp4;
     const Kernel& k = !wide ? kernel_for(c, nt)

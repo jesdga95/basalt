@@ -163,7 +163,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
                 "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
-    for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 32, 33, 40, 48, 56, 63}) {
+    for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 40, 48, 49, 56, 63}) {
         // Keep the last input at the end of each window, moving it to a different column each time.
         wg::pack(d_x + (R - T) * K, K, K, T, act, nullptr);
         const float* expected = h16.data() + (R - T) * rows;
@@ -233,7 +233,7 @@ void parity_q8(int64_t rows, int64_t K) {
             worst = std::max(worst, std::fabs(y[(size_t) t * rows + r] - sum) / std::max(sa, 1e-30));
         }
     int diff = 0;
-    for (int T : {1, 5, 8, 9, 16, 17, 32}) {
+    for (int T : {1, 5, 8, 9, 16, 17, 24, 25, 32, 48, 49}) {
         cudaMemset(d_y2, 0, (size_t) R * rows * 4);
         c.m[0].y = d_y2;
         wg::gemm(c, act, T, ws, nullptr);
@@ -880,10 +880,10 @@ int main(int argc, char** argv) {
             for (const int h : {1, 2, -2}) {   // the whole layer's, then a tensor card's half, without rounds and with
                 rounds = h < 0;
                 const int64_t d = std::abs(h);
-                bench_call("FP4 qgkv", wg::Format::Nvfp4, 8704 / d, 6656, false, true, {8, 16, 32, 64});
-                bench_call("FP4 o", wg::Format::Nvfp4, 6656, 4096 / d, false, true, {8, 16, 32, 64});
-                bench_call("FP4 gate+up", wg::Format::Nvfp4, 19968 / d, 6656, true, true, {8, 16, 32, 64});
-                bench_call("FP4 down", wg::Format::Nvfp4, 6656, 19968 / d, false, true, {8, 16, 32, 64});
+                bench_call("FP4 qgkv", wg::Format::Nvfp4, 8704 / d, 6656, false, true, {8, 16, 24, 32, 48, 64});
+                bench_call("FP4 o", wg::Format::Nvfp4, 6656, 4096 / d, false, true, {8, 16, 24, 32, 48, 64});
+                bench_call("FP4 gate+up", wg::Format::Nvfp4, 19968 / d, 6656, true, true, {8, 16, 24, 32, 48, 64});
+                bench_call("FP4 down", wg::Format::Nvfp4, 6656, 19968 / d, false, true, {8, 16, 24, 32, 48, 64});
             }
         }
         return 0;

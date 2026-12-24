@@ -116,7 +116,6 @@ struct Context {
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>* xpeers = nullptr;
     TierPeers* peers = nullptr;   ///< gpu-mode peer: the tiers above, behind the shared PeerHooks driver
     Drive* drive = nullptr;
-    std::FILE ** routing = nullptr;
     basalt::core::SessionGraphs* gr = nullptr;
     float ** d_emb = nullptr;
     int ** d_next = nullptr;
