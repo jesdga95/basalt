@@ -113,6 +113,7 @@ void ExpertTier::land_all() {
 
 void ExpertTier::settle() {
     drain_direct_pending();
+    later_land(true);
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
@@ -147,7 +148,7 @@ void ExpertTier::check_held(int n) {
     static std::mt19937_64 rng(1);
     int card = 0, ram = 0, wrong = 0;
     std::vector<uint8_t> want, got;
-    for (int i = 0, tries = 0; i < n && tries < 4000; ++tries) {
+    for (int i = 0, tries = 0; i < n && tries < 40000; ++tries) {
         const int l = (int) (rng() % (uint64_t) n_layers_), e = (int) (rng() % (uint64_t) n_expert_);
         const int32_t slot = res_[(size_t) l * n_expert_ + e];
         if (slot < 0 && !pinned(l, e)) continue;
@@ -490,6 +491,12 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     read_layer_ = layer;
+    for (const auto& b : later_)   // needed now and already on its way: that read is waited for, not a second one
+        if (b->layer == layer && std::find(ids, ids + k, b->expert) != ids + k) {
+            std::string e;
+            (void) b->reads.wait_one(b->state, e);
+        }
+    later_land(false);
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
@@ -528,6 +535,64 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     read_ += (int64_t) blobs_.size();
     reads_.start(blobs_);
     return true;
+}
+
+void ExpertTier::later_land(bool wait) {
+    for (const auto& b : later_) {
+        if (b->layer < 0 || (!wait && b->state.load(std::memory_order_acquire) == FileReads::State::Pending)) continue;
+        std::string e;
+        if (b->reads.wait(e)) {
+            ram_idx_[(size_t) b->layer * n_expert_ + b->expert] = b->slot;
+            ++learned_;
+        } else {
+            if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+            vacant_ram_[(size_t) b->layer].push_back(b->slot);
+        }
+        b->layer = -1;
+    }
+}
+
+void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k) {
+    const size_t base = (size_t) layer * n_expert_;
+    later_land(false);
+    static const int uses = [] { const char* v = std::getenv("LAB_USES"); return v ? std::atoi(v) : core::policy::kPromoteUses; }();
+    std::vector<int32_t> stay(ids, ids + k);   // their places in RAM are being read
+    for (int i = 0; i < n; ++i) {
+        const int e = wants[i];
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0) continue;
+        if (pinned(layer, e)) {   // left out though RAM holds it: a use toward a card all the same (promote counts the computed ones)
+            if (std::find(ids, ids + k, e) != ids + k || std::find(stay.begin() + k, stay.end(), e) != stay.end()) continue;
+            stamp_[base + e] = tick_;
+            if (cuda_pinned(layer) && core::policy::count_use(uses_[base + e], uses) &&
+                claim(layer, e, blob_of(layer, e), copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true) >= 0)
+                stay.push_back(e);
+            continue;
+        }
+        stamp_[base + e] = tick_;
+        Later* to = nullptr;
+        bool coming = false;
+        for (const auto& b : later_) {
+            coming = coming || (b->layer == layer && b->expert == e);
+            if (to == nullptr && b->layer < 0) to = b.get();
+        }
+        if (coming) continue;
+        if (to == nullptr) {
+            ++unlearned_;
+            continue;
+        }
+        int32_t slot;
+        if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+            slot = vacant_ram_[(size_t) layer].back();
+            vacant_ram_[(size_t) layer].pop_back();
+        } else {   // the layer's copies landed at its lookup, and the CPU reads only places of `ids`
+            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, stay.data(), (int) stay.size(), &res_[base]);
+            if (v < 0) return;
+            slot = ram_idx_[base + v];
+            ram_idx_[base + v] = -1;
+        }
+        to->layer = layer, to->expert = e, to->slot = slot;
+        to->reads.start({{blob_off_at(layer, e), blob_bytes_at(layer, e), ram_[(size_t) layer] + (size_t) slot * s_.layers[(size_t) layer].blob_bytes, &to->state}});
+    }
 }
 
 bool ExpertTier::await_reads(std::string& err) {

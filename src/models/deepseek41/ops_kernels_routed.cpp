@@ -341,10 +341,27 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
+    if (tier_->learning()) learn_wants(tl, T, uniq, nu);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
     lab.lap(lab::kRest, lap);
     return overlap_ok;
+}
+
+// lab: the window's missing experts by the plain routing, the first choices of all rows before the second ones. They were
+// written before the ids; a window without the lossy flags writes none.
+void KernelOps::learn_wants(int tl, int T, const int32_t* ids, int k) {
+    volatile int32_t* const w = sc_->h_wants;
+    const int K = g_.n_used;
+    if (w[0] == kIdPending) return;
+    int32_t want[kLookupK];
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < K; ++r) {
+            const int32_t e = w[t * K + r];
+            want[r * T + t] = e == kIdPending ? -1 : e;
+            w[t * K + r] = kIdPending;
+        }
+    tier_->learn(tl, want, T * K, ids, k);
 }
 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -642,6 +659,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
+    if (tier_->learning()) learn_wants(tl, 1, h_ids_, K);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
     lab.lap(lab::kRest, lap);

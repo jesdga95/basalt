@@ -86,12 +86,17 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (!later_.empty())
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab learn: %lld experts read behind the decode, %lld wishes found every reader busy", tag,
+                          (long long) learned_, (long long) unlearned_);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
             basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
     else
         cudaGetLastError();
+    if (c[0] > 0)   // lab
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab: the entries left out carried %.2f%% of the routed weight", tag, 100.0 * (double) c[6] * 1e-6 / ((double) c[0] / s_.top_k));
 }
 
 }  // namespace basalt::core

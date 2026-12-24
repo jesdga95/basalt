@@ -243,11 +243,12 @@ bool KernelOps::ensure_staging(std::string& err) {
         if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
             !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
+            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess || !c.host((void**) &c.h_wants, kLookupK * 4, kMapped) ||
+            cudaHostGetDevicePointer((void**) &c.d_wants_host, c.h_wants, 0) != cudaSuccess) {
             err = "deepseek41: cannot allocate the pinned expert staging";
             return false;
         }
-        for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
+        for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = c.h_wants[k] = kIdPending;
         *c.h_join = 0;
         c.experts = true;
     }

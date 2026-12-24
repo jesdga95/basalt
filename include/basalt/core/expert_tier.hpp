@@ -327,6 +327,11 @@ public:
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    /// lab: LAB_LEARN=N: the experts the routing wanted and a lossy flag left out are read behind the decode, up to N at once, so
+    /// that the next word finds them in RAM. Called after the layer's own reads; `wants` [n]: experts of `layer` or -1, the
+    /// weightiest first; `ids` [k]: the experts of the layer's lookup, whose places stay.
+    bool learning() const { return !later_.empty(); }
+    void learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
@@ -789,6 +794,15 @@ private:
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
+    struct Later {                          ///< lab: one read behind the decode; the expert gets its place when it landed
+        core::FileReads reads;
+        FileReads::ReadState state{FileReads::State::Ready};
+        int layer = -1, expert = -1;
+        int32_t slot = -1;
+    };
+    std::vector<std::unique_ptr<Later>> later_;
+    int64_t learned_ = 0, unlearned_ = 0;
+    void later_land(bool wait);
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card

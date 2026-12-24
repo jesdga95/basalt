@@ -34,11 +34,12 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth) {
     fd_ = fd;
+    depth_ = std::clamp(depth, 1, kDepth);
     std::string why;
-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+    if (direct_.open(path, why, std::min(kReaders, depth_), mapped_elsewhere)) {
+        stage_ = (uint8_t*) platform::alloc_aligned(kStage * (size_t) depth_, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
             return false;
@@ -172,7 +173,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             by_cache(pieces_[i]);
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    for (int buf = 0; buf < depth_; ++buf) submit(buf);
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);

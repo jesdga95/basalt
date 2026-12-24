@@ -21,6 +21,17 @@ struct ResidentTabs {
     const int32_t* t[kMax] = {};
     int n = 0;
     float ram = 1.f;   ///< lab: the part of --route-prior an expert held in RAM (table value 1) gains; one on a card (0) gains all of it
+    float wait = 0.f;  ///< lab: above 0, the tail is what carries less than this part of its token's weight, whatever its rank (1: all of it)
+    float wait_ram = 0.f;   ///< lab: the same for an expert held in RAM (table value 1): below it the CPU does not compute it either
+    /// lab: 0 on a card, 1 in RAM, 2 nowhere
+    ROUTE_LOSSY_HD int where(int32_t e) const {
+        int v = 2;
+        for (int q = 0; q < n; ++q) {
+            if (t[q][e] == 0) return 0;
+            if (t[q][e] > 0) v = 1;
+        }
+        return v;
+    }
     void add(const int32_t* tab) { if (tab != nullptr && n < kMax) t[n++] = tab; }
     ROUTE_LOSSY_HD bool held(int32_t e) const {
         bool in = false;
@@ -65,5 +76,10 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream);
+
+/// lab: the experts the plain router would choose (no prior) and that no card holds, by rank: out[t * k + rank] is the expert or -1.
+/// Written straight to mapped host memory, before the ids of the same rows. SqrtSoftplus gate.
+void route_wants(const float* logits, const float* bias, const ResidentTabs& held, int n_tokens, int n_expert, int k, int32_t* out,
+                 void* stream);
 
 }  // namespace basalt::kernels

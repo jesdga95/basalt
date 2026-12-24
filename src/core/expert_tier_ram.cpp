@@ -527,6 +527,20 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     if (held_dev_ != nullptr) t.add(held_dev_ + (size_t) layer * n_expert_);
     static const float ram = std::getenv("LAB_RAM_SHARE") != nullptr ? (float) std::atof(std::getenv("LAB_RAM_SHARE")) : 1.f;   // lab
     t.ram = ram;
+    // lab: LAB_WAIT=x[,x...]: a missing expert is waited for from this part of its token's weight on (one for all layers, or one
+    // for each layer of the model); with --route-tail-skip on
+    static const std::vector<float> wait = [] {
+        std::vector<float> v;
+        for (const char* p = std::getenv("LAB_WAIT"); p != nullptr && *p != 0;) {
+            char* end = nullptr;
+            v.push_back(std::strtof(p, &end));
+            p = *end == ',' ? end + 1 : nullptr;
+        }
+        return v;
+    }();
+    static const float wait_ram = std::getenv("LAB_WAIT_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_RAM")) : 0.f;   // lab: the same for experts in RAM
+    t.wait_ram = wait_ram;
+    if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];
     return t;
 }
 

@@ -45,6 +45,7 @@ ExpertTier::~ExpertTier() {
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
+    later_land(true);
     wait_stage_all();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
@@ -711,6 +712,13 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        if (const char* v = std::getenv("LAB_LEARN"); v != nullptr && !direct_vram_ssd_ && (s_.route_tail_skip > 0 || s_.route_prior > 0.0f)) {
+            const char* d = std::getenv("LAB_LEARN_DEPTH");   // lab: pieces of 1 MB each of them keeps in flight
+            for (int i = 0; i < std::atoi(v) && i < 8; ++i) {
+                later_.push_back(std::make_unique<Later>());
+                if (!later_.back()->reads.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache, d ? std::atoi(d) : 4)) return false;
+            }
+        }
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {

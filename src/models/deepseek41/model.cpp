@@ -288,7 +288,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layer_lo = lo;
     }
     s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = kVictimHalfLife;
+    s.victim_half_life = std::getenv("LAB_HALF_LIFE") != nullptr ? std::atoi(std::getenv("LAB_HALF_LIFE")) : kVictimHalfLife;   // lab; 0: the slot used longest ago gives way
     s.admit_margin = std::getenv("LAB_MARGIN") != nullptr ? std::atoi(std::getenv("LAB_MARGIN")) : kAdmitMargin;   // lab
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)

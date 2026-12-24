@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdlib>
 
 namespace basalt::kernels {
@@ -21,12 +22,27 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
     if (tid < n) {
         const int32_t e = ids[tid];
         s_ids[tid] = e;
-        s_tail[tid] = route_weight_rank(w, tid, k) >= R;
-        miss = e >= 0 && e < n_expert && !held.held(e);
+        if (held.wait > 0.f) {
+            const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
+            const float from = at == 0 ? 0.f : at == 1 ? held.wait_ram : held.wait;
+            float sum = 0.f;
+            for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
+            s_tail[tid] = w[tid] < from * sum;
+            miss = from > 0.f;
+        } else {
+            s_tail[tid] = route_weight_rank(w, tid, k) >= R;
+            miss = e >= 0 && e < n_expert && !held.held(e);
+        }
     }
     __syncthreads();
     const bool drop = tid < n && route_tail_drop(s_ids, s_tail, n, tid, miss);
     const int n_miss = __syncthreads_count(miss), n_drop = __syncthreads_count(drop);
+    if (drop && counts != nullptr) {   // lab: the weight that goes, in millionths of a token's
+        float sum = 0.f;
+        for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
+        atomicAdd(&counts[6], (unsigned long long) (w[tid] / (sum + 1e-20f) * 1e6f));
+    }
+    __syncthreads();
     if (drop) {
         ids[tid] = -1;
         w[tid] = 0.0f;
@@ -38,7 +54,37 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
     }
 }
 
+// One block a token, one thread an expert.
+__global__ void __launch_bounds__(512) route_wants_kernel(const float* __restrict__ logits, const float* __restrict__ bias, ResidentTabs held,
+                                                          int n_expert, int k, int32_t* __restrict__ out) {
+    __shared__ float s_b[512];
+    const int e = threadIdx.x, t = blockIdx.x;
+    float b = -INFINITY;
+    if (e < n_expert) {
+        const float x = logits[(size_t) t * n_expert + e], sp = x > 20.f ? x : logf(1.f + expf(x));
+        b = sqrtf(sp) + (bias != nullptr ? bias[e] : 0.f);
+        if (isnan(b)) b = -INFINITY;
+    }
+    s_b[e] = b;
+    __syncthreads();
+    if (e >= n_expert) return;
+    int rank = 0;
+    for (int j = 0; j < n_expert && rank < k; ++j) rank += s_b[j] > b || (s_b[j] == b && j < e);
+    if (rank < k) out[t * k + rank] = held.where(e) == 0 ? -1 : e;
+}
+
 }  // namespace
+
+void route_wants(const float* logits, const float* bias, const ResidentTabs& held, int n_tokens, int n_expert, int k, int32_t* out,
+                 void* stream) {
+    if (n_tokens < 1 || n_expert < k || n_expert > 512) return;
+    route_wants_kernel<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, held, n_expert, k, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "route_wants: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
 
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream) {
