@@ -35,6 +35,11 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
+# Test-only failure injection in the async loan return (env BASALT_TEST_LOAN_FAIL_BATCH); off in shipped builds.
+option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hook" OFF)
+if(BASALT_TEST_INJECTION)
+  add_compile_definitions(BASALT_TEST_INJECTION=1)
+endif()
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)

@@ -409,6 +409,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
     }
+    if (v_.hits_.routing) {
+        // The resident graph never rings the host pool. Save both arrays before the next layer reuses them.
+        const size_t bytes = (size_t) n * K * sizeof(int32_t);
+        uint8_t* dst = v_.hits_.routing + 2 * l * bytes;
+        if (cudaMemcpyAsync(dst, v_.ids_, bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+            cudaMemcpyAsync(dst + bytes, v_.w_, bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "verify: cannot record the routed experts";
+            return false;
+        }
+    }
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;
         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;

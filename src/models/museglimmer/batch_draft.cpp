@@ -1,8 +1,9 @@
 // src/models/museglimmer/batch_draft.cpp - the DFlash 2 drafter for several sessions at once: their blocks side by side in
 // passes of as many blocks as the shared scratch's rows hold (the slots of a batch round), each block reading its own
 // session's rings. A block's rows come out as they would alone (every product and the attention are row-independent,
-// the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
-// draft_begin, which walks the block's best-first tree for a solo window (tree_window).
+// the attention's split set by the rings' cells alone), so its drafts are those of the same block alone; a batch's blocks
+// have the rows its asks need. A pass of one block is draft_begin, which walks the block's best-first tree for a solo
+// window (tree_window).
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 

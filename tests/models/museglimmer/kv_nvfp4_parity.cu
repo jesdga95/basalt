@@ -310,11 +310,13 @@ void prompt(int64_t pos0, int rows) {
 }
 
 
-// ---- staged prompt attention matches inline conversion bit for bit on strided pooled caches (I8, N4, F8)
+// ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
+enum class Stage { Expanded, Inline, HostRaw, HostStrided };
 void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0, int64_t rows,
-                           const char* kind, int64_t stage_cells = 0) {
+                           const char* kind, Stage stage, int64_t stage_cells = 0) {
     const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
-    const int64_t stride = cb * 26;   // interleaved K+V stride across 13 global layers
+    const bool raw = stage == Stage::HostRaw;
+    const int64_t stride = raw ? cb : cb * 26;   // contiguous or interleaved K+V across 13 global layers
     std::mt19937 g(313 + (unsigned) kt + (unsigned) window + (unsigned) pos0);
     std::normal_distribution<float> nd(0.f, 0.25f);
     std::uniform_int_distribution<int> bd(1, 254);
@@ -325,7 +327,13 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     for (int64_t c = 0; c < cap; ++c) {
         uint8_t* kp = kc.data() + (size_t) c * stride;
         uint8_t* vp = vc.data() + (size_t) c * stride;
-        for (int64_t i = 0; i < cb; ++i) kp[i] = (uint8_t) bd(g), vp[i] = (uint8_t) bd(g);
+        for (int64_t i = 0; i < cb; ++i) {
+            kp[i] = (uint8_t) bd(g), vp[i] = (uint8_t) bd(g);
+            if (kt == mg::KvType::F8) {   // keep the E4M3 inputs finite
+                if (kp[i] == 0x7f) kp[i] = 0;
+                if (vp[i] == 0x7f) vp[i] = 0;
+            }
+        }
         if (kt == mg::KvType::I8) {
             const uint16_t sc = __half_as_ushort(__float2half(0.02f));
             auto* sk = reinterpret_cast<uint16_t*>(kp + KV * HD);
@@ -347,20 +355,24 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     a.kv_type = kt;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap, a.kv.cs = a.kv.vcs = stride;
     const int64_t cells = std::min<int64_t>(cap, pos0 + rows);
-    const size_t stage_bytes = (size_t) (stage_cells ? stage_cells : cells) * KV * HD * sizeof(__half);
+    // Exercise the host dispatch on device allocations. A strided cache cannot take the packed copy.
+    a.host_vmm = raw || stage == Stage::HostStrided;
+    const size_t stage_bytes = raw ? (size_t) cells * cb : (size_t) (stage_cells ? stage_cells : cells) * KV * HD * sizeof(__half);
     const size_t state_bytes = (size_t) rows * H * 4 * 2 * sizeof(float);
     void *sk = nullptr, *sv = nullptr, *state = nullptr;
     ck(cudaMalloc(&sk, stage_bytes));
     ck(cudaMalloc(&sv, stage_bytes));
     if (stage_cells) ck(cudaMalloc(&state, state_bytes));
-    // Inline baseline (one byte short of stage_bytes must not write either plane).
+    // One byte short forces inline conversion, even for the packed host path.
+    const auto untouched = [&](const void* plane) {
+        const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
+        return std::all_of(bytes.begin(), bytes.end(), [](uint8_t x) { return x == 0x7f; });
+    };
     ck(cudaMemset(sk, 0x7f, stage_bytes));
     ck(cudaMemset(sv, 0x7f, stage_bytes));
     a.out = dout_i, a.stage_k = sk, a.stage_v = sv, a.stage_bytes = stage_bytes - 1;
     mg::attn_prompt(a, (int) rows, nullptr);
-    uint32_t k_short = 0, v_short = 0;
-    ck(cudaMemcpy(&k_short, sk, 4, cudaMemcpyDeviceToHost));
-    ck(cudaMemcpy(&v_short, sv, 4, cudaMemcpyDeviceToHost));
+    const bool fallback_ok = untouched(sk) && untouched(sv);
     bool state_fallback_ok = true;
     std::vector<float> state_fallback;
     if (stage_cells) {
@@ -368,13 +380,12 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         ck(cudaMemset(sv, 0x7f, stage_bytes));
         a.out = dout_s, a.stage_bytes = stage_bytes, a.stage_state = state, a.stage_state_bytes = state_bytes - 1;
         mg::attn_prompt(a, (int) rows, nullptr);
-        uint32_t k_state_short = 0, v_state_short = 0;
-        ck(cudaMemcpy(&k_state_short, sk, 4, cudaMemcpyDeviceToHost));
-        ck(cudaMemcpy(&v_state_short, sv, 4, cudaMemcpyDeviceToHost));
-        state_fallback_ok = k_state_short == 0x7f7f7f7fu && v_state_short == 0x7f7f7f7fu;
+        state_fallback_ok = untouched(sk) && untouched(sv);
         state_fallback = down(dout_s, q.size());
     }
-    // Staged path (exact stage_bytes must write both planes and match inline bitwise).
+    // At exact capacity, check the chosen path as well as its output.
+    ck(cudaMemset(sk, 0x7f, stage_bytes));
+    ck(cudaMemset(sv, 0x7f, stage_bytes));
     a.out = dout_s, a.stage_bytes = stage_bytes, a.stage_state = state, a.stage_state_bytes = state_bytes;
     mg::attn_prompt(a, (int) rows, nullptr);
     uint32_t k_used = 0, v_used = 0;
@@ -385,11 +396,19 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     const bool eq = std::memcmp(os.data(), oi.data(), q.size() * sizeof(float)) == 0;
     state_fallback_ok = state_fallback_ok &&
                         (state_fallback.empty() || std::memcmp(state_fallback.data(), oi.data(), q.size() * sizeof(float)) == 0);
-    const bool fallback_ok = (k_short == 0x7f7f7f7fu) && (v_short == 0x7f7f7f7fu);
-    const bool written_ok = (k_used != 0x7f7f7f7fu) && (v_used != 0x7f7f7f7fu);
+    bool planes_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
+    if (stage == Stage::Inline) planes_ok = untouched(sk) && untouched(sv);
+    if (raw) {
+        const auto copied = [&](const void* plane, const std::vector<uint8_t>& cache) {
+            const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
+            return std::equal(bytes.begin(), bytes.end(), cache.begin());
+        };
+        planes_ok = copied(sk, kc) && copied(sv, vc);
+    }
     char what[128];
-    std::snprintf(what, sizeof what, "prompt staged == inline bitwise + fallback (%s, %s)", label, kind);
-    check(eq && fallback_ok && state_fallback_ok && written_ok, what);
+    std::snprintf(what, sizeof what, "prompt bits, staging and fallback (%s, %s)", label, kind);
+    const bool finite = std::all_of(os.begin(), os.end(), [](float x) { return std::isfinite(x); });
+    check(eq && fallback_ok && state_fallback_ok && planes_ok && finite, what);
     if (stage_cells && kt == mg::KvType::I8 && cells <= 4096) {
         const auto decoded = [&](const std::vector<uint8_t>& cache) {
             std::vector<float> values((size_t) cells * KV * HD);
@@ -415,7 +434,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         mg::attn_prompt(b, (int) (rows - cut), nullptr);
         ck(cudaDeviceSynchronize());
         const std::vector<float> op = down(dout_s, q.size());
-        std::snprintf(what, sizeof what, "prompt staged in two parts == whole bitwise (%s, %s)", label, kind);
+        std::snprintf(what, sizeof what, "prompt in two parts == whole bitwise (%s, %s)", label, kind);
         check(std::memcmp(op.data(), oi.data(), q.size() * sizeof(float)) == 0, what);
     }
     for (void* t : {(void*) dq, (void*) dg, (void*) dout_s, (void*) dout_i, (void*) dk, (void*) dv, sk, sv, state})
@@ -486,14 +505,18 @@ int main(int argc, char** argv) {
     prompt(3000, 777);
     struct Case { mg::KvType kt; const char* label; };
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
-        prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided");
-        prompt_staged_bitwise(c.kt, c.label, 0, 6144, 4096, 2048, "global, a whole chunk");
-        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 99, "sliding ring wrap");
-        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 0, 129, "short ring partial tile");
+        prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 0, 6144, 4096, 2048, "global, a whole chunk", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 99, "short ring wrap", Stage::Inline);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 0, 129, "short ring partial tile", Stage::Inline);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 128, "expanded ring wrap", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 3971, 128, "expanded ring partial tile", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short global", Stage::Inline);
+        prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short packed host", Stage::HostRaw);
     }
-    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "global, 32-cell slabs", 32);
-    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "global, partial block", 256);
-    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", 106496);
+    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
+    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "strided host, partial block", Stage::HostStrided, 256);
+    prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);
     if (argc > 1 && std::string(argv[1]) == "--bench")
         for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);
     if (argc > 1 && std::string(argv[1]) == "--bench-slabs") {
