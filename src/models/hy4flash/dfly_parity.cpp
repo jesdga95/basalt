@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <map>
 #include <random>
 #include <string>
@@ -150,6 +151,43 @@ double max_rel(const std::vector<float>& got, const std::vector<double>& want) {
 
 // ---- the kernels ---------------------------------------------------------------------------------------------------------
 
+// A hot gather into the drafter's FP16 scratch. Count logical input and output bytes, including the cell map.
+template <typename T>
+void bench_gather(const std::vector<T>& sample, KvRow format) {
+    constexpr int n = 8192, calls = 100;
+    const int stride = kv_row_bytes(format);
+    std::vector<T> rows((size_t) n * stride / sizeof(T));
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = sample[i % sample.size()];
+    std::vector<int32_t> cells(n);
+    for (int i = 0; i < n; ++i) cells[i] = (i * 73) % n;
+    T* src = upload(rows);
+    int32_t* map = upload(cells);
+    uint16_t* out = nullptr;
+    CHECK(cudaMalloc(&out, (size_t) n * kDflyRowWidth * sizeof(*out)) == cudaSuccess);
+    cudaEvent_t start{}, end{};
+    CHECK(cudaEventCreate(&start) == cudaSuccess);
+    CHECK(cudaEventCreate(&end) == cudaSuccess);
+    const auto gather = [&] {
+        if constexpr (std::is_same_v<T, uint8_t>) dfly_gather_packed(src, map, n, format, out, nullptr);
+        else dfly_gather_rows(src, map, n, kDflyRowWidth, out, nullptr);
+    };
+    gather();
+    CHECK(cudaEventRecord(start) == cudaSuccess);
+    for (int i = 0; i < calls; ++i) gather();
+    CHECK(cudaEventRecord(end) == cudaSuccess);
+    CHECK(cudaEventSynchronize(end) == cudaSuccess);
+    float ms = 0;
+    CHECK(cudaEventElapsedTime(&ms, start, end) == cudaSuccess && ms > 0);
+    const double us = ms * 1000.0 / calls;
+    const size_t bytes = n * (stride + sizeof(*map) + kDflyRowWidth * sizeof(*out));
+    if (us > 0) std::printf("gather %s %d selected rows: %.2f us, %.1f logical GB/s\n", kv_row_name(format), n, us, bytes / us / 1e3);
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    cudaFree(out);
+    cudaFree(map);
+    cudaFree(src);
+}
+
 void test_kernels() {
     for (int H : {3, 32})
     for (int rows : {1, 3, 6, 8}) {
@@ -229,6 +267,7 @@ void test_kernels() {
     dfly_gather_rows(dc, nullptr, 20, kDflyRowWidth, dout, nullptr);
     got = download(dout, 20 * kDflyRowWidth);
     CHECK(std::equal(got.begin(), got.end(), cache.begin()));
+    bench_gather(cache, KvRow::Fp16);
     {
         std::vector<float> rows(cache.size());
         std::vector<uint16_t> want(rows.size());
@@ -245,6 +284,7 @@ void test_kernels() {
             const auto first = want.begin() + cells[(size_t) j] * kDflyRowWidth;
             CHECK(std::equal(first, first + kDflyRowWidth, got.begin() + j * kDflyRowWidth));
         }
+        bench_gather(rows, KvRow::F32);
         cudaFree(src);
     }
     {   // Compare decoded target rows with an independent unpack to fp16.
@@ -308,6 +348,7 @@ void test_kernels() {
                 CHECK(std::equal(first, first + kDflyRowWidth, got.begin() + j * kDflyRowWidth));
             }
             std::printf("gather %s rows: checked contiguous and selected rows\n", kv_row_name(format));
+            bench_gather(rows, format);
             cudaFree(packed);
         }
         cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dnw); cudaFree(dqc);
