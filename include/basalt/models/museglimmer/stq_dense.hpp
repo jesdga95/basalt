@@ -41,6 +41,8 @@ struct StqPromptScratch {
     int64_t max_f = 0;
     size_t attn_pool_bytes = 0;    ///< contiguous bytes available at hi_in during single-matrix attention calls
     size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
+    uint8_t* spare = nullptr;      ///< memory dead during single-matrix attention calls, for wider weight strips
+    size_t spare_bytes = 0;
 };
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).

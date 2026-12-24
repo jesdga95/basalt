@@ -149,8 +149,17 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     fused_blocks_.reset(new FusedBlocks[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
+    // On hybrid CPUs, `--pool-affinity p-cores` restricts every worker's processor mask to the performance cores so
+    // the OS scheduler cannot migrate workers onto E-cores mid-layer.  `auto` and `all` stay unpinned (zero
+    // default-path change), and non-hybrid multi-L3 hosts keep their L3-group placement below.
+    bool placed = topo_.is_hybrid && affinity == PoolAffinity::PCores;
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
+        if (placed && !topo_.worker_cores.empty() &&
+            !basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores)) {
+            placed = false;
+            basalt::log::warn("basalt", "expert pool: this OS places no worker within a core set, running on every core");
+        }
     }
     if (!topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;
@@ -782,18 +791,18 @@ void ExpertPool::finish_split_multi_native() {
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }
 
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode) {
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode, const AfterDown* after) {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
     const auto t0 = std::chrono::steady_clock::now();
-    run_split_multi_native_locked(f, jobs, n);
+    run_split_multi_native_locked(f, jobs, n, after);
     if (decode && tune_low_ > 0 && n > 0)
         tune_step(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                   (double) n * (double) f.bytes);
     batch_gate_.release();
 }
 
-void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n, const AfterDown* after) {
     if (n <= 0) return;
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
@@ -801,6 +810,8 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
         run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
+        for (int e = 0; after != nullptr && e < nb; ++e)
+            for (int t = 0; t < jobs[b0 + e].nt; ++t) (*after)(jobs[b0 + e], t, split_multi_[(size_t) e].ff[t]);
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         ms_multi_gu += ms * gu_share;

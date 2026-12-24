@@ -9,6 +9,7 @@
 // writing its own session's caches.
 #pragma once
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_map.hpp"
@@ -27,6 +28,7 @@
 #include "basalt/program/expert_spill.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/split_run.hpp"
 
@@ -49,6 +51,17 @@ namespace basalt::models::museglimmer {
 namespace bk = basalt::kernels;
 namespace wg = basalt::kernels::wgemm;
 
+inline int64_t host_stage_bucket(int64_t cells, int64_t max_ctx) {
+    constexpr int64_t kGran = 32768;
+    const int64_t b = ((std::max<int64_t>(cells, 1) + kGran - 1) / kGran) * kGran;
+    return std::min(b, max_ctx);
+}
+
+inline int64_t host_dma_prefix(int64_t min_pos) {
+    constexpr int64_t kGran = 16384;
+    return min_pos > 0 ? (min_pos / kGran) * kGran : 0;
+}
+
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
@@ -70,11 +83,21 @@ struct Shared {
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
-    int32_t* io = nullptr;                                               // tokens [R], positions [R]
+    int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
+    float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
+    float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
+    uint64_t kv_cap_bytes = 0;
+    int kv_stage_slots = 0;
+    bool kv_alias_prompt = false;
+    size_t kv_alias_stride = 0;
+    cudaStream_t kv_copy = nullptr;
+    cudaEvent_t kv_copy_ready[2] = {};
+    cudaEvent_t kv_copy_done[2] = {};
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
@@ -204,7 +227,11 @@ public:
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
+    uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
+    void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;
@@ -212,12 +239,16 @@ public:
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    void clear_graphs();
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
-    void stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
+    void stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const model::BatchView* v = nullptr);
+    /// The steps of the window's adapters at layer l, behind what read `act` (bf16 rows).
+    void adapt(const Shared& x, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act, int rows, cudaStream_t st);
+    bool touched(int l, At at) const { return adapted_ && m_.adapters()->touches(place_of(l, at)); }
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
                  bool tree = false);
@@ -226,10 +257,10 @@ private:
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
-    void body(int rows, int head, float* logits, bool tree = false);
+    void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false);
+    void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -247,9 +278,9 @@ private:
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err);
-    void split_card_body(int card, int rows);
-    void split_main_body(int rows);
+    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0);
+    void split_card_body(int card, int rows, int64_t dma_prefix = 0);
+    void split_main_body(int rows, int64_t dma_prefix = 0);
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
@@ -285,6 +316,8 @@ private:
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
+    int adapter_ = adapter::Bank::kBase;     // the conversation's (set_adapter)
+    bool adapted_ = false;                   // the rows staged last have adapters
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts

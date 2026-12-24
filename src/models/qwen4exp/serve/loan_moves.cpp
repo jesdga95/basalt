@@ -28,6 +28,11 @@ void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32
     });
 }
 
+std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed) {
+    if (wait && multi_slot && !failed.empty()) return "expert loan return failed: " + failed;
+    return std::nullopt;
+}
+
 void LoanReturnState::begin(std::vector<LentEntry> lent, size_t n_experts) {
     entries = std::move(lent);
     protected_experts.assign(n_experts, 0);

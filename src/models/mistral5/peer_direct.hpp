@@ -17,11 +17,14 @@ namespace basalt::models::mistral5 {
 
 class PeerDirect {
 public:
-    /// Null (with `why`) when the cards cannot do it: the host's doorbell then carries the peers' pairs.
-    static std::unique_ptr<PeerDirect> make(core::ExpertTier& tier, const Geometry& g, std::string& why);
+    /// Null (with `why`) when the cards cannot do it: the host's doorbell then carries the peers' pairs. `rows_cap` is the
+    /// widest window the model runs; the buffers take kPeerRowsBase rows at least and kPeerRows at most.
+    static std::unique_ptr<PeerDirect> make(core::ExpertTier& tier, const Geometry& g, int rows_cap, std::string& why);
     ~PeerDirect();
     /// The layers 0 .. layers() - 1 go card to card.
     int layers() const;
+    /// The widest window (rows) that goes card to card.
+    int rows() const;
     /// The peer card's blob of (layer, e), null when it does not hold the expert (or the main card does); true when that changed.
     bool set(int layer, int e, int card, const uint8_t* blob);
     /// The tables set so far to the cards, once they changed (`sync`: and wait for them).

@@ -5,6 +5,7 @@
 // never includes a model's headers, and models never include each other (tools/check_model_layering.sh).
 #pragma once
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
@@ -119,6 +120,8 @@ struct LoadRequest {
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
+    std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name (none: nothing of them is allocated, launched or logged)
+    bool kv_host_vmm = false;         ///< --kv-resident host: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
@@ -128,6 +131,7 @@ struct LoadRequest {
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
 };
 
 struct DecodeRequest {
@@ -316,10 +320,13 @@ public:
     virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
-    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
-    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
-    virtual void set_control_vector(bool on) { (void) on; }
-    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors, or how the running state
+    /// The id of the adapter a request names (`name` empty: names none), 0 the base model; `known` false: there is no such one.
+    virtual uint64_t adapter_id(const std::string& name, bool& known) const { known = name.empty(); return 0; }
+    /// Whether adapter `id` applies only during decode (prompts run neutrally on the base model and caches key to base).
+    virtual bool adapter_decode_only(uint64_t id) const { (void) id; return false; }
+    /// The session's tokens from here run with this adapter.
+    virtual void set_adapter(uint64_t id) { (void) id; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. how the running state
     /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
     /// Returns false when a configured external input cannot be identified and disk caching must stay off.
     virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
@@ -677,6 +684,8 @@ public:
     /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
     /// plan answer and the bench read. Empty for a model that takes no --kv.
     virtual KvFormats kv_formats() const { return {}; }
+    /// Whether this model supports `--kv-resident host` (elastic host NUMA VMM KV backing).
+    virtual bool kv_resident_host() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
