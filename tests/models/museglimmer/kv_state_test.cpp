@@ -218,7 +218,8 @@ void repark(model::ModelSession& s, std::vector<core::ConversationKv> cells, int
     compare(at + 24, 0);
 }
 
-void run(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false, bool wide = false) {
+void run(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false, bool wide = false,
+         bool kv_auto = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -227,6 +228,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     req.sessions = 1;
     req.kv = kv;
     req.kv_host_vmm = kv_host_vmm;
+    req.kv_host_vmm_auto = kv_auto;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
     req.prompt_cache_every = 2 * models::museglimmer::kChunk;
@@ -258,7 +260,8 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
         }
     }
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (--kv ") + kv + (kv_host_vmm ? " --kv-resident host)" : ")");
+    const std::string at_kv = std::string(" (--kv ") + kv +
+                              (kv_auto ? " --kv-resident auto)" : kv_host_vmm ? " --kv-resident host)" : ")");
     check(s.prompt_checkpoint_rows() == (split ? 0 : req.prompt_cache_every),
           "periodic prompt checkpoints follow the requested interval only on a single card" + at_kv);
     std::vector<int32_t> prompt(kPrompt);
@@ -300,8 +303,12 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     need(s.restore_cells(cells, at), "restore_cells");
     check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
           "the same greedy tokens after parking and restoring the global cells" + at_kv);
-    const bool reusable = !split && kv_host_vmm && name == "int8";
-    check(s.reuses_restored_cells() == reusable, "only single-card host INT8 returns the restored buffers" + at_kv);
+    const bool reusable = !split && kv_host_vmm && !kv_auto && name == "int8";
+    check(s.reuses_restored_cells() == reusable, "only explicit single-card host INT8 returns the restored buffers" + at_kv);
+    if (kv_auto) {
+        core::ConversationKvReuse reuse{std::move(cells), at, at, {}};
+        check(s.cells_capture_bytes(at + 24, &reuse) == SIZE_MAX, "auto keeps full captures" + at_kv);
+    }
     if (reusable) {
         repark(s, std::move(cells), at);
         // The edit above rewrote the final rows. Continue from the original prompt again.
@@ -365,8 +372,10 @@ int main(int argc, char** argv) {
     if (split) run(pack, "fp8", drafter, true, false, wide);
     if (split && drafter) run(pack, "int8", false, true);
     if (wide && core::vmm::host_granularity() > 0) run(pack, "int8", drafter, true, true, true);
-    if (!split && core::vmm::host_granularity() > 0)
+    if (!split && core::vmm::host_granularity() > 0) {
         for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, false, true);
+        run(pack, "int8", drafter, false, true, false, /*kv_auto=*/true);
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
