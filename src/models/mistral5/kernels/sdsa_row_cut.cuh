@@ -11,15 +11,50 @@
 constexpr int kCutBins = 1024, kCutSide = kCutBins / 2, kCutMantissaBits = 5;
 constexpr uint32_t kCutLow = ((127u - 10u) << 23) >> (23 - kCutMantissaBits);   // the magnitude bits of 2^-10, shifted
 
+// How a row's keys are binned: shift < 0 by magnitude, below; else linearly, 2^shift keys a bin from `lo` on, for a row whose keys
+// lie close together. Bin 0 is then all below `lo`, and at shift 0 every bin but the first and the last holds one key value.
+struct CutMap {
+    uint32_t lo;
+    int32_t shift;
+};
+constexpr uint32_t kCutNarrow = 1u << 27;   // below this span the linear bins are at least as fine as 32 an octave
+
 // A monotone bin of an order key: for each sign 32 bins an octave of the magnitude, from 2^-10 to 2^6, the ends open.
-__device__ __forceinline__ uint32_t cut_bin(uint32_t key) {
+__device__ __forceinline__ uint32_t cut_bin(uint32_t key, CutMap map) {
+    if (map.shift >= 0) return key < map.lo ? 0u : 1u + min((key - map.lo) >> map.shift, (uint32_t) kCutBins - 2u);
     const bool positive = (key & 0x80000000u) != 0u;
     const uint32_t b = ((positive ? key : ~key) & 0x7FFFFFFFu) >> (23 - kCutMantissaBits);
     const uint32_t side = b <= kCutLow ? 0u : min(b - kCutLow, (uint32_t) kCutSide - 1u);
     return positive ? kCutSide + side : kCutSide - 1u - side;
 }
 
-__device__ __forceinline__ void cut_count_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint16_t* __restrict__ hist) {
+// The row's map, from the least and the greatest of 1,024 of its `n` keys, 32 stretches of 32: the same in each of its chunks.
+__device__ __forceinline__ CutMap cut_map(TopRadixShared& sm, const float* __restrict__ row, int64_t n) {
+    if (n < kTopThreads) return {0u, -1};
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+    const uint32_t key = order_key(row[(warp * (n >> 5) >> 5 << 5) + lane]);
+    uint32_t lo = key, hi = key;
+    const auto reduce = [&] {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+    };
+    reduce();
+    if (lane == 0) sm.wsum[warp] = (int32_t) lo, sm.wt[warp] = (int32_t) hi;
+    __syncthreads();
+    lo = (uint32_t) sm.wsum[lane], hi = (uint32_t) sm.wt[lane];
+    reduce();
+    const uint32_t span = hi - lo;
+    if (span >= kCutNarrow) return {0u, -1};
+    int shift = 0;
+    while ((span >> shift) > (uint32_t) kCutBins - 3u) ++shift;   // bin 1023 stays for keys above the sample's
+    return {lo, shift};
+}
+
+__device__ __forceinline__ void cut_count_stage(TopRadixShared& sm, const float* __restrict__ s, int n, CutMap map,
+                                                uint16_t* __restrict__ hist) {
     const int tid = (int) threadIdx.x;
     static_assert(kCutBins == kTopThreads, "a thread a bin");
     uint32_t rk0[4], rk1[4];
@@ -29,23 +64,28 @@ __device__ __forceinline__ void cut_count_stage(TopRadixShared& sm, const float*
     __syncthreads();
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        if ((vm0 >> q) & 1u) atomicAdd(&sm.hist[cut_bin(rk0[q])], 1u);
-        if ((vm1 >> q) & 1u) atomicAdd(&sm.hist[cut_bin(rk1[q])], 1u);
+        if ((vm0 >> q) & 1u) atomicAdd(&sm.hist[cut_bin(rk0[q], map)], 1u);
+        if ((vm1 >> q) & 1u) atomicAdd(&sm.hist[cut_bin(rk1[q], map)], 1u);
     }
     __syncthreads();
     hist[tid] = (uint16_t) sm.hist[tid];
 }
 
-// `hists`: the row's `used` chunk histograms. The chunk's candidates ((order key << 32) | position) into `cand`, their count returned.
+// `hists`: the row's `used` chunk histograms, this is chunk c. Its candidates ((order key << 32) | position) into `cand`, their count
+// returned. Where the cutoff's bin holds one key value, the lowest positions win: the chunk passes on only the ties the chunks
+// before it leave open.
 __device__ __forceinline__ int cut_filter_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint32_t first_pos,
-                                                const uint16_t* __restrict__ hists, int used, uint32_t top_k,
+                                                const uint16_t* __restrict__ hists, int c, int used, uint32_t top_k, CutMap map,
                                                 uint64_t* __restrict__ cand) {
     const int tid = (int) threadIdx.x;
     uint32_t rk0[4], rk1[4];
     uint8_t vm0, vm1;
     load_reg8k(s, n, rk0, vm0, rk1, vm1);
-    uint32_t sum = 0;
-    for (int c = 0; c < used; ++c) sum += hists[(size_t) c * kCutBins + tid];
+    uint32_t sum = 0, before = 0;
+    for (int i = 0; i < used; ++i) {
+        if (i == c) before = sum;
+        sum += hists[(size_t) i * kCutBins + tid];
+    }
     sm.hist[tid] = sum;
     __syncthreads();
     find_thr_bin_1024(sm, top_k);
@@ -53,10 +93,29 @@ __device__ __forceinline__ int cut_filter_stage(TopRadixShared& sm, const float*
     uint32_t k0 = 0, k1 = 0;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        if (((vm0 >> q) & 1u) && cut_bin(rk0[q]) >= cut) k0 |= 1u << q;
-        if (((vm1 >> q) & 1u) && cut_bin(rk1[q]) >= cut) k1 |= 1u << q;
+        if (((vm0 >> q) & 1u) && cut_bin(rk0[q], map) >= cut) k0 |= 1u << q;
+        if (((vm1 >> q) & 1u) && cut_bin(rk1[q], map) >= cut) k1 |= 1u << q;
     }
     int total = 0;
+    if (map.shift == 0 && cut > 0u && cut < (uint32_t) kCutBins - 1u) {
+        const uint32_t key = map.lo + cut - 1u;
+        if ((uint32_t) tid == cut) sm.need = sm.need > before ? sm.need - before : 0u;
+        uint32_t t0 = 0, t1 = 0;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (((k0 >> q) & 1u) && rk0[q] == key) t0 |= 1u << q;
+            if (((k1 >> q) & 1u) && rk1[q] == key) t1 |= 1u << q;
+        }
+        const int at = block_excl_scan(sm.wt, __popc(t0) | (__popc(t1) << 16), total);
+        const int need = (int) sm.need;
+        int i0 = at & 0xFFFF, i1 = (total & 0xFFFF) + (at >> 16);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (((t0 >> q) & 1u) && i0++ >= need) k0 &= ~(1u << q);
+            if (((t1 >> q) & 1u) && i1++ >= need) k1 &= ~(1u << q);
+        }
+        __syncthreads();
+    }
     const int off = block_excl_scan(sm.wsum, __popc(k0) | (__popc(k1) << 16), total);
     const int n0 = total & 0xFFFF, all = n0 + (total >> 16);
     __syncthreads();
@@ -187,19 +246,21 @@ __device__ __forceinline__ void cut_pick_stage(CutPickShared& sh, const uint64_t
 // A long row's three launches with one cutoff for its chunks: count, filter, pick.
 __global__ void __launch_bounds__(kTopThreads) idx_topk_count_kernel(const float* __restrict__ scores, int64_t ld,
                                                                         const int32_t* __restrict__ pos, int top_k, int chunks,
-                                                                        uint16_t* __restrict__ hist) {
+                                                                        uint16_t* __restrict__ hist, CutMap* __restrict__ maps) {
     bk::pdl_wait();
     const int c = blockIdx.x, r = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * kTopChunkKeys;
     if (n <= top_k || c0 >= n) return;
     __shared__ TopRadixShared sm;
-    cut_count_stage(sm, scores + (size_t) r * ld + c0, (int) min((int64_t) kTopChunkKeys, n - c0),
-                    hist + ((size_t) r * chunks + c) * kCutBins);
+    const float* row = scores + (size_t) r * ld;
+    const CutMap map = cut_map(sm, row, n);
+    if (c == 0 && threadIdx.x == 0) maps[r] = map;
+    cut_count_stage(sm, row + c0, (int) min((int64_t) kTopChunkKeys, n - c0), map, hist + ((size_t) r * chunks + c) * kCutBins);
 }
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_filter_kernel(const float* __restrict__ scores, int64_t ld,
                                                                          const int32_t* __restrict__ pos, int top_k, int chunks,
-                                                                         const uint16_t* __restrict__ hist,
+                                                                         const uint16_t* __restrict__ hist, const CutMap* __restrict__ maps,
                                                                          uint64_t* __restrict__ cand, int* __restrict__ count,
                                                                          int* __restrict__ arrived) {
     bk::pdl_wait();
@@ -209,8 +270,8 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_filter_kernel(const floa
     __shared__ TopRadixShared sm;
     const size_t list = (size_t) r * chunks + c;
     const int kept = cut_filter_stage(sm, scores + (size_t) r * ld + c0, (int) min((int64_t) kTopChunkKeys, n - c0), (uint32_t) c0,
-                                      hist + (size_t) r * chunks * kCutBins, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys),
-                                      (uint32_t) top_k, cand + list * top_k);
+                                      hist + (size_t) r * chunks * kCutBins, c, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys),
+                                      (uint32_t) top_k, maps[r], cand + list * top_k);
     if (threadIdx.x == 0) {
         count[list] = kept;
         if (c == 0) arrived[r] = 0;
@@ -238,10 +299,10 @@ static int cut_chunks(int rows, int top_k, int64_t max_keys, int sms) {
     return (int64_t) rows * chunks <= 2 * (int64_t) sms ? chunks : 0;
 }
 // Its scratch for `lists` chunks over all rows, at least four a row: a candidate list, a count and a histogram a chunk; a list and a
-// count for every kTopMergeFan chunks of a row and an arrival count a row, each at most a quarter as many as the chunks.
+// count for every kTopMergeFan chunks of a row, and an arrival count and a map a row, each at most a quarter as many as the chunks.
 static size_t cut_scratch_bytes(int lists, int top_k) {
     const size_t list = top_k * sizeof(uint64_t) + sizeof(int);
-    return (size_t) lists * (list + kCutBins * sizeof(uint16_t)) + (size_t) ((lists + 3) / 4) * (list + sizeof(int)) + 256;
+    return (size_t) lists * (list + kCutBins * sizeof(uint16_t)) + (size_t) ((lists + 3) / 4) * (list + sizeof(int) + sizeof(CutMap)) + 256;
 }
 
 static void launch_row_cut(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int chunks, int32_t* sel,
@@ -253,11 +314,12 @@ static void launch_row_cut(const float* scores, int64_t ld, const int32_t* pos, 
     auto* count = reinterpret_cast<int*>(gcand + glists * top_k);
     auto* gcount = count + lists;
     auto* arrived = gcount + glists;
-    auto* hist = reinterpret_cast<uint16_t*>(arrived + rows);
+    auto* maps = reinterpret_cast<CutMap*>(arrived + rows);
+    auto* hist = reinterpret_cast<uint16_t*>(maps + rows);
     const dim3 grid((unsigned) chunks, (unsigned) rows);
-    bk::launch_pdl(idx_topk_count_kernel, grid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunks, hist);
+    bk::launch_pdl(idx_topk_count_kernel, grid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunks, hist, maps);
     bk::launch_pdl(idx_topk_filter_kernel, grid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunks,
-                   (const uint16_t*) hist, cand, count, arrived);
+                   (const uint16_t*) hist, (const CutMap*) maps, cand, count, arrived);
     bk::launch_pdl(idx_topk_pick_kernel, dim3((unsigned) fans, (unsigned) rows), dim3(kTopThreads), 0, st, pos, top_k, chunks,
                    (const uint64_t*) cand, (const int*) count, gcand, gcount, arrived, sel);
 }
