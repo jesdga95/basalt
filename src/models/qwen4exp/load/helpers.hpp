@@ -30,7 +30,6 @@ using engine_local::peer_hot_share_order;
 
 
 
-std::string gib_text(uint64_t bytes);
 int fatal_start_error(const std::string& text);
 std::string vram_free_note();
 // A checkpoint's bytes over every session (the primary, then each stage's) and each session's part the checkpoint pool

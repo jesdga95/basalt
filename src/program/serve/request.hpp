@@ -53,7 +53,7 @@ protected:
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
-    int req_cvec{};
+    uint64_t req_adapter{};        ///< the adapter it runs with (ModelSession::adapter_id)
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -79,7 +79,7 @@ protected:
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
-    bool want_cvec{};
+    uint64_t want_adapter{};
     int slot_b{};
     bool in_slot{};
     bool slot_swapped{};
@@ -188,6 +188,8 @@ protected:
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
+    /// Shifts model-specific media placement entries after respell_prompt() resizes the text before the first image.
+    virtual void shift_media(int64_t) {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();
@@ -229,10 +231,10 @@ protected:
     /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
-    /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
-    virtual bool cvec_wanted() const { return req_cvec != 0; }
-    /// Switch the loaded vector to `want_cvec` before the prompt is read.
-    virtual void set_cvec() {}
+    /// The adapter this request runs with, 0 when it runs as the engine was started.
+    virtual uint64_t adapter_wanted() const { return req_adapter; }
+    /// Tell the session, before the prompt is read.
+    virtual void set_adapter() {}
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}

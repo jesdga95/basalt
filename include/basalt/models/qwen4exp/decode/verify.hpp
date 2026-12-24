@@ -151,10 +151,10 @@ public:
                (segmented_rows == 0 ? dm_rows_ >= solo_max_t() : (batch_dm_ && segmented_rows <= dm_rows_));
     }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
-    /// The R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
+    /// The base model's R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
     bool batch_rows_held(int R) const {
         const int rb = batch_graph_rows(R);
-        const auto x = exec_bm_.find(bkey(rb));
+        const auto x = exec_bm_.find(bkey(rb) & ~1ull);
         const auto c = commit_bm_.find(rb);
         return x != exec_bm_.end() && x->second != nullptr && c != commit_bm_.end() && c->second != nullptr;
     }
@@ -375,6 +375,12 @@ public:
         if (next_) next_->set_solo_rope_offset(offset);
         if (tp_peer_) tp_peer_->set_solo_rope_offset(offset);
     }
+    /// The adapter slot `slot`'s rows run with from its next batch window on (an index into the geometry's bank, -1: the base
+    /// model). A window's rows are all the base model's or all adapted; the solo windows are the base model's.
+    void set_slot_adapter(int slot, int adapter) {
+        if (slot >= 0 && slot < (int) slot_ad_.size()) slot_ad_[(size_t) slot] = adapter;
+        if (next_) next_->set_slot_adapter(slot, adapter);
+    }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
@@ -414,8 +420,10 @@ public:
                 if (commit_exec_[f][b] != nullptr) return true;
         return exec_[1] != nullptr;
     }
-    /// The sets of solo graphs held for sessions other than init's.
-    int solo_set_count() const;
+    /// The sets of solo graphs held for sessions other than init's; with `like`, those it could take over.
+    int solo_set_count(const SessionState* like = nullptr) const;
+    /// The rows a solo window of session `s` may hold: a segment's for an adapter's.
+    int solo_max_t(const SessionState& s) const { return s.adapter >= 0 ? std::min(solo_max_t(), basalt::kernels::kSegMaxT) : solo_max_t(); }
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
 
@@ -478,6 +486,9 @@ private:
     /// Plan a peer-only tail on the host while any expert has no copy on either card.
     bool peer_only_tail_ = false;
     bool tail_on() const { return dm_ != nullptr && !ar_on() && !(peer_only_tail_ && ar_off_); }
+    /// An R-row batch window plans its experts on the device. The peers' persistent kernels take no adapter: with one that
+    /// has factors for routed experts the host plans the window, and the peer computes its share by plain launches.
+    bool batch_tail(int R) const;
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
     void hs_init();
@@ -505,6 +516,7 @@ private:
     /// a sampled request (64 at most), 1 for a greedy pick; 0 (every row exact) for a request whose sampling reads more
     /// than that list: a longer list, a logit bias, non-neutral penalties.
     int head_keep() const;
+    bool head_adapted() const;   ///< the last window's head has an adapter's step: its logits are never made again
     /// Batch-window analogue of head_keep() for TP=2 distributed LM head push/finish (0 = full logits).
     int batch_head_keep(int S) const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
@@ -555,7 +567,15 @@ private:
     int last_nseg_ = 0, last_seg_slot_[basalt::kernels::kVerifyMaxT] = {}, last_seg_len_[basalt::kernels::kVerifyMaxT] = {};   ///< its segments
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
-    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
+    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? 1ull << 63 : 0ull) | (adapted_ ? 1ull : 0ull); }
+    // an adapted window's own graphs and buffers (with a bank only)
+    bool adapted_ = false;                 ///< the window being staged, captured or run has an adapter's rows
+    std::vector<int> slot_ad_;             ///< set_slot_adapter
+    int32_t* h_ad_ = nullptr; int32_t* m_ad_ = nullptr;   ///< each row's adapter, staged; ad_ on the device
+    int32_t* ad_ = nullptr;
+    float *ad_y_ = nullptr, *ad_ab_ = nullptr;            ///< the out projection's FP32 input; what alpha and beta gain
+    enum AdRegion { kAdMain, kAdV, kAdK, kAdShared, kAdRegions };
+    float* ad_z_[kAdRegions] = {};         ///< the adapter kernels' scratch, one for each stream they run on at a time
     /// Instantiates a finished batch capture as the executable of a new key.
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
@@ -703,6 +723,7 @@ private:
     struct SoloGraphs {
         cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
         bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        std::vector<uint8_t> in_place[2];   // in_place_
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;

@@ -31,9 +31,12 @@ CASES = [
     ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
     ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
-    ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
-    ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
+    ("museglimmer", [], None, "prompt_cache_every=0"),
+    ("museglimmer", ["--prompt-cache-every", "4096"], None, "prompt_cache_every=4096"),
+    ("museglimmer", ["--prompt-cache-every", "2049"], 2, "--prompt-cache-every must be a multiple of 2048"),
+    ("qwen4exp", ["--prompt-cache-every", "2049"], None, "prompt_cache_every=2049"),
+    ("-", ["--prompt-cache-every", "4096"], 2, "unknown argument: --prompt-cache-every"),
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
@@ -58,6 +61,12 @@ CASES = [
     ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
+    ("deepseek41", [], None, "engram_cache_rows=1048576"),
+    ("deepseek41", ["--ple-row-cache", "0"], None, "engram_cache_rows=0"),
+    ("deepseek41", ["--ple-row-cache", "4194304"], None, "engram_cache_rows=4194304"),
+    ("deepseek41", ["--ple-row-cache", "-1"], 2, "--ple-row-cache must fit"),
+    ("deepseek41", ["--ple-row-cache", "4294967296"], 2, "--ple-row-cache must fit"),
+    ("-", ["--ple-row-cache", "0"], 2, "unknown argument: --ple-row-cache"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone

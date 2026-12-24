@@ -389,6 +389,62 @@ int main() {
         CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
     }
 
+    // 13. Respell growth and shrink before the first image shift SessionRequest blocks_.at and req_imgs consistently,
+    // preserving media hashes.
+    {
+        const auto man = dir / "respell_grow.svm";
+        Harness h(/*mixed=*/false, kVideoPad);
+        h.opts.prompt_cache = 2;
+        h.rt->bs.resize(1);
+        h.rt->admit_slot = -1;
+        h.rt->solo_slot = 0;
+        h.opts.batch = 1;
+        const std::string vocab_json =
+            "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"<|image_pad|>\":10,\"<|video_pad|>\":11,\"<sys>\":12,\"hi\":13}";
+        const std::string types = "[1,1,1,1,1,1,1,1,1,1,3,3,1,1]";
+        std::string terr;
+        CHECK(h.rt->text_tokenizer.load(vocab_json, "", types, terr));
+        const std::string h1 = put_block(*h.rt, 2, 9.0f, 0xABCD);
+        write_manifest(man, {h1});
+        h.rt->bs[0].ids = {12, 13, 1, 2};
+        h.rt->bs[0].cached = true;
+        const std::vector<int64_t> ids = {12, 13, 3, kImagePad, kImagePad, 5, 6};
+        CHECK(h.run_geni(man, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1);
+        CHECK(h.rt->req_imgs.size() == 1);
+        if (h.rt->req_imgs.size() == 1)
+            CHECK(h.rt->req_imgs[0].start == 4 && h.rt->req_imgs[0].hash == 0xABCD);
+        CHECK(h.sess->embeds.size() == 1);
+        if (h.sess->embeds.size() == 1)
+            CHECK(h.sess->embeds[0].pos == 4 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 9.0f);
+    }
+    {
+        const auto man = dir / "respell_shrink.svm";
+        Harness h(/*mixed=*/false, kVideoPad);
+        h.opts.prompt_cache = 2;
+        h.rt->bs.resize(1);
+        h.rt->admit_slot = -1;
+        h.rt->solo_slot = -1;
+        const std::string vocab_json =
+            "{\"a\":1,\"b\":2,\"ab\":3,\"<end>\":4,\"\\n\":5,\"c\":6,\"<|image_pad|>\":10,\"<|video_pad|>\":11,\"<sys>\":12,\"hi\":13}";
+        const std::string types = "[1,1,1,1,1,1,1,1,1,1,3,3,1,1]";
+        std::string terr;
+        CHECK(h.rt->text_tokenizer.load(vocab_json, "", types, terr));
+        const std::string h1 = put_block(*h.rt, 2, 7.0f, 0xBEEF);
+        write_manifest(man, {h1});
+        h.rt->live = {12, 13, 3};
+        h.rt->live_ok = true;
+        const std::vector<int64_t> ids = {12, 13, 1, 2, kImagePad, kImagePad, 5, 6};
+        CHECK(h.run_geni(man, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1);
+        CHECK(h.rt->req_imgs.size() == 1);
+        if (h.rt->req_imgs.size() == 1)
+            CHECK(h.rt->req_imgs[0].start == 3 && h.rt->req_imgs[0].hash == 0xBEEF);
+        CHECK(h.sess->embeds.size() == 1);
+        if (h.sess->embeds.size() == 1)
+            CHECK(h.sess->embeds[0].pos == 3 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 7.0f);
+    }
+
     if (g_fail) {
         std::printf("%d failures\n", g_fail);
         return 1;
