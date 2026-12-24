@@ -9,16 +9,22 @@ some models, the tests, another generator. Windows: [platforms](platforms.md).
 The configure checks these before anything compiles, and stops with one line naming what is missing, what it found and
 where to get it:
 
-- nvcc of the CUDA version the release archives are built with (`CUDA_VERSION` in `.github/workflows/release.yml`, as
-  major.minor) or newer. It is the one in `-DCMAKE_CUDA_COMPILER`, `CUDACXX`, `PATH`, `CUDA_PATH` or `/usr/local/cuda/bin`,
-  in that order; with a Visual Studio generator, the toolkit of the toolset's `cuda=` or of `CUDA_PATH`, which needs its
-  Visual Studio integration.
+- nvcc. The minimum is the major.minor part of the default `CUDA_VERSION` in `.github/workflows/release.yml`.
+  On a fresh configure, set `-DCMAKE_CUDA_COMPILER=/path/to/nvcc` to choose it, or set `CUDACXX`. Otherwise the
+  search uses `CUDA_PATH` as a hint before `PATH`, with `/usr/local/cuda/bin` as a fallback. Visual Studio uses
+  the toolkit of the toolset's `cuda=` or of `CUDA_PATH`, which needs its Visual Studio integration.
 - A generator Basalt builds with: Ninja (with `ninja` on `PATH`; on Windows, inside the Visual Studio environment), Unix
   Makefiles, or Visual Studio 2022 or newer.
 - GCC 13 or newer on Linux, MSVC 19.44 or newer on Windows. Clang is accepted as it is, untested.
 
 `CMakePresets.json` needs CMake 3.30 or newer (it picks the host's preset file under `cmake/presets/`); a configure by hand
 needs 3.24.
+
+To compare a source build with an archive, check the `basalt: nvcc` line at configure time against the archive's
+`cuda_version` in the [release manifest](release-manifest.md). The toolkit can differ by platform.
+
+For example, the decode window products convert FP4 (E2M1) and FP8 (E4M3) to BF16 directly with CUDA 13.2 or newer
+and through FP16 with 13.0 or 13.1. Switching between these paths requires a rebuild.
 
 ## The server's Python environment
 
