@@ -76,27 +76,15 @@ Tensor on two cards is not bitwise against one card. Each card sends its partial
 values, and both cards add the same coded partials, so they hold the same bits. In a prompt the attention's heads cross as the
 NVFP4 rows the output product reads, and both cards hold its exact FP32 sum. The tensor path is opt-in, not the default.
 
-71 conversations of the [Quality suite](#quality-suite) (58,083 scored rows, decode windows of 16 rows, `--kv nvfp4`), run on a
-fine-tune of the release (`Muse-Glimmer-1.5-30B-OBLITERATED`, NVFP4), each setup against split with `--kv fp16`:
-
-| | mean KLD from split fp16 | same top-1 |
-| --- | ---: | ---: |
-| split, `--kv nvfp4` | 0.00897 +- 0.00063 | 97.190% |
-| tensor, `--kv nvfp4` | 0.00926 +- 0.00072 | 97.125% |
-
-Tensor's output differs from split's (KLD 0.0080 between them, 97.51% the same top-1), by no more than either differs from the
-fp16 cells. This is a sample; the whole suite has not been run on this arithmetic.
-
-The whole suite on the exchange before it, which summed FP32 partials in decode and BF16 ones in prompts (`--kv int8`,
-`--spec 0`, decode, against the BF16 reference):
+The whole [Quality suite](#quality-suite) (`--kv int8`, `--spec 0`, decode, against the BF16 reference):
 
 | | mean KLD | top-1 | PPL ratio |
 | --- | ---: | ---: | ---: |
 | split | 0.049224 +- 0.001199 | 93.0982% +- 0.1626% | 1.070625 +- 0.001895 |
-| tensor | 0.049325 +- 0.001198 | 93.0855% +- 0.1635% | 1.071217 +- 0.001893 |
+| tensor | 0.049240 +- 0.001202 | 93.0852% +- 0.1635% | 1.070621 +- 0.001900 |
 
-Paired tensor minus split: KLD +0.000101 +- 0.000085, about 0.2% of the split KLD; top-1 -0.0127% +- 0.0211%
-(-0.000127 +- 0.000211 as fractions).
+Paired tensor minus split: KLD +0.000016 +- 0.000090, top-1 -0.0130% +- 0.0213% (-0.000130 +- 0.000213 as fractions). Both
+are zero within their error bars. The two modes still round differently, so their outputs are not bitwise the same.
 
 ## Quality suite
 
