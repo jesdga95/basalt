@@ -481,6 +481,8 @@
 8	void basalt::models::mistral5::(anonymous namespace)::step_kernel<3072>(basalt::models::mistral5::(anonymous namespace)::StepArgs)
 24	void basalt::models::mistral5::(anonymous namespace)::tp_mtp_ar_kernel<true, false>(float const*, float const*, float*, float const*, float const*, int const*, unsigned char const*, int, int, int, float const*, float, float*, basalt::models::mistral5::(anonymous namespace)::SyncArgs)
 8	void basalt::models::museglimmer::(anonymous namespace)::attn_prompt_kernel<0, 32, 5, 0, true>(basalt::models::museglimmer::(anonymous namespace)::PromptArgs, int)
+72	void basalt::models::museglimmer::(anonymous namespace)::tp_sum_rows_kernel<false>(basalt::models::museglimmer::(anonymous namespace)::RowSum, int, int, basalt::models::museglimmer::TpLink)
+136	void basalt::models::museglimmer::(anonymous namespace)::tp_sum_rows_kernel<true>(basalt::models::museglimmer::(anonymous namespace)::RowSum, int, int, basalt::models::museglimmer::TpLink)
 8	void basalt::prefill::fp4::(anonymous namespace)::gemm_kernel_256<false, false>(basalt::prefill::fp4::(anonymous namespace)::GemmArgs)
 32	void basalt::prefill::fp8::(anonymous namespace)::gemm_kernel<false>(basalt::prefill::fp8::(anonymous namespace)::Args)
 32	void basalt::prefill::fp8::(anonymous namespace)::gemm_kernel<true>(basalt::prefill::fp8::(anonymous namespace)::Args)
