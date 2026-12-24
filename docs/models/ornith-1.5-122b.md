@@ -41,8 +41,7 @@ The projections, the shared experts and the head sit on the main card; the embed
 
 ## Drafting
 
-On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns it off). Its experts are the tier's last
-layer.
+The pack's MTP drafter, `--spec` default 8 ([settings](../configuration/index.md#drafting)). Its experts are the tier's last layer.
 
 ## Speed
 
