@@ -28,7 +28,7 @@ VRAM), `--kv int8`, RTX 5090 + RTX 5060 Ti over host memory, each card listed fi
 The 5060 Ti alone holds about two thirds of the experts; its decode computes the rest on the CPU with 8-bit activations,
 so a 16 GB card alone is a reference on another path than tensor mode's, which holds every expert on the GPUs.
 
-The table's `k38` row was taken with FP32 and BF16 halves crossing between the cards. With the packed rows, against the BF16
+The table was taken with FP32 and BF16 halves crossing between the cards. With the packed rows, against the BF16
 reference of the [quality suite](quality-suite.md): each conversation of 264 tokens or more read as a prompt up to its last 64
 positions, whole and cut at two thirds, and those positions scored through decode (42,414 assistant rows of 360 conversations):
 
