@@ -288,12 +288,12 @@ struct DflyRunner::Impl {
     uint8_t* blk8 = nullptr;   ///< with FP8 caches, the block's own rows as FP8 rows before they are decoded into ctx
     int32_t *meta_d = nullptr, *meta_h = nullptr;   ///< per layer, the rows' first cells (0) and counts
     void* attw = nullptr;                           ///< the attention's workspace (zeroed once)
-    float *cat = nullptr, *fused = nullptr, *emb0 = nullptr, *pe = nullptr, *hg = nullptr, *hu = nullptr, *hh = nullptr,
+    float *cat = nullptr, *fused = nullptr, *emb0 = nullptr, *hg = nullptr, *hu = nullptr, *hh = nullptr,
           *hd = nullptr, *hcout = nullptr, *craw = nullptr;
     void* screen = nullptr;   ///< the head screen's scratch
     float *logits = nullptr, *delta = nullptr;
     int32_t* pick = nullptr;
-    float *h_emb = nullptr, *h_pe = nullptr, *h_conf = nullptr;
+    float *h_emb = nullptr, *h_conf = nullptr;
     int32_t* h_tok = nullptr;
     std::vector<float> mask;
     float bias = 0.f;          ///< the confidence head's bias
@@ -370,7 +370,7 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     const size_t attw = mla_attend_work_bytes((int) H, env.sel_cap + kDflyMaxDrafts, kDflyMaxDrafts);
     p.attw = p.dev((attw + 3) / 4, ok);
     if (ok) cudaMemset(p.attw, 0, attw);
-    p.cat = p.dev(2 * E, ok); p.fused = p.dev(E, ok); p.emb0 = p.dev(E, ok); p.pe = p.dev(E, ok);
+    p.cat = p.dev(2 * E, ok); p.fused = p.dev(E, ok); p.emb0 = p.dev(E, ok);
     p.hg = p.dev(d.hc_ffn, ok); p.hu = p.dev(d.hc_ffn, ok); p.hh = p.dev(d.hc_ffn, ok);
     p.hcout = p.dev(E + d.lc_rank, ok);
     p.craw = p.dev(1, ok);
@@ -385,7 +385,7 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.act_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
     p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
     p.pick = (int32_t*) p.dev(1, ok);
-    p.h_emb = p.host(R * E, ok); p.h_pe = p.host(E, ok); p.h_conf = p.host(1, ok);
+    p.h_emb = p.host(R * E, ok); p.h_conf = p.host(1, ok);
     p.h_tok = (int32_t*) p.host(1, ok);
     p.meta_h = (int32_t*) p.host(kDflyMaxLayers * 16, ok);
     if (!ok) {
@@ -565,17 +565,20 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
     // Check the draft's chance before selecting its token. A rejected first slot skips the entire vocabulary pass.
     const auto step = [&](int j, int32_t prev, int32_t& tok, float& chance, bool& go) {
         try {
-            if (!p.env.embed(prev, p.h_pe)) {
-                why = "dfly: a draft token has no embedding row";
-                return false;
+            // begin() already uploaded the anchor. Each later pick synchronizes before we reuse its staging row.
+            if (j > 0) {
+                if (!p.env.embed(prev, p.h_emb)) {
+                    why = "dfly: a draft token has no embedding row";
+                    return false;
+                }
+                cudaMemcpyAsync(p.emb0, p.h_emb, (size_t) E * 4, cudaMemcpyHostToDevice, st);
             }
-            cudaMemcpyAsync(p.pe, p.h_pe, (size_t) E * 4, cudaMemcpyHostToDevice, st);
             const float* zrow = p.z + (size_t) (d.lc_rank ? j : j + 1) * E;
             if (d.lc_rank) cudaMemcpyAsync(p.hcout, zrow, E * sizeof(float), cudaMemcpyDeviceToDevice, st);
             {
             bk::PdlScope pdl(true, /*first_plain=*/true);
             bk::rms_norm_rows(zrow, w.hc_hidden_norm, p.cat, 1, E, d.rms_eps, st, 2 * E);
-            bk::rms_norm_rows(p.pe, w.hc_embed_norm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
+            bk::rms_norm_rows(p.emb0, w.hc_embed_norm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
             bk::native_quantize_q8_1(p.cat, p.in_q8, 2 * E, 1, st);   // the gate and up read it
             if (2 * E == 6144) {
                 const Q8xMat mats[2] = {

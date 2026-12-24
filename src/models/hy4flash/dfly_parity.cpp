@@ -561,7 +561,13 @@ void test_block(bool lc) {
     DflyRunner::Env env;
     env.w = &w;
     env.sel_cap = sel_cap;
-    env.embed = [&](int32_t t, float* o) { std::memcpy(o, embed.data() + (size_t) t * E, (size_t) E * 4); return t >= 0 && t < d.vocab; };
+    int reads = 0;
+    env.embed = [&](int32_t t, float* o) {
+        if (t < 0 || t >= d.vocab) return false;
+        ++reads;
+        std::memcpy(o, embed.data() + (size_t) t * E, (size_t) E * 4);
+        return true;
+    };
     auto run = DflyRunner::create(env, err);
     cudaStream_t st = nullptr;   // the block pass's MMVQ runs on an explicit stream, as the session's does
     CHECK(cudaStreamCreate(&st) == cudaSuccess);
@@ -577,7 +583,9 @@ void test_block(bool lc) {
         int32_t ids[kDflyMaxDrafts];
         float conf[kDflyMaxDrafts];
         int made = 0;
+        reads = 0;
         CHECK(run->finish(ids, conf, made, st, err) && made == n);
+        CHECK(reads == n - 1);  // the anchor embedding is already on the device
         // End before the last pick, including rejection of the first slot for a one-row block.
         // The accepted prefix and all requested confidence values must be bit-identical.
         {
