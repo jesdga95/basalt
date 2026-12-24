@@ -774,17 +774,30 @@ k_cand_sample(const ScreenWs* __restrict__ ws, int n_vocab, const DsparkDrawMeta
                     q_ids_batch + q_off, q_p_batch + q_off);
 }
 
-int stream_device(cudaStream_t s) {
-    int dev = 0;
+int stream_device(cudaStream_t stream) {
+    int dev = -1;
 #if CUDART_VERSION >= 12080
-    if (s == nullptr || cudaStreamGetDevice(s, &dev) != cudaSuccess) {
-        cudaGetLastError();
-        cudaGetDevice(&dev);
+    if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
+        // cudaStreamGetDevice is disallowed on a capturing stream (even under Relaxed mode) and invalidates the
+        // capture; fall through to cudaGetDevice while capturing.
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
+        if (ce == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            if (cudaStreamGetDevice(stream, &dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev = -1;
+            }
+        } else if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
     }
 #else
-    (void) s;
-    cudaGetDevice(&dev);
+    (void) stream;
 #endif
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
     return (dev >= 0 && dev < 64) ? dev : 0;
 }
 
@@ -793,7 +806,7 @@ int sm_count_of(cudaStream_t s) {
     const int dev = stream_device(s);
     int n = sms[dev].load(std::memory_order_acquire);
     if (n == 0) {
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) (void) cudaGetLastError();
         if (n <= 0) n = 1;
         sms[dev].store(n, std::memory_order_release);
     }
