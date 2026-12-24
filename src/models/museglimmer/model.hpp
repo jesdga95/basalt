@@ -86,13 +86,15 @@ struct LayerWeights {
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
-    StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
+    StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1 / EXL3_MUL1
+    StqMat stq_q, stq_agate, stq_k, stq_v;                ///< optional split attention inputs (EXL3 separate suh per proj)
+    bool has_stq_attn_in() const { return stq_qgkv.blob != nullptr || stq_q.blob != nullptr; }
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
 
-inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.exl3_k2}; }
 
 /// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
 struct LayerSlab {
@@ -150,7 +152,9 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
-    const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
+    const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (unless stq_head_)
+    const StqMat& stq_head() const { return stq_head_; }      ///< non-null blob when output.weight is STQ_PAIR1 / EXL3_MUL1
+    int64_t head_rows() const { return stq_head_.blob ? stq_head_.rows : head_.rows; }
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
@@ -230,6 +234,7 @@ private:
     uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    StqMat stq_head_;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card

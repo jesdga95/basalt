@@ -311,11 +311,14 @@ bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K,
 bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
-    int rate_n = 0;
-    if (t && stq_pair_type(t->type, rate_n)) {
+    int rate_n = 0, exl3_k2 = 0;
+    const bool is_pair = t && stq_pair_type(t->type, rate_n);
+    const bool is_exl3 = t && !is_pair && exl3_dense_type(t->type, exl3_k2);
+    if (is_pair || is_exl3) {
+        if (is_exl3) rate_n = 8 * exl3_k2;
         if (t->section != "stq" || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
             t->bytes != stq_pair_blob_bytes(rows, K, rate_n)) {
-            err = name + ".weight: malformed STQ_PAIR1 tensor";
+            err = name + ".weight: malformed STQ/EXL3 dense tensor";
             return false;
         }
         void* p = device_buf(t->bytes);
@@ -334,6 +337,7 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
         stq.rows = rows;
         stq.K = K;
         stq.rate_n = rate_n;
+        stq.exl3_k2 = exl3_k2;
         stq.bytes = t->bytes;
         weight_bytes_ += t->bytes;
         return true;
@@ -531,7 +535,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         } else {
             if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
         }
-        if (!mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+        if (!proj_mat("output", Vr, E, reads, file, head_, stq_head_, err)) return fail(err);
     }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -641,15 +645,33 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                     !mat_into_dev(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, dbase + slab.off_up, w.up, err) ||
                     !mat_into_dev(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, dbase + slab.off_down, w.down, err))
                     return false;
-            } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err) ||
-                !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
-                !proj_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, w.stq_gate, err) ||
-                !proj_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, w.stq_up, err) ||
-                !proj_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, w.stq_down, err))
-                return false;
+            } else {
+                bool ok_qgkv = false;
+                if (pack_.find(b + "attn_qgkv.weight")) {
+                    ok_qgkv = proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err);
+                } else if (pack_.find(b + "attn_q.weight")) {
+                    Mat unused;
+                    ok_qgkv = proj_mat(b + "attn_q", qd, E, layer_reads, layer_file, unused, w.stq_q, err) &&
+                              proj_mat(b + "attn_gate", qd, E, layer_reads, layer_file, unused, w.stq_agate, err) &&
+                              proj_mat(b + "attn_k", kd, E, layer_reads, layer_file, unused, w.stq_k, err) &&
+                              proj_mat(b + "attn_v", kd, E, layer_reads, layer_file, unused, w.stq_v, err);
+                    if (ok_qgkv && (!w.stq_q.blob || !w.stq_agate.blob || !w.stq_k.blob || !w.stq_v.blob)) {
+                        err = b + "attn_{q,gate,k,v}: separate attention projections require STQ/EXL3 tensors";
+                        ok_qgkv = false;
+                    }
+                } else {
+                    err = b + "attn_qgkv.weight is missing";
+                }
+                if (!ok_qgkv ||
+                    !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
+                    !proj_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, w.stq_gate, err) ||
+                    !proj_mat(b + "ffn_up", g.n_ff, E, layer_reads, layer_file, w.up, w.stq_up, err) ||
+                    !proj_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, w.stq_down, err))
+                    return false;
+            }
             const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
             if (g_stq != u_stq || g_stq != d_stq) {
-                err = b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported";
+                err = b + "ffn: mixed STQ/EXL3 and NVFP4 within one layer's MLP is not supported";
                 return false;
             }
             layer_bytes_.push_back(weight_bytes_ - before);
@@ -761,13 +783,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in pinned RAM (token_embd mapped); "
                           "context %lld x %llu sessions, %s KV%s",
                           (double) weight_bytes_ / (double) kGiB,
-                          pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4",
+                          pack_.has_exl3 ? "EXL3_MUL1 + NVFP4" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4",
                           (double) host_embedding_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_),
                           kv_host_vmm_ ? " (global layers in host NUMA VMM)" : "");
     } else {
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV%s",
                           (double) weight_bytes_ / (double) kGiB,
-                          pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them",
+                          pack_.has_exl3 ? "EXL3_MUL1 + NVFP4" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them",
                           (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_),
                           kv_host_vmm_ ? " (global layers in host NUMA VMM)" : "");
     }

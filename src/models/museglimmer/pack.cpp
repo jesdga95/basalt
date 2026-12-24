@@ -39,7 +39,7 @@ bool text_table(Pack& p, std::string& err) {
         if (name.starts_with("v.") || name.starts_with("dflash.")) continue;
         int n = 0;
         if (name.ends_with(".scale") || name.ends_with(".input_scale") || name.find(".ffn_gate.") != std::string::npos ||
-            name.find(".ffn_up.") != std::string::npos || stq_pair_type(t.type, n)) {
+            name.find(".ffn_up.") != std::string::npos || stq_pair_type(t.type, n) || exl3_dense_type(t.type, n)) {
             err = "an 8-bit pack holds no " + name;
             return false;
         }
@@ -150,42 +150,50 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        int n = 0;
-        if (stq_pair_type(r.type, n)) {
+        int n = 0, k2 = 0;
+        const bool is_pair = stq_pair_type(r.type, n);
+        const bool is_exl3 = !is_pair && exl3_dense_type(r.type, k2);
+        if (is_pair || is_exl3) {
+            const char* kind = is_exl3 ? "EXL3_MUL1" : "STQ_PAIR1";
+            if (is_exl3) n = 8 * k2;
             if (section != "stq") {
-                err = path + ": STQ_PAIR1 tensor " + name + " must live in section stq, got " + section;
+                err = path + ": " + kind + " tensor " + name + " must live in section stq, got " + section;
                 return false;
             }
             if (r.shape.size() != 2) {
-                err = path + ": STQ_PAIR1 tensor " + name + " needs a 2-D shape [K, rows]";
+                err = path + ": " + kind + " tensor " + name + " needs a 2-D shape [K, rows]";
                 return false;
             }
             const int64_t K = (int64_t) r.shape[0], rows = (int64_t) r.shape[1];
             if (K <= 0 || rows <= 0 || K % 128 != 0 || rows % 128 != 0) {
-                err = path + ": STQ_PAIR1 tensor " + name + " geometry " + std::to_string(rows) + "x" + std::to_string(K) +
+                err = path + ": " + kind + " tensor " + name + " geometry " + std::to_string(rows) + "x" + std::to_string(K) +
                       " is not divisible by 128";
                 return false;
             }
             const uint64_t want = stq_pair_blob_bytes(rows, K, n);
             if (r.bytes != want) {
-                err = path + ": STQ_PAIR1 tensor " + name + " has " + std::to_string(r.bytes) + " bytes, expected " +
-                      std::to_string(want) + " for rate n=" + std::to_string(n);
+                err = path + ": " + kind + " tensor " + name + " has " + std::to_string(r.bytes) + " bytes, expected " +
+                      std::to_string(want);
                 return false;
             }
-            if (const Json* rn = t.get("rate_n"); rn && rn->is_number() && (int) rn->num() != n) {
-                err = path + ": STQ_PAIR1 tensor " + name + " rate_n " + std::to_string((int) rn->num()) +
-                      " does not match type_id rate " + std::to_string(n);
-                return false;
+            if (is_pair) {
+                if (const Json* rn = t.get("rate_n"); rn && rn->is_number() && (int) rn->num() != n) {
+                    err = path + ": STQ_PAIR1 tensor " + name + " rate_n " + std::to_string((int) rn->num()) +
+                          " does not match type_id rate " + std::to_string(n);
+                    return false;
+                }
             }
             if (const Json* off = t.get("offset"); !off || off->u64() % 256 != 0) {
-                err = path + ": STQ_PAIR1 tensor " + name + " offset is not 256-byte aligned";
+                err = path + ": " + kind + " tensor " + name + " offset is not 256-byte aligned";
                 return false;
             } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
-                err = path + ": STQ_PAIR1 tensor " + name + " extends past section stq";
+                err = path + ": " + kind + " tensor " + name + " extends past section stq";
                 return false;
             }
             r.rate_n = n;
+            r.exl3_k2 = k2;
             p.has_stq = true;
+            if (is_exl3) p.has_exl3 = true;
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
@@ -197,16 +205,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (p.has_stq) {
         const Json* sm = meta.get("stq");
         if (!sm || !sm->is_object()) {
-            err = path + ": STQ pack has no meta.stq";
+            err = path + ": STQ/EXL3 pack has no meta.stq";
             return false;
         }
         auto eq = [&](const char* k, const char* want) {
             const Json* j = sm->get(k);
             return j && j->is_string() && j->s == want;
         };
-        if (!eq("format", "stq dense pair1 v1") || !eq("codebook", "pair1-w16-v1") ||
-            !eq("codebook_digest", "c089b4eb") || !eq("tile_order", "pair_major")) {
-            err = path + ": meta.stq does not name dense pair1-w16-v1 / pair_major / c089b4eb";
+        const bool ok_pair = !p.has_exl3 && eq("format", "stq dense pair1 v1") && eq("codebook", "pair1-w16-v1") &&
+                             eq("codebook_digest", "c089b4eb") && eq("tile_order", "pair_major");
+        const bool ok_exl3 = p.has_exl3 && eq("format", "exl3 dense mul1 v1") && eq("codebook", "mul1") &&
+                             eq("tile_order", "pair_major");
+        if (!ok_pair && !ok_exl3) {
+            err = path + ": meta.stq does not name a supported dense trellis format (pair1-w16-v1 or exl3 mul1)";
             return false;
         }
         if (const Json* h = sm->get("hadamard"); !h || !h->is_number() || (int) h->num() != 128) {
@@ -214,16 +225,24 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         if (!p.file.find("stq.layout")) {
-            err = path + ": STQ pack has no stq.layout section";
+            err = path + ": STQ/EXL3 pack has no stq.layout section";
             return false;
         }
         std::vector<uint8_t> layout;
         if (!p.file.read("stq.layout", layout, err)) return false;
         const std::string text((const char*) layout.data(), layout.size());
-        if (text.rfind("# stq dense pair1 v1", 0) != 0 || text.find("codebook=pair1-w16-v1") == std::string::npos ||
-            text.find("tile_order=pair_major") == std::string::npos || text.find("digest=c089b4eb") == std::string::npos) {
-            err = path + ": stq.layout does not carry the dense pair1-w16-v1 header";
-            return false;
+        if (ok_pair) {
+            if (text.rfind("# stq dense pair1 v1", 0) != 0 || text.find("codebook=pair1-w16-v1") == std::string::npos ||
+                text.find("tile_order=pair_major") == std::string::npos || text.find("digest=c089b4eb") == std::string::npos) {
+                err = path + ": stq.layout does not carry the dense pair1-w16-v1 header";
+                return false;
+            }
+        } else {
+            if (text.rfind("# exl3 dense mul1 v1", 0) != 0 || text.find("codebook=mul1") == std::string::npos ||
+                text.find("tile_order=pair_major") == std::string::npos) {
+                err = path + ": stq.layout does not carry the dense exl3 mul1 header";
+                return false;
+            }
         }
     }
     return true;

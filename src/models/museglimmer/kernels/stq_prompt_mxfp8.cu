@@ -247,6 +247,17 @@ struct DynDqPolicy {
     }
 };
 
+template<int K2>
+struct Exl3DqPolicy {
+    using LW = Exl3TileWin<K2>;
+    static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
+    static __device__ __forceinline__ int rate_n(const DequantArgs&) { return 8 * K2; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const DequantArgs&,
+                                                uint32_t (&af)[4]) {
+        lw.frag(w, af);
+    }
+};
+
 __device__ __forceinline__ void pack_row_mxfp8(uint32_t h0, uint32_t h1, uint32_t h2, uint32_t h3,
                                                uint8_t* dst32, uint8_t& sb_out, int tig) {
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
@@ -721,7 +732,8 @@ size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 
 void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_codes, uint8_t* w_scales,
                     int row0, int strip_rows, cudaStream_t st) {
-    const PairRow pr = pair_row(m0.rate_n);
+    const int n0 = m0.exl3_k2 > 0 ? 8 * m0.exl3_k2 : m0.rate_n;
+    const PairRow pr = m0.exl3_k2 > 0 ? PairRow{} : pair_row(n0);
     DequantArgs a{};
     a.w0 = reinterpret_cast<const uint32_t*>(m0.trellis);
     a.w1 = m1 ? reinterpret_cast<const uint32_t*>(m1->trellis) : nullptr;
@@ -730,13 +742,31 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
     a.K = (int) m0.K;
     a.row0 = row0;
     a.strip_rows = strip_rows;
-    a.n = m0.rate_n;
+    a.n = n0;
     a.n_mat = m1 ? 2 : 1;
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
     const dim3 grd((unsigned) (a.n_mat * (strip_rows / 32)), (unsigned) (a.K / kHad));
     const dim3 blk(128);
+    if (m0.exl3_k2 > 0) {
+        switch (m0.exl3_k2) {
+            case 2: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<2>>, grd, blk, 0, st, a); break;
+            case 3: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<3>>, grd, blk, 0, st, a); break;
+            case 4: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<4>>, grd, blk, 0, st, a); break;
+            case 5: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<5>>, grd, blk, 0, st, a); break;
+            case 6: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<6>>, grd, blk, 0, st, a); break;
+            case 7: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<7>>, grd, blk, 0, st, a); break;
+            case 8: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<8>>, grd, blk, 0, st, a); break;
+            case 10: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<10>>, grd, blk, 0, st, a); break;
+            case 12: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<12>>, grd, blk, 0, st, a); break;
+            case 14: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<14>>, grd, blk, 0, st, a); break;
+            case 16: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<Exl3DqPolicy<16>>, grd, blk, 0, st, a); break;
+            default: throw std::invalid_argument("stq_prompt_mxfp8: unsupported EXL3 k2");
+        }
+        check_cuda_mx("stq_dequant_exl3_mxfp8");
+        return;
+    }
     switch (a.n) {
         case 40: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<40>>, grd, blk, 0, st, a); break;
         case 48: bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<StaticDqPolicy<48>>, grd, blk, 0, st, a); break;
@@ -848,7 +878,7 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
                        x, x_bf16, gate.suh, up.suh, a_codes, a_scales, K, M, 2);
         check_cuda_mx("stq_prompt_mxfp8_in_gu");
     }
-    const int n_mat = (gate.rate_n == up.rate_n) ? 2 : 1;
+    const int n_mat = (gate.exl3_k2 == up.exl3_k2 && gate.rate_n == up.rate_n) ? 2 : 1;
     const int strip_max = max_strip_rows_for(w_pool_bytes, K, n_mat, StqPromptScratch::kStripRows);
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: gate/up weight strip pool too small");
     const int F = (int) gate.rows;

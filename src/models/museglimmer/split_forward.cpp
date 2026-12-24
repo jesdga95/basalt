@@ -139,9 +139,12 @@ void Session::split_head_body(int rows, int head, float* logits) {
     bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, sp.ret + (size_t) (rows - head) * E, (int64_t) head * E, stream_);
     bk::PdlScope pdl(true, true);
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    const int64_t hr = m_.head_rows();
+    if (m_.stq_head().blob)
+        stq_dense_gemm(dense_of(m_.stq_head()), x.act, true, x.hraw, hr, head, x.stq, stream_);
+    else
+        product(x, m_.head(), x.hraw, hr, head, x.act, stream_);
+    softcap_rows(x.hraw, hr, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
 // A later card: the rows of the card before it, its layers, the rows on to the next card or (the last) back to the main one.
@@ -262,7 +265,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         split_check(cudaStreamWaitEvent(cd.stream, before.done, 0), "cudaStreamWaitEvent");
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         split_check(cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
-        if (m_.pack().mx8 || m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {   // the next layer's input as fp32 normed rows
+        if (m_.pack().mx8 || m_.layer(m_.cut().begin(c)).has_stq_attn_in()) {   // the next layer's input as fp32 normed rows
             split_check(cudaMemcpyPeerAsync(p.xn_rows(), cd.dev, prev->xn_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
         } else {
             split_check(cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream), "cudaMemcpyPeerAsync");

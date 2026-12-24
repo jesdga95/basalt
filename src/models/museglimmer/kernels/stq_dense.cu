@@ -84,6 +84,8 @@ struct StaticDecodePolicy {
     using LW = StaticPairWin<N>;
     static constexpr bool kStatic = true;
     static constexpr int kN = N;
+    static constexpr int kSubs = 2;
+    static constexpr int kTiles = 4;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
@@ -97,11 +99,28 @@ struct DynDecodePolicy {
     using LW = DynPairWin<KIND>;
     static constexpr bool kStatic = false;
     static constexpr int kN = 0;
+    static constexpr int kSubs = 2;
+    static constexpr int kTiles = 4;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
         lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
+    }
+};
+
+template<int K2>
+struct Exl3DecodePolicy {
+    using LW = Exl3TileWin<K2>;
+    static constexpr bool kStatic = true;
+    static constexpr int kN = 8 * K2;
+    static constexpr int kSubs = kN <= 64 ? 2 : 4;
+    static constexpr int kTiles = 8 / kSubs;
+    static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
+    static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return kN; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+                                                uint32_t (&af)[4]) {
+        lw.frag(w, af);
     }
 };
 
@@ -145,16 +164,19 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
+    constexpr int kSubs = Policy::kSubs;
+    constexpr int kTiles = Policy::kTiles;
+    const int u4_per_sub = (kTiles * n) >> 2;
     auto issue_half = [&](int stage, int hidx) {
-        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (kTiles * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) wsmem[warp][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
-        if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+        if (lane < u4_per_sub) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if constexpr (!Policy::kStatic || ((kTiles * Policy::kN) >> 2) > 32) {
+            if (lane + 32 < u4_per_sub) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
         }
         cp_async_commit();
     };
-    if (b0 < b1) issue_half(0, 2 * b0);
+    if (b0 < b1) issue_half(0, kSubs * b0);
     bk::pdl_wait();
 
     const int gid = lane >> 2, tig = lane & 3;
@@ -175,13 +197,13 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
             uint32_t dh0[2] = {0u, 0u};
             uint32_t dh1[2] = {0u, 0u};
 #pragma unroll 1
-            for (int half = 0; half < 2; ++half) {
-                const bool has_next = (half == 0) || (b + 1 < b1);
-                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
-                const uint2* xh_h = xh + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
-                uint2 h[4];
+            for (int half = 0; half < kSubs; ++half) {
+                const bool has_next = (half + 1 < kSubs) || (b + 1 < b1);
+                if (has_next) issue_half(stage ^ 1, kSubs * b + half + 1);
+                const uint2* xh_h = xh + (size_t) (8 * b + kTiles * half) * (size_t) kt_stride;
+                uint2 h[kTiles];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh_h + i * kt_stride);
+                for (int i = 0; i < kTiles; ++i) h[i] = __ldg(xh_h + i * kt_stride);
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
@@ -200,7 +222,7 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
                     mma16816_f16(dh1, af, hv.x, hv.y);
                 };
 #pragma unroll
-                for (int i = 0; i < 4; ++i) body(i, h[i]);
+                for (int i = 0; i < kTiles; ++i) body(i, h[i]);
                 __syncwarp();
                 stage ^= 1;
             }
@@ -309,6 +331,24 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
     }
     const dim3 grd((unsigned) (a.n_mat * (a.rows / 32)));
     const dim3 blk(32 * kDecodeWarps);
+    if (a.exl3_k2 > 0) {
+        switch (a.exl3_k2) {
+            case 2: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<2>>, grd, blk, st, a); break;
+            case 3: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<3>>, grd, blk, st, a); break;
+            case 4: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<4>>, grd, blk, st, a); break;
+            case 5: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<5>>, grd, blk, st, a); break;
+            case 6: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<6>>, grd, blk, st, a); break;
+            case 7: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<7>>, grd, blk, st, a); break;
+            case 8: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<8>>, grd, blk, st, a); break;
+            case 10: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<10>>, grd, blk, st, a); break;
+            case 12: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<12>>, grd, blk, st, a); break;
+            case 14: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<14>>, grd, blk, st, a); break;
+            case 16: launch_t8_grid(stq_dense_t8_kernel<Exl3DecodePolicy<16>>, grd, blk, st, a); break;
+            default: throw std::invalid_argument("stq_dense: unsupported EXL3 k2");
+        }
+        check_cuda("stq_dense_rows_exl3");
+        return;
+    }
     if (a.n_mat == 2 && a.n != a.n1) {
         // Mixed-rate dual: stq_dense_swiglu / stq_dense_mlp keep both rates within one Dyn bucket.
         if (a.n <= 42 && a.n1 <= 42) launch_t8_grid(stq_dense_t8_kernel<DynDecodePolicy<1>>, grd, blk, st, a);
@@ -336,20 +376,26 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
     check_cuda("stq_dense_rows");
 }
 
-void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
+void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc, bool allow_wide_out = false) {
     if (!m.trellis || !m.suh || !m.svh) throw std::invalid_argument("stq_dense: null matrix pointer");
     if (m.rows <= 0 || m.K <= 0 || m.rows % kHad != 0 || m.K % kHad != 0)
         throw std::invalid_argument("stq_dense: shape not divisible by 128");
-    if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
+    if (m.exl3_k2 > 0) {
+        if (!exl3_valid_k2_dev(m.exl3_k2))
+            throw std::invalid_argument("stq_dense: invalid EXL3 exl3_k2");
+    } else if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1)) {
         throw std::invalid_argument("stq_dense: invalid PAIR1 rate_n");
+    }
     if (T < 1 || T > 64 || T > sc.max_rows) throw std::invalid_argument("stq_dense: T outside 1..max_rows");
-    if (m.K > sc.max_k || m.rows > sc.max_out) throw std::invalid_argument("stq_dense: scratch too small");
+    if (m.K > sc.max_k || (!allow_wide_out && m.rows > sc.max_out)) throw std::invalid_argument("stq_dense: scratch too small");
 }
 
 DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T, const StqDecodeScratch&,
                              float* out_u, const __half* hi, const float* inv) {
-    const PairRow pr = pair_row(m0.rate_n);
-    const PairRow pr1 = pair_row(m1 ? m1->rate_n : m0.rate_n);
+    const int n0 = m0.exl3_k2 > 0 ? 8 * m0.exl3_k2 : m0.rate_n;
+    const int n1 = m1 ? (m1->exl3_k2 > 0 ? 8 * m1->exl3_k2 : m1->rate_n) : n0;
+    const PairRow pr = m0.exl3_k2 > 0 ? PairRow{} : pair_row(n0);
+    const PairRow pr1 = (m1 ? m1->exl3_k2 : m0.exl3_k2) > 0 ? PairRow{} : pair_row(n1);
     DenseRowsArgs a{};
     a.w0 = reinterpret_cast<const uint32_t*>(m0.trellis);
     a.w1 = m1 ? reinterpret_cast<const uint32_t*>(m1->trellis) : nullptr;
@@ -359,15 +405,16 @@ DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T
     a.K = (int) m0.K;
     a.rows = (int) m0.rows;
     a.T = T;
-    a.n = m0.rate_n;
+    a.n = n0;
     a.n_mat = m1 ? 2 : 1;
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
-    a.n1 = m1 ? m1->rate_n : m0.rate_n;
+    a.n1 = n1;
     a.mult1 = pr1.mult;
     a.mask0_1 = pr1.mask0;
     a.mask1_1 = pair_mask1_rot3(pr1);
+    a.exl3_k2 = m0.exl3_k2;
     return a;
 }
 
@@ -406,14 +453,19 @@ void stq_dense_prepare_device() {
 void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
                     const StqDecodeScratch& sc, void* stream) {
     if (T <= 0) return;
-    validate_mat(m, T, sc);
+    // Wide projections (e.g. calibrated EXL3 lm_head with rows > max_out) stage inner_u directly in `y` when
+    // ld_y == rows: stq_dense_out_kernel waits for all row stores via pdl_wait() and transforms each 128-row tile in
+    // shared memory before writing back to the same 128 floats, so zero extra decode scratch VRAM is needed.
+    const bool in_place = m.rows > sc.max_out && ld_y == m.rows;
+    validate_mat(m, T, sc, in_place);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) T), dim3(kHad), 0, st, x, x_bf16,
                    m.suh, m.suh, hi, sc.act_inv, (int) m.K, T);
     check_cuda("stq_dense_in");
-    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) T), dim3(kHad), 0, st, sc.inner_u,
+    float* inner_u = in_place ? y : sc.inner_u;
+    launch_rows(make_rows_args(m, nullptr, T, sc, inner_u, hi, sc.act_inv), st);
+    bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) T), dim3(kHad), 0, st, inner_u,
                    m.svh, y, (int) m.rows, ld_y);
     check_cuda("stq_dense_out");
 }
@@ -434,7 +486,9 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
     float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
     // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
     // across buckets, one launch per matrix.
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
+    const bool can_dual = (gate.exl3_k2 == up.exl3_k2) &&
+                          (gate.exl3_k2 > 0 ? true : (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))));
+    if (can_dual) {
         launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
     } else {
         launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
@@ -462,9 +516,10 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
     check_cuda("stq_dense_in_mlp");
     float* ug = sc.inner_u;
     float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
-    // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
-    // across buckets, one launch per matrix.
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))) {
+    // Dual gate+up when formats match and rates match or sit in one Dyn bucket.
+    const bool can_dual = (gate.exl3_k2 == up.exl3_k2) &&
+                          (gate.exl3_k2 > 0 ? true : (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42))));
+    if (can_dual) {
         launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
     } else {
         launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);

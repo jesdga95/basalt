@@ -44,6 +44,7 @@ struct DenseRowsArgs {
     // matrix at its own rate. Appended last so w0/w1 keep their parameter offsets.
     int n1;
     uint32_t mult1, mask0_1, mask1_1;
+    int exl3_k2;   // 0 = STQ PAIR1, > 0 = EXL3 mul1 (2 * bpw, n == 8 * exl3_k2)
 };
 
 /// One matrix's PAIR1 decode parameters (a mixed-rate dual's two matrices differ).

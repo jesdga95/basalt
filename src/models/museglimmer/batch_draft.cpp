@@ -110,8 +110,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
-            const Mat& hm = m_.head();
-            product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            const int64_t hr = m_.head_rows();
+            if (m_.stq_head().blob)
+                stq_dense_gemm(dense_of(m_.stq_head()), packed, true, sh.hraw, hr, Rh, sh.stq, s);
+            else
+                product(sh, m_.head(), sh.hraw, hr, Rh, packed, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -128,8 +131,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int row = b.row - base;
             const int depth = tree ? B - 1 : b.drafts;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
+            bk::row_logprobs(sh.hraw + (size_t) row * m_.head_rows(), depth, (int) V, d.tok + 1, dg.top_k, d.lp,
+                             d.lp_scratch, s, m_.head_rows());
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,

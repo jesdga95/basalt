@@ -50,6 +50,88 @@ __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
 }
 __host__ __device__ constexpr int pair_step_end(int n, int t) { return ((t + 1) * n) >> 4; }
 
+// EXL3 mul1 trellis helpers (matches src/kernels/cuda/exl3_common.cuh & exl3_rows.cuh bit-for-bit).
+constexpr uint32_t kExl3Mul1 = 0x83DCD12Du;
+
+__host__ __device__ constexpr bool exl3_valid_k2_dev(int k2) {
+    return (k2 >= 2 && k2 <= 8) || (k2 >= 10 && k2 <= 16 && (k2 & 1) == 0);
+}
+
+__host__ __device__ constexpr int exl3_step_end(int k2, int t) {
+    return k2 % 2 == 0 ? (t + 1) * (k2 / 2) : ((t + 1) / 2) * k2 + (t % 2 == 0 ? k2 / 2 : 0);
+}
+
+template<int K2>
+struct Exl3TileWin {
+    static constexpr int W = 4 * K2;   // uint32 words per 16x16 EXL3 tile
+    static constexpr int kind = exl3_step_end(K2, 7) - exl3_step_end(K2, 0) + 16 <= 32 ? 1
+                              : (exl3_step_end(K2, 3) - exl3_step_end(K2, 0) + 16 <= 32 &&
+                                 exl3_step_end(K2, 7) - exl3_step_end(K2, 4) + 16 <= 32) ? 2 : 3;
+    static constexpr int NW = kind == 1 ? 2 : kind == 2 ? 4 : 6;
+    int idx[NW];
+    int sh[2];
+
+    __device__ __forceinline__ explicit Exl3TileWin(int lane) {
+        const int e0 = exl3_step_end(K2, 8 * lane - 1);
+#pragma unroll
+        for (int g = 0; g < (kind == 1 ? 1 : 2); ++g) {
+            const int e = e0 + (kind == 1 ? exl3_step_end(K2, 7) : exl3_step_end(K2, 4 * g + 3));
+            const int hi = (e - 1) >> 5, m1 = hi == 0 ? W - 1 : hi - 1;
+            sh[g] = ((hi + 1) << 5) - e;
+            if constexpr (kind == 3) {
+                idx[3 * g] = hi;
+                idx[3 * g + 1] = m1;
+                idx[3 * g + 2] = m1 == 0 ? W - 1 : m1 - 1;
+            } else {
+                idx[2 * g] = hi;
+                idx[2 * g + 1] = m1;
+            }
+        }
+    }
+
+    static __device__ __forceinline__ uint32_t field16(uint32_t v, int o) {
+        return __byte_perm(v >> (o & 7), 0u, (o >> 3) == 0 ? 0x4410 : (o >> 3) == 1 ? 0x4421 : 0x4432);
+    }
+
+    __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t (&a)[4]) const {
+        uint32_t st[8];
+        if constexpr (kind == 1) {
+            const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[i] = field16(v, exl3_step_end(K2, 7) - exl3_step_end(K2, i));
+        } else if constexpr (kind == 2) {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint32_t v = __funnelshift_r(w[2 * g], w[2 * g + 1], sh[g]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    st[4 * g + i] = field16(v, exl3_step_end(K2, 4 * g + 3) - exl3_step_end(K2, 4 * g + i));
+            }
+        } else {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint64_t x = ((uint64_t) w[3 * g + 1] << 32) | w[3 * g];
+                const uint64_t v = (x >> sh[g]) | (((uint64_t) w[3 * g + 2] << 32) << (32 - sh[g]));
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    st[4 * g + i] = (uint32_t) (v >> (exl3_step_end(K2, 4 * g + 3) - exl3_step_end(K2, 4 * g + i))) & 0xffffu;
+            }
+        }
+        uint32_t s[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = __dp4a(st[j] * kExl3Mul1, 0x01010101u, 0x6400u);
+        const __half2 k_inv = __halves2half2(__ushort_as_half((unsigned short) 0x1eee), __ushort_as_half((unsigned short) 0x1eee));
+        const __half2 k_bias = __halves2half2(__ushort_as_half((unsigned short) 0xc931), __ushort_as_half((unsigned short) 0xc931));
+        constexpr int kStep[4] = {0, 4, 2, 6};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const uint32_t p = __byte_perm(s[kStep[r]], s[kStep[r] + 1], 0x5410);
+            const __half2 hw = __hfma2(*(const __half2*) &p, k_inv, k_bias);
+            a[r] = *(const uint32_t*) &hw;
+        }
+    }
+};
+
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
