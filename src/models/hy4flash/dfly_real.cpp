@@ -4,6 +4,7 @@
 //        hy4flash_dfly_real --pack PACK.basalt DFLY.safetensors: the pack's dfly section as the loader places it, byte for byte against the file
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/hy4flash/dfly.hpp"
@@ -146,7 +147,7 @@ int main(int argc, char** argv) {
         return it != file.t.end() && it->second.shape == shape && it->second.bytes == shape[0] * shape[1] * 2;
     };
     if (!matrix(dense, "lm_head.weight") || !matrix(embed, "model.embed_tokens.weight")) {
-        std::fprintf(stderr, "expected the target's head and embedding weights in HEAD and optional EMBED\n");
+        basalt::log::error("hy4flash_dfly_real", "expected the target's head and embedding weights in HEAD and optional EMBED");
         return 1;
     }
     DflyWeights w;
