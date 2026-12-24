@@ -200,11 +200,16 @@ and conversation without changing the output distribution; seeded and greedy run
 window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
-`--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
-`--spec 0` turns it off. Each
-drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`. If this ranking is missing or invalid, the memory planner and loader both
-use all 128 experts per stage. That can take several GiB more VRAM. Check the count on the startup line.
+`--spec N` caps the verification window. The default is 8 rows, or 6 with `--suffix-draft 0` (the last accepted token
+and the whole block). `--spec 0` turns drafting off.
+
+Each stage keeps its 32 most routed experts by default. Use `--draft-experts 64` or `--draft-experts 96` to keep more.
+Both `--draft-experts 128` and `--draft-experts 0` keep all 128.
+
+Keep `data/profiles/deepseek41-dspark-3x128.prof` beside the installation's other profiles. If this file is missing or
+empty, startup and `--gpu-plan` report the missing profile. If the file is nonempty but the ranking cannot be parsed,
+the planner and loader use all 128 experts per stage. This can take several GiB more VRAM. Check the startup line for
+the number actually loaded.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
