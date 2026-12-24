@@ -716,7 +716,16 @@ bool i8_dispatch_check(int active_sms) {
         const int out32_bm = sms <= 64 ? 32 : 0;
         const int out32_st = sms <= 64 ? 4 : 0;
         ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 32, 2048, 0, x16, sms), out32_bm, out32_bm, out32_st);
-        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 64, 2048, 0, x16, sms), 32, 32, 4);
+        for (bool discrete : {false, true}) {
+            for (int t : {63, 64, 65, 128, 224}) {
+                const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms, discrete);
+                ok = ok && p.rows_on_x == (discrete && t == 64);
+                if (t <= 64) ok = ok && eq(p, 32, 32, 4);
+            }
+        }
+        ok = ok && !basalt::kernels::dense_sk_mma_plan(4096, 64, 1024, 1024, x16, sms, true).rows_on_x;
+        ok = ok && !basalt::kernels::dense_sk_mma_plan(2048, 64, 2048, 0, x16, sms, true).rows_on_x;
+        ok = ok && eq(basalt::kernels::dense_sk_mma_plan(4096, 64, 2048, 0, x4, sms, true), 0, 0, 0);
         // A 64x64 grid covers 64, 96 or 128 SMs at these widths. Check both sides of each transition.
         for (int t : {65, 128}) {
             const auto p = basalt::kernels::dense_sk_mma_plan(4096, t, 2048, 0, x16, sms);
