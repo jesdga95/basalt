@@ -8,6 +8,7 @@ from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
+from serve.prompt_prefix_cache import PromptPrefixCache
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
@@ -330,10 +331,38 @@ class ServicePrompt:
                   f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
-        if images:
-            ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
-        return ids
+        img_counts = tuple(r for r in results if isinstance(r, int)) if images else None
+        return self._encode_prompt_cached(messages, tools, kwargs, spliced, force, img_counts)
+
+    def _encode_prompt_cached(self, messages, tools, kwargs, videos=None, force=None, img_counts=None):
+        cache = getattr(self, "_prompt_prefix_cache", None)
+        if cache is None:
+            cache = PromptPrefixCache(max_entries=8)
+            self._prompt_prefix_cache = cache
+        kwargs = self.thinking_kwargs(kwargs)
+        prompt, plain, cuts = self.render_text(messages, tools, kwargs)
+        if videos is not None:
+            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
+        tail_ids = ()
+        if force and kwargs.get("enable_thinking", True) is False:
+            tail_ids = tuple(self.tok.encode(self.dialect.nothink_lead + force, parse_special=True))
+        img_spec = None
+        if img_counts is not None:
+            pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
+            start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
+            literal = tuple(self.tok.encode(self.dialect.image_pad, parse_special=False))
+            img_spec = (pad, start, literal)
+        return cache.encode(
+            self.tok,
+            prompt,
+            plain,
+            cuts,
+            tail_ids=tail_ids,
+            img_counts=img_counts,
+            img_spec=img_spec,
+            expand_fn=lambda p, cnt: self.dialect.image_ids(self.tok, p, cnt),
+            refuse_fn=_refuse_images,
+        )
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
@@ -527,37 +556,44 @@ class ServicePrompt:
 
     def _encode_items(self, media, images, videos, image_access):
         # before the fifo: a slow source must not hold the turn
-        read = iter(self.vision.read(images, image_access)) if images else iter(())
-        datas, video_bytes = [], 0
-        for item in media:
-            if item["type"] == "image":
-                datas.append(next(read))
-            else:
-                data = self.vision.read_video(item["source"], image_access)
-                video_bytes += len(data)
-                if video_bytes > VIDEO_REQUEST_BYTES:
-                    raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
-                datas.append(data)
-        held = sum(len(d) for d in {id(d): d for d in datas}.values())
-        with self.images_lock:
-            if self.images_waiting + held > IMAGE_WAITING_BYTES:
-                raise ModelBusy("too many images are waiting to be encoded; try again shortly")
-            self.images_waiting += held
+        hlocal = getattr(self.vision, "_hash_local", None)
+        if hlocal is not None:
+            hlocal.memo = {}
         try:
-            # encode under the fifo: the encoder and a running engine must not use the GPU together
-            with self.fifo:
-                if getattr(self.vision, "in_engine", False) or self._vision_down():
-                    self.ensure_loaded()
-                started = time.monotonic()
-                if not videos:
-                    self.embeddings.path, results = self.vision.encode(datas)
+            read = iter(self.vision.read(images, image_access)) if images else iter(())
+            datas, video_bytes = [], 0
+            for item in media:
+                if item["type"] == "image":
+                    datas.append(next(read))
                 else:
-                    jobs = [(item["type"], data, None if item["type"] == "image" else
-                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
-                            for item, data in zip(media, datas)]
-                    self.embeddings.path, results = self.vision.encode_media(jobs)
-                ms = (time.monotonic() - started) * 1000
-        finally:
+                    data = self.vision.read_video(item["source"], image_access)
+                    video_bytes += len(data)
+                    if video_bytes > VIDEO_REQUEST_BYTES:
+                        raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
+                    datas.append(data)
+            held = sum(len(d) for d in {id(d): d for d in datas}.values())
             with self.images_lock:
-                self.images_waiting -= held
-        return results, ms
+                if self.images_waiting + held > IMAGE_WAITING_BYTES:
+                    raise ModelBusy("too many images are waiting to be encoded; try again shortly")
+                self.images_waiting += held
+            try:
+                # encode under the fifo: the encoder and a running engine must not use the GPU together
+                with self.fifo:
+                    if getattr(self.vision, "in_engine", False) or self._vision_down():
+                        self.ensure_loaded()
+                    started = time.monotonic()
+                    if not videos:
+                        self.embeddings.path, results = self.vision.encode(datas)
+                    else:
+                        jobs = [(item["type"], data, None if item["type"] == "image" else
+                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                                for item, data in zip(media, datas)]
+                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                    ms = (time.monotonic() - started) * 1000
+            finally:
+                with self.images_lock:
+                    self.images_waiting -= held
+            return results, ms
+        finally:
+            if hlocal is not None:
+                hlocal.memo = None
