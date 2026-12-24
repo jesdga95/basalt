@@ -110,7 +110,7 @@ public:
             basalt::log::error("basalt deepseek41", "--ple-row-cache must fit an unsigned 32-bit row count");
             return 2;
         }
-        if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
+        if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % (std::getenv("LAB_ROW_COST") != nullptr ? 8 : 32) != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
         }

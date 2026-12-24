@@ -141,7 +141,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
-            const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
+            const bool direct = (b.slack || (at == lo && stop == hi)) && (reinterpret_cast<uintptr_t>(dst - (lo - at)) % kAlign) == 0;
             pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
             ++progress[i].pending;
         }
@@ -163,7 +163,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         while (next < pieces_.size()) {
             const size_t i = next++;
             const Piece& pc = pieces_[i];
-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+            uint8_t* into = pc.direct ? pc.dst - pc.skip : stage_ + (size_t) buf * kStage;
             if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
                 piece_of[buf] = (int) i;
                 active[buf] = true;

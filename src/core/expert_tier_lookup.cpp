@@ -548,7 +548,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         read_index_[i] = read;
         read_experts_[read] = e;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          place_ptr(layer, slot), &read_states_[read]});
+                          place_ptr(layer, slot, e), &read_states_[read], slack_ > 0});
         reading[i] = true;
     }
     if (n_early_ > 0 && core::LabQueueReads::beside() >= 0) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
@@ -764,7 +764,8 @@ bool ExpertTier::early(int layer, int e, const int32_t* busy, int n_busy) {
     if (slot < 0) return false;
     to->layer = layer, to->expert = e, to->slot = slot;
     to->job.off = blob_off_at(layer, e), to->job.bytes = blob_bytes_at(layer, e);
-    to->job.dst = place_ptr(layer, slot);
+    to->job.dst = place_ptr(layer, slot, e);
+    to->job.slack = slack_ > 0;
     named_[base + e] = 1;
     stamp_[base + e] = tick_;
     ++early_reads_;
@@ -815,7 +816,7 @@ uint8_t* ExpertTier::heat_take(int layer, int in, int out) {
     ram_idx_[base + out] = -1;
     ram_idx_[base + in] = slot;
     ++heated_;
-    return place_ptr(layer, slot);
+    return place_ptr(layer, slot, in);
 }
 
 void ExpertTier::heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const {
@@ -906,7 +907,8 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
         if (slot < 0) return;
         to->layer = layer, to->expert = e, to->slot = slot;
         to->job.off = blob_off_at(layer, e), to->job.bytes = blob_bytes_at(layer, e);
-        to->job.dst = place_ptr(layer, slot);
+        to->job.dst = place_ptr(layer, slot, e);
+        to->job.slack = slack_ > 0;
         later_reads_->push(&to->job);
     }
 }

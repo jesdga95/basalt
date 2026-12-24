@@ -276,7 +276,7 @@ public:
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
-        if (max_window() < 2 || ppl != nullptr) return true;
+        if (max_window() < 2 || (ppl != nullptr && req_ppl_force == 0)) return true;   // lab: a fixed text is drafted on as well (ppl_force)
         if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
         if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.

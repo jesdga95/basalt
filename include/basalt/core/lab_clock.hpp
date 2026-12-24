@@ -49,4 +49,17 @@ struct Clock {
     }
 };
 
+/// Where a prompt's time goes on the host, summed over its layers; said and cleared by the "lab prompt" line.
+struct PromptClock {
+    using C = std::chrono::steady_clock;
+    double ids = 0, stage = 0, read = 0, mb = 0;   // ms waiting for a layer's routing (its attention, and all before it), for a stage's copies, for the drive
+    long blobs = 0, groups = 0, used = 0, layers = 0, ahead = 0, ahead_used = 0;
+    static PromptClock& get() { static PromptClock c; return c; }
+    static void lap(double& to, C::time_point& t) {
+        const auto now = C::now();
+        to += std::chrono::duration<double, std::milli>(now - t).count();
+        t = now;
+    }
+};
+
 }  // namespace basalt::lab

@@ -1001,7 +1001,7 @@ uint64_t ExpertTier::blob_off_at(int layer, int e) const {
 uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
         return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
-    return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e]);
+    return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e], e);
 }
 
 }  // namespace basalt::core

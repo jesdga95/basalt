@@ -679,6 +679,10 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
 }
 
 void PrefillFfnImpl::stop_prefetch() {
+    if (next_reads_) {   // lab: reads that nobody waited for must not write into a ring that has another use
+        if (copy_) (void) cudaStreamSynchronize(copy_);
+        next_end();
+    }
     if (pf_th_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(pf_mu_);

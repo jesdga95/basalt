@@ -211,12 +211,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_queued_ = true;
     // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
     ram_allocations_.resize((size_t) n_layers_);
+    slack_ = std::getenv("LAB_LAND") != nullptr && homes_.main == 0 && homes_.file > 0 && peers_.empty() && !any_per_expert() ? 4096 : 0;
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : ram_stride(l) * (uint64_t) (cover_ + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
@@ -231,7 +232,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : ram_stride(l) * (uint64_t) (cover_ + 1);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -569,7 +570,7 @@ bool ExpertTier::spread(std::string& err) {
                 const int32_t e = want[i], v = free_e[i], place = ram_idx_[base + v];
                 ram_idx_[base + v] = -1;
                 ram_idx_[base + e] = place;
-                b.push_back({blob_off_at(l, e), blob_bytes_at(l, e), ram_[(size_t) l] + (size_t) place * s_.layers[(size_t) l].blob_bytes, nullptr});
+                b.push_back({blob_off_at(l, e), blob_bytes_at(l, e), place_ptr(l, place, e), nullptr, slack_ > 0});
             }
             if (b.empty()) return false;
             reads_.start(b);

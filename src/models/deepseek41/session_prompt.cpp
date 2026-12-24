@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
+#include "basalt/core/lab_clock.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -23,7 +24,12 @@ struct LabLaps {
         }
         at = std::chrono::steady_clock::now();
     }
-    void say(int n) const { basalt::log::info("basalt deepseek41", "lab prompt of %d tokens, ms: %s", n, text.c_str()); }
+    void say(int n) const {
+        lab::PromptClock& c = lab::PromptClock::get();
+        basalt::log::info("basalt deepseek41", "lab prompt of %d tokens, ms: %s; of it waiting for the routing %.0f, for a stage %.0f, for the drive %.0f (%ld of %ld experts, %.1f GB at %.2f GB/s; read ahead %ld, used %ld)", n, text.c_str(),
+                          c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.read > 0 ? c.mb / c.read : 0.0, c.ahead, c.ahead_used);
+        c = {};
+    }
 };
 
 // lab: LAB_PROMPT_TIGHT=MiB: a prompt's workspaces hold its own rows instead of the next power of two, and this much stays free beside
@@ -411,7 +417,7 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens)), tokens) + ((uint64_t) (lab_tight() + 48) << 20);
+    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens)), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // the desktop on the first card takes 50 to 150 MiB more at times: a pass cut in two costs far more
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
 

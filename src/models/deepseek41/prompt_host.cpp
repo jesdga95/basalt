@@ -10,6 +10,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -68,7 +69,9 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
         all_stq = all_stq && is_stq;
     }
-    const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
+    if (std::getenv("LAB_NEXT") != nullptr) slot = (slot + 4095) / 4096 * 4096 + 4096;   // lab: room to lay an expert as it lies in the file
+    stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
+    if (!all_stq && std::getenv("LAB_NEXT") != nullptr) stage_cap = 4;   // lab: the experts come through the ring, the stages only take what finds no place there
     // The CPU takes at most as many rows as there are pinned experts. Each distinct input serves at least one row.
     share_rows = std::min(g.n_expert, prefillp::kShareRows);
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {

@@ -364,6 +364,7 @@ public:
     /// the experts that have the most of it while the prompt reads them from the file anyway, so that the reply finds them. 0: off.
     static double prompt_heat();
     void heat_add(int layer, const int32_t* ids, int n_tokens, int k);
+    float heat_of(int layer, int e) const { return heat_.empty() ? 0.0f : heat_[(size_t) layer * n_expert_ + e]; }
     /// The exchange that is worth it: `in` are file experts, `out` as many RAM experts with less heat that make room (one a card
     /// holds as well first), the hottest and the coldest first.
     void heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
@@ -850,9 +851,16 @@ private:
     /// lab: LAB_POOL=1: the layers share the RAM places, so that a layer with more need holds more experts; the one that was used longest
     /// ago in any layer leaves. A place is then `span_` * the layer whose span holds it + its slot there (0: each layer has its own).
     int32_t span_ = 0;
-    uint8_t* place_ptr(int layer, int32_t place) const {
+    /// lab: LAB_LAND=1: a RAM place has 4 KB more, and an expert lies in it at the same distance from a 4 KB border as in the file: the drive
+    /// writes it there itself, without the copy out of a buffer that every read needed (an expert is 1687.5 blocks of 4 KB)
+    uint64_t slack_ = 0;
+    uint64_t ram_stride(int layer) const {
+        const uint64_t b = s_.layers[(size_t) layer].blob_bytes;
+        return slack_ > 0 ? (b + slack_ - 1) / slack_ * slack_ + slack_ : b;
+    }
+    uint8_t* place_ptr(int layer, int32_t place, int e) const {
         const int home = span_ > 0 ? place / span_ : layer;
-        return ram_[(size_t) home] + (size_t) (span_ > 0 ? place % span_ : place) * (size_t) s_.layers[(size_t) home].blob_bytes;
+        return ram_[(size_t) home] + (size_t) (span_ > 0 ? place % span_ : place) * (size_t) ram_stride(home) + (slack_ > 0 ? (size_t) (blob_off_at(layer, e) % slack_) : 0);
     }
     void pool_open();
     /// A RAM place for an expert of `layer`: a vacant one or its victim's, never one of `busy` or the source of a copy on its way; -1: none.

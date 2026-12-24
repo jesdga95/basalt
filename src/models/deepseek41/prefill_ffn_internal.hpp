@@ -11,6 +11,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/lab_queue_reads.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
@@ -292,6 +293,27 @@ private:
     // nor empties it, and the CPU stays free for the experts in RAM.
     core::FileReads blob_reads_;
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
+    // lab: LAB_NEXT=N: a layer's experts from the file go into the ring one after the other, as fast as its places are free again, so the drive
+    // always has a full queue (before: 32 at a time, each time to the last piece). Behind them, up to N experts that the next layer will
+    // probably ask for (those the prompts before used most), read while the cards end this layer and run the next one's attention. Once the
+    // next layer's routing is known, what it does not need and is not begun is dropped
+    struct Next {
+        core::LabQueueReads::Job job;
+        int layer = -1, expert = -1;   // whose bytes it holds or waits for
+        int drain = -1;                // the stage whose copies to the card still read it
+    };
+    std::vector<std::unique_ptr<Next>> next_;   // [ring piece]
+    std::unique_ptr<core::LabQueueReads> next_reads_;
+    std::vector<int> need_, guess_;             // this layer's experts from the file in the products' order; the next layer's likeliest
+    size_t need_at_ = 0, guess_at_ = 0;
+    int need_layer_ = -1;
+    bool next_open();
+    void next_routed(int il, const std::vector<std::vector<int32_t>>& by);
+    void next_need(int il, const std::vector<int>& used);
+    void next_pump();
+    void next_free(int stage) { for (auto& n : next_) if (n->drain == stage) n->drain = -1; }
+    int next_piece(int il, int e) const;
+    void next_end();
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
     std::vector<const uint8_t*> primed_;
