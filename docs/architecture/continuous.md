@@ -183,7 +183,7 @@ hold every expert, and the prompt can keep its buffers in its own memory. A part
 one-part behavior.
 
 A model that declares `adaptive_drafting()` weighs whole drafted rounds against plain rounds from their measured tokens/ms.
-No built-in model enables it by default while the benchmark evidence is unsettled; a model opts in by declaring it.
+No built-in model enables it by default: it stays an opt-in hook until a model's measured runs show a consistent gain without a slowdown in the fixed-policy control.
 `SpecPolicy` keeps a small state per slot-count class (2 through 15 each their own; 16 and more share the last class):
 `DRAFTED_STABLE`, `PLAIN_STABLE`, and `DRAFT_RECOVERY` on the switch from plain to drafted. A round without drafts keeps
 one row a slot and launches no drafter. The first recovery rounds rebuild the drafter's chain and lose temporary
