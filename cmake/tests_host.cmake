@@ -608,6 +608,14 @@ basalt_embed_manifest(park_prompt_drain_order_test)
 basalt_cpu_test(NAME park_prompt_drain_order_test COMMAND park_prompt_drain_order_test)
 set_tests_properties(park_prompt_drain_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
+# Thread-safe SM count cache: concurrent first use, retry after failed query, and ordinal bounds. No GPU.
+add_executable(sm_count_cache_test tests/kernels/sm_count_cache_test.cpp)
+target_include_directories(sm_count_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
+target_link_libraries(sm_count_cache_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(sm_count_cache_test)
+basalt_cpu_test(NAME sm_count_cache_test COMMAND sm_count_cache_test)
+set_tests_properties(sm_count_cache_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
