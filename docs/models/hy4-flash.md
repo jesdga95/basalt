@@ -193,6 +193,26 @@ peer stream. These process totals can overlap. The peer counter excludes work hi
 behind CPU execution and waits elsewhere in the pipeline. Removing this direct wait alone
 would save less than the time needed even for prose.
 
+#### Q6_K expert cache and VRAM reserves
+
+With the same build and workload, lowering the main and peer reserves from 768 MiB each
+to 384 and 512 MiB allowed 123 more GPU experts. The larger cache used
+`--expert-cache 3813 --vram-reserve-mib 384 --peer-reserve-mib 512`. Each row is a
+fresh process in run order. CPU share covers expert lookups across both workloads.
+
+| Main / peer experts | Conversation tokens | Conversation tok/s | Prose tok/s | CPU share | CPU GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,813 / 902 | 879 | 50.87 | 56.24 | 18.3% | 56.5 |
+| 3,731 / 861 | 1,044 | 49.50 | 55.89 | 18.7% | 55.8 |
+| 3,731 / 861 | 1,200 | 47.74 | 56.33 | 18.4% | 53.2 |
+| 3,813 / 902 | 1,200 | 53.14 | 56.43 | 18.9% | 56.2 |
+
+The larger cache averaged 52.00 versus 48.62 tok/s for conversation and 56.34 versus
+56.11 for prose. CPU share barely changed. Conversation lengths varied and the slowest
+run also had the lowest CPU batch rate, so the timing difference cannot be attributed
+to cache size alone. The first larger-cache run left only 676 MiB free on the main GPU
+after loading, compared with 1,130 MiB in the smaller-cache runs.
+
 ### Original Hy4-flash
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
