@@ -129,10 +129,11 @@ model::KvFloorAt floor_at(const Options& o, const core::ModelGeometry& g, const 
 // over the elastic tail of `kv_unbacked` with the reserve and the headroom), and the slots a prompt loan keeps
 // (Engine::lend_floor_slots: a chunk of the smallest loan's buffers and the 128 slots a loan leaves; with --prefill auto at
 // least the share a lend may take). The lowest segment start that leaves them.
-int64_t loan_cut(const Options& o, const core::ModelGeometry& g, int64_t want, int64_t slots, uint64_t slot, uint64_t kv_unbacked,
-                 int64_t reserve, int64_t headroom) {
+int64_t loan_cut(const Options& o, const core::ModelGeometry& g, int64_t want, int64_t slots,
+                 const std::vector<int64_t>& blobs, uint64_t slot, uint64_t kv_unbacked, int64_t reserve,
+                 int64_t headroom) {
     const int64_t gran = (int64_t) std::max<uint64_t>(core::vmm::granularity(), 1);
-    const uint64_t bytes = (uint64_t) slots * slot;
+    const uint64_t bytes = generate::bytes_for_slot_count(blobs, slots, slot);
     const core::ExpertCache::Segments sg =
         core::ExpertCache::segments(bytes, 0, program::kv_tail_bytes((int64_t) kv_unbacked, reserve, headroom, gran), (uint64_t) gran);
     int64_t floor = 0;
@@ -141,16 +142,31 @@ int64_t loan_cut(const Options& o, const core::ModelGeometry& g, int64_t want, i
         core::prompt_session_carve(g, want, g.n_expert_used, reinterpret_cast<void*>(uint64_t{1} << 20), ss, 0, -1);
         const uint64_t need = prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 256 : generate::explicit_loan_floor(o.prefill_chunk));
         delete[] ss.qsa_states;
-        const int64_t k = need == 0 ? 0 : (int64_t) ((need - 1) / slot + 1);
+        int64_t k = 0;
+        if (need > 0) {
+            if (blobs.empty()) {
+                k = (int64_t) ((need - 1) / slot + 1);
+            } else if (slots <= 0 || bytes == 0 || need > bytes) {
+                k = slots + 1;
+            } else {
+                uint64_t covered = 0;
+                while (k < slots && covered < need) {
+                    covered += generate::aligned_blob_bytes(blobs[(size_t) (slots - 1 - k)]);
+                    ++k;
+                }
+            }
+        }
         floor = k + generate::kLendKeepSlots;
         if (o.prefill_auto) floor = std::max<int64_t>(floor, (k * 100 + generate::kMinLendPct - 1) / generate::kMinLendPct);
         floor = std::min(floor, slots);
     }
     const int64_t total = (int64_t) sg.total, n = (int64_t) sg.off.size();
     const serve::CacheTail tail{total, [&sg, n](int64_t pos) { return sg.start_below(pos, n); },
-                                [&sg, n, slots, slot](int64_t keep) {
+                                [&sg, n, slots, slot, &blobs](int64_t keep) {
                                     const int64_t kept = sg.kept_after_shrink(keep, n);
-                                    return kept < 0 ? slots : std::min<int64_t>(slots, kept / (int64_t) slot);
+                                    return kept < 0
+                                               ? slots
+                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept, slot));
                                 }};
     return serve::lowest_cut(tail, floor);
 }
@@ -238,11 +254,25 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 // within each card's free memory past the reserve and the cut's estimates; each card's expert cache, of its own layers'
 // experts, fills what is left, and the elastic KV's tail comes out of its last slots. False with p.reason.
 bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
-                 const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want, model::MemoryPlan& p, int64_t& on_gpus_full,
-                 uint64_t adapters) {   // (`adapters`: their factors on a card, an even share of the experts')
+                 const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want,
+                 const std::vector<std::pair<int32_t, int32_t>>& profile_order, model::MemoryPlan& p,
+                 int64_t& on_gpus_full, uint64_t adapters) {   // (`adapters`: their factors on a card, an even share of the experts')
     using engine_local::LayerSplit;
     const size_t n = ask.cards.size();
     const int64_t K = g.n_expert_used;
+    const auto& lay = kernels::cpu::expert_layout();
+    const auto stage_blobs = [&](int lo, int end) {
+        std::vector<int64_t> blobs;
+        if (!profile_order.empty()) {
+            for (const auto& pr : profile_order)
+                if (pr.first >= lo && pr.first < end) blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));
+        } else {
+            for (int l = lo; l < end; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    blobs.push_back((int64_t) lay.blob_size((int32_t) l, (int32_t) e));
+        }
+        return blobs;
+    };
     // chain B's pair beside the first card's reserve (engine_run), two cards serving batches with an MTP or DFlash 2 drafter
     const bool has_split_drafter =
         (!srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2")) ||
@@ -298,9 +328,11 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         std::vector<model::KvFloorAt> at;
         for (size_t i = 0; i < p.cards.size(); ++i) {
             const int lo = cut.first[i], end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
+            const auto blobs = stage_blobs(lo, end);
             model::KvFloorAt c = floor_at(o, g, i == 0 ? draft : nullptr, floor, want, lo, end, "CUDA" + std::to_string(ask.cards[i].device));
             const int64_t cache = (int64_t) spec.room[i] - (int64_t) cut.need[i] - (int64_t) headroom;
-            c.free = (uint64_t) std::max<int64_t>(0, cache - (int64_t) ((uint64_t) (K * (end - lo)) * slot));
+            c.free = (uint64_t) std::max<int64_t>(
+                0, cache - (int64_t) generate::bytes_for_slot_count(blobs, K * (end - lo), slot));
             at.push_back(std::move(c));
         }
         p.why = model::plan_kv_floor(o.kv_floor, at, laid);
@@ -311,6 +343,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         m.reserve = keep;
         m.runtime = extra[i];
         const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
+        const auto blobs = stage_blobs(cut.first[i], end);
         // The cut estimates a layer at a time. Size the whole stage now that its range is known.
         // Slot 0 is each stage's own session, as on one card (sessions.cpp): the slots after it have state of their own.
         if (floor == 0) size_sessions(m, g, want, floor, o.serve ? std::max(o.batch - 1, 0) : 0, cut.first[i], end);
@@ -319,12 +352,12 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         p.host.pinned += (uint64_t) copies * core::session_host_bytes(g, want, cut.first[i], end);
         const int64_t mine = (int64_t) (end - cut.first[i]) * g.n_expert;
         const int64_t room = (int64_t) spec.room[i] - (int64_t) (m.weights + m.kv);
-        const int64_t slots = std::min<int64_t>(std::max<int64_t>(room, 0) / (int64_t) slot, mine);
+        const int64_t slots = std::min<int64_t>(generate::slots_within_budget(blobs, room, slot), mine);
         const uint64_t tail = m.kv_full > m.kv ? m.kv_full - m.kv : 0;
-        const int64_t left = (std::max<int64_t>(room, 0) - (int64_t) tail) / (int64_t) slot;
+        const int64_t left = generate::slots_within_budget(blobs, room - (int64_t) tail, slot);
         m.experts = slots;
         m.experts_full = std::clamp<int64_t>(left, 0, slots);
-        m.expert_bytes = (uint64_t) slots * slot;
+        m.expert_bytes = generate::bytes_for_slot_count(blobs, slots, slot);
         on_gpus_full += m.experts_full;
         const int64_t least = K * (end - cut.first[i]);
         if (p.why.empty() && left < least)
@@ -346,6 +379,7 @@ struct PlanPack {
     core::ModelGeometry g;
     std::string profile;   // the engine's expert profile for this model, when it ships one
     generate::ProfileCache cache;
+    std::vector<std::pair<int32_t, int32_t>> profile_pairs;
     std::vector<int64_t> profile_blobs;
     std::vector<uint64_t> peer_slots;   // the peer tier sizes a slot by layer, in the same profile order
     std::set<std::string> names;
@@ -393,7 +427,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         if (!key.empty() && platform::file_size(prof, prof_bytes) && prof_bytes > 0) k.profile = prof;
     }
     const std::string& profile = o.expert_profile.empty() ? k.profile : o.expert_profile;
-    if (!split && !profile.empty()) {
+    if (!profile.empty()) {
         // Use the start's ranking (model.cpp), including a saved adaptive order when it is valid.
         std::vector<std::pair<int32_t, int32_t>> pairs;
         int64_t slots = 0;
@@ -405,13 +439,14 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
             core::read_expert_profile(core::FileRange(o.expert_profile_save), g.n_layers, g.n_expert, pairs, slots, save_err);
         if (!learned && !core::read_expert_profile(core::FileRange(profile), g.n_layers, g.n_expert, pairs, slots, err))
             return refuse(err);
-        if (ask.cards.size() == 2 && o.gpus.given.size() == 2) {
+        if (!split && ask.cards.size() == 2 && o.gpus.given.size() == 2) {
             size_t at = 0, fill = 0;
             engine_local::peer_hot_share_order(pairs, o.gpus.given[1], at, fill);
         }
         const auto& layout = kernels::cpu::expert_layout();
         k.profile_blobs.reserve(pairs.size());
         for (const auto& pair : pairs) k.profile_blobs.push_back((int64_t) layout.blob_size(pair.first, pair.second));
+        k.profile_pairs = std::move(pairs);
         k.cache.reset(k.profile_blobs);
         if (ask.cards.size() > 1) {
             k.peer_slots.reserve(pairs.size());
@@ -543,6 +578,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     (void) cli::resolve_model_options(r, split);
     const int spec = o.plan_spec;
     r.spec = spec;
+    std::vector<int64_t> profile_blobs = k.profile_blobs;
+    if (profile_blobs.empty()) {
+        profile_blobs.reserve((size_t) n_experts);
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                profile_blobs.push_back((int64_t) lay.blob_size((int32_t) l, (int32_t) e));
+    }
     const auto peer_prompt = o.serve && peer && r.prefill_chunk > 0
         ? prefill::Prefill::peer_memory(g, r.prefill_chunk, ask.cards[1].device)
         : prefill::Prefill::PeerMemory{};
@@ -695,7 +737,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     int64_t on_gpus_full = 0;
     if (split) {
-        if (!split_cards(ask, o, srcs, g, draft_ptr, k.i8, c.reserve, slot, want, p, on_gpus_full, adapters.dense + adapters.experts / n_cards)) return;
+        if (!split_cards(ask, o, srcs, g, draft_ptr, k.i8, c.reserve, slot, want, k.profile_pairs, p, on_gpus_full,
+                         adapters.dense + adapters.experts / n_cards))
+            return;
     } else {
         // the RAM copy of the experts and its mapping on the card
         // the KV floor (--kv-pool), held once everything else is placed (Engine::hold_pool_floor): the conversations of every slot
@@ -708,8 +752,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             // the room the start's hold finds (pool_floor_room): its free memory above the reserve and the headroom, and the
             // cache down to the lowest segment that leaves a prompt loan its slots (lowest_cut); the cache's own size cancels
             const int64_t cache_slots = std::clamp<int64_t>(
-                (sizing_free - (int64_t) (c.reserve + sized.held() + sized.first)) / (int64_t) slot, 0, cap);
-            const int64_t cut = loan_cut(r, g, want, cache_slots, slot, (c.kv_full - c.kv) * (uint64_t) sessions,
+                generate::slots_within_budget(profile_blobs,
+                                              sizing_free - (int64_t) (c.reserve + sized.held() + sized.first), slot),
+                0, cap);
+            const int64_t cut = loan_cut(r, g, want, cache_slots, profile_blobs, slot,
+                                         (c.kv_full - c.kv) * (uint64_t) sessions,
                                          (int64_t) c.reserve, slot_windows ? (int64_t) serve::kGraphHeadroom : 0);
             fc.free = (uint64_t) std::max<int64_t>(0, sizing_free - (int64_t) (held.held() + c.reserve + headroom) - cut);
             std::vector<model::KvFloorLaid> laid;
