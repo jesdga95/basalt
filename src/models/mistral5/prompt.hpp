@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -212,6 +213,9 @@ private:
     std::vector<size_t> batch_len_;
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
+    std::vector<void*> peer_ping_;                   // 4-byte per-direct-peer device word keeping peer memory clocks awake
+    std::chrono::steady_clock::time_point last_peer_ping_{};
+    void ping_direct_peers();
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 

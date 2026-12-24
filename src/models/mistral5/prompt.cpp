@@ -67,6 +67,10 @@ PromptPath::~PromptPath() {
         cudaSetDevice(peers[c]->device());
         if (bounce_.st[c]) {
             cudaStreamSynchronize(bounce_.st[c]);
+            if (c < peer_ping_.size() && peer_ping_[c]) {
+                cudaFree(peer_ping_[c]);
+                peer_ping_[c] = nullptr;
+            }
             cudaStreamDestroy(bounce_.st[c]);
         }
         for (int b = 0; b < 2; ++b)
@@ -101,6 +105,23 @@ bool PromptPath::open_bounce(std::string& err) {
                      core::peer_copy_verified(peers[c]->device(), copy_);
     basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
                       (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
+    peer_ping_.clear();
+    for (size_t c = 0; c < peers.size(); ++c) {
+        if (!direct_[c] || !bounce_.st[c]) continue;
+        int saved = 0;
+        if (cudaGetDevice(&saved) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        void* p = nullptr;
+        if (cudaSetDevice(peers[c]->device()) == cudaSuccess && cudaMalloc(&p, 4) == cudaSuccess && p) {
+            if (peer_ping_.empty()) peer_ping_.assign(peers.size(), nullptr);
+            peer_ping_[c] = p;
+        } else {
+            (void) cudaGetLastError();
+        }
+        (void) cudaSetDevice(saved);
+    }
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
     if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -233,7 +254,30 @@ void PromptPath::use(int s) {
     w_->io = tail ? tail_io_ : pass_io_[(size_t) s];
 }
 
+void PromptPath::ping_direct_peers() {
+    core::ExpertTier* tier = m_.tier();
+    if (!tier || peer_ping_.empty() || direct_.empty() || bounce_.st.empty()) return;
+    const auto& peers = tier->peers();
+    int prev = -1;
+    bool switched = false;
+    for (size_t c = 0; c < peers.size() && c < direct_.size() && c < peer_ping_.size() && c < bounce_.st.size(); ++c) {
+        if (!direct_[c] || !peer_ping_[c] || !bounce_.st[c]) continue;
+        if (!switched) {
+            if (cudaGetDevice(&prev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            switched = true;
+        }
+        if (cudaSetDevice(peers[c]->device()) == cudaSuccess) (void) cudaMemsetAsync(peer_ping_[c], 1, 4, bounce_.st[c]);
+        (void) cudaGetLastError();
+    }
+    if (switched) (void) cudaSetDevice(prev);
+}
+
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    ping_direct_peers();
+    last_peer_ping_ = std::chrono::steady_clock::now();
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -540,6 +584,13 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 }
 
 void PromptPath::issue(int l, int rows) {
+    if (l == 0 && !peer_ping_.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_peer_ping_ >= std::chrono::milliseconds(1500)) {
+            last_peer_ping_ = now;
+            ping_direct_peers();
+        }
+    }
     const int b = l % banks_;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
