@@ -21,7 +21,8 @@
 //   against a CPU coding of the same partials bit for bit; and the BF16-output sliced all-reduce interleaved with them.
 // The two links must give the same bits (both are checked against the same reference).
 //
-// --bench: per link of the pair, µs per decode all-reduce at T 1 and 9 (graph replays), GB/s of the sliced all-reduce
+// --bench-decode: just the two-card in-place decode graph benchmark.
+// --bench: per link of the pair, µs per decode all-reduce at T 1, 8, 9, 32 and 64 (graph replays), GB/s of the sliced all-reduce
 // at 8,192 rows (each rank's bytes on the link) and of plain copies of the same bytes both ways at once (into the
 // peer's VRAM over P2P, out to and in from pinned host memory over host memory): the rate the link gives the sliced
 // all-reduce.
@@ -151,8 +152,9 @@ void both(F&& body) {
     t1.join();
 }
 
-void check_f32(Pair& p, Dev d[2], int rows, uint32_t seed, long long delay0 = 0, long long delay1 = 0) {
-    const size_t n = (size_t) rows * N;
+void check_f32(Pair& p, Dev d[2], int rows, uint32_t seed, long long delay0 = 0, long long delay1 = 0,
+               bool inplace = false, int extra = 0) {
+    const size_t n = (size_t) rows * N + extra;
     std::vector<float> h[2] = {partial(n, seed), partial(n, seed + 1)};
     for (int r = 0; r < 2; ++r) {
         d[r].ensure(r, n);
@@ -164,13 +166,13 @@ void check_f32(Pair& p, Dev d[2], int rows, uint32_t seed, long long delay0 = 0,
     both([&](int r) {
         const long long dl = r == 0 ? delay0 : delay1;
         if (dl > 0) spin_kernel<<<1, 1, 0, p.s[r]>>>(dl);
-        tp_allreduce_f32(d[r].in, d[r].out, (int) n, p.dec[r], p.s[r]);
+        tp_allreduce_f32(d[r].in, inplace ? d[r].in : d[r].out, (int) n, p.dec[r], p.s[r]);
         CK(cudaStreamSynchronize(p.s[r]));
     });
     std::vector<float> o[2] = {std::vector<float>(n), std::vector<float>(n)};
     for (int r = 0; r < 2; ++r) {
         CK(cudaSetDevice(g_dev[r]));
-        CK(cudaMemcpy(o[r].data(), d[r].out, n * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(o[r].data(), inplace ? d[r].in : d[r].out, n * 4, cudaMemcpyDeviceToHost));
     }
     size_t bad = 0, diff = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -534,10 +536,15 @@ void check_sp(Pair& p, Dev d[2], int rows, bool reduce, uint32_t seed) {
 
 // the distributed LM head over the decode pair: rank 1 pushes greedy keys (keep 1), per-slice top-k (keep 8) or its
 // full logits (keep 0); rank 0 merges.  Contiguous halves (rank 1's ids from r0) or striped 128-row blocks.
-void check_head(Pair& p, int T, int keep, bool striped, uint32_t seed) {
+void check_head(Pair& p, int T, int keep, bool striped, uint32_t seed, int winner = -1) {
     const int V = 8192, r0 = striped ? V / 2 : 4352, r1 = V - r0;
     const auto gid = [&](int rank, int c) { return striped ? (int) tp_head_stripe_id(rank, c) : rank * r0 + c; };
     std::vector<float> y0 = partial((size_t) T * r0, seed), y1 = partial((size_t) T * r1, seed + 1);
+    if (winner >= 0) {
+        const int sub = winner % TpSync::kHeadSub;
+        if (winner < TpSync::kHeadSub) y0[sub * (r0 / TpSync::kHeadSub)] = 1.e6f;
+        else y1[sub * (r1 / TpSync::kHeadSub)] = 1.e6f;
+    }
     std::vector<float> want((size_t) T * V);
     for (int t = 0; t < T; ++t) {
         for (int c = 0; c < r0; ++c) want[(size_t) t * V + gid(0, c)] = y0[(size_t) t * r0 + c];
@@ -710,7 +717,119 @@ double plain_copy_us(const Pair& p, size_t bytes) {
     return best;
 }
 
-void run_link(TpLink link, const char* name, bool bench) {
+void bench_decode(Pair& p, Dev d[2]) {
+    for (int rows : {1, 8, 9, 32, 64}) {
+        const int n = rows * N;
+        for (int r = 0; r < 2; ++r) d[r].ensure(r, (size_t) n);
+        cudaGraphExec_t ge[2] = {nullptr, nullptr};
+        for (int r = 0; r < 2; ++r) {
+            CK(cudaSetDevice(g_dev[r]));
+            std::vector<float> start(n, r ? -1.f : 1.f);
+            CK(cudaMemcpyAsync(d[r].in, start.data(), n * sizeof(float), cudaMemcpyHostToDevice, p.s[r]));
+            CK(cudaStreamSynchronize(p.s[r]));
+            cudaGraph_t g;
+            CK(cudaStreamBeginCapture(p.s[r], cudaStreamCaptureModeThreadLocal));
+            for (int k = 0; k < 100; ++k) tp_allreduce_f32(d[r].in, d[r].in, n, p.dec[r], p.s[r]);
+            CK(cudaStreamEndCapture(p.s[r], &g));
+            CK(cudaGraphInstantiate(&ge[r], g, 0));
+            CK(cudaGraphDestroy(g));
+        }
+        double best = 1e30;
+        for (int rep = 0; rep < 5; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < 2; ++r) {
+                CK(cudaSetDevice(g_dev[r]));
+                CK(cudaGraphLaunch(ge[r], p.s[r]));
+            }
+            for (int r = 0; r < 2; ++r) {
+                CK(cudaSetDevice(g_dev[r]));
+                CK(cudaStreamSynchronize(p.s[r]));
+            }
+            best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 100);
+        }
+        for (int r = 0; r < 2; ++r) {
+            CK(cudaSetDevice(g_dev[r]));
+            CK(cudaGraphExecDestroy(ge[r]));
+            std::vector<float> sum(n);
+            CK(cudaMemcpy(sum.data(), d[r].in, n * sizeof(float), cudaMemcpyDeviceToHost));
+            if (!std::all_of(sum.begin(), sum.end(), [](float v) { return v == 0.f; }))
+                fail("in-place graph sum", p.name, rows, r);
+        }
+        if (tp_sync_timed_out(p.dec[0])) fail("decode benchmark timeout", p.name, rows, 0);
+        std::printf("%s: bench decode all-reduce T=%d: %.2f us\n", p.name, rows, best);
+    }
+}
+
+void check_decode(Pair& p, Dev d[2]) {
+    const int before = fails;
+    for (int cap : {-4, 1, 2, 3, 5}) {
+        TpSync bad[2];
+        std::string err;
+        if (tp_sync_alloc(bad, g_dev[0], g_dev[1], cap, 0, p.link, err)) {
+            tp_sync_free(bad);
+            fail("accepted invalid capacity", p.name, cap, 0);
+        }
+    }
+    // Lazy loading a delay kernel while its peer spins can synchronize the
+    // entire context. Load it first, then prime both head kernels in order.
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(g_dev[r]));
+        cudaFuncAttributes attr;
+        CK(cudaFuncGetAttributes(&attr, spin_kernel));
+    }
+    check_head(p, 5, 1, false, 101);
+    for (int rows : {1, 8, 9, 64, 65}) check_f32(p, d, rows, 101 + rows, 0, 20000, true);
+    check_f32(p, d, 8, 181, 20000, 0, true, 4);
+    if (tp_sync_timed_out(p.dec[0])) fail("unexpected timeout before head", p.name, 0, 0);
+    // Force the greedy winner into each rank and slice in the concurrent T=1 case.
+    for (int j = 0; j < 2 * TpSync::kHeadSub; ++j) check_head(p, 1, 1, false, 69, j);
+    for (bool striped : {false, true})
+        for (int keep : {0, 1, 8, 64}) check_head(p, 5, keep, striped, 100 + keep);
+    if (p.link == TpLink::Host) {
+        constexpr int width = 512, rows = 3;
+        float* stage = nullptr;
+        CK(cudaHostAlloc(&stage, rows * width * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable));
+        const auto values = partial(rows * width, 37);
+        CK(cudaSetDevice(g_dev[1]));
+        CK(cudaMemcpy(d[1].in, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());
+        for (bool striped : {false, true}) {
+            both([&](int r) {
+                if (r) tp_push_logits_f32(d[r].in, stage, rows, width, width, p.dec[r], p.s[r]);
+                else tp_wait_logits(p.dec[r], p.s[r], stage, d[r].out, rows, width, width, striped);
+                CK(cudaStreamSynchronize(p.s[r]));
+            });
+            CK(cudaSetDevice(g_dev[0]));
+            std::vector<float> got(2 * rows * width);
+            CK(cudaMemcpy(got.data(), d[0].out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < rows * width; ++i) {
+                const int col = i % width;
+                const int id = striped ? tp_head_stripe_id(1, col) : width + col;
+                if (got[2 * width * (i / width) + id] != values[i]) { fail("staged logits", p.name, striped, i); break; }
+            }
+        }
+        CK(cudaFreeHost(stage));
+    }
+    for (int rows : {1, 9}) {
+        CK(cudaSetDevice(g_dev[0]));
+        const int n = rows * N;
+        CK(cudaMemsetAsync(d[0].out, 0xa5, n * sizeof(float), p.s[0]));
+        tp_sync_abort(p.dec[0]);
+        tp_allreduce_f32(d[0].in, d[0].out, n, p.dec[0], p.s[0]);
+        tp_wait_logits(p.dec[0], p.s[0], d[0].in, d[0].out, rows, N / 2, N / 2);
+        CK(cudaStreamSynchronize(p.s[0]));
+        std::vector<unsigned> out(n);
+        CK(cudaMemcpy(out.data(), d[0].out, n * sizeof(float), cudaMemcpyDeviceToHost));
+        if (!std::all_of(out.begin(), out.end(), [](unsigned v) { return v == 0xa5a5a5a5u; }))
+            fail("aborted rank consumed inbox", p.name, rows, 0);
+        std::string err;
+        if (!tp_sync_recover(p.dec, 5000, err)) { fail("decode recovery", p.name, rows, 0); return; }
+        check_f32(p, d, rows, 200 + rows, 0, 0, true);
+    }
+    std::printf("%s: in-place, distributed head, abort and reuse %s\n", p.name, before == fails ? "ok" : "FAILED");
+}
+
+void run_link(TpLink link, const char* name, bool bench, bool decode_only = false, bool quick = false) {
     Pair p;
     p.name = name;
     std::string err;
@@ -720,6 +839,13 @@ void run_link(TpLink link, const char* name, bool bench) {
         return;
     }
     Dev d[2];
+    if (!decode_only) check_decode(p, d);
+    if (decode_only || quick) {
+        if (decode_only) bench_decode(p, d);
+        for (int r = 0; r < 2; ++r) d[r].release(r);
+        p.close();
+        return;
+    }
     const int f0 = fails;
     for (int rows : {1, 2, 3, 9, 16, 17, 64, 65, 200})   // 65 and 200 rows: past the 64-row inbox, in pieces
         check_f32(p, d, rows, 100u + (uint32_t) rows);
@@ -780,38 +906,7 @@ void run_link(TpLink link, const char* name, bool bench) {
     }
     std::printf("%s: abort and reset %s\n", p.name, fails == f2 ? "ok" : "FAILED");
     if (bench) {
-        for (int rows : {1, 9}) {
-            const int n = rows * N;
-            for (int r = 0; r < 2; ++r) d[r].ensure(r, (size_t) n);
-            cudaGraphExec_t ge[2] = {nullptr, nullptr};
-            for (int r = 0; r < 2; ++r) {
-                CK(cudaSetDevice(g_dev[r]));
-                cudaGraph_t g;
-                CK(cudaStreamBeginCapture(p.s[r], cudaStreamCaptureModeThreadLocal));
-                for (int k = 0; k < 100; ++k) tp_allreduce_f32(d[r].in, d[r].out, n, p.dec[r], p.s[r]);
-                CK(cudaStreamEndCapture(p.s[r], &g));
-                CK(cudaGraphInstantiate(&ge[r], g, 0));
-                CK(cudaGraphDestroy(g));
-            }
-            double best = 1e30;
-            for (int rep = 0; rep < 5; ++rep) {
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int r = 0; r < 2; ++r) {
-                    CK(cudaSetDevice(g_dev[r]));
-                    CK(cudaGraphLaunch(ge[r], p.s[r]));
-                }
-                for (int r = 0; r < 2; ++r) {
-                    CK(cudaSetDevice(g_dev[r]));
-                    CK(cudaStreamSynchronize(p.s[r]));
-                }
-                best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 100);
-            }
-            for (int r = 0; r < 2; ++r) {
-                CK(cudaSetDevice(g_dev[r]));
-                CK(cudaGraphExecDestroy(ge[r]));
-            }
-            std::printf("%s: bench decode all-reduce T=%d: %.2f us\n", p.name, rows, best);
-        }
+        bench_decode(p, d);
         const int rows = 8192;
         double best = 1e30;
         for (int rep = 0; rep < 5; ++rep) {
@@ -848,16 +943,19 @@ int main(int argc, char** argv) {
         std::printf("tp_allreduce_parity: needs a CUDA device; skipped\n");
         return 77;
     }
+    const bool decode_only = argc > 1 && std::strcmp(argv[1], "--bench-decode") == 0;
+    const bool quick = argc > 1 && std::strcmp(argv[1], "--decode") == 0;
+    if (decode_only && count < 2) return 77;
     g_dev[0] = g_dev[1] = 0;
-    run_link(TpLink::P2P, "VRAM mailboxes, one card", false);
+    if (!decode_only) run_link(TpLink::P2P, "VRAM mailboxes, one card", false, false, quick);
     if (count < 2) {
         std::printf("tp_allreduce_parity: one CUDA device, the pair's links not run\n");
     } else {
         g_dev[1] = 1;
         std::string err;
         TpLink l;
-        run_link(TpLink::Host, tp_link_name(TpLink::Host), bench);
-        if (tp_link_choose(0, 1, "p2p", l, err)) run_link(TpLink::P2P, tp_link_name(TpLink::P2P), bench);
+        run_link(TpLink::Host, tp_link_name(TpLink::Host), bench, decode_only, quick);
+        if (tp_link_choose(0, 1, "p2p", l, err)) run_link(TpLink::P2P, tp_link_name(TpLink::P2P), bench, decode_only, quick);
         else std::printf("p2p: not available (%s)\n", err.c_str());
     }
     std::printf("tp_allreduce_parity: %s\n", fails ? "FAILED" : "ok");

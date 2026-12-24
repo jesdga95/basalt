@@ -222,6 +222,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
             if (!h) {
                 undo();
                 if (!unusable_) unusable_ = !out_of_memory_;
+                if (unusable_) release_mappings();
                 err = out_of_memory_ ? "out of host memory for the array" : "the array's new backing could not be mapped";
                 return false;
             }
@@ -237,6 +238,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
                 p.reset();
                 undo();
                 unusable_ = true;   // a failed map may leave the range in an unknown state
+                release_mappings();
                 err = "the array's new backing could not be mapped";
                 return false;
             }
@@ -247,6 +249,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
     if (!host_vmm_ && !vmm::set_access(base_ + start, n, false)) {
         undo();
         unusable_ = true;
+        release_mappings();
         err = "the array's new backing access could not be set";
         return false;
     }
@@ -288,6 +291,32 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
     backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);
     if (extents_.empty()) reservoir_ = nullptr;
     recompute_read_only_end();
+}
+
+void ElasticArray::release_mappings() {
+    if (plain_ || !base_) return;
+    if (!extents_.empty()) {
+        const OnDevice on_device(device_);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            unusable_ = true;
+            return;
+        }
+        std::vector<Extent> kept;
+        for (Extent& e : extents_) {
+            if (!e.page) continue;
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+                unusable_ = true;
+                kept.push_back(std::move(e));
+                continue;
+            }
+            e.page.reset();
+        }
+        extents_ = std::move(kept);
+    }
+    backed_ = 0;
+    read_only_end_ = 0;
+    if (extents_.empty()) reservoir_ = nullptr;
 }
 
 uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_bytes, std::string& err) {
@@ -350,15 +379,15 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
                 continue;
             }
             if (!vmm::unmap_only(base_ + off, gran_)) {
-                rollback();
                 unusable_ = true;
+                release_mappings();
                 err = "cannot unmap destination page for prefix sharing";
                 return 0;
             }
             Extent prev = std::move(de);
             if (!vmm::map_only(base_ + off, gran_, se.page->handle)) {
-                if (!restore(de, prev)) unusable_ = true;
-                rollback();
+                unusable_ = true;
+                release_mappings();
                 err = "cannot map shared prefix page";
                 return 0;
             }
@@ -367,7 +396,8 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
             dst_need_ro = true;
         } else {
             if (!vmm::map_only(base_ + off, gran_, se.page->handle)) {
-                rollback();
+                unusable_ = true;
+                release_mappings();
                 err = "cannot map shared prefix page";
                 return 0;
             }
@@ -377,7 +407,8 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
         }
     }
     if (dst_need_ro && !vmm::set_access(base_, share_bytes, true)) {
-        rollback();
+        unusable_ = true;
+        release_mappings();
         err = "cannot mark shared destination pages read-only";
         return 0;
     }
@@ -387,6 +418,9 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
     if (src_need_ro) {
         if (!vmm::set_access(src.base_, share_bytes, true)) {
             rollback();
+            if (unusable_) release_mappings();
+            src.unusable_ = true;
+            src.release_mappings();
             err = "cannot mark source prefix pages read-only";
             return 0;
         }
@@ -432,17 +466,22 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
         }
     } tmp_guard{tmp_va, gran_};
     uint64_t flip_off = 0, flip_bytes = 0;
+    std::vector<size_t> flip_idx;
     const auto flush_flips = [&] {
         if (flip_bytes == 0) return true;
         if (!vmm::set_access(base_ + flip_off, flip_bytes, false)) {
             unusable_ = true;
+            release_mappings();
             err = "cannot restore write access on unshared prefix page";
             return false;
         }
+        for (const size_t idx : flip_idx) extents_[idx].read_only = false;
+        flip_idx.clear();
         flip_bytes = 0;
         return true;
     };
-    for (Extent& e : extents_) {
+    for (size_t ei = 0; ei < extents_.size(); ++ei) {
+        Extent& e = extents_[ei];
         if (e.off + e.bytes <= offset || !e.read_only) {
             if (!flush_flips()) return false;
             continue;
@@ -454,7 +493,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
                 flip_off = e.off;
             }
             flip_bytes += e.bytes;
-            e.read_only = false;
+            flip_idx.push_back(ei);
             continue;
         }
         if (!flush_flips()) return false;
@@ -479,6 +518,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             np->stranded = np;
             tmp_va = nullptr;   // the scratch reservation may still be mapped
             unusable_ = true;
+            release_mappings();
             err = "cannot retire copy-on-write scratch page";
             return false;
         }
@@ -488,18 +528,21 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
         }
         if (!vmm::unmap_only(base_ + e.off, gran_)) {
             unusable_ = true;
+            release_mappings();
             err = "cannot unmap shared prefix page";
             return false;
         }
         e.page.reset();
         if (!vmm::map_only(base_ + e.off, gran_, np->handle)) {
             unusable_ = true;
+            release_mappings();
             err = "cannot remap copy-on-write page";
             return false;
         }
         e.page = std::move(np);
         if (!vmm::set_access(base_ + e.off, gran_, false)) {
             unusable_ = true;
+            release_mappings();
             err = "cannot set copy-on-write page access";
             return false;
         }

@@ -111,7 +111,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
 - **Returning to a long document.** With one running slot, `--prompt-cache` at least 6, `--prompt-cache-root 256`
   and no configured RAM or disk cache, the server can keep a parked document through three more switches between
-  unrelated short questions. All three inputs must be single-turn text with the same small system prompt.
+  unrelated short questions. All three inputs must be single-turn text with the same adapter and short system prompt.
   The saved checkpoint must cover at least 65,536 tokens, end within 4,096 tokens of the saved conversation's end
   and be at least 16 times as long as either short history. Each short history is limited to 8,192 tokens.
   The document occupies the existing RAM slot longer, so revisiting a skipped short question can cost a reread.
@@ -236,7 +236,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
-  three identify a unique next numeric token. The model verifies every token and keeps only the matching
+  three identify a unique next numeric token. For a table with several changing fields, three completed
+  rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
+  agree with the start of any unfinished row. The model verifies every token and keeps only the matching
   prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards

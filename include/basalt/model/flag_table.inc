@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 76a8af0e4b627ed3773237992968a1a9615bd705f9706529bd33cca29d649799
+// table sha256 f1f25037cb8e1caf7442414525ce0fef63c25541f356f6707e5f74a2a5ba4a90
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -12,10 +12,8 @@
 BASALT_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(adapter, "--adapter", String, false, false, 0x603, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(checkpoint_pool_mib, "--checkpoint-pool-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(control_vector, "--control-vector", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(control_vector_layer_range, "--control-vector-layer-range", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(control_vector_scaled, "--control-vector-scaled", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_dir, "--conversation-cache-dir", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_disk_mib, "--conversation-cache-disk-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_disk_min_tokens, "--conversation-cache-disk-min-tokens", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -29,8 +27,6 @@ BASALT_FLAG(conversation_cache_park_mode, "--conversation-cache-park-mode", Choi
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_batch_check, "--diag-batch-check", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_drafter_gpu, "--diag-drafter-gpu", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
@@ -90,7 +86,7 @@ BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x7ff, 0, "", "", "basalt")
-BASALT_FLAG(mmap_experts, "--mmap-experts", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(mmap_experts, "--mmap-experts", Switch, false, false, 0x201, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(model, "--model", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, "on|off", "--more-samplers: on or off", "basalt")
 BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
@@ -116,7 +112,7 @@ BASALT_FLAG(prefill_cpu_share, "--prefill-cpu-share", F64, false, false, 0x1, 0x
 BASALT_FLAG(prefill_until, "--prefill-until", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
-BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
+BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x401, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache_root, "--prompt-cache-root", I64, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(ram_reserve_mib, "--ram-reserve-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(relaxed_drafting, "--relaxed-drafting", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")

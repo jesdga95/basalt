@@ -54,6 +54,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;
+    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;
     case Flag::diag_logits: o.diag_logits = text; break;
@@ -138,6 +139,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                           : text == "ban-latin" ? CommonOptions::ScriptFilter::ban_latin
                                                 : CommonOptions::ScriptFilter::off;
         break;
+    case Flag::adapter: {
+        std::string why;
+        if (!basalt::adapter::parse(text, o.adapters, why)) { basalt::log::error("basalt", "--adapter %s: %s", text.c_str(), why.c_str()); return 2; }
+        break;
+    }
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {
         const std::string value = args.next(row.name);
@@ -209,6 +215,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
+    case Flag::prompt_cache_every: o.prompt_cache_every = v.number; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;

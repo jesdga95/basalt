@@ -2,6 +2,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_source.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
@@ -585,6 +588,28 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return false;
     }
     ++fills_;
+    return true;
+}
+
+bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
+                                std::string& err) {
+    constexpr uint64_t kBatch = 256ull << 20;   // a batch is copied before the next pages come in and can push it out
+    const auto& lay = kernels::cpu::expert_layout();
+    for (size_t from = 0, to = 0; from < fills.size(); from = to) {
+        std::vector<platform::ViewRange> blobs, mapped;
+        for (uint64_t bytes = 0; to < fills.size() && bytes < kBatch; ++to) {
+            const int64_t layer = fills[to].first / n_expert_, expert = fills[to].first % n_expert_;
+            blobs.push_back({src.blob(layer, expert), lay.blob_size(layer, expert)});
+            if (blobs.back().p == nullptr) { err = "an expert has no host copy"; return false; }
+            if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
+            bytes += blobs.back().bytes;
+        }
+        platform::bring_in(mapped);
+        for (size_t k = from; k < to; ++k) {
+            const platform::ViewRange& b = blobs[k - from];
+            if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return false;
+        }
+    }
     return true;
 }
 

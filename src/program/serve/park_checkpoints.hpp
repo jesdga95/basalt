@@ -13,7 +13,7 @@ namespace basalt::program::serve {
 // Only replacement changes. Returning to the document still requires an exact prefix match.
 inline bool keep_parked_document(core::ConversationCache& cache, const std::vector<int32_t>& prompt,
                                  const std::vector<int32_t>& live, const std::vector<core::ConversationCheckpoint>& checks,
-                                 int64_t marker, bool cvec) {
+                                 int64_t marker, uint64_t adapter) {
     if (marker < 0 || prompt.size() > 8192 || live.size() > 8192 || checks.size() > 1 ||
         (!checks.empty() && checks.front().source != core::ConversationCheckpoint::kTurnEnd)) return false;
     const auto first = std::find(prompt.begin(), prompt.end(), marker);
@@ -27,7 +27,7 @@ inline bool keep_parked_document(core::ConversationCache& cache, const std::vect
     const size_t minimum = std::max<size_t>(65536, 16 * std::max(prompt.size(), live.size()));
     return cache.defer_untiered_park(3, [&](const core::SavedConversation& image) {
         const size_t n = image.live.ids.size();
-        if (image.cvec != cvec || !image.live.imgs.empty() || !image.stage_images.empty() ||
+        if (image.adapter != adapter || !image.live.imgs.empty() || !image.stage_images.empty() ||
             n < minimum || !one_turn(image.live.ids)) return false;
         for (const auto& c : image.checkpoints)
             if (c.source == core::ConversationCheckpoint::kTurnEnd && c.imgs.empty() &&

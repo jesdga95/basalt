@@ -43,8 +43,10 @@ int run_conv_cache_test() {
     {
         using namespace basalt::core;
         using basalt::program::serve::keep_parked_document;
+        constexpr uint64_t adapter = 0x100000001ull;
         const auto document = [](size_t length, size_t tail) {
             SavedConversation image;
+            image.adapter = adapter;
             image.live.ids = {1, 3};
             image.live.ids.resize(length + tail, 7);
             image.checkpoints.emplace_back().ids.assign(image.live.ids.begin(), image.live.ids.begin() + length);
@@ -55,7 +57,9 @@ int run_conv_cache_test() {
         const size_t bytes = cache.bytes();
         std::vector<int32_t> prompt{1, 3, 4}, live{1, 3, 5};
         std::vector<ConversationCheckpoint> checks(1);
-        const auto keep = [&] { return keep_parked_document(cache, prompt, live, checks, 3, true); };
+        const auto keep = [&] { return keep_parked_document(cache, prompt, live, checks, 3, adapter); };
+        check(!keep_parked_document(cache, prompt, live, checks, 3, 1),
+              "different adapter IDs with the same low bits do not defer replacement");
         checks[0].source = ConversationCheckpoint::kRoot;
         check(!keep(), "a short history with its own root keeps the normal replacement order");
         checks[0].source = ConversationCheckpoint::kTurnEnd;
@@ -75,10 +79,10 @@ int run_conv_cache_test() {
               "one parked image survives three eligible replacements without a new allocation");
         auto next = document(65536, 1).live.ids;
         next.back() = 6;
-        check(cache.best(next, {}, true).tokens == 65536 && !cache.best(next, {}, false).tokens,
-              "the document resumes only with the same control vector");
+        check(cache.best(next, {}, adapter).tokens == 65536 && !cache.best(next, {}, 1).tokens,
+              "the document resumes only with the same adapter");
         next[65535] = 8;
-        check(!cache.best(next, {}, true).tokens, "an edit to the final saved token still misses");
+        check(!cache.best(next, {}, adapter).tokens, "an edit to the final saved token still misses");
         check(cache.drop_untiered_park() && !keep(), "ordinary eviction can release the retained image");
         cache.put_slot(document(65535, 1), 1);
         prompt.resize(3);
@@ -91,7 +95,7 @@ int run_conv_cache_test() {
         check(!keep(), "disk-backed slots keep normal replacement");
         ConversationCache tier(4u << 20, 1);
         tier.put_slot(document(65536, 1), 1);
-        check(tier.slot_size() == 1 && !keep_parked_document(tier, prompt, live, checks, 3, true),
+        check(tier.slot_size() == 1 && !keep_parked_document(tier, prompt, live, checks, 3, adapter),
               "a budgeted RAM cache keeps normal replacement");
     }
     {
@@ -146,7 +150,7 @@ int run_conv_cache_test() {
         check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() &&
               bytes == copied.bytes() && bytes == cache.bytes(),
               "the park fits the copy budget despite spare live chain capacity");
-        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, true);
+        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, 0);
         check(!match.live && match.tokens == 2, "a parked turn still matches its continuation");
         if (cache.size()) {
             auto image = cache.take(0);

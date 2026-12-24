@@ -8,9 +8,12 @@
 //                                       just before it, and for experts fetched over the card's link, from the fetch
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/core/card_link.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 
 #include <cuda_runtime.h>
@@ -24,6 +27,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+namespace basalt::core::detail {
+void reject_peer_pair_for_test(int a, int b);
+}  // namespace basalt::core::detail
 
 namespace kg = basalt::kernels;
 
@@ -345,6 +352,108 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
         }
         cudaFreeHost(out);
     }
+
+    // Direct P2P output scatter + GPU-to-GPU completion signal into device 0 VRAM (when P2P is available).
+    {
+        auto* p2p_rows = dalloc<float>((size_t) 8 * H);
+        auto* p2p_join = dalloc<uint32_t>(16);
+        ck(cudaMemset(p2p_rows, 0, (size_t) 8 * H * sizeof(float)), "p2p rows init");
+        ck(cudaMemset(p2p_join, 0, 16 * sizeof(uint32_t)), "p2p join init");
+        if (peer.enable_p2p_output(0, p2p_rows, p2p_join)) {
+            uint32_t seq = 0;
+            bool ok = peer.p2p_output() && peer.p2p_signal();
+            std::vector<float> got((size_t) 8 * H);
+            // Resident-only share: GPU 0 waits directly on p2p_join before peer.finish().
+            {
+                constexpr int kTok = 3, kK = 2;
+                const int32_t ids[kTok * kK] = {5, 1, 0, 7, 6, 2};
+                const int32_t kind[kTok * kK] = {0, 0, 0, 0, 2, 2};
+                std::vector<float> sent((size_t) kTok * kK * H, -2.0f);
+                ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "p2p sent");
+                const uint32_t sv = ++seq;
+                ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err) && peer.raise(0, ids, kind, err, sv);
+                kg::wait_word(p2p_join, sv, s);
+                ck(cudaMemcpyAsync(got.data(), p2p_rows, (size_t) kTok * kK * H * sizeof(float), cudaMemcpyDeviceToHost, s), "p2p read");
+                ck(cudaStreamSynchronize(s), "p2p sync");
+                ok = ok && peer.finish(nullptr, err);
+                ok = ok && !std::memcmp(got.data() + (size_t) 4 * H, main_rows.data() + (size_t) 6 * H, (size_t) H * sizeof(float)) &&
+                     !std::memcmp(got.data() + (size_t) 5 * H, main_rows.data() + (size_t) 2 * H, (size_t) H * sizeof(float));
+                for (int i = 0; i < 4 * H; ++i) ok = ok && got[(size_t) i] == -2.0f;
+            }
+            // Empty share with signal_val == 0 leaves rows and p2p_join untouched.
+            {
+                constexpr int kTok = 3, kK = 2;
+                const int32_t ids[kTok * kK] = {0, 1, 2, 3, 4, 5};
+                ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err) && peer.raise(0, ids, nullptr, err, 0u) && peer.finish(nullptr, err);
+                uint32_t cur = 0;
+                ck(cudaMemcpy(&cur, p2p_join, sizeof(uint32_t), cudaMemcpyDeviceToHost), "p2p join read");
+                ok = ok && cur == seq;
+            }
+            // Resident + fetched and fetched-only shares: signal fires only after run_fetched() lands.
+            {
+                constexpr int kTok = 3, kK = 2;
+                struct Round {
+                    int32_t ids[kTok * kK], kind[kTok * kK];
+                    std::vector<int> fetch;
+                    std::vector<int> active;
+                };
+                const Round rounds[] = {
+                    {{5, 1, 0, 7, 5, 2}, {3, 2, 0, 0, 3, 2}, {5}, {0, 1, 4, 5}},
+                    {{7, 0, 1, 2, 7, 3}, {3, 0, 0, 0, 3, 3}, {7, 3}, {0, 4, 5}},
+                };
+                for (const Round& rd : rounds) {
+                    std::vector<float> sent((size_t) kTok * kK * H, -3.0f);
+                    ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "p2p sent f");
+                    const uint32_t sv = ++seq;
+                    ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+                    for (int e : rd.fetch) ok = ok && peer.fetch(e, pinned + slot * (size_t) e, L.bytes) != nullptr;
+                    ok = ok && peer.raise(0, rd.ids, rd.kind, err, sv) && peer.run_fetched(err);
+                    kg::wait_word(p2p_join, sv, s);
+                    ck(cudaMemcpyAsync(got.data(), p2p_rows, (size_t) kTok * kK * H * sizeof(float), cudaMemcpyDeviceToHost, s), "p2p read f");
+                    ck(cudaStreamSynchronize(s), "p2p sync f");
+                    ok = ok && peer.finish(nullptr, err);
+                    for (int r = 0; r < kTok * kK; ++r) {
+                        const bool act = std::find(rd.active.begin(), rd.active.end(), r) != rd.active.end();
+                        if (act)
+                            ok = ok && !std::memcmp(got.data() + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H, (size_t) H * sizeof(float));
+                        else
+                            for (int i = 0; i < H; ++i) ok = ok && got[(size_t) r * H + (size_t) i] == -3.0f;
+                    }
+                }
+            }
+            if (bench) {
+                for (int n : {1, 2, 4, 6}) {
+                    int32_t ids[8] = {}, kind[8] = {};
+                    for (int i = 0; i < n; ++i) { ids[i] = i; kind[i] = 2; }
+                    std::vector<double> us;
+                    for (int it = 0; it < 201; ++it) {
+                        const uint32_t sv = ++seq;
+                        peer.arm(Lp, h_x, 1, n, n, err);
+                        const auto tw = std::chrono::steady_clock::now();
+                        while (std::chrono::steady_clock::now() - tw < std::chrono::microseconds(100)) {
+                        }
+                        const auto t0 = std::chrono::steady_clock::now();
+                        peer.raise(0, ids, kind, err, sv);
+                        kg::wait_word(p2p_join, sv, s);
+                        ck(cudaStreamSynchronize(s), "p2p bench sync");
+                        if (it > 0) us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                        peer.finish(nullptr, err);
+                    }
+                    std::sort(us.begin(), us.end());
+                    const double med = us[us.size() / 2];
+                    std::printf("bench second card %s/%s share of %d (direct P2P + signal), plan to GPU 0 wait_word: %.1f us/call (p90 %.1f), %.1f MB read, %.0f GB/s (weights only)\n",
+                                nm(gu), nm(d), n, med, us[us.size() * 9 / 10],
+                                (double) n * (double) L.bytes / 1e6, (double) n * (double) L.bytes / (med * 1e3));
+                }
+            }
+            check(ok, "direct P2P scatter + completion signal");
+            std::printf("%-7s/%-7s direct P2P scatter + signal (held, empty, fetched): %s\n", nm(gu), nm(d),
+                        ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+        }
+        peer.close();
+        cudaFree(p2p_rows);
+        cudaFree(p2p_join);
+    }
     cudaFreeHost(stage);
     cudaFreeHost(pinned);
     for (void* p : {(void*) blobs, (void*) dx, (void*) xq, (void*) dptr, (void*) dstart, (void*) dng, (void*) ddst, (void*) dtok, (void*) scr, (void*) dout})
@@ -535,9 +644,318 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
                     ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
     }
 
+    // 3. Direct P2P output scatter + signal on mixed-rate STQ v8 (held, fetched-only, empty-with-signal)
+    {
+        auto* p2p_rows = dalloc<float>((size_t) 8 * H);
+        auto* p2p_join = dalloc<uint32_t>(16);
+        ck(cudaMemset(p2p_rows, 0, (size_t) 8 * H * sizeof(float)), "stq p2p rows init");
+        ck(cudaMemset(p2p_join, 0, 16 * sizeof(uint32_t)), "stq p2p join init");
+        if (peer.enable_p2p_output(0, p2p_rows, p2p_join)) {
+            constexpr int kTok = 3, kK = 2;
+            uint32_t seq = 0;
+            bool ok = true;
+            std::vector<float> got((size_t) kTok * kK * H);
+            struct Round {
+                int32_t ids[kTok * kK], kind[kTok * kK];
+                std::vector<int> fetch;
+                std::vector<int> active;
+            };
+            const Round rounds[] = {
+                {{5, 1, 0, 7, 5, 2}, {3, 2, 0, 0, 3, 2}, {5}, {0, 1, 4, 5}},
+                {{7, 0, 1, 2, 7, 3}, {3, 0, 0, 0, 3, 3}, {7, 3}, {0, 4, 5}},
+            };
+            for (const Round& rd : rounds) {
+                std::vector<float> sent((size_t) kTok * kK * H, -4.0f);
+                ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "stq p2p sent");
+                const uint32_t sv = ++seq;
+                ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+                for (int e : rd.fetch)
+                    ok = ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
+                ok = ok && peer.raise(0, rd.ids, rd.kind, err, sv) && peer.run_fetched(err);
+                kg::wait_word(p2p_join, sv, s);
+                ck(cudaMemcpyAsync(got.data(), p2p_rows, (size_t) kTok * kK * H * sizeof(float), cudaMemcpyDeviceToHost, s), "stq p2p read");
+                ck(cudaStreamSynchronize(s), "stq p2p sync");
+                ok = ok && peer.finish(nullptr, err);
+                for (int r = 0; r < kTok * kK; ++r) {
+                    const bool act = std::find(rd.active.begin(), rd.active.end(), r) != rd.active.end();
+                    if (act)
+                        ok = ok && !std::memcmp(got.data() + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H, (size_t) H * sizeof(float));
+                    else
+                        for (int i = 0; i < H; ++i) ok = ok && got[(size_t) r * H + (size_t) i] == -4.0f;
+                }
+            }
+            // Empty STQ share with nonzero signal_val still signals without deadlocking.
+            const int32_t ids0[kTok * kK] = {0, 1, 2, 3, 4, 5};
+            const uint32_t sv = ++seq;
+            ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err) && peer.raise(0, ids0, nullptr, err, sv);
+            kg::wait_word(p2p_join, sv, s);
+            ck(cudaStreamSynchronize(s), "stq p2p empty sync");
+            ok = ok && peer.finish(nullptr, err);
+            check(ok, "STQ v8 direct P2P scatter + signal");
+            std::printf("STQ-v8 /mixed   direct P2P scatter + signal: %s\n",
+                        ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+        }
+        peer.close();
+        cudaFree(p2p_rows);
+        cudaFree(p2p_join);
+    }
+
     cudaFreeHost(pinned);
     for (void* p : {(void*) blobs, (void*) dx, (void*) dptr, (void*) dstart, (void*) dng, (void*) ddst, (void*) dtok,
                     (void*) dvec, (void*) ddn, (void*) dgui, (void*) ddi, (void*) scr, (void*) dout})
+        cudaFree(p);
+}
+
+void deferred_to_cpu_transition(float* h_x, float* h_rows, cudaStream_t s) {
+    constexpr int kTok = 3, kK = 2, kR = kTok * kK, kExp = 6;
+    std::mt19937 rng(701);
+    const kg::NativeExpertLayout L = kg::native_expert_layout(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, H, FF);
+    const size_t slot = (L.bytes + 255) & ~size_t(255);
+    uint8_t* pinned = nullptr;
+    ck(cudaHostAlloc(&pinned, (size_t) kExp * slot, cudaHostAllocPortable), "def pinned");
+    for (int e = 0; e < kExp; ++e) {
+        auto b = random_rows(GGML_TYPE_IQ2_XXS, FF, H, 0.002f, rng);
+        auto u = random_rows(GGML_TYPE_IQ2_XXS, FF, H, 0.002f, rng);
+        auto d = random_rows(GGML_TYPE_IQ2_XXS, H, FF, 0.0005f, rng);
+        b.insert(b.end(), u.begin(), u.end());
+        b.insert(b.end(), d.begin(), d.end());
+        check(b.size() == L.bytes, "def blob bytes");
+        std::memcpy(pinned + (size_t) e * slot, b.data(), L.bytes);
+    }
+    // Distinct activations for three consecutive layers so premature staging reuse immediately corrupts outputs.
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x_l[3];
+    float* d_xl[3] = {};
+    for (int l = 0; l < 3; ++l) {
+        x_l[l].resize((size_t) kTok * H);
+        for (float& v : x_l[l]) v = nd(rng);
+        d_xl[l] = dalloc<float>((size_t) kTok * H);
+        ck(cudaMemcpy(d_xl[l], x_l[l].data(), x_l[l].size() * sizeof(float), cudaMemcpyHostToDevice), "def xl");
+    }
+    std::vector<float> cpu_row(H);
+    for (int i = 0; i < H; ++i) cpu_row[(size_t) i] = 0.25f * (float) ((i % 17) - 8);
+    float* d_x_host = nullptr;
+    ck(cudaHostGetDevicePointer((void**) &d_x_host, h_x, 0), "def d_x_host");
+
+    basalt::core::PeerExperts base_peer, p2p_peer;
+    std::string err;
+    auto open_peer = [&](basalt::core::PeerExperts& p) {
+        check(p.open_plain(1, 1, kExp, H, FF, h_rows, err), "def open_plain");
+        check(p.open_slots(std::vector<int64_t>(4, (int64_t) L.bytes), err), "def open_slots");
+        check(p.open_scratch(2, L.bytes, err), "def open_scratch");
+        for (int e = 0; e < 4; ++e) {
+            p.admit(0, e, e);
+            const basalt::core::OnDevice od(1);
+            ck(cudaMemcpy(p.slot_ptr(e), pinned + (size_t) e * slot, L.bytes, cudaMemcpyHostToDevice), "def fill");
+        }
+    };
+    open_peer(base_peer);
+    open_peer(p2p_peer);
+
+    auto* p2p_rows = dalloc<float>((size_t) kR * H);
+    auto* p2p_join = dalloc<uint32_t>(16);
+    auto* d_cap_l0 = dalloc<float>((size_t) kR * H);
+    ck(cudaMemset(p2p_join, 0, 16 * sizeof(uint32_t)), "def join zero");
+    cudaStream_t s_chk = nullptr;
+    ck(cudaStreamCreateWithFlags(&s_chk, cudaStreamNonBlocking), "def chk stream");
+
+    const int32_t ids0[kR] = {0, 1, 2, 4, 3, 5}, ids1[kR] = {2, 5, 1, 4, 0, 3}, ids2[kR] = {3, 0, 4, 2, 1, 5};
+    const int32_t k_res[kR] = {2, 2, 0, 0, 2, 0}, k_fet[kR] = {2, 0, 2, 3, 2, 3};
+    const int32_t k_cpu[kR] = {2, 0, 2, 0, 0, 2};   // rows 1,3,4 served by CPU/file-backed layer into h_rows
+    kg::NativeExpertLayout Lp = L;
+    Lp.swiglu_limit = kLimit;
+
+    if (p2p_peer.enable_p2p_output(0, p2p_rows, p2p_join)) {
+        uint32_t seq = 0;
+        bool ok = true;
+        std::vector<float> ref0((size_t) kR * H), ref1((size_t) kR * H), ref2((size_t) kR * H);
+        std::vector<float> got0((size_t) kR * H), got1((size_t) kR * H), got2((size_t) kR * H);
+        const std::vector<float> sent((size_t) kR * H, -6.0f);
+        for (int cyc = 0; cyc < 4; ++cyc) {
+            const bool with_fetch = (cyc & 1) != 0;
+            const int32_t* k0 = with_fetch ? k_fet : k_res;
+            // 1. Host-join mapped-host baseline (finish() every layer).
+            auto run_base = [&](const std::vector<float>& xv, const int32_t* ids, const int32_t* kind, bool fet,
+                                bool fill_cpu, std::vector<float>& dst) {
+                std::memcpy(h_x, xv.data(), xv.size() * sizeof(float));
+                std::fill_n(h_rows, (size_t) kR * H, -6.0f);
+                ok = ok && base_peer.arm(Lp, h_x, kTok, kK, 2, err);
+                if (fet) ok = ok && base_peer.fetch(4, pinned + 4 * slot, L.bytes) != nullptr &&
+                              base_peer.fetch(5, pinned + 5 * slot, L.bytes) != nullptr;
+                ok = ok && base_peer.raise(0, ids, kind, err) && base_peer.run_fetched(err);
+                if (fill_cpu)
+                    for (int r : {1, 3, 4}) std::memcpy(h_rows + (size_t) r * H, cpu_row.data(), (size_t) H * 4);
+                ok = ok && base_peer.finish(nullptr, err);
+                std::memcpy(dst.data(), h_rows, dst.size() * sizeof(float));
+            };
+            run_base(x_l[0], ids0, k0, with_fetch, false, ref0);
+            run_base(x_l[1], ids1, k_cpu, false, true, ref1);
+            run_base(x_l[2], ids2, k_res, false, false, ref2);
+
+            // 2. Direct P2P layer 0 with DEFERRED finish -> CPU/file-backed layer 1 -> direct P2P layer 2.
+            std::memcpy(h_x, x_l[0].data(), x_l[0].size() * sizeof(float));
+            ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "def sent0");
+            const uint32_t sv0 = ++seq;
+            ok = ok && p2p_peer.prepare_for_copy_pump(err) && p2p_peer.arm(Lp, h_x, kTok, kK, 2, err);
+            if (with_fetch) ok = ok && p2p_peer.fetch(4, pinned + 4 * slot, L.bytes) != nullptr &&
+                                 p2p_peer.fetch(5, pinned + 5 * slot, L.bytes) != nullptr;
+            ok = ok && p2p_peer.raise(0, ids0, k0, err, sv0) && p2p_peer.run_fetched(err);
+            // GPU 0 waits on p2p_join, consumes layer 0 rows, then immediately overwrites h_x with layer 1's input.
+            kg::wait_word(p2p_join, sv0, s);
+            ck(cudaMemcpyAsync(d_cap_l0, p2p_rows, (size_t) kR * H * sizeof(float), cudaMemcpyDeviceToDevice, s), "def cap0");
+            ck(cudaMemcpyAsync(d_x_host, d_xl[1], (size_t) kTok * H * sizeof(float), cudaMemcpyDeviceToDevice, s), "def reuse hx");
+            (void) cudaStreamQuery(s);
+
+            // Transition directly to CPU/file-backed layer 1 WITHOUT calling layer 0's peer.finish():
+            // prepare_for_copy_pump() must block until layer 0's pending P2P transfer + signal have landed.
+            ok = ok && p2p_peer.prepare_for_copy_pump(err);
+            uint32_t join_after_prep = 0;
+            ck(cudaMemcpyAsync(&join_after_prep, p2p_join, sizeof(uint32_t), cudaMemcpyDeviceToHost, s_chk), "def chk join");
+            ck(cudaStreamSynchronize(s_chk), "def chk sync");
+            ok = ok && (join_after_prep == sv0);
+            // Sync primary stream (mirrors await_ids) so d_cap_l0 and layer 1's h_x have landed before staging reuse.
+            ck(cudaStreamSynchronize(s), "def sync l0");
+            ck(cudaMemcpy(got0.data(), d_cap_l0, got0.size() * sizeof(float), cudaMemcpyDeviceToHost), "def got0");
+
+            // Layer 1: CPU/file-backed hybrid layer (signal_val == 0), reusing p2p_rows and h_x.
+            ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "def sent1");
+            std::fill_n(h_rows, (size_t) kR * H, -6.0f);
+            ok = ok && p2p_peer.arm(Lp, h_x, kTok, kK, 2, err) && p2p_peer.raise(0, ids1, k_cpu, err, 0u);
+            for (int r : {1, 3, 4}) std::memcpy(h_rows + (size_t) r * H, cpu_row.data(), (size_t) H * 4);
+            ok = ok && p2p_peer.finish(nullptr, err);
+            uint32_t join_after_cpu = 0;
+            ck(cudaMemcpy(&join_after_cpu, p2p_join, sizeof(uint32_t), cudaMemcpyDeviceToHost), "def cpu join");
+            ok = ok && (join_after_cpu == sv0);
+            ck(cudaMemcpy(got1.data(), p2p_rows, got1.size() * sizeof(float), cudaMemcpyDeviceToHost), "def got1");
+            for (int r : {1, 3, 4}) std::memcpy(got1.data() + (size_t) r * H, h_rows + (size_t) r * H, (size_t) H * 4);
+
+            // Layer 2: back to direct P2P with signal sv2, drained as in end_window().
+            std::memcpy(h_x, x_l[2].data(), x_l[2].size() * sizeof(float));
+            ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "def sent2");
+            const uint32_t sv2 = ++seq;
+            ok = ok && p2p_peer.prepare_for_copy_pump(err) && p2p_peer.arm(Lp, h_x, kTok, kK, 2, err) &&
+                 p2p_peer.raise(0, ids2, k_res, err, sv2);
+            kg::wait_word(p2p_join, sv2, s);
+            ck(cudaMemcpyAsync(got2.data(), p2p_rows, got2.size() * sizeof(float), cudaMemcpyDeviceToHost, s), "def got2");
+            ck(cudaStreamSynchronize(s), "def sync l2");
+            ok = ok && p2p_peer.finish(nullptr, err);
+
+            ok = ok && !std::memcmp(got0.data(), ref0.data(), ref0.size() * sizeof(float)) &&
+                 !std::memcmp(got1.data(), ref1.data(), ref1.size() * sizeof(float)) &&
+                 !std::memcmp(got2.data(), ref2.data(), ref2.size() * sizeof(float));
+        }
+        check(ok, "deferred P2P -> CPU/file transition + staging reuse wait");
+        std::printf("deferred P2P -> CPU/file transition (4 cycles, resident+fetched, staging reuse wait): %s\n",
+                    ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+    }
+    base_peer.close();
+    p2p_peer.close();
+    cudaStreamDestroy(s_chk);
+    cudaFreeHost(pinned);
+    for (void* p : {(void*) d_xl[0], (void*) d_xl[1], (void*) d_xl[2], (void*) p2p_rows, (void*) p2p_join, (void*) d_cap_l0})
+        cudaFree(p);
+}
+
+void rejected_p2p_fallback(const float* h_x, float* h_rows, cudaStream_t s) {
+    std::mt19937 rng(913);
+    const kg::NativeExpertLayout L = kg::native_expert_layout(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, H, FF);
+    auto blob = random_rows(GGML_TYPE_IQ2_XXS, FF, H, 0.002f, rng);
+    auto up = random_rows(GGML_TYPE_IQ2_XXS, FF, H, 0.002f, rng);
+    auto dn = random_rows(GGML_TYPE_IQ2_XXS, H, FF, 0.0005f, rng);
+    blob.insert(blob.end(), up.begin(), up.end());
+    blob.insert(blob.end(), dn.begin(), dn.end());
+    check(blob.size() == L.bytes, "rejected fallback blob bytes");
+
+    auto* d_blob = dalloc<uint8_t>(L.bytes);
+    auto* dx = dalloc<float>(H);
+    auto* xq = dalloc<uint8_t>((size_t) (H / 32) * 36);
+    auto* dptr = dalloc<unsigned long long>(1);
+    auto* dstart = dalloc<int32_t>(2);
+    auto* dng = dalloc<int32_t>(1);
+    auto* ddst = dalloc<int32_t>(1);
+    auto* dtok = dalloc<int32_t>(1);
+    auto* scr = dalloc<uint8_t>(kg::native_expert_scratch_bytes(L, 2));
+    auto* dout = dalloc<float>(H);
+    ck(cudaMemcpy(d_blob, blob.data(), L.bytes, cudaMemcpyHostToDevice), "rej blob");
+    ck(cudaMemcpy(dx, h_x, (size_t) H * sizeof(float), cudaMemcpyHostToDevice), "rej x");
+    kg::quantize_q8_1_rows(dx, 1, H, xq, s);
+    const unsigned long long ptr0 = (unsigned long long) d_blob;
+    const int32_t st0[2] = {0, 1}, ng0 = 1, zero = 0;
+    ck(cudaMemcpy(dptr, &ptr0, sizeof(ptr0), cudaMemcpyHostToDevice), "rej ptr");
+    ck(cudaMemcpy(dstart, st0, sizeof(st0), cudaMemcpyHostToDevice), "rej start");
+    ck(cudaMemcpy(dng, &ng0, sizeof(ng0), cudaMemcpyHostToDevice), "rej ng");
+    ck(cudaMemcpy(ddst, &zero, sizeof(zero), cudaMemcpyHostToDevice), "rej dst");
+    ck(cudaMemcpy(dtok, &zero, sizeof(zero), cudaMemcpyHostToDevice), "rej tok");
+    kg::native_expert_grouped_clamped(L, kLimit, dptr, dstart, dng, ddst, dtok, 1, 1, xq, scr, dout, s);
+    std::vector<float> ref_row(H);
+    ck(cudaMemcpyAsync(ref_row.data(), dout, (size_t) H * sizeof(float), cudaMemcpyDeviceToHost, s), "rej ref");
+    ck(cudaStreamSynchronize(s), "rej ref sync");
+
+    int driver_can = 0;
+    (void) cudaDeviceCanAccessPeer(&driver_can, 1, 0);
+    (void) cudaGetLastError();
+    basalt::core::detail::reject_peer_pair_for_test(1, 0);
+    const bool query_rejected = !basalt::core::can_access_peer(1, 0) && !basalt::core::can_access_peer(0, 1);
+
+    basalt::core::PeerExperts peer;
+    std::string err;
+    check(peer.open_plain(1, 1, 2, H, FF, h_rows, err), "rej open_plain");
+    check(peer.open_slots(std::vector<int64_t>(2, (int64_t) L.bytes), err), "rej open_slots");
+    void* stage = nullptr;
+    ck(cudaHostAlloc(&stage, L.bytes, cudaHostAllocPortable), "rej stage");
+    std::memcpy(stage, blob.data(), L.bytes);
+    peer.admit(0, 0, 0);
+    {
+        const basalt::core::OnDevice od(1);
+        ck(cudaMemcpy(peer.slot_ptr(0), stage, L.bytes, cudaMemcpyHostToDevice), "rej fill");
+    }
+
+    auto* p2p_rows = dalloc<float>((size_t) 2 * H);
+    auto* p2p_join = dalloc<uint32_t>(16);
+    std::vector<float> sent((size_t) 2 * H, -9.0f);
+    ck(cudaMemcpy(p2p_rows, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice), "rej sent");
+    ck(cudaMemset(p2p_join, 0, 16 * sizeof(uint32_t)), "rej join zero");
+
+    const bool enabled = peer.enable_p2p_output(0, p2p_rows, p2p_join);
+    const bool p2p_off = !enabled && !peer.p2p_output() && !peer.p2p_signal();
+    bool stayed_disabled = true;
+    if (driver_can) {
+        const basalt::core::OnDevice od(1);
+        // A buggy enable_p2p_output() that re-enables P2P makes this return cudaErrorPeerAccessAlreadyEnabled.
+        const cudaError_t en_err = cudaDeviceEnablePeerAccess(0, 0);
+        stayed_disabled = (en_err == cudaSuccess);
+        if (en_err == cudaSuccess) {
+            ck(cudaDeviceDisablePeerAccess(0), "rej re-disable peer access");
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
+    for (int i = 0; i < 2 * H; ++i) h_rows[i] = -2.0f;
+    kg::NativeExpertLayout Lp = L;
+    Lp.swiglu_limit = kLimit;
+    const int32_t ids[2] = {0, 1}, kind[2] = {2, 0};
+    bool ok = peer.arm(Lp, h_x, 1, 2, 2, err) && peer.raise(0, ids, kind, err, 7u) && peer.finish(nullptr, err);
+    ok = ok && !std::memcmp(h_rows, ref_row.data(), (size_t) H * sizeof(float));
+    for (int i = 0; i < H; ++i) ok = ok && h_rows[H + i] == -2.0f;
+
+    std::vector<float> check_p2p((size_t) 2 * H);
+    uint32_t check_join = 1;
+    ck(cudaMemcpy(check_p2p.data(), p2p_rows, check_p2p.size() * sizeof(float), cudaMemcpyDeviceToHost), "rej check rows");
+    ck(cudaMemcpy(&check_join, p2p_join, sizeof(check_join), cudaMemcpyDeviceToHost), "rej check join");
+    bool p2p_untouched = (check_join == 0u);
+    for (float v : check_p2p) p2p_untouched = p2p_untouched && (v == -9.0f);
+
+    const bool all_ok = query_rejected && p2p_off && stayed_disabled && ok && p2p_untouched;
+    check(all_ok, "rejected-pair mapped-host fallback");
+    std::printf("rejected-pair fallback (driver_can=%d, query_rej=%d, p2p=%d, stayed_disabled=%d, untouched=%d): %s\n",
+                driver_can, (int) query_rejected, (int) enabled, (int) stayed_disabled, (int) p2p_untouched,
+                all_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+
+    peer.close();
+    cudaFreeHost(stage);
+    for (void* p : {(void*) d_blob, (void*) dx, (void*) xq, (void*) dptr, (void*) dstart, (void*) dng, (void*) ddst,
+                    (void*) dtok, (void*) scr, (void*) dout, (void*) p2p_rows, (void*) p2p_join})
         cudaFree(p);
 }
 
@@ -569,6 +987,8 @@ int main(int argc, char** argv) {
                             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4}};
     for (const auto& p : pairs) one_pair(p[0], p[1], bench, h_x, h_rows, s);
     stq_v8_mixed(h_x, h_rows, s);
+    deferred_to_cpu_transition(h_x, h_rows, s);
+    rejected_p2p_fallback(h_x, h_rows, s);
     cudaStreamDestroy(s);
     cudaFreeHost(h_x);
     cudaFreeHost(h_rows);

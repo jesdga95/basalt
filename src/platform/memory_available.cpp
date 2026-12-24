@@ -304,6 +304,13 @@ uint64_t pinnable_memory() {
     return host_available_memory(m) ? m.pinnable : os_pinnable_memory();
 }
 
+std::optional<uint64_t> known_pinnable_memory() {
+    HostMemory m;
+    if (host_available_memory(m)) return m.pinnable;
+    if (os_available_memory() > 0) return os_pinnable_memory();   // a pinnable 0 is a reading
+    return std::nullopt;
+}
+
 namespace {
 std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
 }  // namespace

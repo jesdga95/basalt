@@ -29,7 +29,6 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -208,7 +207,7 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
         // Per-layer page-locked circular host ring allocated by qsa_state_init. The shared KvDiskBacking buffers
         // (pinned staging, pageable scale tables and I/O buffers, VRAM index scratch) are added once in memory_plan.
         return (uint64_t) basalt::kernels::kKvDiskDefaultRingBlocks *
-                   basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) +
+                   basalt::kernels::kv_block_bytes(s, fmt) +
                4 * 256;
     }
     return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256;
@@ -503,11 +502,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
     if (p.mode != 0) {
-        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
+        const int kv_fmt = st.kv_k8v5 ? basalt::kernels::kKvK8V5
+                                       : st.kv_q4 ? basalt::kernels::kKvQ4
+                                                  : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
+        // Disk-backed streaming: INT8 (codes + scales) or FP16 (raw unquantized K/V) blocks in the host ring.
+        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = disk_mode
-            ? (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) + 4 * 256
+            ? (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, kv_fmt) + 4 * 256
             : qsa_state_host_bytes(g, max_cells, ring_cells);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
@@ -555,6 +558,22 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else {
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+            if (disk_mode) {
+                // FP16 disk ring: raw FP16 K/V blocks, no scales (the ring holds `host_blocks` blocks of K then V)
+                st.host.ring_blocks = host_blocks;
+                Cursor hh{h};
+                uint16_t* h_kp = hh.take<uint16_t>(hrows * s.head_dim);
+                uint16_t* h_vp = hh.take<uint16_t>(hrows * s.head_dim);
+                std::string kerr;
+                if (!kv_disk->register_layer(kv_disk_layer, reinterpret_cast<int8_t*>(h_kp),
+                                             reinterpret_cast<int8_t*>(h_vp), nullptr, nullptr, kerr)) {
+                    basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", kv_disk_layer, kerr.c_str());
+                    qsa_state_release(st);
+                    return 0;
+                }
+                st.kv_disk = kv_disk;
+                st.kv_disk_layer = kv_disk_layer;
+            }
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
