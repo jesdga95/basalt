@@ -145,14 +145,21 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     free_b = free_b > planned_vram_on_dev ? free_b - planned_vram_on_dev : 0;
     p.free_b = free_b;
     one_each_ = p.one_each;
-    // The card's class decides the victim policy: the big card keeps its experts by use counts, the small one by
-    // last use.  A freq card counts lookups even when the model asked for no half-life of its own.
+    // The card's class decides the cold-start victim policy: the big card keeps its experts by use counts, the small
+    // one by last use.  A freq card counts lookups even when the model asked for no half-life of its own.  With auto
+    // the cold start is all the VRAM decides: EvictChooser then switches on the measured windows.
     evict_policy_ = core::policy::resolve_evict_policy(s_.evict_policy, total_b);
+    evict_auto_ = s_.evict_policy == core::policy::EvictPolicy::Auto;
+    evict_choice_ = core::policy::EvictChooser(evict_policy_);
     victim_half_life_ = s_.victim_half_life > 0 ? (uint64_t) s_.victim_half_life
                         : freq_evict() ? (uint64_t) core::policy::kFreqHalfLife
                                        : 0;
-    basalt::log::info(s_.area.c_str(), "expert eviction: %s (%.0f MiB VRAM)",
-                      core::policy::evict_policy_name(evict_policy_), (double) total_b / (1 << 20));
+    if (evict_auto_)
+        basalt::log::info(s_.area.c_str(), "expert eviction: auto, cold start %s (%.0f MiB VRAM); switches on measured windows",
+                          core::policy::evict_policy_name(evict_policy_), (double) total_b / (1 << 20));
+    else
+        basalt::log::info(s_.area.c_str(), "expert eviction: %s (%.0f MiB VRAM)",
+                          core::policy::evict_policy_name(evict_policy_), (double) total_b / (1 << 20));
     if (!load_rank(err)) return false;
     if (p.any_per_expert) init_ram_classes();
     p.unified = core::current_device_unified_memory();

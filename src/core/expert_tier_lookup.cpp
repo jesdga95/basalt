@@ -174,6 +174,11 @@ void ExpertTier::begin_token(int n_tokens) {
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
+    if (evict_auto_ && evict_window_.lookups() >= core::policy::kEvictWindowLookups) {
+        const core::policy::EvictPolicy next = evict_choice_.observe(evict_window_);
+        evict_window_ = {};
+        use_evict_policy(next);
+    }
 }
 
 void ExpertTier::forget_use() {
@@ -183,6 +188,18 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+}
+
+void ExpertTier::use_evict_policy(core::policy::EvictPolicy p) {
+    if (p == evict_policy_) return;
+    if (p == core::policy::EvictPolicy::Freq && looks_.empty()) {
+        looks_.assign((size_t) n_layers_ * n_expert_, 0);
+        if (victim_half_life_ == 0) victim_half_life_ = (uint64_t) core::policy::kFreqHalfLife;
+    }
+    basalt::log::info(s_.area.c_str(), "expert eviction: %s -> %s after %llu windows",
+                      core::policy::evict_policy_name(evict_policy_), core::policy::evict_policy_name(p),
+                      (unsigned long long) evict_choice_.windows());
+    evict_policy_ = p;
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
@@ -224,11 +241,13 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.host[i] = nullptr;
             ++hits_;
             ++n_main_hits;
+            if (evict_auto_) ++evict_window_.main;
         } else if (!peers_.empty() && (lk.peer[i] = peer_blob(layer, e))) {
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
             ++n_peer_hits;
+            if (evict_auto_) ++evict_window_.peer;
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
@@ -237,6 +256,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
                                            : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
             ++(file ? file_hits_ : ram_hits_);
+            if (evict_auto_) ++(file ? evict_window_.file : evict_window_.ram);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }

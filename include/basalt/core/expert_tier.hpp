@@ -646,9 +646,14 @@ private:
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
-    policy::EvictPolicy evict_policy_ = policy::EvictPolicy::Auto;  ///< resolved from the spec and the card's VRAM at open
+    policy::EvictPolicy evict_policy_ = policy::EvictPolicy::Auto;  ///< the running policy, resolved from the spec and the card's VRAM at open
     uint64_t victim_half_life_ = 0;         ///< the spec's half-life, or kFreqHalfLife on a freq card without one
     bool freq_evict() const { return evict_policy_ == policy::EvictPolicy::Freq; }
+    bool evict_auto_ = false;               ///< --expert-evict auto: the policy follows the measured windows (EvictChooser)
+    policy::EvictChooser evict_choice_{policy::EvictPolicy::Lru};  ///< the measured choice (cold start from the card's VRAM)
+    policy::EvictWindow evict_window_;      ///< the window being counted: its service per source (main/peer/ram/file)
+    /// Switches the running policy, allocating the use counts when freq first runs.
+    void use_evict_policy(policy::EvictPolicy p);
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
