@@ -334,7 +334,7 @@ private:
     std::shared_ptr<CardScratch> sc_;  // the card's scratch every session's ops share
     void* extra_ = nullptr;            // the session's own bytes of fixed_ (make_kernel_ops' extra_fixed)
     int64_t backed_positions_ = 0;
-    bool pool_short_ = false;          // the last ensure_positions found the KV pool short
+    bool pool_short_ = false;          // the last ensure_positions found the KV pool or device short of room
     bool lent_here_ = false;   // ensure_positions lent the tier's slots; stage_token takes back what is left
     int ctx_ = 0;
     CacheFormat fmt_ = CacheFormat::Fp8;   // the caches' rows (--kv)

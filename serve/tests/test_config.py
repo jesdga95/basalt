@@ -439,6 +439,12 @@ class Precedence(unittest.TestCase):
         self.assertEqual(file_words, ["--spec", "7", "--max-context", "32768", "--kv", "int8"])
         self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--resident-experts"])
 
+    def test_late_edit_checkpoint_per_model(self):
+        path = conf({"engine": {"late-edit-checkpoint": True},
+                     "models": [{"model": "a.basalt"}, {"model": "b.basalt", "late-edit-checkpoint": False}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([file_words for _, _, file_words, _ in settings], [["--late-edit-checkpoint"], []])
+
     def test_route_tail_skip_config_words(self):
         # the optional-value flag: a number is its value, true is the bare flag, false leaves it off
         for value, words in ((7, ["--route-tail-skip", "7"]), (True, ["--route-tail-skip"]), (False, [])):
