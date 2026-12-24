@@ -544,6 +544,8 @@ int main(int argc, char** argv) {
                 ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph inst");
                 std::vector<float> gbuf(static_cast<size_t>(nc) * static_cast<size_t>(rows));
                 for (int rep = 0; rep < 2; ++rep) {
+                    // Interleave a different grid width with graph replay on the same scratch.
+                    k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc == 1 ? 4 : 1, scratch, s);
                     ck(cudaMemsetAsync(y1, 0, gbuf.size() * 4, s), "graph clear");
                     ck(cudaGraphLaunch(exec, s), "graph launch");
                     ck(cudaStreamSynchronize(s), "graph sync");

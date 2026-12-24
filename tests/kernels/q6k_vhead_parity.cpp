@@ -262,6 +262,9 @@ int main(int argc, char** argv) {
         }
         for (int nc : widths) {
             k::native_mmvq(14, w, xq, y0, n_in, rows, nc, s);
+            // Force a different grid to finish on this scratch immediately before the checked launch.
+            k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc == 1 ? MT : 1, scratch, s);
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) nc * rows * sizeof(float), s), "poison scores");
             k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
             ck(cudaStreamSynchronize(s), "sync");
             std::vector<float> a((size_t) nc * (size_t) rows), b((size_t) nc * (size_t) rows);
