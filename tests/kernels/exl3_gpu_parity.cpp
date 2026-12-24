@@ -604,12 +604,12 @@ int pair_clamped_gpu_check(cudaStream_t s) {
 // KIND=2 (N>=44), distinct (gu_type, d_type) pairs, and both NARROW (nc<=4) and wide (nc=6) entry counts
 // must match separate `exl3_expert_grouped` calls bit-for-bit.
 int pair_v8_grouped_check(cudaStream_t s) {
-    constexpr int kG = 8, kT = 6;
-    constexpr int kGuN[kG] = {24, 26, 40, 42, 44, 50, 56, 64};
-    constexpr int kDnN[kG] = {26, 24, 42, 40, 56, 44, 64, 50};   // mixed KIND=1/KIND=2 and cross-paired gu/down rates
+    constexpr int kMixed = 8, kG = kMixed + cpu::kStqPairRateCount, kT = 6;
+    constexpr int kGuN[kMixed] = {24, 26, 40, 42, 44, 50, 56, 64};
+    constexpr int kDnN[kMixed] = {26, 24, 42, 40, 56, 44, 64, 50};   // mixed KIND=1/KIND=2 and cross-paired gu/down rates
     // g0..3 W16 low rates and g4..7 W18 high rates: a mixed W16/W18 batch in one v8 launch
-    constexpr int kGuW[kG] = {16, 16, 16, 16, 18, 18, 18, 18};
-    constexpr int kDnW[kG] = {16, 16, 16, 16, 18, 18, 18, 18};
+    constexpr int kGuW[kMixed] = {16, 16, 16, 16, 18, 18, 18, 18};
+    constexpr int kDnW[kMixed] = {16, 16, 16, 16, 18, 18, 18, 18};
     constexpr float kLim = 10.0f;
     std::mt19937 rng(777);
     std::vector<float> x;
@@ -621,7 +621,13 @@ int pair_v8_grouped_check(cudaStream_t s) {
     std::vector<std::vector<uint8_t>> h_blobs(kG);
     std::vector<uint8_t*> d_blobs(kG, nullptr);
     for (int g = 0; g < kG; ++g) {
-        if (!fmt_pair_of_w(kGuN[g], kGuW[g], fmts[g], kDnN[g], kDnW[g])) return 1;
+        if (g < kMixed) {
+            if (!fmt_pair_of_w(kGuN[g], kGuW[g], fmts[g], kDnN[g], kDnW[g])) return 1;
+        } else {
+            // Exercise all 36 PAIR1 buckets in one batch, including equal rates with different windows.
+            const int t = cpu::kStqPairTypeBase + g - kMixed;
+            if (!fmt_pair_of_w(cpu::stq_pair_n(t), cpu::stq_pair_window(t), fmts[g])) return 1;
+        }
         lays[g] = k::exl3_expert_layout(fmts[g].gu_type, fmts[g].d_type, H, FF);
         h_blobs[g].resize(fmts[g].bytes);
         random_blob(fmts[g], h_blobs[g].data(), rng);
@@ -629,10 +635,11 @@ int pair_v8_grouped_check(cudaStream_t s) {
         CK(cudaMemcpy(d_blobs[g], h_blobs[g].data(), fmts[g].bytes, cudaMemcpyHostToDevice));
     }
     // Mix nc = 1, 2, 3, 4 (NARROW) and nc = 5, 6 (wide) across KIND=1 (g=0..3) and KIND=2 (g=4..7)
-    const std::vector<std::vector<int>> g_toks = {
+    std::vector<std::vector<int>> g_toks = {
         {0, 2}, {1}, {0, 1, 2, 3, 4, 5}, {2, 4, 5},
         {0, 1, 2, 3, 4}, {3, 5}, {0, 1, 2, 3}, {4}
     };
+    g_toks.resize(kG, {0});
     int kE = 0;
     for (const auto& v : g_toks) kE += (int) v.size();
     std::vector<unsigned long long> ptr(kG);
@@ -705,6 +712,7 @@ int pair_v8_grouped_check(cudaStream_t s) {
             d_b.push_back({fmts[g0].d_type, off, (int) d_idx.size() - off, 0});
         }
     }
+    if (gu_b.size() != cpu::kStqPairRateCount || d_b.size() != cpu::kStqPairRateCount) return 1;
     const int32_t ng_all = kG;
     CK(cudaMemcpy(d_ptr, ptr.data(), kG * sizeof(unsigned long long), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_start, start.data(), (kG + 1) * 4, cudaMemcpyHostToDevice));

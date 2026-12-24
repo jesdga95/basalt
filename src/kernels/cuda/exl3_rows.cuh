@@ -325,7 +325,7 @@ exl3_rows_kernel(RowsArgs a) {
 // matrix pass (GU or Down) into one grid (n_mat * bands, total_groups). Every block owns one expert `g`, so
 // rate N, window (16 or 18) and PairRow are block-uniform (0% warp divergence); N <= 42 (KIND=1, NW=2) and
 // N >= 44 (KIND=2, NW=4) execute concurrently across different SMs.
-constexpr int kMaxPairV8Buckets = 36;   // 25 W16 rates (n16..64) + 11 W18 rates (n44..64)
+constexpr int kMaxPairV8Buckets = cpu::kStqPairRateCount;
 
 struct PairV8Bucket {
     int32_t off;       // cumulative group start in [0 .. total_groups)

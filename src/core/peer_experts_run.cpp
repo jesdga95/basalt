@@ -142,7 +142,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
         d_t_of[g] = dt;
         up_off_of[g] = lb.up_off;
     }
-    constexpr int kMaxRateBuckets = 36;
+    constexpr int kMaxRateBuckets = basalt::kernels::cpu::kExl3MaxRateBuckets;
     basalt::kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
     int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
     uint8_t gdone[kMetaMax], ddone[kMetaMax];

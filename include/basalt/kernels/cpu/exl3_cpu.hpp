@@ -115,6 +115,10 @@ inline constexpr int kStqPairW18TypeBase = 217;
 inline constexpr int kStqPairW18MinN = 44;
 inline constexpr int kStqPairW18MaxN = 64;
 inline constexpr int kStqPairW18Window = 18;
+// A v8 plan groups by type, so equal rates with different windows need separate buckets.
+inline constexpr int kStqPairRateCount = (kStqPairMaxN - kStqPairMinN) / 2 + 1 +
+                                         (kStqPairW18MaxN - kStqPairW18MinN) / 2 + 1;
+inline constexpr int kExl3MaxRateBuckets = 11 + kStqPairRateCount;  // 8 integer and 3 fractional EXL3 rates
 
 /// Whether `type` is a W18 PAIR1 id (217..227).
 inline bool stq_pair_is_w18(int type) noexcept {

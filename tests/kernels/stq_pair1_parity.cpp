@@ -432,6 +432,10 @@ int type_window_checks() {
     expect(cpu::stq_pair_n(191) == 0 && cpu::stq_pair_n(228) == 0 && cpu::stq_pair_window(191) == 0 &&
                cpu::stq_pair_window(228) == 0 && !cpu::stq_pair_is_w18(191) && !cpu::stq_pair_is_w18(228),
            "out-of-range id helpers not zero");
+    int rates = 0;
+    for (int t = 0; t < 256; ++t)
+        if (cpu::exl3_supported(t) || cpu::stq_pair_supported(t)) ++rates;
+    expect(rates == cpu::kExl3MaxRateBuckets, "v8 bucket count must cover every supported type");
     // W16 ids are 192..216, W18 ids are 217..227, no overlap
     expect(cpu::stq_pair_window(212) == 16 && cpu::stq_pair_window(213) == 16 &&
                cpu::stq_pair_window(216) == 16 && cpu::stq_pair_window(217) == 18,
