@@ -785,9 +785,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    // every slot past the first: its pool region, its own buffers beside it and room for its window graphs
-    const uint64_t more0 = tp_more_slot_bytes(slots_, slot_fixed, logits_r0 + vhead_scr_b);
-    const uint64_t more1 = tp_more_slot_bytes(slots_, slot_fixed, logits_r1 + vhead_scr_b);
+    // every slot past the first: its own device buffers beside the pool and room for its window graphs
+    const uint64_t more0 = tp_more_slot_bytes(slots_, logits_r0 + vhead_scr_b, slot_fixed, req.diag_tier_frozen);
+    const uint64_t more1 = tp_more_slot_bytes(slots_, logits_r1 + vhead_scr_b, slot_fixed, req.diag_tier_frozen);
     const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom + more0;
     const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom + more1;
 

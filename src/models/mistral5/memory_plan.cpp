@@ -234,7 +234,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.total = ask.cards[(size_t) r].total;
         c.reserve = floor;
         c.weights = d.bytes[r];
-        const uint64_t more = tp_more_slot_bytes(std::max(1, req.sessions), slot_fixed, logits[r] + vhead_scr);   // the slots past the first
+        const uint64_t more = tp_more_slot_bytes(std::max(1, req.sessions), logits[r] + vhead_scr, slot_fixed, req.diag_tier_frozen);   // the slots past the first
         c.kv = cells - lendable + slot_fixed;
         c.kv_full = cells + slot_fixed;
         c.kv_per_token = cell_bytes(lg, kv, mtp);

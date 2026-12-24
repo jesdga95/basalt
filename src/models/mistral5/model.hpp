@@ -338,11 +338,14 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
 /// --gpu-mode tensor: a card's bytes of a session's fixed region (its DeltaProduct states and records, its window's final
 /// states and picks, its drafter's own rows) for windows of `rows` rows.
 uint64_t tp_slot_bytes(const Geometry& local, bool mtp, int rows);
-/// --gpu-mode tensor: a card's bytes for the slots past the first of `slots`: each one's region in the pool (`fixed`) and its
-/// granule, its own device buffers beside the pool (`own`: its head's logits and scratch) and room for its window graphs.
-inline uint64_t tp_more_slot_bytes(int slots, uint64_t fixed, uint64_t own) {
+/// --gpu-mode tensor: a card's bytes the start keeps beside the experts for the slots past the first of `slots`: each one's
+/// own device buffers beside the pool (`own`: its head's logits and scratch, made at the start) and room for its window
+/// graphs. A slot's region in the pool is not among them: it maps with the slot's first position, out of the experts'
+/// copies when the card is short (Session::ensure_tp2), so a start's placement stays near the one-slot placement; a frozen
+/// tier lends nothing, so then the region (`fixed`, with its granule) is kept free too.
+inline uint64_t tp_more_slot_bytes(int slots, uint64_t own, uint64_t fixed, bool frozen) {
     constexpr uint64_t kGraphRoom = 48ull << 20;
-    return slots > 1 ? (uint64_t) (slots - 1) * (fixed + (4ull << 20) + own + kGraphRoom) : 0;
+    return slots > 1 ? (uint64_t) (slots - 1) * (own + kGraphRoom + (frozen ? fixed + (4ull << 20) : 0)) : 0;
 }
 
 /// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
