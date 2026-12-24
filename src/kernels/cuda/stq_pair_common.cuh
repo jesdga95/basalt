@@ -1,5 +1,5 @@
-// src/models/museglimmer/kernels/stq_pair_common.cuh - header-only device helpers shared by Muse Glimmer's dense
-// STQ-Trellis (PAIR1) decode and prompt kernels (no __global__ definitions).
+// src/kernels/cuda/stq_pair_common.cuh - header-only device helpers shared by the dense STQ-Trellis (PAIR1) decode
+// and prompt kernels (no __global__ definitions).
 // Codebook constants (PAIR1_ROWS, pair1-w16-v1, digest c089b4eb) match tools/convert/stq.py and exl3_common.cuh.
 #pragma once
 
@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace basalt::models::museglimmer::stq_detail {
+namespace basalt::kernels::stq_detail {
 
 constexpr int kHad = 128;
 
@@ -49,6 +49,14 @@ __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
     return p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
 }
 __host__ __device__ constexpr int pair_step_end(int n, int t) { return ((t + 1) * n) >> 4; }
+/// The codeword mask of a window width: 16 bits (W16) or 18 bits (W18, rates 44..64). Both windows share the
+/// PAIR1_ROWS table; only the extraction widens (src/kernels/cpu/stq_pair_cpu.cpp window_bits).
+__host__ __device__ constexpr uint32_t pair_cw_mask(int window) { return window == 18 ? 0x3FFFFu : 0xFFFFu; }
+
+/// One matrix's PAIR1 decode parameters (a mixed-rate or mixed-window dual's two matrices differ).
+struct PairParams {
+    uint32_t mult, mask0, mask1, cw_mask;
+};
 
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
@@ -68,7 +76,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// 2x GeForce sm_120 rate FP16-accumulate MMA (used for per-128-K-block partial sums folded into FP32 outer accum).
+// FP16-accumulate MMA (used for per-128-K-block partial sums folded into FP32 outer accum; the higher-rate form).
 __device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(d[0]), "+r"(d[1])
@@ -106,7 +114,10 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
 
-// Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64).
+// Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64). `cw_mask` is runtime (0xFFFF for
+// W16, 0x3FFFF for W18) so one instantiation serves both windows: every W18 rate (n >= 44) spans more than 32
+// bits across its four codewords and takes kind 2 either way, and an 18-bit field at the kind-2 offsets
+// (at most 8 bits in) still fits the 32-bit funnel windows.
 template<int N>
 struct StaticPairWin {
     static constexpr int W = N >> 1;
@@ -125,29 +136,23 @@ struct StaticPairWin {
             idx[2 * g + 1] = m1;
         }
     }
-    static __device__ __forceinline__ uint32_t ext16(uint32_t v, int o) {
-        if (o == 0) return v & 0xffffu;
-        if (o == 8) return __byte_perm(v, 0u, 0x4421);
-        if (o == 16) return v >> 16;
-        return (v >> o) & 0xffffu;
-    }
-    __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t (&a)[4]) const {
+    __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t cw_mask, uint32_t (&a)[4]) const {
         constexpr PairRow p = pair_row(N);
         constexpr uint32_t m1 = pair_mask1_rot3(p);
         uint32_t st1, st3, st5, st7;
         if constexpr (kind == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
-            st1 = ext16(v, pair_step_end(N, 7) - pair_step_end(N, 1));
-            st3 = ext16(v, pair_step_end(N, 7) - pair_step_end(N, 3));
-            st5 = ext16(v, pair_step_end(N, 7) - pair_step_end(N, 5));
-            st7 = v & 0xffffu;
+            st1 = (v >> (pair_step_end(N, 7) - pair_step_end(N, 1))) & cw_mask;
+            st3 = (v >> (pair_step_end(N, 7) - pair_step_end(N, 3))) & cw_mask;
+            st5 = (v >> (pair_step_end(N, 7) - pair_step_end(N, 5))) & cw_mask;
+            st7 = v & cw_mask;
         } else {
             const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
             const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
-            st1 = ext16(v0, pair_step_end(N, 3) - pair_step_end(N, 1));
-            st3 = v0 & 0xffffu;
-            st5 = ext16(v1, pair_step_end(N, 7) - pair_step_end(N, 5));
-            st7 = v1 & 0xffffu;
+            st1 = (v0 >> (pair_step_end(N, 3) - pair_step_end(N, 1))) & cw_mask;
+            st3 = v0 & cw_mask;
+            st5 = (v1 >> (pair_step_end(N, 7) - pair_step_end(N, 5))) & cw_mask;
+            st7 = v1 & cw_mask;
         }
         a[0] = pair_bits_rot3(st1, p.mult, p.mask0, m1);
         a[1] = pair_bits_rot3(st5, p.mult, p.mask0, m1);
@@ -191,20 +196,20 @@ struct DynPairWin {
         }
     }
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t mult, uint32_t mask0, uint32_t mask1,
-                                         uint32_t (&a)[4]) const {
+                                         uint32_t cw_mask, uint32_t (&a)[4]) const {
         if constexpr (KIND == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
-            a[0] = pair_bits_rot3((v >> d[0]) & 0xffffu, mult, mask0, mask1);
-            a[1] = pair_bits_rot3((v >> d[2]) & 0xffffu, mult, mask0, mask1);
-            a[2] = pair_bits_rot3((v >> d[1]) & 0xffffu, mult, mask0, mask1);
-            a[3] = pair_bits_rot3(v & 0xffffu, mult, mask0, mask1);
+            a[0] = pair_bits_rot3((v >> d[0]) & cw_mask, mult, mask0, mask1);
+            a[1] = pair_bits_rot3((v >> d[2]) & cw_mask, mult, mask0, mask1);
+            a[2] = pair_bits_rot3((v >> d[1]) & cw_mask, mult, mask0, mask1);
+            a[3] = pair_bits_rot3(v & cw_mask, mult, mask0, mask1);
         } else {
             const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
             const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
-            a[0] = pair_bits_rot3((v0 >> d[0]) & 0xffffu, mult, mask0, mask1);
-            a[1] = pair_bits_rot3((v1 >> d[1]) & 0xffffu, mult, mask0, mask1);
-            a[2] = pair_bits_rot3(v0 & 0xffffu, mult, mask0, mask1);
-            a[3] = pair_bits_rot3(v1 & 0xffffu, mult, mask0, mask1);
+            a[0] = pair_bits_rot3((v0 >> d[0]) & cw_mask, mult, mask0, mask1);
+            a[1] = pair_bits_rot3((v1 >> d[1]) & cw_mask, mult, mask0, mask1);
+            a[2] = pair_bits_rot3(v0 & cw_mask, mult, mask0, mask1);
+            a[3] = pair_bits_rot3(v1 & cw_mask, mult, mask0, mask1);
         }
     }
 };
@@ -293,4 +298,4 @@ __device__ __forceinline__ float load_act(const void* x, bool x_bf16, size_t idx
     return static_cast<const float*>(x)[idx];
 }
 
-}  // namespace basalt::models::museglimmer::stq_detail
+}  // namespace basalt::kernels::stq_detail

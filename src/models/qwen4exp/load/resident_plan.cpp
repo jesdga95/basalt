@@ -269,7 +269,11 @@ int resident_plan(Context& context) {
         in.hybrid = topo.is_hybrid;
         in.cpu_quota = cpu::cgroup_cpu_quota();
         const uint64_t lent_bytes =
-            (lend_from >= 0 ? (uint64_t) (xcache.slots() - lend_from) * basalt::kernels::cpu::expert_layout().max_blob : 0) +
+            (lend_from >= 0
+                 ? (xcache.slot_offsets()
+                        ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[lend_from])
+                        : (uint64_t) (xcache.slots() - lend_from) * basalt::kernels::cpu::expert_layout().max_blob)
+                 : 0) +
             stage_lent_bytes;
         file_cache.prompt_file_bytes = std::min<uint64_t>(lent_bytes, basalt::platform::kPromptFileReadBytes);
         in.file_cache = file_cache;

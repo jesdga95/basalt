@@ -1,7 +1,7 @@
-// src/models/museglimmer/kernels/stq_prompt_mxfp8.cu - Blackwell sm_120 MXFP8 (kind::mxf8f6f4.m16n8k32) prompt path
-// for Muse Glimmer's dense STQ-Trellis (PAIR1) projections:
+// src/kernels/cuda/stq_prompt_mxfp8.cu - MXFP8 (kind::mxf8f6f4.m16n8k32) prompt path for the dense STQ-Trellis
+// (PAIR1) projections:
 //   - PAIR1 -> MXFP8 (E4M3 + UE8M0 per 32 K) strip dequantization into existing aliased prompt scratch (0 B extra VRAM)
-//   - Row-invariant 128x128x128 double-buffered cp.async.cg MXFP8 tensor-core GEMM (FP32 accum, full 4x Blackwell rate)
+//   - Row-invariant 128x128x128 double-buffered cp.async.cg MXFP8 tensor-core GEMM (FP32 accum)
 //     with fused output Hadamard-128 * svh epilogue reusing dead K-loop SMEM (zero extra global round-trip)
 //   - Fused FP32 RMS norm + gate/up input Hadamard-128 + MXFP8 quantization (zero [M][E] normed FP32 write/read)
 //   - SwiGLU + fused down input Hadamard-128 + MXFP8 quantization
@@ -23,7 +23,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::museglimmer::stq_detail {
+namespace basalt::kernels::stq_detail {
 namespace {
 
 namespace bk = basalt::kernels;
@@ -41,7 +41,7 @@ static_assert(kMxSmemBytes >= 128 * 128 * 4 + 2 * 128 * 4, "epilogue Hadamard st
 
 void check_cuda_mx(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -223,6 +223,8 @@ struct DequantArgs {
     uint8_t* w_scales;
     int K, row0, strip_rows, n, n_mat;
     uint32_t mult, mask0, mask1;
+    // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
+    uint32_t cw_mask, cw_mask1;
 };
 
 template<int N>
@@ -230,9 +232,9 @@ struct StaticDqPolicy {
     using LW = StaticPairWin<N>;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const DequantArgs&) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const DequantArgs&,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, af);
+        lw.frag(w, pp.cw_mask, af);
     }
 };
 
@@ -241,9 +243,9 @@ struct DynDqPolicy {
     using LW = DynPairWin<KIND>;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
     static __device__ __forceinline__ int rate_n(const DequantArgs& a) { return a.n; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const DequantArgs& a,
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
-        lw.frag(w, a.mult, a.mask0, a.mask1, af);
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, pp.cw_mask, af);
     }
 };
 
@@ -286,6 +288,7 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
 
     const int pb_strip = a.strip_rows / 32;
     const int m = (int) blockIdx.x / pb_strip;
+    const PairParams pp{a.mult, a.mask0, a.mask1, (m == 0) ? a.cw_mask : a.cw_mask1};
     const int pb_local = (int) blockIdx.x % pb_strip;
     const int pb_global = (a.row0 >> 5) + pb_local;
     const int kt_n = a.K / 16;
@@ -300,10 +303,10 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
         uint32_t w0[LW::NW], af0[4], af1[4];
 #pragma unroll
         for (int j = 0; j < LW::NW; ++j) w0[j] = __ldg(p0 + lw.idx[j]);
-        Policy::frag(lw, w0, a, af0);
+        Policy::frag(lw, w0, pp, af0);
 #pragma unroll
         for (int j = 0; j < LW::NW; ++j) w0[j] = __ldg(p1 + lw.idx[j]);
-        Policy::frag(lw, w0, a, af1);
+        Policy::frag(lw, w0, pp, af1);
 
         pack_row_mxfp8(af0[0], af0[2], af1[0], af1[2], smem_w[warp][gid], smem_s[bd * 16 + gid][warp], tig);
         pack_row_mxfp8(af0[1], af0[3], af1[1], af1[3], smem_w[warp][gid + 8], smem_s[bd * 16 + gid + 8][warp], tig);
@@ -711,9 +714,8 @@ void ensure_mxfp8_smem() {
     if (dev >= 0 && dev < 64 && (g_mxfp8_smem_mask.load(std::memory_order_acquire) & (1ULL << dev))) return;
     const cudaError_t e = cudaFuncSetAttribute(stq_mxfp8_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmemBytes);
     const cudaError_t e2 = cudaFuncSetAttribute(stq_mxfp8_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kTmSmem);
-    if (e2 != cudaSuccess) throw std::runtime_error(std::string("museglimmer stq_mxfp8 tma smem attr: ") + cudaGetErrorString(e2));
-    if (e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer stq_mxfp8 smem attr: ") + cudaGetErrorString(e));
+    if (e2 != cudaSuccess) throw std::runtime_error(std::string("stq_mxfp8 tma smem attr: ") + cudaGetErrorString(e2));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("stq_mxfp8 smem attr: ") + cudaGetErrorString(e));
     if (dev >= 0 && dev < 64) g_mxfp8_smem_mask.fetch_or(1ULL << dev, std::memory_order_release);
 }
 
@@ -735,6 +737,8 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
+    a.cw_mask = pair_cw_mask(m0.window);
+    a.cw_mask1 = pair_cw_mask(m1 ? m1->window : m0.window);
     const dim3 grd((unsigned) (a.n_mat * (strip_rows / 32)), (unsigned) (a.K / kHad));
     const dim3 blk(128);
     switch (a.n) {
@@ -769,7 +773,7 @@ void code_map(TmaDesc* out, const uint8_t* base, int64_t rows, int64_t K, int bo
     if (!encode || encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, stride, box, es,
                           CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        throw std::runtime_error("museglimmer stq_mxfp8: cannot encode a tensor map");
+        throw std::runtime_error("stq_mxfp8: cannot encode a tensor map");
     std::memcpy(out, &map, sizeof map);
 }
 
@@ -936,4 +940,4 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
     run_single_mxfp8_strips(down, a_dn_codes, a_dn_scales, a_in_codes, w_pool_bytes + a_in_c + a_in_s, y, ld_y, M, st);
 }
 
-}  // namespace basalt::models::museglimmer::stq_detail
+}  // namespace basalt::kernels::stq_detail
