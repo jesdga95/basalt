@@ -982,13 +982,13 @@ int main(int argc, char** argv) {
     }
     cudaStream_t st = nullptr; ck(cudaStreamCreate(&st), "cudaStreamCreate");
     if (bench_rows) bench_rows_tc(st);
-    else if (panels_only) { test_idx_panels_parity(st); bench_idx_panels(st); }
+    else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
     else if (panels_bench) bench_idx_panels(st);
     else if (wide_only) test_idx_scores_wide(st, do_bench);
     else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
     else {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
-        test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
+        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }

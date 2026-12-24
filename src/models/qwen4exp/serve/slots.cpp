@@ -79,6 +79,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.ple_token = t.ple_token;
     v.ple.token = &v.ple_token;
     v.ple.prev = v.ple_prev;
+    v.adapter = adapter_of(b);
 }
 
 bool Engine::slot_kv_usable_all(int b, std::string& e) {

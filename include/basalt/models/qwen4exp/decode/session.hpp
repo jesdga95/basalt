@@ -90,6 +90,7 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is the behaviour without the PLE.
     PleRun ple;
+    int adapter = -1;               ///< the adapter its solo windows run with (an index into the bank), -1: the base model
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because the token path

@@ -41,7 +41,7 @@ Flow SessionRequest::admit_room() {
 // slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones.
 int64_t SessionRequest::held_tokens() {
     if (runtime_.o.prompt_cache <= 0) return 0;
-    const bool cvec = cvec_wanted();
+    const uint64_t adapter = adapter_wanted();
     const int own = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
@@ -54,20 +54,20 @@ int64_t SessionRequest::held_tokens() {
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from);
     };
-    if (runtime_.cvec_cached == cvec) {
+    if (runtime_.adapter_cached == adapter) {
         if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1);
         if (!in_own || copies) chain(runtime_.checks, in_own ? 0 : -1);
     }
     for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
         const BSlot& sl = runtime_.bs[(size_t) b];
         const bool mine = in_own ? b == own : runtime_.slot0_solo() && b == 0;
-        if (sl.cvec != cvec || !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
+        if (sl.adapter != adapter || !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
         if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b);
         chain(sl.checks, mine ? -1 : b);
     }
-    most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, cvec).tokens);
+    most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens);
     if (runtime_.disk.enabled())
-        most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, cvec).tokens);
+        most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
     return most;
 }
 
@@ -273,7 +273,7 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_owner = held_handle;
         sl.idle_busy = runtime_.busy_now();
         sl.idle_wall = Clock::now();
-        sl.cvec = runtime_.cvec_cached;
+        sl.adapter = runtime_.adapter_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
         sl.checks = share_chain(runtime_.checks);
         runtime_.live = sl.ids;
@@ -575,7 +575,7 @@ bool SessionRequest::yield_admission() {
     sb.sfx = std::move(sfx);
     sb.ids.assign(ids32.begin(), ids32.begin() + at);
     sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
-    sb.cvec = runtime_.cvec_cached;
+    sb.adapter = runtime_.adapter_cached;
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;
