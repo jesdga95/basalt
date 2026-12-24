@@ -243,14 +243,16 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     plan_file_ = plan_.file(path);
     if (moe_) {
         // beside the experts: the dense weights, the sessions' cells (the KV pool's one conversation), the experts' scratch,
-        // a full chunk's prompt workspaces, the reserve and the spare the KV pool leaves (what dense::size_kv_pool keeps free)
+        // a full chunk's prompt workspaces, the decode windows' copies, the reserve and the spare the KV pool leaves
+        // (what dense::size_kv_pool keeps free)
         uint64_t dense_b = 0;
         for (const auto& [name, t] : tensors_)
             if (name != "token_embd.weight" && name.rfind("mtp.", 0) != 0) dense_b += tensor_payload_bytes(t);
         const uint64_t sess_b = dense::session_bytes(g, o.max_context, want_mtp, o.kv_format(), o.kv_resident, 0, 0);
         const uint64_t beside = dense_b + dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                                 (o.kv_pool ? sess_b : (uint64_t) o.sessions * sess_b) +
-                                dense::start_scratch_bytes(g, o, dense::BlockDrafter{}) + ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) +
+                                dense::start_scratch_bytes(g, o, dense::BlockDrafter{}) +
+                                decode_copies_bytes(gg, g, o, want_mtp) + ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) +
                                 dense::pool_spare_bytes(o);
         // (--diag-tier-vram sizes a tier's homes, so it puts a pack whose experts fit in a tier too)
         if (!plan_experts(path, g, want_mtp, beside, req.diag_tier_vram >= 0, err)) return false;
@@ -426,7 +428,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     // (the KV pool leaves its spare beside what the start placed: dense::size_kv_pool, so the tier leaves it as well)
-    if (tiered_ && !open_tier(req, g, mtp, tier_need(g, o, req, mtp, split_at_) + (req.gpus.cards.size() < 2 ? 0
+    if (tiered_ && !open_tier(req, g, mtp, tier_need(gg, g, o, req, mtp, split_at_) + (req.gpus.cards.size() < 2 ? 0
                                                                                                       : split_at_ > 0 ? dense::stage_main_bytes(g, w.dflash)
                                                                                                                   : dense::prompt_split_main_bytes(g, w.dflash, o.max_context)),
                               free_b, reads, o, err))

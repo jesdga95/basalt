@@ -27,9 +27,13 @@ struct TierRoom {
 TierRoom tier_room(uint64_t free_b, uint64_t need, uint64_t slot, int layers, int n_expert, int expert_cache,
                     int diag_tier_vram);
 
-/// The bytes the rest of the model takes beside the tier's homes: the sessions, the tier's scratch, the reserve and the
-/// pool's spare. The loader passes this to the tier; the dry run charges it the same way.
-uint64_t tier_need(const dense::Geometry& g, const dense::Options& o, const model::LoadRequest& req, bool mtp,
-                    int split_at = 0);
+/// The copies a routed-expert model's decode windows read, which the start makes after the experts are placed: its Q8_0
+/// projections as Q8 planes, and the drafter's head as NVFP4 planes of its listed tokens (an F8 head).
+uint64_t decode_copies_bytes(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, bool mtp);
+
+/// The bytes the rest of the model takes beside the tier's homes: the sessions, the tier's scratch, the decode windows'
+/// copies, the reserve and the pool's spare. The loader passes this to the tier; the dry run charges it the same way.
+uint64_t tier_need(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const model::LoadRequest& req,
+                   bool mtp, int split_at = 0);
 
 }  // namespace basalt::models::qwen35

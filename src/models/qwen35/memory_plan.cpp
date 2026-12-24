@@ -116,7 +116,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // the same call). A tiered pack's experts are not one allocation on the card: the tier keeps h of each layer's
         // experts there and the rest in RAM or the pack's file, so only the homes and the staging's room are charged here.
         const uint64_t expert_bytes = layer * layers;
-        const uint64_t need = tier_need(g, o, req, mtp);   // what the rest of the model takes beside the tier's homes
+        const uint64_t need = tier_need(gg, g, o, req, mtp);   // what the rest of the model takes beside the tier's homes
         const bool tiered = req.diag_tier_vram >= 0 || expert_bytes + c.weights + need > c.free;
         if (tiered) {
             // The tier's homes: the experts it keeps on the card, and a prompt's staging room beside them. The loader
@@ -138,20 +138,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             c.weights += core::cuda_malloc_bytes(expert_bytes);
         }
         copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
-        // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
-        for (const TensorInfo& t : gg.tensors()) {
-            const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
-            if (stack && t.shape.size() == 2 && on_card(t.name, o, 0, g.n_layers) && !t.name.ends_with("ffn_gate_inp.weight") &&
-                !t.name.ends_with("ffn_gate_inp_shexp.weight"))
-                copies += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, (int64_t) t.shape[1], (int64_t) t.shape[0]));
-        }
-        // and the drafter's head as NVFP4 planes of its listed tokens (an F8 head)
-        const TensorInfo* head = gg.find("output.weight");
-        if (mtp && head && (int) head->type == 44) {
-            const int64_t nv = dense::mtp_head_rows(44, (int64_t) head->shape[1], g.n_vocab);
-            if (nv < g.n_vocab && kernels::nvfp4p::fits(nv, (int64_t) head->shape[0]))
-                copies += core::cuda_malloc_bytes(kernels::nvfp4p::bytes(nv, (int64_t) head->shape[0])) + core::cuda_malloc_bytes(16);
-        }
+        copies += decode_copies_bytes(gg, g, o, mtp);
     }
     if (o.drafter == dense::Drafter::Block) {   // the block drafter's copies for decode windows (decode_drafter)
         for (const TensorInfo& t : gg.tensors()) {
