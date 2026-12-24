@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -63,6 +64,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -119,10 +121,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
             m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
-        // l - 1 are this layer's block input, so at their layer the fp32 rows too
+        // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's block-input
+        // taps of layer l - 1 are this layer's, so at their layer the fp32 rows too
         int tap = -1;
-        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && block_input; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
         float* mixed32 = tap < 0 ? nullptr : m.mixed;
@@ -188,7 +190,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 if (tail) {
                     const int next_half = half == 0 ? 1 : 0;
                     bool tapped = false;
-                    for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+                    for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && block_input; ++k)
                         if (owner.df_layers_[k] + 1 == nl) tapped = true;
                     mixed32_n = tapped ? m.mixed : nullptr;
                     mixed_bf_n = next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
@@ -286,6 +288,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         m.comb = HcCombine{};
         if (half == 1) adapt_streams(l);
     }
+    // the block drafter's hc_mean taps: the chunk's last rows, every write of layer l in their streams
+    for (size_t k = 0; k < owner.df_layers_.size() && owner.df_taps_ != nullptr && owner.df_hc_mean_; ++k)
+        if (owner.df_layers_[k] == l) {
+            const int64_t nt = owner.dflash2_tap_rows(T);
+            basalt::kernels::dflash2_tap(m.Rb + (T - nt) * D, nt, (int) HC, (int) N, owner.df_taps_ + k * N, owner.df_ld_,
+                                         m.cs);
+        }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
     // (the model's last layer, not this stage's: a prompt split's first stage ends at LE < n_layers, #2082)

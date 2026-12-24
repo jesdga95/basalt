@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -98,6 +99,9 @@ void PeerExperts::close() {
     refill_ev_ = evict_ev_ = nullptr;
     fsrc_ = nullptr;
     rows_map_ = nullptr;
+    p2p_rows_ = nullptr;
+    p2p_join_ = nullptr;
+    p2p_device_ = -1;
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
@@ -257,6 +261,33 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     return true;
 }
 
+bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join) {
+    if (device_ < 0 || dst_device < 0 || dst_device == device_ || dst_rows == nullptr || go_map_ == nullptr ||
+        n_embd_ <= 0 || (n_embd_ & 3) != 0 || armed_)
+        return false;
+    if (((uintptr_t) dst_rows & 15) != 0 || (dst_join != nullptr && ((uintptr_t) dst_join & 3) != 0))
+        return false;
+    if (!can_access_peer(device_, dst_device)) return false;
+    On on(device_);
+    std::string e;
+    if (queued_ && !idle(e)) return false;
+    // Preload the scatter and signal kernels on this device before any share waits behind go_map_.
+    const int32_t* none = (const int32_t*) (go_map_ + 8);
+    const Meta dm(d_meta_, 1);
+    basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, 1, n_embd_, stream_, none);
+    if (dst_join != nullptr) {
+        basalt::kernels::signal_word_if_nonzero(dst_join, (const uint32_t*) none, stream_);
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    p2p_rows_ = dst_rows;
+    p2p_join_ = dst_join;
+    p2p_device_ = dst_device;
+    return true;
+}
+
 bool PeerExperts::ensure_stq_scratch(std::string& err) {
     if (device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return true;
     const size_t need = basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_);
@@ -340,7 +371,9 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
 
 bool PeerExperts::prepare_for_copy_pump(std::string& err) {
     if (armed_) { err = "peer experts: previous share is still armed before copy pump"; return false; }
-    return !queued_ || idle(err);
+    if (queued_ && !idle(err)) return false;
+    launched_rows_ = 0;
+    return true;
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {
@@ -425,9 +458,9 @@ bool PeerExperts::idle(std::string& err) {
 
 bool PeerExperts::finish(float* out, std::string& err) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (launched_rows_ == 0) return true;
+    if (launched_rows_ == 0 && !queued_) return true;
     if (!idle(err)) return false;
-    if (launched_direct_) { launched_rows_ = 0; return true; }
+    if (launched_direct_ || launched_rows_ == 0) { launched_rows_ = 0; return true; }
     for (size_t r = 0; r < row_of_.size(); ++r)
         std::memcpy(out + (size_t) row_of_[r] * n_embd_, h_out_ + r * n_embd_, (size_t) n_embd_ * sizeof(float));
     launched_rows_ = 0;
