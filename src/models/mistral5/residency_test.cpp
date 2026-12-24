@@ -6,6 +6,7 @@
 #include <vector>
 
 namespace {
+using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
 using basalt::models::mistral5::append_batch_graph_key;
 using basalt::models::mistral5::single_window_graph_key;
@@ -48,9 +49,67 @@ void run_incremental(ResidencyState& st, const std::vector<uint8_t>& prev, const
     st.commit(next.size(), next_on);
 }
 
+void test_decode_plan() {
+    constexpr int draft = DecodePlan::kDraft;
+    constexpr uint64_t blob = 3342336, pad = 4096, layer = 2 * blob + pad;
+    const uint8_t ram = 0;
+    const auto two_missing = [&](int, int e) {
+        return DecodePlan::Source{e >= 2, e >= 2 ? nullptr : &ram};
+    };
+    DecodePlan p;
+    for (int i = 1; i < DecodePlan::kDelay; ++i) check(!p.due(), "brief draft chains stay put");
+    check(p.due() && !p.due(), "only one copy attempt");
+    p.build(blob, pad, 3 * layer - 1, two_missing);
+    check(p.size == 2 * layer && p.copies.size() == 4, "read-ahead padding must fit");
+    check(p.reserved == ((1u << draft) | (1u << 1)) && !p.ready, "reserve the draft and first routed layer");
+    if (p.copies.size() != 4) return;
+    check(p.copies[1].offset == blob && p.copies[2].offset == layer, "padding after the last expert only");
+    ResidencyState st;
+    st.reset(2 + p.copies.size());
+    const auto report = [&](bool tables, int64_t expected_slots, uint64_t expected_bytes) {
+        int64_t slots = 2;
+        uint64_t bytes = 2 * blob;
+        st.report_copies(slots, bytes, p.size, tables);
+        return slots == expected_slots && bytes == expected_bytes;
+    };
+    constexpr uint64_t allocated = 2 * blob + 2 * layer;
+    p.publish(0);
+    p.publish(1);
+    p.publish(5);
+    check(!p.ready, "incomplete layer stays hidden");
+    check(report(true, 2, allocated), "an empty table preserves the tier's slots");
+    run_full(st, {1, 1, 0, 0, 0, 0});
+    check(report(true, 2, allocated), "charge both padded layers before the first layer completes");
+    p.publish(2);
+    check(p.ready == (1u << draft), "draft published independently");
+    run_full(st, {1, 1, 1, 1, 0, 0});
+    check(report(true, 4, allocated), "only published draft copies add slots");
+    p.publish(4);
+    check(p.ready == p.reserved && !DecodePlan::has(p.ready, 32), "only complete layers published");
+    run_full(st, {1, 1, 1, 1, 1, 1});
+    check(report(false, 2, allocated), "invalid tables add no slots");
+    check(report(true, 6, allocated), "published copies count once");
+
+    p = {};
+    check(report(true, 2, 2 * blob), "release restores the tier report even before a table refresh");
+    p.build(blob, pad, layer - 1, two_missing);
+    check(!p.reserved && !p.size && p.copies.empty(), "a short allocation leaves all layers alone");
+    p.build(blob, pad, 8 * layer, [&](int l, int e) {
+        return l == draft && e == 1 ? DecodePlan::Source{} : two_missing(l, e);
+    });
+    check(!p.reserved && p.copies.empty(), "a missing draft source cancels the plan");
+    p.build(blob, pad, layer, [&](int l, int e) {
+        if (l == draft) return DecodePlan::Source{true, nullptr};
+        return l == 1 && e == 1 ? DecodePlan::Source{} : two_missing(l, e);
+    });
+    check(p.size == layer && p.reserved == (1u << 2) && p.copies.size() == 2,
+          "already resident draft, skip partly pinned layer without reserving it");
+}
+
 }  // namespace
 
 int main() {
+    test_decode_plan();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
         for (int steps = 1; steps <= 3; ++steps) {
             const auto gpu = draft_graph_key(bucket, steps, false);

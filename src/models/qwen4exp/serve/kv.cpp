@@ -429,20 +429,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         }
         return pick;
     };
-    auto queue = [&](int64_t pick, int32_t slot, std::string& ferr) {
-        const int64_t layer = pick / g.n_expert, ex = pick % g.n_expert;
-        const uint8_t* b = srcp->blob(layer, ex);
-        if (b == nullptr) { ferr = "an expert has no host copy"; return false; }
-        return xc.fill_slot_queued(slot, b, ferr, (int64_t) lay.blob_size(layer, ex));
-    };
+    auto queue = [&](const RegrowFills& fills, std::string& ferr) { return xc.refill_queued(*srcp, fills, ferr); };
     auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr); };
-    std::vector<RegrowFill> refilled;
+    RegrowFills refilled;
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
     // grown by then, `owed` above) refills the same slots
     if (!regrow_refill(*sd.evicted, host_res, live, choose, queue, sync, refilled, e)) return false;
     if (live == before && refilled.empty()) return true;   // nothing mapped, nothing refilled: no table moved
     // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
-    for (const RegrowFill& f : refilled) xc.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);
+    for (const auto& [pick, slot] : refilled) xc.restore(pick / g.n_expert, pick % g.n_expert, slot);
     {   // res_upload() and relend() work on CUDA0
         const basalt::core::OnDevice on0(home_dev());
         res_upload();

@@ -343,6 +343,7 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
 
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
+    cells_valid_ = std::min(cells_valid_, positions);
     if (positions >= backed_) return;
     m_.tp_worker().run_pair(
         [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
