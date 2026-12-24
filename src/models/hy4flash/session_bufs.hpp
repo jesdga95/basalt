@@ -3,6 +3,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
@@ -33,7 +34,7 @@ constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of the widest batch
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
 constexpr int kStqChunkRows = 2048;            // row sub-chunk for the STQ prompt's FP16 GEMMs (fits the FP16 activation buffers and stq_gu_)
 constexpr int kStqFusedRows = 24;              // experts with at most this many rows run fused exl3_expert_grouped (no FP16 materialization)
-constexpr int kStqMaxBuckets = 32;             // rate buckets of one v8 grouped dispatch (a layer's distinct gate/up and down types)
+constexpr int kStqMaxBuckets = kernels::cpu::kExl3MaxRateBuckets; // rate buckets of one v8 grouped dispatch (covers all EXL3 + 36 W16/sub-24/W18 PAIR1 types)
 static_assert(kLaunchRows >= kStqChunkRows, "STQ prompt sub-chunk fits stage.tok");
 // The most words a v8 grouped dispatch packs: [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne) | vec(ng) | dn(ng) | gui(ng) | di(ng)]
 constexpr int kMaxV8Words = 7 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;

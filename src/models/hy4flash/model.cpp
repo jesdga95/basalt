@@ -498,10 +498,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                         return {model::Status::Error, "hy4flash: layer " + std::to_string(l) + " expert " + std::to_string(ex) +
                                                   "'s blob is smaller than the layer's slot, which the prompt path strides by"};
                 }
-                // the v8 grouped dispatch keeps one bucket per distinct rate in fixed 32-entry arrays (session's
-                // kStqMaxBuckets): today's ids are 21 PAIR1 rates or 11 EXL3 ones, and this keeps any widening
-                // from overrunning them
-                if (fam0 && (gu_types.size() > 32u || d_types.size() > 32u))
+                // the v8 grouped dispatch keeps one bucket per distinct rate in fixed-size arrays (session's
+                // kStqMaxBuckets == kExl3MaxRateBuckets): covers all 11 EXL3 and 36 W16/sub-24/W18 PAIR1 rates
+                if (fam0 && (gu_types.size() > (size_t) kernels::cpu::kExl3MaxRateBuckets ||
+                             d_types.size() > (size_t) kernels::cpu::kExl3MaxRateBuckets))
                     return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
                                                   " mixes more expert rates than the grouped kernel runs"};
             } else if (!check_pair(l, e.gu_type, e.d_type, e.blob_bytes, -1)) {
