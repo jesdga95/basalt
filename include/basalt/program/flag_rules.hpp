@@ -51,6 +51,14 @@ inline std::string vram_reserve_line(const VramReserve& r) {
     return s;
 }
 
+/// Use the slots that fit at load time, which can be fewer than requested.
+inline std::string low_vram_advice(int slots) {
+    std::string hint;
+    if (slots > 1)
+        hint = "With " + std::to_string(slots) + " slots loaded, try --max-running " + std::to_string(slots - 1) + " first. ";
+    return hint + "With --expert-cache auto, try raising --vram-reserve-mib";
+}
+
 inline void log_vram_reserve(const char* tag, const VramReserve& r) {
     basalt::log::info(tag, "VRAM reserve: %s", vram_reserve_line(r).c_str());
 }

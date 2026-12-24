@@ -509,6 +509,25 @@ Flow SessionRequest::read_to(int64_t to) {
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     mark_first_phase(FirstTokenTiming::Other);
+    // A model with a retained prompt window can save the preceding grid boundary without
+    // interrupting the read. An explicit interval owns all periodic checkpoints when set.
+    if (runtime_.o.late_edit_checkpoint && runtime_.o.kv_host_vmm && !runtime_.o.kv_host_vmm_auto &&
+        !runtime_.o.prompt_cache_every &&
+        ck_to > 0 && ck_to == turn_at && ck_to != root_at && at == to && at == n - 1 &&
+        runtime_.o.batch == 1 && runtime_.o.prompt_cache > 0 && !runtime_.o.reproducible &&
+        !geni && !ppl && req_score < 0 && !reply_drawn() && !req_decode_only && !req_bias_present &&
+        runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && !resumed_partial && !resumed_from0 &&
+        document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                           runtime_.conversations->enabled(), runtime_.disk.enabled())) {
+        const int64_t pos = late_edit_boundary(part_from, at, ck_to, rt_.session().prefill_window_rows(),
+                                                rt_.session().checkpoint_lag_rows());
+        if (pos > 0 && pos > root_at && !runtime_.halted() &&
+            runtime_.capture_admit(runtime_.check_bytes + 2 * pos * sizeof(int32_t), runtime_.untiered_park_floor()) &&
+            !rt_.checkpoint_at(pos, ConvCheckpoint::kPeriodic, ids)) {
+            std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+    }
     if (ck_to >= 0 &&
         !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
                                   : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)

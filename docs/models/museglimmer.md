@@ -111,6 +111,18 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
+For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
+2,048-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
+8,192 new tokens and lie at most 2,048 tokens behind the completed read. The extra save copies the window state
+and prefix IDs using spare checkpoint capacity. It adds no prompt stop. An edit can reuse it only when the
+whole saved prefix matches. The ordinary turn and root checkpoints have priority.
+
+This applies to single-slot text on one card with `--kv-resident host`, prompt caching enabled and no RAM or
+disk conversation tier. Automatic KV placement keeps the normal checkpoint schedule.
+A nonzero `--prompt-cache-every` takes precedence. At 2,048 that interval can stop the
+read up to four times and covers earlier edits, but skips boundaries within 1,024 tokens of the turn.
+For example, with a turn at position 66,558, the single late save can keep 65,536 and the interval ends at 63,488.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
@@ -118,6 +130,12 @@ slot's caches, its logits and the drafter's rings come from the KV pool ([contin
 while it holds a conversation, beside one conversation of the whole `--max-context`, so an idle slot costs only a few
 small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
+
+With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
+can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
+positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
+fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
+the full global KV, even when all global layers end up in host memory.
 
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
