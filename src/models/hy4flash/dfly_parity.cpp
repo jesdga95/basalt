@@ -229,6 +229,24 @@ void test_kernels() {
     dfly_gather_rows(dc, nullptr, 20, kDflyRowWidth, dout, nullptr);
     got = download(dout, 20 * kDflyRowWidth);
     CHECK(std::equal(got.begin(), got.end(), cache.begin()));
+    {
+        std::vector<float> rows(cache.size());
+        std::vector<uint16_t> want(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            rows[i] = ((int) i - 7319) / 2113.f;
+            want[i] = to_f16(rows[i]);
+        }
+        float* src = upload(rows);
+        dfly_gather_rows(src, nullptr, 50, kDflyRowWidth, dout, nullptr);
+        CHECK(download(dout, want.size()) == want);
+        dfly_gather_rows(src, dcells, 5, kDflyRowWidth, dout, nullptr);
+        got = download(dout, 5 * kDflyRowWidth);
+        for (int j = 0; j < 5; ++j) {
+            const auto first = want.begin() + cells[(size_t) j] * kDflyRowWidth;
+            CHECK(std::equal(first, first + kDflyRowWidth, got.begin() + j * kDflyRowWidth));
+        }
+        cudaFree(src);
+    }
     {   // Compare decoded target rows with an independent unpack to fp16.
         const int n8 = 50;
         MlaArgs a;
@@ -249,8 +267,15 @@ void test_kernels() {
             const int stride = kv_row_bytes(format);
             uint8_t* packed = nullptr;
             cudaMalloc(&packed, (size_t) n8 * stride);
-            mla_prepare(dq, dqa, dkv, dnw, a, 0, n8, 0, dqc, packed, nullptr);
+            // A ring at a multiple of its length gives the same rows as draft scratch at a large rotary offset.
+            constexpr int pos = 20000 * n8;
+            a.block_local = false;
+            mla_prepare(dq, dqa, dkv, dnw, a, pos, n8, n8, dqc, packed, nullptr);
             const auto rows = download(packed, (size_t) n8 * stride);
+            cudaMemset(packed, 0, (size_t) n8 * stride);
+            a.block_local = true;
+            mla_prepare(dq, dqa, dkv, dnw, a, pos, n8, 0, dqc, packed, nullptr);
+            CHECK(download(packed, (size_t) n8 * stride) == rows);
             std::vector<uint16_t> want((size_t) n8 * kDflyRowWidth);
             for (int j = 0; j < n8; ++j) {
                 const uint8_t* row = rows.data() + (size_t) j * stride;

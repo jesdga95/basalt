@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <stdexcept>
+#include <type_traits>
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -91,10 +92,15 @@ __global__ void expand_v_kernel(const uint16_t* __restrict__ kvb, const float* _
     }
 }
 
-__global__ void gather_kernel(const uint16_t* __restrict__ cache, const int32_t* __restrict__ cells, int width, uint16_t* __restrict__ out) {
+template <typename T>
+__global__ void gather_kernel(const T* __restrict__ cache, const int32_t* __restrict__ cells, int width, uint16_t* __restrict__ out) {
     const int j = blockIdx.x;
-    const uint16_t* src = cache + (size_t) (cells ? cells[j] : j) * width;
-    for (int c = threadIdx.x; c < width; c += blockDim.x) out[(size_t) j * width + c] = src[c];
+    const T* src = cache + (size_t) (cells ? cells[j] : j) * width;
+    uint16_t* dst = out + (size_t) j * width;
+    for (int c = threadIdx.x; c < width; c += blockDim.x) {
+        if constexpr (std::is_same_v<T, float>) dst[c] = __half_as_ushort(__float2half_rn(src[c]));
+        else dst[c] = src[c];
+    }
 }
 
 template <KvRow F>
@@ -137,6 +143,12 @@ void dfly_expand_v(const uint16_t* kvb, const float* olat, int rows, int heads, 
 }
 
 void dfly_gather_rows(const uint16_t* cache, const int32_t* cells, int n, int width, uint16_t* out, void* stream) {
+    if (n < 1) return;
+    gather_kernel<<<n, 192, 0, (cudaStream_t) stream>>>(cache, cells, width, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void dfly_gather_rows(const float* cache, const int32_t* cells, int n, int width, uint16_t* out, void* stream) {
     if (n < 1) return;
     gather_kernel<<<n, 192, 0, (cudaStream_t) stream>>>(cache, cells, width, out);
     if (!stream) cudaStreamSynchronize(nullptr);

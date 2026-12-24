@@ -454,6 +454,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
 
         MlaArgs a;
         a.row = p.env.row;
+        a.block_local = true;
         a.heads = H;
         a.nope = kDflyNope;
         a.rope = kDflyRopeDim;
@@ -484,6 +485,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             const int cnt = tap.count(i, row), nctx = nctxs[i];
             const int32_t* cells = cnt < 0 ? nullptr : tap.cells(i, row);
             if (kv_packed(a.row)) dfly_gather_packed((const uint8_t*) cache[i], cells, nctx, a.row, p.ctx, st);
+            else if (a.row == KvRow::F32) dfly_gather_rows((const float*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
             else dfly_gather_rows((const uint16_t*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
 
             {
@@ -508,10 +510,10 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             // row nctx + r of ctx
             const int64_t rp = rope_pos < 0 ? pos : rope_pos;
             if (kv_packed(a.row)) {
-                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.packed - rp * kv_row_bytes(a.row), st);
+                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.packed, st);
                 dfly_gather_packed(p.packed, nullptr, R, a.row, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
             } else {
-                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.ctx + ((int64_t) nctx - rp) * kDflyRowWidth, st);
+                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
             }
             RowSpans rs;
             rs.firsts = p.meta_d + i * 16;

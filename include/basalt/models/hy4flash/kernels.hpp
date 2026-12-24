@@ -28,6 +28,7 @@ struct MlaArgs {
     const int32_t* cell_rope = nullptr;
     int sec_h = 0, sec_w = 0;
     KvRow row = KvRow::Fp8;   ///< format of the byte-addressed cache overloads
+    bool block_local = false;   ///< draft scratch starts at row zero regardless of the rotary position
 };
 
 /// A product per head over Q8_0 rows, for n_tok tokens: y[t][h][r] = w[h * rows + r] . x[t][h] for h < heads, r < rows, over `k`

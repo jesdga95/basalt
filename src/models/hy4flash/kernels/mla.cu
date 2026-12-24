@@ -285,7 +285,8 @@ __device__ __forceinline__ void cache_row(const float* __restrict__ kv_raw, cons
         rp[2 * i + 1] = o1;
     }
     __syncthreads();
-    store_cell(cache, (size_t) (ring ? pos % ring : pos), lat, rp, a, red);
+    const int cell = a.block_local ? t : (ring ? pos % ring : pos);
+    store_cell(cache, (size_t) cell, lat, rp, a, red);
 }
 
 // Block h < heads: the head's query row; block `heads`: the cache row. y = the token.

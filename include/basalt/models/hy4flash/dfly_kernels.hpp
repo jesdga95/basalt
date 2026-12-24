@@ -1,6 +1,6 @@
 // include/basalt/models/hy4flash/dfly_kernels.hpp - the device kernels of the DFly2 drafter that no other kernel covers:
 // the absorbed MLA's two products over the drafter's own BF16 `kv_b_proj` (rows of a block at once), the gather of the
-// target's selected cache rows (fp16, or packed rows decoded to fp16), and the fusion's gated add.
+// target's selected cache rows into fp16, and the fusion's gated add.
 //
 // The drafter's matrices are BF16 and read by the shared BF16 products (basalt/kernels/bf16_gemv.hpp); its attention reuses
 // mla_prepare and mla_attend (kernels.hpp). Activations are fp32, pointers device memory; `stream` may be null.
@@ -26,6 +26,8 @@ void dfly_expand_v(const uint16_t* kvb, const float* olat, int rows, int heads, 
 
 /// out[j] = cache[cells[j]] for j < n (fp16 rows of `width` values, the target's cache form); cells null: out[j] = cache[j].
 void dfly_gather_rows(const uint16_t* cache, const int32_t* cells, int n, int width, uint16_t* out, void* stream);
+/// Gather the target's fp32 rows, rounding to fp16 in the draft context.
+void dfly_gather_rows(const float* cache, const int32_t* cells, int n, int width, uint16_t* out, void* stream);
 /// Gather packed latent and BF16 rotary values into contiguous fp16 rows for the draft attention.
 void dfly_gather_packed(const uint8_t* cache, const int32_t* cells, int n, KvRow row, uint16_t* out, void* stream);
 
