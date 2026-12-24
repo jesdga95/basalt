@@ -168,7 +168,9 @@ refused with the modes it runs.
 Hy4.1-flash uses DFly2.1. It drafts up to seven tokens starting at the anchor, with an eight-token verification
 window. Three gates mix the same projection into the first three rows. At each step a rank-128 correction,
 scaled for that slot, changes the vocabulary scores before greedy selection. Confidence uses both the hidden
-row and the scaled correction. The head scores the entire vocabulary. DFly2.1 loads its attention gate,
+row and the scaled correction. Once the first slot passes the confidence check, DFly2.1 scores the full
+vocabulary for all requested rows together. It applies corrections in order because each one uses the
+previous token. A later early stop skips the remaining corrections. DFly2.1 loads its attention gate,
 output and MLP projections in Q8_0. This costs 322.5 MiB more than loading those five matrices per layer
 in Q4_0. It leaves the on-disk BF16 drafter unchanged.
 

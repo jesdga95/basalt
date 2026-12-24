@@ -217,8 +217,8 @@ public:
     /// Runs the heads over the block begin() made, in order, each with the token before it: the `made` drafts (the
     /// block's n, or fewer with `need`) and each one's estimated chance of acceptance. `on_row(j, token)`, when set, is
     /// called in head step j >= 1 once the step is queued on the card, with window row j's token (draft j - 1): host work
-    /// there runs while the card computes the step. `need(conf, j)`, when set, is asked with draft j's chance before its
-    /// head runs: false ends the block before draft j.
+    /// there runs while the card computes the step. `need(conf, j)`, when set, can end the block before picking token j.
+    /// DFly2.1 computes all base logits together once the first slot passes this check.
     bool finish(int32_t* ids, float* conf, int& made, void* stream, std::string& err,
                 const std::function<void(int, int32_t)>& on_row = nullptr,
                 const std::function<bool(const float*, int)>& need = nullptr);

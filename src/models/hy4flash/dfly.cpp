@@ -375,7 +375,7 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.hcout = p.dev(E + d.lc_rank, ok);
     p.craw = p.dev(1, ok);
     if (d.lc_rank) {
-        p.logits = p.dev(d.vocab, ok);
+        p.logits = p.dev(R * d.vocab, ok);
         p.delta = p.dev(d.vocab, ok);
     } else {
         p.hd = p.dev(E, ok);
@@ -562,8 +562,7 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
         why = std::string("dfly: CUDA: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     };
-    // a draft's chance comes before its head: with `need`, the head (the whole vocabulary's rows) runs only for a draft
-    // a window can hold
+    // Check the draft's chance before selecting its token. A rejected first slot skips the entire vocabulary pass.
     const auto step = [&](int j, int32_t prev, int32_t& tok, float& chance, bool& go) {
         try {
             if (!p.env.embed(prev, p.h_pe)) {
@@ -608,17 +607,17 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                     return true;
                 }
             }
-            bk::native_quantize_q8_1(p.hcout, p.act_q8, E, 1, st);
             if (d.lc_rank) {
-                // A token outside the base head's shortlist can win after correction.
-                p.mmq(w.head_q8, p.act_q8, p.logits, E, d.vocab, 1, st);
+                // Only the correction depends on the previous token. Share the target head read across the block.
+                if (j == 0) p.mm(w.head_q8, p.z, E, p.logits, d.vocab, E, d.vocab, p.n, st);
                 p.mm(w.lc_out, p.hcout + E, d.lc_rank, p.delta, d.vocab, d.lc_rank, d.vocab, 1, st);
-                bk::add_scaled(p.delta, p.logits, nullptr, d.vocab, st);
+                bk::add_scaled(p.delta, p.logits + (size_t) j * d.vocab, nullptr, d.vocab, st);
                 if (!bk::sample_greedy_cluster(p.delta, 1, d.vocab, p.pick, st)) {
                     why = "dfly: corrected greedy selection unavailable";
                     return false;
                 }
             } else {
+                bk::native_quantize_q8_1(p.hcout, p.act_q8, E, 1, st);
                 bk::q80_screen_top1(w.head_screen, w.head_q8, p.act_q8, E, d.vocab, p.screen, p.pick, st);
             }
             cudaMemcpyAsync(p.h_tok, p.pick, 4, cudaMemcpyDeviceToHost, st);

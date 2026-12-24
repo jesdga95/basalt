@@ -568,7 +568,7 @@ void test_block(bool lc) {
     CHECK(run != nullptr);
     if (!run) return;
 
-    for (int n : {1, 3, d.max_drafts()}) {
+    for (int n = 1; n <= d.max_drafts(); n += lc ? 1 : 2) {
         const int32_t anchor = 17;
         std::vector<const void*> caches = {dcache[0], dcache[1]};
         const bool began = run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err);
@@ -578,11 +578,12 @@ void test_block(bool lc) {
         float conf[kDflyMaxDrafts];
         int made = 0;
         CHECK(run->finish(ids, conf, made, st, err) && made == n);
-        // the same block, ended before draft n - 1 by `need` (asked with each draft's chance before its head): the drafts
-        // before it and every chance asked are the same bits
-        if (n > 1) {
+        // End before the last pick, including rejection of the first slot for a one-row block.
+        // The accepted prefix and all requested confidence values must be bit-identical.
+        {
             CHECK(run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err));
             int32_t ids2[kDflyMaxDrafts];
+            ids2[n - 1] = -1;
             float conf2[kDflyMaxDrafts];
             int asked = 0, made2 = 0;
             const auto need = [&](const float* c, int j) {
@@ -591,6 +592,7 @@ void test_block(bool lc) {
                 return j < n - 1;
             };
             CHECK(run->finish(ids2, conf2, made2, st, err, nullptr, need) && made2 == n - 1 && asked == n);
+            CHECK(ids2[n - 1] == -1);
             CHECK(std::equal(ids, ids + n - 1, ids2) && std::memcmp(conf, conf2, sizeof(float) * (size_t) n) == 0);
         }
 
