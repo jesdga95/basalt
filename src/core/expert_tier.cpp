@@ -42,6 +42,10 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
     const core::OnDevice on(device_);
+    if (ram_backing_.joinable()) {   // a start that failed before land_ram()
+        ram_backing_stop_ = true;
+        ram_backing_.join();
+    }
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
@@ -680,10 +684,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
-    uint64_t committed_vmm = 0;
-    for (const core::RamAllocation& a : ram_allocations_)
-        if (a.allocation_pinned()) committed_vmm += a.capacity();
-    const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
+    // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.
+    const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
         // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills

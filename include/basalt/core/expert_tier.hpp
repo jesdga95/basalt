@@ -36,6 +36,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::core {
@@ -636,6 +637,8 @@ private:
     /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
     uint64_t held_bytes(int layer) const;
     uint64_t ram_span(int layer) const;
+    /// The bytes of the RAM tier that the OS has already taken from its free RAM: host VMM is committed as it is backed.
+    uint64_t committed_ram() const;
     /// A free RAM place of `layer` for a home of `bytes` leaving a card, or -1; take_place reserves it.
     int32_t free_place(int layer, uint64_t bytes) const;
     int32_t take_place(int layer, uint64_t bytes);
@@ -806,6 +809,8 @@ private:
     std::vector<core::RamAllocation> ram_allocations_;
     uint8_t* ram_range_ = nullptr;          ///< the addresses reserved for all of them, under host VMM
     uint64_t ram_range_bytes_ = 0;
+    std::thread ram_backing_;               ///< backs ram_allocations_ beside the start's reads, until land_ram()
+    std::atomic<bool> ram_backing_stop_{false};
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
     /// [layer] where each RAM place starts, and the end: a v8 layer with nothing in the file, and every layer of a

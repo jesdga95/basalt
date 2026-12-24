@@ -197,7 +197,6 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (const auto& c : s_.gpus.cards) host_devices.push_back(c.device);
     const bool scoped = !host_devices.empty();
     const bool all_devices = scoped ? host_devices.size() > 1 : !peers_.empty();
-    const std::vector<int>* scope = scoped ? &host_devices : nullptr;
     const uint64_t card_slots = (uint64_t) cache_.mapped_bytes();
     // One range of addresses for all layers.  On Windows a reservation takes longer the more pinned memory lies below the
     // place it finds: 5 s in all when each layer of a 46 GiB tier reserved its own.  The range goes above a stretch that is
@@ -209,22 +208,37 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_range_bytes_ = ram_total;
         (void) core::vmm::release_range(below, kBelow);
     }
+    int main_device = 0;
+    const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
+    // Host VMM is pinned as it is backed, which takes a big tier about as long as its reads.  On one card a thread backs the
+    // layers in order while the start reads, and each layer's reads wait for it (HostSpan).
+    struct Layer { uint64_t bytes; uint8_t* at; std::shared_ptr<core::HostSpan> span; };
+    std::vector<Layer> layers;
+    const bool beside = device_known && ram_range_ != nullptr && !all_devices && !split_stage() && !s_.shared_pool;
+    const auto back = [this, huge, all_devices, scoped, host_devices, card_slots](int l, const Layer& y) {
+        return ram_allocations_[(size_t) l].allocate(y.bytes, true, huge, all_devices, scoped ? &host_devices : nullptr, card_slots, y.at);
+    };
     uint8_t* at = ram_range_;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_span(l);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots, at)) {
+        layers.push_back({span, at, beside ? std::make_shared<core::HostSpan>(at) : nullptr});
+        if (!beside && !back(l, layers.back())) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
-        ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        ram_[(size_t) l] = beside ? at : ram_allocations_[(size_t) l].data();
         if (at != nullptr) at += core::ram_padded(span);
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
-    int main_device = 0;
-    const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
+    if (beside)
+        ram_backing_ = std::thread([this, layers, back, main_device] {
+            const bool current = cudaSetDevice(main_device) == cudaSuccess;
+            for (size_t l = 0; l < layers.size(); ++l)
+                layers[l].span->backed(current && !ram_backing_stop_ && back((int) l, layers[l]) ? ram_allocations_[l].data() : nullptr);
+        });
     // Bounded registrations need the whole tier's ordered budget. Otherwise register each
     // completed layer while the other workers are already reading the following layers.
     const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
@@ -249,10 +263,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.bytes = blob_bytes_at(l, e);
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
+                it.span = layers[(size_t) l].span;
                 it.ready = ready;
                 plan.add(it);
                 it.ready.reset();
                 it.host = nullptr;
+                it.span = nullptr;
             }
             if (!device_home.empty() && device_home[idx] >= 0) {
                 const int32_t home = device_home[idx];
@@ -269,6 +285,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         }
     }
     return true;
+}
+
+uint64_t ExpertTier::committed_ram() const {
+    uint64_t n = 0;
+    if (ram_backing_.joinable()) return n;   // backed beside the reads: the start's only RAM tier
+    for (const core::RamAllocation& a : ram_allocations_)
+        if (a.allocation_pinned()) n += a.capacity();
+    return n;
 }
 
 bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
@@ -585,6 +609,10 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
+    if (ram_backing_.joinable()) {
+        ram_backing_.join();
+        for (int l = 0; l < n_layers_; ++l) ram_[(size_t) l] = ram_allocations_[(size_t) l].data();   // where each landed
+    }
     if (cover_ > 0) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
