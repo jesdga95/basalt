@@ -9,7 +9,7 @@
 const $ = s => document.querySelector(s);
 const apiKey = () => BTLock.key();
 const headers = () => apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {};
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const set = (el, html) => { if (el && el._h !== html) { el.innerHTML = html; el._h = html; } };
 const int = n => BTI18N.num(n);
 const POLL_MS = 15000;
@@ -153,7 +153,7 @@ async function saveDir(value) {
   dirBusy = true; dirError = '';
   set($('#mcat-dir'), dirLine());
   try {
-    const r = await fetch('/api/model-catalog/dir', { method: 'POST', cache: 'no-store',
+    const r = await fetch('api/model-catalog/dir', { method: 'POST', cache: 'no-store',
       headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
       body: JSON.stringify({ dir: value == null ? null : value }) });
     const body = await r.json().catch(() => ({}));
@@ -215,7 +215,7 @@ async function refresh() {
   if (!active) return;
   clearTimeout(timer);
   try {
-    const r = await fetch("/api/model-catalog", { cache: "no-store", headers: headers() });
+    const r = await fetch("api/model-catalog", { cache: "no-store", headers: headers() });
     if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
     const body = await r.json();
     if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
@@ -232,7 +232,7 @@ async function pollDownloads() {
   progressTimer = null;
   if (!active) return;
   try {
-    const r = await fetch("/api/model-catalog/downloads", { cache: "no-store", headers: headers() });
+    const r = await fetch("api/model-catalog/downloads", { cache: "no-store", headers: headers() });
     if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
     const body = await r.json();
     if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
@@ -254,7 +254,7 @@ async function requestDownload(id) {
   delete downloads[id];
   draw();
   try {
-    const r = await fetch("/api/model-catalog/download", { method: "POST", cache: "no-store",
+    const r = await fetch("api/model-catalog/download", { method: "POST", cache: "no-store",
       headers: Object.assign({ "Content-Type": "application/json" }, headers()),
       body: JSON.stringify({ model: id }) });
     const body = await r.json().catch(() => ({}));
@@ -275,7 +275,7 @@ async function requestServe(act, alias) {
   draw();
   let ok = false;
   try {
-    const r = await fetch(act === "load" ? "/models/load" : "/models/unload", { method: "POST", cache: "no-store",
+    const r = await fetch(act === "load" ? "models/load" : "models/unload", { method: "POST", cache: "no-store",
       headers: Object.assign({ "Content-Type": "application/json" }, headers()),
       body: JSON.stringify({ model: alias }) });
     const body = await r.json().catch(() => ({}));
@@ -302,17 +302,17 @@ async function send(path, id) {
 
 async function cancelDownload(id) {
   if (!id) return;
-  try { await send("/api/model-catalog/download/cancel", id); } catch (e) { /* the next poll shows the server's state */ }
+  try { await send("api/model-catalog/download/cancel", id); } catch (e) { /* the next poll shows the server's state */ }
 }
 
 async function pauseDownload(id) {
   if (!id) return;
-  try { await send("/api/model-catalog/download/pause", id); } catch (e) { /* the next poll shows the server's state */ }
+  try { await send("api/model-catalog/download/pause", id); } catch (e) { /* the next poll shows the server's state */ }
 }
 
 async function resumeDownload(id) {
   if (!id) return;
-  try { await send("/api/model-catalog/download/resume", id); } catch (e) { /* the next poll shows the server's state */ }
+  try { await send("api/model-catalog/download/resume", id); } catch (e) { /* the next poll shows the server's state */ }
 }
 
 /* the header folds a card away, folded by default; the set keeps what was opened across the redraws the poll makes */

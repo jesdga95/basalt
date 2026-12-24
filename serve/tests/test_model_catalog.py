@@ -195,15 +195,26 @@ class Api(unittest.TestCase):
                 self.assertIn("size", pack)
                 self.assertIsInstance(pack["registered"], bool)
 
-    def _post(self, path, body, content_type="application/json"):
+    def _post(self, path, body, content_type="application/json", origin=None):
         data = json.dumps(body).encode() if content_type == "application/json" else body
-        req = urllib.request.Request(self.base + path, data=data, method="POST",
-                                     headers={"Content-Type": content_type})
+        headers = {"Content-Type": content_type}
+        if origin is None:
+            origin = self.base
+        if origin:
+            headers.update({"Origin": origin, "Sec-Fetch-Site": "same-origin"})
+        req = urllib.request.Request(self.base + path, data=data, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
+
+    def test_the_catalog_mutations_need_the_servers_own_page(self):
+        status, _ = self._post("/api/model-catalog/dir", {"dir": None}, origin="")
+        self.assertEqual(status, 403)
+        status, _ = self._post("/api/model-catalog/download", {"model": "Alpha-Model"},
+                               origin="http://elsewhere.example")
+        self.assertEqual(status, 403)
 
     def test_the_folder_route_changes_the_folder_and_scans_it(self):
         folder = Path(self.tmp.name) / "chosen"

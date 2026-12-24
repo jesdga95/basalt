@@ -5,6 +5,8 @@ the routes. handler_pages mixes it into page_routes.
 """
 from __future__ import annotations
 
+from serve.security import may_save
+
 CATALOG_ROUTES = {
     "/api/model-catalog/download": "a pack can be downloaded",
     "/api/model-catalog/download/pause": "a download can be paused",
@@ -128,7 +130,9 @@ def catalog_routes(router, shared):
             self._json(202, {"status": "cancelling", "model": model_id})
 
         def _catalog_post(self, path: str, req: dict) -> bool:
-            """The models page's POST routes; False when no such route exists."""
+            """The models page's POST routes; False when no such route exists. Every one of them writes to disk, so
+            they take the config's saving policy: the page's own Origin, and — without an API key — a browser on the
+            server's own machine or its private network."""
             routes = {"/api/model-catalog/download": self._catalog_download, "/api/model-catalog/dir": self._catalog_dir,
                       "/api/model-catalog/download/cancel": self._catalog_cancel,
                       "/api/model-catalog/download/pause": self._catalog_pause,
@@ -136,6 +140,11 @@ def catalog_routes(router, shared):
             action = routes.get(path)
             if action is None:
                 return False
+            if not may_save(self.client_address, self.headers, shared.api_key, shared.host_names):
+                return self._json(403, {"error": {"message": "the model folder and its downloads can be changed only "
+                                                             "from the server's own page, and without an API key only "
+                                                             "from a browser on the server's own machine or its "
+                                                             "private network"}})
             action(req)
             return True
 

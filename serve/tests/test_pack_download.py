@@ -26,6 +26,7 @@ from serve.pack_download import DownloadError, Manager, pick_pack, repo_path  # 
 class FakeHF(ThreadingHTTPServer):
     daemon_threads = True
     ranges: list = []                      # (path, Range header) of every resolve request that asked for one
+    redirect_to = ""                       # where /x/Redirect-Basalt/resolve/main/ sends the download
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -115,6 +116,8 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._json([{"type": "file", "path": "NoRange-Model.basalt", "size": 4096}])
         if url.startswith("/api/models/x/NoSize-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "NoSize-Model.basalt"}])
+        if url.startswith("/api/models/x/Redirect-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Redirect-Model.basalt", "size": 2}])
         if url.startswith("/api/models/missing/tree/main"):
             self.send_error(404)
             return
@@ -130,6 +133,12 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._body(b"n" * 4096)
         if url.startswith("/x/NoSize-Basalt/resolve/main/"):
             return self._body(b"z" * 4096)
+        if url.startswith("/x/Redirect-Basalt/resolve/main/"):
+            self.send_response(302)
+            self.send_header("Location", FakeHF.redirect_to)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_error(404)
 
 
@@ -291,6 +300,50 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["state"], "done")
             self.assertEqual((Path(tmp) / "NoRange-Model.basalt").read_bytes(), b"n" * 4096)
 
+    def test_a_416_on_a_stale_part_restarts_instead_of_promoting_it(self):
+        # the part is longer than what the origin has, so its Range asks for a 416: a stale part must be dropped and
+        # the download restarted, not renamed over the pack
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "NoSize-Model.basalt.part"
+            part.write_bytes(b"stale!" * 1000)                    # 5000 bytes, past the origin's 4096
+            mgr.start("NoSize-Model", "x/NoSize-Basalt", tmp)
+            rec = wait_state(mgr, "NoSize-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done")
+            self.assertEqual((Path(tmp) / "NoSize-Model.basalt").read_bytes(), b"z" * 4096)
+
+    def test_the_token_is_not_carried_to_another_host_on_a_redirect(self):
+        seen: dict = {}
+
+        class Echo(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen["auth"] = self.headers.get("Authorization")
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        echo = FakeHF(("127.0.0.1", 0), Echo)
+        threading.Thread(target=echo.serve_forever, daemon=True).start()
+        self.addCleanup(echo.shutdown)
+        self.addCleanup(echo.server_close)
+        FakeHF.redirect_to = f"http://127.0.0.1:{echo.server_address[1]}/pack"
+        self.addCleanup(setattr, FakeHF, "redirect_to", "")
+        previous = os.environ.get("HF_TOKEN")
+        os.environ["HF_TOKEN"] = "t0k3n"
+        self.addCleanup(lambda: os.environ.__setitem__("HF_TOKEN", previous) if previous else os.environ.pop("HF_TOKEN", None))
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.start("Redirect-Model", "x/Redirect-Basalt", tmp)
+            rec = wait_state(mgr, "Redirect-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done")
+            self.assertEqual((Path(tmp) / "Redirect-Model.basalt").read_bytes(), b"ok")
+        self.assertIsNone(seen.get("auth"))
+
 
 class Api(unittest.TestCase):
     @classmethod
@@ -315,7 +368,8 @@ class Api(unittest.TestCase):
     def _post(self, path, body, content_type="application/json"):
         data = json.dumps(body).encode() if not isinstance(body, bytes) else body
         req = urllib.request.Request(self.base + path, data=data, method="POST",
-                                     headers={"Content-Type": content_type})
+                                     headers={"Content-Type": content_type, "Origin": self.base,
+                                              "Sec-Fetch-Site": "same-origin"})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return r.status, json.loads(r.read() or b"{}")

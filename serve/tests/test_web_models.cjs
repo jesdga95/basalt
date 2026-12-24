@@ -185,7 +185,7 @@ async function main() {
     const html = els.grid.innerHTML;
     assert.ok(html.includes(">Paused<"), html.slice(0, 400));
     assert.ok(html.includes('data-act="resume"'), html.slice(0, 400));
-    assert.ok(state.urls.some(u => u === "/api/model-catalog/downloads"), state.urls.join(","));
+    assert.ok(state.urls.some(u => u === "api/model-catalog/downloads"), state.urls.join(","));
     view.stop();
     console.log("models view: an existing paused download is drawn on open");
   }
@@ -211,7 +211,7 @@ async function main() {
     assert.ok(running.includes('data-act="pause"'), running.slice(0, 400));
     assert.ok(running.includes(">Pause<"), running.slice(0, 400));
     assert.ok(running.includes(">Resume<") === false, running.slice(0, 400));
-    assert.ok(state.urls.some(u => u === "/api/model-catalog/download/pause"), state.urls.join(","));
+    assert.ok(state.urls.some(u => u === "api/model-catalog/download/pause"), state.urls.join(","));
     view.stop();
     console.log("models view: paused download actions pass");
   }
@@ -230,7 +230,7 @@ async function main() {
     state.dirAnswer = { status: 200, body: Object.assign(catalog(), { dir: "/mnt/f/packs", custom: true, found: 4 }) };
     for (const fn of els.dir.listeners.click || []) fn({ target: { closest: () => ({ getAttribute: () => "save" }) } });
     await tick(); await tick();
-    assert.ok(state.urls.includes("/api/model-catalog/dir"), state.urls.join(","));
+    assert.ok(state.urls.includes("api/model-catalog/dir"), state.urls.join(","));
     assert.ok(state.posted.some(b => b && b.dir === "/mnt/f/packs"), JSON.stringify(state.posted));
     assert.ok(els.dir.innerHTML.includes("/mnt/f/packs"), els.dir.innerHTML);
     assert.ok(els.dir.innerHTML.includes("Scanned 4 packs"), els.dir.innerHTML);
@@ -281,7 +281,7 @@ async function main() {
     click("load", "Delta-NVFP4");
     assert.ok(els.grid.innerHTML.includes(">Loading<"), "the card says loading while the request runs");
     await tick(); await tick();
-    assert.ok(state.urls.includes("/models/load"), state.urls.join(","));
+    assert.ok(state.urls.includes("models/load"), state.urls.join(","));
     assert.ok(state.posted.some(b => b && b.model === "Delta-NVFP4"), JSON.stringify(state.posted));
     assert.equal(state.calls, 4, "the load and the catalog read that follows it");
     state.answer = { status: 409, body: { error: { message: "a request is running or queued" } } };
@@ -291,7 +291,7 @@ async function main() {
     state.answer = { status: 200, body: catalog() };
     click("unload", "Alpha-NVFP4");
     await tick(); await tick();
-    assert.ok(state.urls.includes("/models/unload"), state.urls.join(","));
+    assert.ok(state.urls.includes("models/unload"), state.urls.join(","));
     assert.ok(state.posted.some(b => b && b.model === "Alpha-NVFP4"), JSON.stringify(state.posted));
     view.stop();
     console.log("models view: load and unload pass");
