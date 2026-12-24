@@ -503,7 +503,7 @@ def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = 
     rope = tc.get("rope_parameters", {})
     head = int(tc["head_dim"])
     kv = {"general.architecture": arch, "general.type": "model"}
-    if "top_k" in gen:
+    if gen.get("top_k") is not None:     # null: no top-k cut
         kv["general.sampling.top_k"] = int(gen["top_k"])
     if "top_p" in gen:
         kv["general.sampling.top_p"] = C.f32(gen["top_p"])

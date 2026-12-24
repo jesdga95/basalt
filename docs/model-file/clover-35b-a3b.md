@@ -18,3 +18,5 @@ The draft pass's tensors come from the checkpoint's two `bd_gdn_*.safetensors` f
 | `ssm_bd_history_bias`, `ssm_bd_history_c` | F32 [32] | the committed state's score: bias + c log(rows / 32) |
 
 Value heads are in the pack's order (value head h meets key head h mod 16). Two metadata keys go with them: `qwen35.block_draft.mask_token_id`, and `qwen35.block_draft.coreset_top_p` (0: the block's experts are not reduced).
+
+The checkpoint's `generation_config.json` turns sampling off, so the pack's default temperature is 0. Its presence penalty (0.9) and repetition penalty (1.05) are not in the pack: a request sets them.

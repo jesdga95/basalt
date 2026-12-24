@@ -86,6 +86,9 @@ class CloverMoePlan(M.MoePlan):
         split = [p.get("pattern", {}).get("Regex") for p in tj["pre_tokenizer"]["pretokenizers"] if p.get("type") == "Split"][0]
         tc = self.ck.text
         kv = Q.model_kv(self.ck, name, M.ARCH, split=split)
+        g = self.ck.dir / "generation_config.json"
+        if g.is_file() and json.loads(g.read_text(encoding="utf-8")).get("do_sample") is False:
+            kv["general.sampling.temp"] = 0.0     # greedy, whatever temperature the file also names
         A = M.ARCH + "."
         kv.pop(A + "feed_forward_length", None)
         kv.update({

@@ -141,6 +141,20 @@ class CloverMoeTest(unittest.TestCase):
         self.assertEqual(kv["qwen35.block_draft.mask_token_id"], 9)
         self.assertEqual(kv["qwen35.block_draft.coreset_top_p"], 0.875)
 
+    def test_sampling_defaults(self):
+        t = Path(self.tmp.name)
+        for i, (gen, want) in enumerate((
+                ({"do_sample": False, "temperature": 1.0, "top_k": None, "top_p": 1.0}, {"temp": 0.0, "top_p": 1.0}),   # the release's
+                ({"do_sample": True, "temperature": 0.5, "top_k": 20}, {"temp": 0.5, "top_k": 20}))):
+            d = t / f"gen{i}"
+            d.mkdir()
+            write_checkpoint(d, False)
+            (d / "generation_config.json").write_text(json.dumps(gen))
+            r = convert(d, t / f"gen{i}.basalt")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            kv = Pack(t / f"gen{i}.basalt").meta["gguf_kv"]
+            self.assertEqual({k.rsplit(".", 1)[1]: v for k, v in kv.items() if k.startswith("general.sampling.")}, want)
+
     def test_without_the_draft_files(self):
         with_draft, plain = (p.meta for p in self.packs)
         self.assertFalse([k for k in plain["gguf_kv"] if "block_draft" in k])
