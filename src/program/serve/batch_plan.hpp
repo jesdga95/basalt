@@ -329,8 +329,10 @@ private:
 /// mean of the tokens a millisecond of the whole round gave each way (arm 0 and arm 1). An arm holds for
 /// a run of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each
 /// arm is measured kMinSamples times, arm 0 first, then the faster one runs and every kRefreshRuns-th run of the class tries the
-/// other, so the means follow the state; as GroupPolicy's retries, one that leaves the other arm clearly behind doubles the
-/// wait before the next, up to kBackoffMax times. A lone slot always takes arm 0.
+/// other, so the means follow the state; as GroupPolicy's retries, a retry that does not make the retried arm the preferred
+/// one doubles the wait before the next, up to kBackoffMax times, so a near tie does not keep flipping arms. The measured
+/// rate includes the per-round overhead (`overhead_ms`, the command-thread gap between rounds), so a plain round's smaller
+/// token yield per round pays for the extra rounds it needs. A lone slot always takes arm 0.
 class RoundArms {
 public:
     static constexpr int kRun = 4, kMinSamples = 4, kRefreshRuns = 32, kBackoffMax = 8;
@@ -363,11 +365,14 @@ public:
         }
         return arm_ == 0;
     }
-    /// The round gave `tokens` tokens in `ms`, with `offered` draft tokens verified and `accepted` kept. Diagnostics
-    /// only; the decision math is unchanged.
-    void observe(int tokens, double ms) { observe(tokens, ms, 0, 0); }
-    void observe(int tokens, double ms, int offered, int accepted) {
+    /// The round gave `tokens` tokens in `ms` of round time, with `offered` draft tokens verified and `accepted` kept.
+    void observe(int tokens, double ms) { observe(tokens, ms, 0.0, 0, 0); }
+    void observe(int tokens, double ms, int offered, int accepted) { observe(tokens, ms, 0.0, offered, accepted); }
+    /// The round also paid `overhead_ms` outside its own time (the command-thread gap before it): its measured rate is
+    /// tokens a ms of the round plus that overhead, since the extra rounds plain needs pay it once each.
+    void observe(int tokens, double ms, double overhead_ms, int offered, int accepted) {
         if (key_ < 0 || tokens < 1 || ms <= 0.0) return;
+        const double total_ms = ms + std::max(0.0, overhead_ms);
         acc_all_[key_][arm_] += accepted;
         off_all_[key_][arm_] += offered;
         if (retry_) {
@@ -378,7 +383,7 @@ public:
                 return;
             }
             retry_tok_ += (double) tokens;
-            retry_ms_ += ms;
+            retry_ms_ += total_ms;
             ++retry_obs_;
             return;
         }
@@ -386,7 +391,7 @@ public:
             ++warm_rounds_[key_][arm_];
             return;
         }
-        const double v = (double) tokens / ms;
+        const double v = (double) tokens / total_ms;
         double& val = value_[key_][arm_];
         int& n = n_[key_][arm_];
         // an arm's first rounds weigh 1/(n+1) (one noisy round does not decide it); a settled mean follows at kRate
@@ -424,18 +429,18 @@ public:
         return out;
     }
 private:
-    static constexpr double kRate = 0.15, kClear = 0.05, kPlainMargin = 0.04;
+    static constexpr double kRate = 0.15, kPlainMargin = 0.04;
     void finish_retry() {
         if (!retry_) return;
         if (key_ >= 0 && retry_obs_ > 0) {
             const double fresh = retry_tok_ / retry_ms_;
-            const double best = value_[key_][1 - arm_];
             value_[key_][arm_] = fresh;   // the retried arm's fresh mean replaces its old one
             retry_obs_total_[key_] += retry_obs_;
             retry_ms_total_[key_] += retry_ms_;
-            // clearly behind, the next retry waits longer; otherwise it has recovered and is judged afresh
-            wait_[key_] = best > 0.0 && fresh < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
-                                                                       : kRefreshRuns;
+            // only a retry that makes the retried arm the preferred one earns the short wait again; a near tie (still
+            // behind, or ahead only within the plain margin) backs off like a clear loss so probes do not keep flipping it
+            const int best = value_[key_][1] > value_[key_][0] * (1.0 + kPlainMargin) ? 1 : 0;
+            wait_[key_] = best == arm_ ? kRefreshRuns : std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax);
             due_[key_] = runs_[key_] + wait_[key_];
         }
         retry_ = false;

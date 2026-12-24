@@ -217,8 +217,11 @@ bool Runtime::batch_round() {
     }
     // the command thread's work between two rounds (decode_gaps.hpp): the span from the last round's end to here;
     // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
-    if (round_end_.time_since_epoch().count() != 0)
-        gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
+    double round_gap_ms = 0.0;
+    if (round_end_.time_since_epoch().count() != 0) {
+        round_gap_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
+        gap_between_ms += round_gap_ms;
+    }
     struct RoundOut {
         Runtime& rt;
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
@@ -795,8 +798,9 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+    // the policy's rate includes the gap before this round: plain rounds need more of them for the same tokens
     if (adaptive_spec && !round_cold && round_capture_ms <= 0.0)
-        spolicy.observe(round_tokens, round_ms, round_offered, round_accepted);
+        spolicy.observe(round_tokens, round_ms, round_gap_ms, round_offered, round_accepted);
     if (adaptive_spec && n_act > 1 && spolicy.used()) {
         bool any_active = false;
         for (const BSlot& sl : bs) any_active = any_active || sl.active;

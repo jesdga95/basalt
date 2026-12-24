@@ -630,6 +630,27 @@ int run_batch_plan_test() {
         basalt::program::serve::SpecPolicy tie;
         check(sim(tie, 0.29, 0.30, 4, 640) > 640 * 3 / 4,
               "SpecPolicy: a near tie keeps drafting instead of flapping off from noise");
+        // A near tie whose retried arm is only marginally ahead (inside the plain margin) must not keep spending
+        // four-round retry probes every 32 runs: the probe wait backs off like a clear loss instead of flipping back
+        basalt::program::serve::SpecPolicy near_retry;
+        int plain_probe_rounds = 0;
+        for (int i = 0; i < 4000; ++i) {
+            const bool d = near_retry.draft(4);
+            if (!d) ++plain_probe_rounds;
+            near_retry.observe(100, 100.0 / (d ? 0.34 : 0.35));   // plain 2.9% faster: inside the 4% margin
+        }
+        check(plain_probe_rounds < 80, "SpecPolicy: near-tie retry probes back off instead of flipping every 32 runs");
+        // Per-round overhead is part of the measured rate: plain rounds that win 11% inside the round lose once the
+        // fixed overhead every round pays is counted, since plain needs more rounds for the same tokens
+        basalt::program::serve::SpecPolicy overhead;
+        int drafted_overhead = 0;
+        for (int i = 0; i < 640; ++i) {
+            const bool d = overhead.draft(8);
+            drafted_overhead += d;
+            overhead.observe(d ? 3 : 1, d ? 9.0 : 2.7, 1.2, 0, 0);
+        }
+        check(drafted_overhead > 640 * 3 / 4,
+              "SpecPolicy: per-round overhead keeps drafting when plain only wins inside the round");
         // A retry run is judged on its fresh mean: an arm that recovers during a retry is not locked out by its stale one
         basalt::program::serve::SpecPolicy recover;
         int drafted_after = 0;
