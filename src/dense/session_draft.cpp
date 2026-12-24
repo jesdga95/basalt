@@ -38,7 +38,10 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         if (Result b = kv_back(pos + B); !b.ok()) return b.status == Status::Refused ? Result{} : b;
         if (Result s = settle(pos); !s.ok()) return s;
         std::string err;
-        if (!self_draft(m_, st_, anchor, pos, err)) return fail(err);
+        if (!self_draft(m_, st_, anchor, pos, err)) {
+            cells_valid_ = 0;
+            return fail(err);
+        }
         n_draft_ = max_window() - 1;
         return {};
     }
@@ -212,8 +215,10 @@ Result Session::draft_batch_self(model::ModelSession* const* peers, const int32_
             cudaEventRecord(act[i]->done_, sts[i]->stream);
             cudaStreamWaitEvent(s0, act[i]->done_, 0);
         }
-        if (n == 1 ? !self_draft(m_, *sts[a], anchor[a], at[a], err) : !self_draft_batch(m_, &sts[a], &anchor[a], &at[a], (int) n, err))
+        if (n == 1 ? !self_draft(m_, *sts[a], anchor[a], at[a], err) : !self_draft_batch(m_, &sts[a], &anchor[a], &at[a], (int) n, err)) {
+            for (Session* s : act) s->cells_valid_ = 0;
             return fail(err);
+        }
         cudaEventRecord(act[a]->done_, s0);
         for (size_t i = a; i < a + n; ++i) {
             if (i > a) cudaStreamWaitEvent(sts[i]->stream, act[a]->done_, 0);
