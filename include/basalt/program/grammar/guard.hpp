@@ -27,6 +27,8 @@ struct PackVocab {
     int32_t block_header = -1;        ///< a reply of blocks: the token that opens a block, else -1
     int32_t answer_open = -1;         ///< a reply of blocks: the tag of the answer block, or -1
     bool reply_opens_think = false;   ///< non-block reply: the model may emit think_open as its first token
+    std::vector<int32_t> framing;     ///< the control tokens the tool form spells out
+    int32_t header_end = -1;          ///< the one of them that ends a message's header (ToolForm::call_join_end), or -1
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -118,11 +120,24 @@ private:
         bool after_header = false;        // the last token opened a block
         bool header_starts_call = false;  // a grammar of blocks also allows tool calls opening with block_header
         Phase phase = Phase::answer;
+        // hold_calls_, before a call: the text since the last framing token (the end of a long one), and whether it is a
+        // message's whole body so far, still blank or a part of ToolForm::call_start
+        std::string said;
+        bool opens = false;
+        bool header = false;       // in a message's header, which has to name its recipient (call_head) before it ends
     };
+    enum class Hold { pass, refused, started };
 
     // 1: fed, 0: not allowed
     bool feed(int32_t token) { return feed_state(state_, token); }
     bool feed_state(State& s, int32_t token) const;
+    // A form with call_start: what a token does before the grammar's own trigger sees it, and the text it leaves behind.
+    Hold hold_call(State& s, int32_t token, const std::string& b) const;
+    void note_said(State& s, int32_t token, const std::string& b) const;
+    void forbid_held(size_t n_words, const uint32_t*& bits);
+    // In a header that names nobody so far: it may not end here.
+    bool unnamed(const State& s) const;
+    bool is_framing(int32_t token) const;
     int propose_from(State& cur, int max_add, int32_t* out) const;
     void build_first_mask();
     bool opens_block(int32_t token) const;
@@ -139,6 +154,9 @@ private:
     std::vector<std::string> call_names_;   // the tools a reply may call, when known
     std::vector<uint8_t> first_mask_;       // the tokens that start one of their names
     bool must_call_ = false;                // every block that opens is a call
+    int32_t header_open_ = -1;              // hold_calls_: the control token a header follows (the last one of call_join)
+    std::string role_;                      // hold_calls_: what a header may start with before its recipient (<start>role to=)
+    bool hold_calls_ = false;               // the form has a call_start: a call is held from its message's start
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, drafts_pruned_ = 0, drafts_proposed_ = 0, ns_ = 0;
