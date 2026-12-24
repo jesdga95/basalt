@@ -47,8 +47,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
-    // The two projection outputs are dead during attention. Size their storage
-    // for one pair of expanded key and value planes (or 2-slot host-VMM `int8` alias), shared by every layer.
+    // Device KV expands in slices that fit the two idle projection outputs.
+    // Host VMM needs full planes and may also alias two decode slots here.
     const size_t min_floats = (min_stage_bytes + sizeof(float) - 1) / sizeof(float);
     const size_t plane = std::max({C * E, ((size_t) stage_cells * kd + 1) / 2, min_floats});
     stage_bytes_ = plane * sizeof(float);
@@ -208,7 +208,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
-    const int64_t cells = (m_->kv_host_vmm() || (!m_->cut().split() && m_->kv_type() != KvType::F16)) ? m_->context() : 0;
+    const int64_t cells = m_->kv_host_vmm() ? m_->context() : 0;
     const size_t min_stage_bytes =
         (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
@@ -384,7 +384,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     };
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
-            if (m.layer(k).sh.window == 0) return k;
+            if (m.layer_host_vmm(k)) return k;
         return l1;
     };
     int prefetched_l = -1;
@@ -437,7 +437,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        const bool stage_host = m.kv_host_vmm() && s.window == 0;
+        const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
             const int64_t cb = (int64_t) kv_cell_bytes(a.kv_type, s.n_kv, s.hd);
@@ -462,16 +462,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
-            if (stage == SplitStage::Slabs) {
-                // The first card may be holding a tap sum in tmp_. Only it can borrow wb_:
-                // on the second card that buffer holds taps awaiting projection.
-                if (l0 == 0 && wb_) {
-                    a.stage_k = wb_;
-                    a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
-                }
-                // Each card needs its packed down input only in the feed-forward step that follows.
-                a.stage_state = a4d_;
-                a.stage_state_bytes = fp4d::act_bytes(kChunk, F);
+            if (stage == SplitStage::Slabs && l0 == 0 && wb_) {
+                // The first split card may hold a tap sum in tmp_. Only it can borrow wb_.
+                a.stage_k = wb_;
+                a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
+            }
+            if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
+                // The packed down input is idle until the feed-forward step.
+                a.stage_state = mx8 ? mxh_ : a4d_;
+                a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
             }
         }
         attn_prompt(a, rows, st);

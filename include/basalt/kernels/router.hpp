@@ -40,6 +40,11 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
 /// Target gate: one to four 3072-wide rows by 512 BF16 experts (router_logits_bf16's bits). The gate is read-only and
 /// independent of all preceding work: it is staged before the launch dependency.
 void router_logits_3072(const float* x, const uint16_t* gate, int rows, float* logits, void* stream);
+/// router_logits_bf16 with the launch chosen: `blocks` 0 the plain call's pick; -1 the row-at-a-time kernel; above 0 the
+/// register-cached kernel (n_embd 3072 or 5120) with that many blocks along the experts. Every choice gives the same bits; a
+/// test and a microbench pick among them.
+void router_logits_bf16_blocks(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks,
+                               void* stream);
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream);
 

@@ -131,7 +131,7 @@ class EngineRun:
                     except OSError:
                         pass
                     break                                   # publish EOF, never the trailing DONE
-                if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
+                if line.startswith(("PROMPT ", "PHEAD ")):  # input-thread answers, for whoever sent them
                     prompt_q.put(line)
                     continue
                 if line.startswith("WAIT "):                # bounded heartbeat: the scheduler waits for room, not hung
@@ -164,3 +164,5 @@ class EngineRun:
             cache_q.put(None)
             for q in slot_q:
                 q.put(None)
+            with slot_cv:
+                slot_cv.notify_all()

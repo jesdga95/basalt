@@ -82,6 +82,9 @@ public:
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int64_t disk_row_cells() const override;
@@ -107,6 +110,7 @@ private:
     CacheDims dims_;
     GlmCaches caches_;
     uint64_t context_ = 0;
+    int64_t cells_valid_ = 0;
     int n_seq_ = 0;
     int n_vocab_ = 0;
     float* logits_ = nullptr;

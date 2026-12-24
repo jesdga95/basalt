@@ -131,9 +131,12 @@ its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
+so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
+single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
+These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
+leaves the choice between a repeated passage and the neural drafts to the usual policy.
+When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
 
@@ -164,7 +167,11 @@ The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, i
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
+request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
+lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
+without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
+make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 

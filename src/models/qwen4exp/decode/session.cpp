@@ -100,8 +100,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
-    // Disk-backed INT8 KV streaming (when --kv-disk is set and slots < total pages): one shared backing store for all
-    // QSA layers of the single active conversation.
+    // Disk-backed KV streaming (when --kv-disk is set and slots < total pages): one shared backing store for all
+    // QSA layers of the single active conversation.  INT8 (codes + scales) or FP16 (unquantized K/V).
     if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
         const QsaShapes shapes = qsa_shapes(g);
         const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
@@ -112,7 +112,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
             if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
                                  basalt::kernels::kKvDiskDefaultRingBlocks,
-                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()))) {
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()),
+                                 qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16)) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;

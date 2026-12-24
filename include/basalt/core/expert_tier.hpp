@@ -139,6 +139,8 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// A prompt can read direct-file experts still mapped beside its workspace.
+    bool keep_direct = false;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
@@ -258,6 +260,11 @@ public:
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
+    /// Keep a direct extension's mapped prefix for locate() while a prompt needs `bytes` above the floor.
+    /// With insufficient room or no direct tier, return false for the usual shrink/lend path.
+    bool keep_for_prompt(uint64_t bytes, uint64_t free_bytes);
+    bool can_keep_for_prompt() const { return s_.keep_direct && direct_vram_ssd_ && ext_per_layer_ && homes_.main && !tier_failed_; }
+    bool keeping_for_prompt() const { return !kept_direct_.empty(); }
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
     void grow_start();
@@ -392,7 +399,9 @@ public:
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
     core::PeerExperts* peer_for(int layer) const {
-        return peers_.empty() ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
+        return (peers_.empty() || layer < 0 || (size_t) layer >= layer_card_.size())
+                   ? nullptr
+                   : peers_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
@@ -646,8 +655,12 @@ private:
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
-    core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
+    core::ExpertCache ext_;                 ///< extra slots; a direct prompt may keep a mapped prefix
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    // During a prompt: pair -> retained physical slot. During decode: logical extension slot -> physical slot.
+    std::vector<int32_t> kept_direct_, direct_phys_;
+    void shrink_ext(int64_t keep_bytes);
+    bool open_extension(const std::vector<int64_t>& sizes, std::string& err);
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
@@ -780,7 +793,7 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
-    void init_sparse_down();
+    bool init_sparse_down(std::string& err);
     bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);

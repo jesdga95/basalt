@@ -82,6 +82,7 @@ void dump_common(const CommonOptions& o) {
     put("image_pad_given", o.image_pad_given); put("image_pad_id", o.image_pad_id); put("video_pad_id", o.video_pad_id);
     put("serve", o.serve); put("generates", o.generates); put("vision", o.vision);
     put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("prompt_cache_every", o.prompt_cache_every);
+    put("late_edit_checkpoint", o.late_edit_checkpoint);
     put("checkpoint_pool_mib", o.checkpoint_pool_mib);
     put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib);
     put("conversation_cache_page_lock", o.conversation_cache_page_lock); put("conversation_cache_slots", o.conversation_cache_slots);
