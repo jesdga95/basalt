@@ -176,6 +176,7 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     int banks_ = 2;
+    int stage_ahead_ = 0;   // full layers queued before the first products
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows

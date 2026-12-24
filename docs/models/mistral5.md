@@ -117,15 +117,15 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   refills, integrated devices and `--reproducible`.
   A long prompt can reuse a finished staging bank to refill the drafter while the last layer runs.
   If the split buffers do not fit, the ordinary staging path stays available.
-- **Prompt staging** normally copies off-card experts two layers ahead. For a single text chunk above
-  10,240 rows with one slot and RAM staging, the first router queues the initial two copies after the
-  dense blocks have been submitted. Joined passes, draft refill, peer and file transfers keep their
-  existing schedule. Eligible shorter chunks can reuse complete layers from decode and transfer only
+- **Prompt staging** normally copies off-card experts two layers ahead. With peer GPUs, the first router
+  queues only layer zero. Each layer launches its expert products before queuing the next transfer.
+  For a single text chunk above 10,240 rows on one slot without draft refill, the first router queues
+  the opening RAM transfers. Eligible shorter chunks can reuse complete layers from decode and transfer only
   the missing experts they need. Eight warps group routes by expert in stable pair order. Two small
   offset tables track ready and late experts. With enough independent transfers, a pool with AVX-512, VNNI and
   VBMI can compute small groups using the device's quantized inputs.
   The host takes up to eight rows per active worker, capped at 128 rows per layer. Unsupported groups and
-  interrupted batches run on the GPU. Peer devices and file spill retain the ordinary staging path.
+  interrupted batches run on the GPU. Peer and file transfers stage all off-card experts in each layer.
   Direct peer transfers use dedicated `cudaMalloc` staging outside the borrowed tier.
   The engine can shrink the chunk size or fall back to decode windows when staging space runs out.
   When the GPU holds permanent expert weights, the engine tries to keep room for prompt staging.

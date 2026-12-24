@@ -13,6 +13,21 @@ namespace {
 
 constexpr int piece = 16384, half = piece / 2;
 
+// A peer pass still uses both banks when available, but never queues layer one
+// ahead of the first expert products. An external loan leaves only one bank.
+constexpr bool check_transfers() {
+    for (int banks : {1, 2}) {
+        for (int rows : {0, 10240, 10241, 14856}) {
+            const auto peer = prompt_transfers(banks, true, rows);
+            if (peer.ahead != 1 || !peer.at_router) return false;
+            const auto ram = prompt_transfers(banks, false, rows);
+            if (ram.ahead != banks || ram.at_router != (rows > 10240)) return false;
+        }
+    }
+    return true;
+}
+static_assert(check_transfers());
+
 constexpr PromptPass plan(int remaining, int capacity = 5, int width = half, bool alone = true) {
     return prompt_pass(prompt_lookahead(remaining, piece, alone), piece, width, capacity);
 }

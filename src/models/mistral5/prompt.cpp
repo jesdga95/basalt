@@ -523,7 +523,7 @@ static void require_stage(cudaError_t rc) {
 }
 
 void PromptPath::issue_initial() {
-    for (int l = 0; l < std::min(banks_, m_.geo().n_moe); ++l) issue(l);
+    for (int l = 0; l < std::min(stage_ahead_, m_.geo().n_moe); ++l) issue(l);
     first_pending_ = false;
 }
 
@@ -750,10 +750,10 @@ void PromptPath::start(cudaStream_t st, int solo_rows, bool last) {
         return;
     }
     for (int b = 0; b < banks_; ++b) require_stage(cudaEventRecord(done_[b], st));
-    // A first kernel load can wait on the copy stream. For one large text chunk,
-    // submit the dense blocks before filling the staging banks at the router.
-    first_pending_ = solo_rows > kSelectiveRows && m_.slots() == 1 && tier->peers().empty() &&
-                     !tier->spill().experts && !joined_ && !draft_stage_;
+    const int solo_ram_rows = m_.slots() == 1 && !tier->spill().experts && !joined_ && !draft_stage_ ? solo_rows : 0;
+    const auto plan = prompt_transfers(banks_, !tier->peers().empty(), solo_ram_rows);
+    stage_ahead_ = plan.ahead;
+    first_pending_ = plan.at_router;
     if (!first_pending_) issue_initial();
 }
 
@@ -914,7 +914,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
                     (int64_t) rows * g.n_used, out, st, m_.tier()->sparse_down(), m_.tier()->fmt(l).down_sectors);
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         require_stage(cudaEventRecord(done_[l % banks_], st));
-        if (l + banks_ < g.n_moe) issue(l + banks_);
+        if (l + stage_ahead_ < g.n_moe) issue(l + stage_ahead_);
         else if (refill_last_ && l + banks_ == g.n_moe) refill_draft();
     }
 }
