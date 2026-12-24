@@ -108,6 +108,35 @@ bool parse(const std::string& text, DflyPack& out, std::string& err, uint64_t se
     return parse_dfly_meta(j, sec, out, err);
 }
 
+void test_logit_correction_record() {
+    auto tensors = real_tensors(5);
+    for (const char* suffix : {"hidden_norm.weight", "embed_norm.weight", "gate_proj.weight", "up_proj.weight"}) {
+        const std::string name = std::string("hidden_correction.") + suffix;
+        tensors[std::string("logit_correction.") + suffix] = tensors.at(name);
+        tensors.erase(name);
+    }
+    tensors.erase("hidden_correction.down_proj.weight");
+    tensors["mtp_fusion.gate1"] = tensors["mtp_fusion.gate2"] = tensors.at("mtp_fusion.gate");
+    tensors["logit_correction.down_proj.weight"] = {0, 128 * 3072 * 2, {128, 3072}};
+    tensors["logit_correction.out_proj.weight"] = {0, 120832 * 128 * 2, {120832, 128}};
+    tensors["logit_correction.slot_scale"] = {0, 14, {7}};
+    tensors["confidence_head.proj.weight"] = {0, 6400, {1, 3200}};
+    const std::string extra = "\"logit_correction_rank\":128,\"vocab_size\":120832,";
+    DflyPack p;
+    std::string err;
+    CHECK(parse(meta_text(tensors, extra), p, err));
+    CHECK(dfly_check_shapes(p.tensors, p.dims, err));
+    CHECK(p.dims.max_drafts() == 7 && p.dims.query_rows(7) == 7 && dfly_specs(p.dims).size() == 91);
+    CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":64,\"vocab_size\":120832,"), p, err));
+    CHECK(parse(meta_text(tensors), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    for (const char* name : {"mtp_fusion.gate2", "logit_correction.slot_scale", "confidence_head.proj.weight",
+                             "logit_correction.out_proj.weight"}) {
+        CHECK(parse(meta_text(tensors, extra), p, err));
+        p.tensors[name].shape.back()--;
+        CHECK(!dfly_check_shapes(p.tensors, p.dims, err));
+    }
+}
+
 void test_pack_record() {
     const auto tensors = real_tensors(5);
     DflyPack p;
@@ -413,6 +442,7 @@ void test_engram_bounds() {
 
 int main() {
     test_pack_record();
+    test_logit_correction_record();
     test_engram_bounds();
     test_source_row();
     test_draft_loop();

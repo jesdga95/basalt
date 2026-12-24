@@ -10,7 +10,11 @@
 // cache and no indexer: a rejected block leaves nothing behind. Drafts are greedy; the target's own pick decides every row,
 // so a draft only changes the speed.
 //
-// The forward. A block is the anchor `a` at position `pos` and n (1..5) mask tokens, rows at pos .. pos + n; `s` = pos - 1 is
+// DFly2.1 uses n rows for n predictions starting at the anchor. The same projection is gated into rows 0, 1 and 2.
+// Instead of adding a hidden residual, it scales a rank-128 correction by slot, projects it onto the vocabulary and
+// adds it to the target head's logits before argmax. Confidence reads the hidden row concatenated with the scaled vector.
+//
+// DFly2 forward. A block is the anchor `a` at position `pos` and n (1..5) mask tokens, rows at pos .. pos + n; `s` = pos - 1 is
 // the source row, the target row whose output chose `a`; e() is the target's token embedding.
 //   1. Gated Fusion, row 0 only: x0 = e(a) + gate * eh_proj(enorm(e(a)) :: hnorm(h_s)), h_s the target's last-layer hidden
 //      state at row s after the output norm. Rows 1..n: e(mask).
@@ -55,6 +59,7 @@ struct Pack;
 
 constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
 constexpr int kDflyDrafts = kDflyBlock - 1;
+constexpr int kDflyMaxDrafts = 7;   ///< DFly2.1 predicts from the anchor and six mask rows
 constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
@@ -63,6 +68,10 @@ constexpr int kDflyMaxLayers = 8;
 struct DflyDims {
     int layers = 0, E = 0, q_lora = 0, heads = 0, ffn = 0, hc_ffn = 0;
     int vocab = 0, mask_id = 0;
+    int lc_rank = 0;   ///< zero for DFly2 hidden correction
+    int max_drafts() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
+    int query_rows(int n) const { return lc_rank ? n : n + 1; }
+    std::string correction_prefix() const { return lc_rank ? "logit_correction." : "hidden_correction."; }
     int topk = 2048;                  ///< the target's selection width (dfly_target_index_topk)
     float rms_eps = 1e-5f, rope_base = 1e7f;
     std::vector<int> kv_layers;       ///< the target layer whose cache each draft layer reads
@@ -123,6 +132,8 @@ public:
     DflyDims dims;
     std::vector<DflyLayer> layer;
     const void *eh_proj = nullptr, *hc_gate = nullptr, *hc_up = nullptr, *hc_down = nullptr;   // Q8_0
+    const void* lc_out = nullptr;
+    const float *slot_scale = nullptr, *gate1 = nullptr, *gate2 = nullptr;
     const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,
                 *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
     const void* head_q8 = nullptr;   ///< the target's Q8_0 head (the model's tensor): the drafts read it as the target does
@@ -197,7 +208,7 @@ public:
     static std::unique_ptr<DflyRunner> create(const Env& env, std::string& err);
     ~DflyRunner();
 
-    /// Enqueues the block of `n` drafts (1..5) after `anchor` at `pos` on `stream`: the target's caches `cache[i]` (draft
+    /// Enqueues `n` drafts (up to 5 for DFly2 or 7 for DFly2.1) after `anchor` at `pos`: the target's caches `cache[i]` (draft
     /// layer i's: fp16 rows of 576, or FP8 rows with Env::fp8) and the tap's row `row`. Nothing is read from the host but the
     /// embeddings. With FP8 caches the block's own rows are rounded to FP8 rows too, as the target's would be. `rope_pos`: the
     /// rotary position of cell `pos` (< 0: `pos`); after a picture the text runs behind the cells (vision.hpp).

@@ -102,7 +102,10 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
             for (size_t i = 0; i < n; ++i) diff += got[i] != bf(((const uint16_t*) raw.data())[i]);
         } else {   // as stored, or a projection as the loader rounds it to Q8_0
             std::vector<uint8_t> want = raw;
-            if (s.q8) {
+            if (s.q4) {
+                want.resize(s.bytes());
+                basalt::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), n, want.data());
+            } else if (s.q8) {
                 want.resize(s.bytes());
                 basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), n, want.data());
             }
@@ -112,7 +115,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
         }
         if (diff) { std::printf("MISMATCH %s: %zu of %zu differ\n", s.name.c_str(), diff, n); ++bad; }
     }
-    std::printf("%s: %d of 87 tensors differ from %s\n", pack_path.c_str(), bad, dfly_path.c_str());
+    std::printf("%s: %d of %zu tensors differ from %s\n", pack_path.c_str(), bad, dfly_specs(w->dims).size(), dfly_path.c_str());
     return bad ? 1 : 0;
 }
 
@@ -129,6 +132,7 @@ int main(int argc, char** argv) {
     if (!open_st(dfly_path, dfly, "model.dfly_layers.") || !open_st(dense_path, dense, "")) return 1;
     DflyDims d;
     d.layers = 5; d.vocab = 120832; d.mask_id = 120009; d.rms_eps = 1e-5f; d.rope_base = 1e7f; d.topk = 2048;
+    if (dfly.t.count("logit_correction.slot_scale")) d.lc_rank = 128;
     d.kv_layers = d.idx_layers = {25, 29, 33, 37, 41};
     std::string err;
     if (!dfly_check_shapes(dfly.t, d, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
@@ -215,8 +219,9 @@ int main(int argc, char** argv) {
         if (rep < 2) continue;
         std::printf("block %.2f ms (enqueue), heads %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count(),
                     std::chrono::duration<double, std::milli>(t2 - t1).count());
-        std::vector<float> z((size_t) (n + 1) * E);
-        run->copy_block(z.data(), n + 1, st);
+        std::vector<float> z((size_t) d.query_rows(n) * E);
+        if (ez.size() != z.size()) return 1;
+        run->copy_block(z.data(), d.query_rows(n), st);
         for (int r = 0; r <= n; ++r) {
             double num = 0, den = 0, mx = 0;
             for (int i = 0; i < E; ++i) {
