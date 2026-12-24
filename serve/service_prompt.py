@@ -45,6 +45,8 @@ class ServicePrompt:
         kwargs = self.minimal_off(kwargs)
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
+        if self.terse and self.dialect.terse_block and "terse" not in kwargs:
+            kwargs = dict(kwargs, terse=True)              # the server's terse default; a request's own value wins
         return self.dialect.template_kwargs(kwargs)
 
     def effort_tiers(self) -> tuple[list[str], str | None]:

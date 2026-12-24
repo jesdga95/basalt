@@ -9,6 +9,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/program/host_rates.hpp"
 #include "basalt_version.h"
+#include "../../src/program/bench_nvml.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -193,6 +194,12 @@ int main(int argc, char** argv) {
                   text.find("\"decode_tps\": 99.9") != std::string::npos && text.find("\"submitter\": \"TESTER\"") != std::string::npos &&
                   text == e3.row_text + "\n" && community_parse_row(text, back, err) && back.notes == r.notes,
               "the same setup again overwrites the file with the new figures and keeps the notes", err + text);
+        again.notes = "new CLI notes";
+        CommunityEdit e4;
+        text.clear();
+        check(community_write_run(dir, again, err, &e4) && e4.replaced && e4.notes == r.notes && read_all(e4.path.c_str(), text) &&
+                  community_parse_row(text, back, err) && back.notes == "new CLI notes",
+              "new notes replace earlier notes", err + text);
         std::remove(e3.path.c_str());
     }
     {
@@ -260,6 +267,35 @@ int main(int argc, char** argv) {
         check(parse_integrated_devices("pcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 27.9\n").empty(),
               "parse_integrated_devices is empty on discrete-only output");
         check(parse_integrated_devices("").empty(), "parse_integrated_devices is empty on empty input");
+    }
+
+    {
+        struct Probe {
+            bool snap_bus(const std::string& id, Nvml::Snap& gpu) const {
+                if (id == "0000:03:00.0") return false;
+                gpu.name = "test";
+                if (id != "0000:05:00.0") gpu.vram_gib = id == "0000:04:00.0" ? 0 : 16;
+                return true;
+            }
+        } probe;
+        Hardware hw;
+        check(community_power_preflight(hw, probe, 75).empty(), "an empty probe waits for the row check");
+        hw.integrated = parse_integrated_devices("integrated 00000000:01:00.0\n");
+        check(community_power_preflight(hw, probe, 0).find("--power-label W") != std::string::npos,
+              "an integrated card needs a label even without a link rate");
+        hw.h2d = {{"0000:01:00.0", 10}};
+        check(community_power_preflight(hw, probe, 75).empty(), "an integrated card with a carve-out takes a label");
+        hw.h2d.emplace_back("0000:02:00.0", 10);
+        check(community_power_preflight(hw, probe, 75).find("0000:02:00.0") != std::string::npos,
+              "a discrete second card refuses the label");
+        hw.integrated.clear();
+        check(community_power_preflight(hw, probe, 0).empty(), "discrete cards need no label");
+        hw.h2d = {{"0000:03:00.0", 10}};
+        check(community_power_preflight(hw, probe, 75).empty(), "an unread card waits for the row check");
+        hw.h2d = {{"0000:04:00.0", 10}};
+        check(!community_power_preflight(hw, probe, 0).empty(), "a card with no dedicated memory needs a label");
+        hw.h2d = {{"0000:05:00.0", 10}};
+        check(community_power_preflight(hw, probe, 0).empty(), "missing memory data waits for the row check");
     }
 
     // the setup rule: a row with no figure of its own matches (an old row lacks cpu), a different system does not
