@@ -143,11 +143,7 @@ bool Verifier::WindowRecorder::head() {
                                        T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
                         tp_sampled_here = true;
                     } else {
-                        tp_wait_logits(*v_.tp_sync_, cs);
-                        if (v_.tp_r1_rows_ != nullptr)   // host link: bring rank 1's rows into the logits rows
-                            cudaMemcpy2DAsync(v_.head_logits_ + v_.tp_r0_, (size_t) v_.n_vocab_ * sizeof(float),
-                                              v_.tp_r1_rows_, (size_t) v_.tp_r1_ * sizeof(float),
-                                              (size_t) v_.tp_r1_ * sizeof(float), (size_t) T, cudaMemcpyDefault, cs);
+                        tp_wait_logits(*v_.tp_sync_, cs, v_.tp_r1_rows_, v_.head_logits_, T, v_.tp_r0_, v_.tp_r1_);
                     }
                 } else if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
