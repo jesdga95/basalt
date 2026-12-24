@@ -233,6 +233,12 @@ exam-style run). More thorough testing only if looping + adapter training works 
 ### Phase 4 — Train the loop adapter
 - [ ] Training harness (PyTorch) that mirrors the Basalt loop contract (per-pass LoRAs, fan-in scale 1/√T,
       cross-pass mixer) and exports the adapter checkpoint + `loop_config`.
+      - [x] 1/3 mirror core: `training/loop_glimmer/` config, LoRA/entry/mixer modules, visit math and CPU unit tests
+            (task-4320da30, PR #8).
+      - [x] 2/3 NVFP4 base pack loader (`training/loop_glimmer/base.py`: `meta.tensors` via `tools/model_file.py`,
+            NVFP4_PLANES `to_bf16` dequant) and the v3 `gated_workspace` export (`export.py`: `.safetensors` +
+            `loop_config` `.json` sidecar, raw unfolded gates/rows, the reader's acceptance checks) with CPU tests
+            (task-2060194b).
 - [ ] Train v1 adapter on the **5090** (Rob 2026-12-23 16:37: use the 5090 for training, not the Spark pair); evaluate looped vs baseline on the benchmark suite. Training needs the 5090 to itself: :8011 (Glimmer) is stopped for the training window and restarted after.
 - [ ] Iterate: pass count, block size, targets, gate shape, LoopCD ω.
 
