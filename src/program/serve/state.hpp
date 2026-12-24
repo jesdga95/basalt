@@ -441,11 +441,17 @@ public:
                text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
-    bool lookup_prompt_numbers = false;
+    bool lookup_prompt_rows = false;
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                      const int32_t* drafts, int count) const {
-        const int k = index.propose_series(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
-                                           [this](std::string_view s) { return text_tokenizer.whole_id(s); }, lookup_prompt_numbers);
+                      const int32_t* drafts, int count, bool fields = false) const {
+        const auto bytes = [this](int32_t id) { return token_bytes(id); };
+        int k = index.propose_series(generated, rows - 1, out, bytes,
+                                     [this](std::string_view s) { return text_tokenizer.whole_id(s); }, lookup_prompt_rows);
+        if (!k && fields && lookup_prompt_rows)
+            k = index.propose_fields(generated, rows - 1, out, bytes, [this](std::string_view s, std::vector<int32_t>& ids) {
+                return text_tokenizer.encode_proposal(s, ids) &&
+                       std::all_of(ids.begin(), ids.end(), [this](int32_t id) { return id >= 0 && id < n_vocab; });
+            });
         if (k > 0 && count > 0 && out[0] != drafts[0]) return 0;
         // Only pay for a larger target shape when the proposal fills it.
         return k == rows - 1 ? k : std::min(k, basalt::spec::DraftPolicy::kMaxT - 1);
