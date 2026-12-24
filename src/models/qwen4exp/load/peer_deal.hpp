@@ -32,6 +32,17 @@ PeerDealList peer_deal_list(const std::vector<LayerExpert>& profile, OnMain&& on
     return d;
 }
 
+/// In the dry run the main card holds a prefix of the ranking. Charge the peer for the remaining
+/// slots in order, then for the main card's slots from coldest to hottest, as in peer_deal_list.
+inline std::vector<uint64_t> peer_deal_bytes(const std::vector<uint64_t>& ranked, size_t main, bool copies) {
+    std::vector<uint64_t> units;
+    units.reserve(copies ? ranked.size() : ranked.size() - main);
+    units.insert(units.end(), ranked.begin() + main, ranked.end());
+    if (copies)
+        while (main > 0) units.push_back(ranked[--main]);
+    return units;
+}
+
 struct PeerPick {
     std::vector<LayerExpert> experts;   ///< what the card fills, in the deal's order
     int64_t copies = 0;                 ///< how many of them are copies of the main card's experts
