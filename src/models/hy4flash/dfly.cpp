@@ -619,10 +619,12 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             }
             cudaMemcpyAsync(p.h_conf, p.craw, 4, cudaMemcpyDeviceToHost, st);
             if (need) {
+                // The previous pick is final. Overlap its Engram reads with this slot's
+                // confidence work, including when the policy stops before the next pick.
+                if (on_row && j > 0) on_row(j, prev);
                 if (!synced()) return false;
                 chance = 1.0f / (1.0f + std::exp(-(*p.h_conf + p.bias)));   // conf[j]: the chances so far
                 if (!need(conf, j)) {
-                    if (on_row && j > 0) on_row(j, prev);   // the token before it may still be in the window
                     go = false;
                     return true;
                 }
@@ -644,7 +646,7 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                 bk::q80_screen_top1(w.head_screen, w.head_q8, p.act_q8, E, d.vocab, p.screen, p.pick, st);
             }
             cudaMemcpyAsync(p.h_tok, p.pick, 4, cudaMemcpyDeviceToHost, st);
-            if (on_row && j > 0) on_row(j, prev);
+            if (!need && on_row && j > 0) on_row(j, prev);
             if (!synced()) return false;
         } catch (const std::exception& e) {
             why = std::string("dfly: ") + e.what();

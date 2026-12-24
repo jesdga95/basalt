@@ -595,13 +595,20 @@ void test_block(bool lc) {
             int32_t ids2[kDflyMaxDrafts];
             ids2[n - 1] = -1;
             float conf2[kDflyMaxDrafts];
-            int asked = 0, made2 = 0;
+            int asked = 0, made2 = 0, issued = 0;
+            const auto on_row = [&](int j, int32_t token) {
+                ++issued;
+                CHECK(j == issued && j < n && token == ids[j - 1]);
+            };
             const auto need = [&](const float* c, int j) {
                 CHECK(c == conf2 && j == asked);
+                // Draft j-1 is known before the decision on j, even if j is rejected.
+                CHECK(issued == j);
                 ++asked;
                 return j < n - 1;
             };
-            CHECK(run->finish(ids2, conf2, made2, st, err, nullptr, need) && made2 == n - 1 && asked == n);
+            CHECK(run->finish(ids2, conf2, made2, st, err, on_row, need) && made2 == n - 1 && asked == n);
+            CHECK(issued == n - 1);
             CHECK(ids2[n - 1] == -1);
             CHECK(std::equal(ids, ids + n - 1, ids2) && std::memcmp(conf, conf2, sizeof(float) * (size_t) n) == 0);
         }
