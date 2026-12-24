@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import select
 import selectors
@@ -50,6 +51,15 @@ def _checked_max_tokens(req: dict, *keys: str) -> int:
         if not picked and v:
             picked = v
     return picked
+
+
+def _json_object(body: bytes) -> dict:
+    """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was) or
+    "send a JSON object" for JSON that is not an object."""
+    req = json.loads(body)
+    if not isinstance(req, dict):
+        raise ValueError("send a JSON object")
+    return req
 
 
 def _clean_log_token(text: str, limit: int = 64) -> str:
@@ -190,6 +200,80 @@ def body_reading(shared):
             if len(body) != length:
                 raise BadBody(400, "the request body ended before Content-Length bytes arrived")
             return body
+
+        def _body_lines(self, limit: int | None = None):
+            """The request body as a stream of lines, as they arrive: chunked or by Content-Length, decoded and
+            split on newlines (the NDJSON framing of /v1/completions/stream, whose session reads the body while
+            the producer still sends). At most `limit` bytes whole (413 beyond it, an announced chunk checked
+            before it is read); BadBody 400 for a malformed framing, 408 for a client that stops arriving (the
+            reads carry the handler's timeout). The body ends at EOF - the zero-size chunk, or Content-Length
+            bytes in - and a last line without its newline is yielded too; a trailing carriage return is
+            dropped. The first line read marks the body: a drain after this point has nothing left to read."""
+            self._body_read = True
+            limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
+            seen = 0                                   # bytes read so far, the framing's size checks count on it
+
+            def pieces():
+                nonlocal seen
+                if self._chunked():
+                    while True:
+                        line = self._readline(1025)
+                        if not line.endswith(b"\n"):
+                            raise BadBody(400, "malformed chunked request body")
+                        try:
+                            size = int(line.split(b";", 1)[0].strip(), 16)
+                        except ValueError:
+                            raise BadBody(400, "malformed chunk size in the request body") from None
+                        if size < 0:
+                            raise BadBody(400, "malformed chunk size in the request body")
+                        if size == 0:
+                            for i in range(65):          # at most 64 trailer fields and the terminator
+                                trailer = self._readline(8193)
+                                if trailer == b"\r\n":
+                                    return
+                                if i == 64 or len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
+                                    break
+                            raise BadBody(400, "incomplete or oversized chunk trailers")
+                        if seen + size > limit:
+                            self.close_connection = True
+                            raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+                        left = size
+                        while left > 0:
+                            piece = self._read(min(left, 1 << 20))
+                            if not piece:
+                                raise BadBody(400, "the chunked request body ended early")
+                            left -= len(piece)
+                            seen += len(piece)
+                            yield piece
+                        if self._read(2) != b"\r\n":
+                            raise BadBody(400, "malformed chunked request body")
+                else:
+                    try:
+                        length = int(self.headers.get("Content-Length", 0))
+                    except ValueError:
+                        raise BadBody(400, "invalid Content-Length") from None
+                    if length < 0:
+                        raise BadBody(400, "invalid Content-Length")
+                    if length > limit:
+                        self.close_connection = True
+                        raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+                    left = length
+                    while left > 0:
+                        piece = self._read(min(left, 1 << 20))
+                        if not piece:
+                            raise BadBody(400, "the request body ended before Content-Length bytes arrived")
+                        left -= len(piece)
+                        seen += len(piece)
+                        yield piece
+
+            buf = b""
+            for piece in pieces():
+                buf += piece
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    yield line[:-1] if line.endswith(b"\r") else line
+            if buf:
+                yield buf
 
         def _is_json_content_type(self) -> bool:
             return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"

@@ -317,7 +317,5 @@ class Glm5Next(Dialect):
         return "".join(f"<{t:.1f} seconds>{self.video_marker}" for t in times)
 
     def forced_opening(self, name):
-        # The template's own form, tight: the engine replays its tool grammar over these tokens before the model is
-        # asked, and that grammar is built from the adapter's ToolForm, which puts nothing between the opening, the
-        # name and the first <arg_key>.
-        return CALL + (f"{name}{KEY}" if name else "")
+        # The first argument or the end of a parameterless call follows the name.
+        return CALL + (name or "")

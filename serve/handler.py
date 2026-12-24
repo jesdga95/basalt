@@ -27,10 +27,10 @@ from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
-from serve.handler_body import BadBody, body_reading
+from serve.handler_body import BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
-from serve.handler_raw import RawRoutes
+from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
 
@@ -38,8 +38,9 @@ from serve.api.openapi import docs_page, spec as openapi_spec
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
 POST_ONLY_PATHS = frozenset({
-    "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
-    "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+    "/v1/chat/completions", "/v1/completions", "/v1/completions/stream", "/v1/messages", "/v1/messages/count_tokens",
+    "/v1/responses", "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream",
+    "/api/extra/tokencount",
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
 # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
@@ -583,9 +584,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return
             try:
                 body_limit = CONTROL_BODY_MAX if own_what is not None else None
-                req = json.loads(self._body(body_limit) or b"{}")
-                if not isinstance(req, dict):
-                    raise ValueError("send a JSON object")
+                if path == "/v1/completions/stream":
+                    req, stream_lines = stream_request(self)     # the first NDJSON line; the rest streams in
+                else:
+                    req, stream_lines = _json_object(self._body(body_limit) or b"{}"), None
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
                 if path in CONFIG_ROUTES:
@@ -737,8 +739,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
-                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
-                    "/api/extra/generate/stream", "/api/extra/tokencount")
+                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/v1/completions/stream",
+                    "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and router.one_name and isinstance(requested, str) and requested.strip():
@@ -761,6 +763,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._openai(req)
                     elif path == "/v1/completions":
                         self._completions(req)
+                    elif path == "/v1/completions/stream":
+                        self._completions_stream(req, stream_lines)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
                         self._kobold_generate(req)
                     elif path == "/api/extra/tokencount":
