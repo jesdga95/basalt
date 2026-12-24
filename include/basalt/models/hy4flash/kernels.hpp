@@ -10,6 +10,8 @@
 
 namespace basalt::models::hy4flash {
 
+constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
+
 // ---- attention ----------------------------------------------------------------------------------------------------
 
 struct MlaArgs {
@@ -138,6 +140,7 @@ void idx_select(const float* scores, int n_pool, int k, int pool, int tail0, int
 
 /// The same for `rows` rows at once: row t has q[t][heads][dim], w[t][heads], and meta[t] = {pools, tail0, tail_n} (device); its scores
 /// go to scores[t * stride ..] (stride >= max_pool), its cells to cells[t * cells_stride ..]. A row with pools <= k is left alone.
+/// For rows <= kMaxWindow, scoring each row separately must produce the same bits.
 void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, const int32_t* meta, int max_pool, int rows, const IndexerArgs& a,
                      float* scores, int stride, void* stream);
 void idx_select_rows(const float* scores, int stride, const int32_t* meta, int rows, int k, int pool, int32_t* cells, int cells_stride, void* stream);

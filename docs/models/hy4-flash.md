@@ -83,8 +83,10 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 - **Attention:** MLA over one shared latent. A position's cache row is 576 values (the normed 512-value latent and 64 roped
   values); attention has a learnable sink and a sigmoid output gate. 12 sparse layers (0, 1, 5, 9, ..., 41; 32 heads) keep
   every position's row, and an indexer picks the 2,048 positions each row attends: it pools one key per 4 positions and keeps
-  the best 511 groups plus the current one. Up to 2,048 positions it keeps them all. 30 sliding-window layers (64 heads) attend
-  the last 512 positions.
+  the best 511 groups plus the current one. Up to 2,048 positions it keeps them all. Beyond that point, a small difference
+  in scores can change which four positions make the cutoff. Verification windows of up to eight rows score each row
+  in the same FP32 accumulation order as single-token decoding. The 30 sliding-window layers (64 heads) attend the last
+  512 positions.
 - **MoE:** layer 0 is a dense FFN; layers 1 to 41 have 512 routed experts (top 16) and one shared expert. The routed experts
   run in a 1,536-wide latent: the layer projects its input down to it and the experts' sum back up, so an expert's three
   matrices are 1,536 x 1,536.

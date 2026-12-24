@@ -43,6 +43,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
@@ -61,7 +62,7 @@ struct Pack;
 constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
 constexpr int kDflyDrafts = kDflyBlock - 1;
 constexpr int kDflyMaxDrafts = 7;   ///< DFly2.1 predicts from the anchor and six mask rows
-constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
+constexpr int kDflyMaxWindow = kMaxWindow;   ///< prompt lookup may exceed kDflyBlock
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
 
