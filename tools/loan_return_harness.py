@@ -16,9 +16,13 @@ Modes:
            Asserts: the measured
            request terminates with an error and no generated content
            (no window proceeds with missing experts), background
-           requests terminate without hanging, the same engine keeps
-           failing fast without hanging (worker joined, failure kept),
-           and a fresh engine without the injection serves again.
+           requests terminate without hanging, the first engine
+           instance reports the specific terminal error and exits
+           (pid pinned across the failure), the next request is
+           classified by pinned generation (same instance: latched
+           re-report; fresh generation: its own specific terminal
+           error), and a fresh engine without the injection serves
+           again.
   latency  No injection. Times the measured request's admission ->
            first content token and admission -> completion. Run once
            per binary (baseline/candidate) in ABBA order to compare
@@ -81,7 +85,9 @@ def free_port():
 
 
 class Server:
-    def __init__(self, engine_bin, model, gpu, port, workdir, fail_batch=None):
+    def __init__(self, engine_bin, model, gpu, port, workdir, fail_batch=None,
+                 expert_cache=3072):
+        self.engine_bin = str(engine_bin)
         self.port = port
         self.log_path = workdir / f"server-{port}.log"
         config = {
@@ -93,7 +99,7 @@ class Server:
                 "kv": "int8",
                 "max-running": "4",
                 "max-context": 262144,
-                "expert-cache": 3072,
+                "expert-cache": expert_cache,
                 "adapt-swaps": 96,
                 "spec": 8,
                 "prompt-cache": 0,
@@ -134,6 +140,20 @@ class Server:
                 pass
             time.sleep(3)
         raise RuntimeError(f"server not ready in {timeout}s; see {self.log_path}")
+
+    def engine_pids(self):
+        """Live engine-process pids under this server (serve.server's children running the engine bin)."""
+        pids = []
+        for proc in pathlib.Path("/proc").glob("[0-9]*"):
+            try:
+                if int((proc / "stat").read_text().split()[3]) != self.proc.pid:  # ppid
+                    continue
+                cmdline = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            except (OSError, ValueError, IndexError):
+                continue
+            if self.engine_bin in cmdline:
+                pids.append(int(proc.name))
+        return sorted(pids)
 
     def stop(self, timeout=30):
         if self.proc.poll() is None:
@@ -233,6 +253,7 @@ def mode_failure(args):
     server = Server(args.bin, args.model, args.gpu, free_port(), workdir, fail_batch=1)
     try:
         server.wait_ready()
+        pid_first = server.engine_pids()
         results, threads = run_workload(server)
         m = results["measured"]
         check("measured request terminates with error",
@@ -248,10 +269,33 @@ def mode_failure(args):
               f"alive={alive} " + ", ".join(
                   f"bg{i}: error={str(results[f'bg{i}']['error'])[:60]} len={len(results[f'bg{i}']['content'])}"
                   for i in range(3)))
-        again = server.chat(4096, 16, seed=9, timeout=120)
-        check("same engine fails fast afterwards (worker joined, failure kept, no hang)",
-              again["error"] is not None and again["total_s"] is not None and again["total_s"] < 120,
-              f"error={str(again['error'])[:120]} total={again['total_s']}")
+        # Pin the generation across the failure: the reporting instance exits (terminal for the
+        # process), so the next request either re-reports a latched failure on that same pid or
+        # runs on a fresh generation whose own lending read hits the still-set injector. The
+        # specific terminal text is asserted either way; a generic disconnect does not pass.
+        specific = "expert loan return failed: injected loan copy failure"
+        bg_texts = [str(results[f"bg{i}"]["error"]) for i in range(3)]
+        pid_after = server.engine_pids()
+        deadline = time.time() + 30
+        while time.time() < deadline and pid_after == pid_first:
+            time.sleep(1)
+            pid_after = server.engine_pids()
+        check("first instance reports the specific terminal error and exits (pid pinned)",
+              bool(pid_first) and any(specific in t for t in bg_texts) and pid_after != pid_first,
+              f"pid_first={pid_first} pid_after={pid_after} bg0={bg_texts[0][:160]}")
+        pid_before_again = server.engine_pids()
+        again = server.chat(4096, 16, seed=9, timeout=300)
+        pid_after_again = server.engine_pids()
+        again_text = str(again["error"])
+        if pid_before_again == pid_first and pid_after_again == pid_first:
+            check("same instance re-reports the latched failure",
+                  specific in again_text,
+                  f"pid={pid_after_again} error={again_text[:160]} total={again['total_s']}")
+        else:
+            check("fresh generation reports its own specific terminal error (original exited)",
+                  specific in again_text and pid_after_again != pid_first,
+                  f"pid_first={pid_first} pid_before={pid_before_again} pid_after={pid_after_again} "
+                  f"error={again_text[:160]} total={again['total_s']}")
     finally:
         server.stop()
     log = server.log_path.read_text(encoding="utf-8", errors="replace")
@@ -344,7 +388,8 @@ def mode_queue(args):
     import statistics
     workdir = pathlib.Path(args.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    server = Server(args.bin, args.model, args.gpu, free_port(), workdir, fail_batch=None)
+    server = Server(args.bin, args.model, args.gpu, free_port(), workdir, fail_batch=None,
+                    expert_cache=args.expert_cache)
     try:
         server.wait_ready()
         warmup = server.chat(4096, 1, seed=3, timeout=300)
@@ -363,6 +408,7 @@ def mode_queue(args):
         firsts = [r["first_token_s"] for r in results if r["first_token_s"] is not None]
         print(json.dumps({"label": args.label, "bin": str(args.bin), "reads": args.reads,
                           "concurrency": args.concurrency, "prompt_tokens": args.prompt_tokens,
+                          "expert_cache": args.expert_cache,
                           "phase_s": round(phase_s, 3), "reads_per_s": round(args.reads / phase_s, 4),
                           "first_token_median_s": round(statistics.median(firsts), 3) if firsts else None,
                           "errors": errors[:2]}))
@@ -383,6 +429,7 @@ def main():
         p.add_argument("--reads", type=int, default=6)
         p.add_argument("--prompt-tokens", type=int, default=16384)
         p.add_argument("--concurrency", type=int, default=8)
+        p.add_argument("--expert-cache", type=int, default=3072)
         p.add_argument("--workdir", default="/tmp/loan-return-harness")
     args = parser.parse_args()
     args.gpu = int(args.gpu)
