@@ -7,6 +7,7 @@
 
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -107,6 +108,7 @@ struct LoadRequest {
     std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
     double expert_profile_save_min = 0;
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
+    core::policy::EvictPolicy evict_policy = core::policy::EvictPolicy::Auto;   ///< --expert-evict (auto: by the card's VRAM)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "basalt/adapter/adapter.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -51,6 +52,9 @@ struct CommonOptions {
     /// Slots of VRAM-resident experts.  **0 = off, and off is the default.**  Switching the cache on moves work off the
     /// CPU pool (the model's hit kernel).
     int expert_cache = model::flag_default::expert_cache;
+    /// --expert-evict auto|freq|lru: how the main card's expert tier picks the expert that gives way (auto: by the
+    /// card's total VRAM - freq at 48 GiB or more, lru below).
+    basalt::core::policy::EvictPolicy evict_policy = basalt::core::policy::EvictPolicy::Auto;
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = model::flag_default::peer_reserve_mib;
     bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default

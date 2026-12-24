@@ -167,7 +167,7 @@ void ExpertTier::settle(bool drain_restore) {
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
-    const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+    const int half_life = core::policy::look_half_life((int) victim_half_life_, homes_, frozen());
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;

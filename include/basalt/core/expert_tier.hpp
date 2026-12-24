@@ -544,7 +544,7 @@ private:
     /// Claim a slot or return -1. Replacing a home needs a RAM place. Copy whole or in pieces, queued if later.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false, uint64_t recent_span = 0);
-    bool vram_by_use() const { return s_.victim_half_life > 0; }
+    bool vram_by_use() const { return freq_evict(); }
     /// Pick a fitting VRAM victim by recency or use, returning its stamp in best. Exact swaps must preserve size.
     /// A nonzero recent_span boosts recent hits. A stamp of tick_ protects the current lookup.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
@@ -646,6 +646,9 @@ private:
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
+    policy::EvictPolicy evict_policy_ = policy::EvictPolicy::Auto;  ///< resolved from the spec and the card's VRAM at open
+    uint64_t victim_half_life_ = 0;         ///< the spec's half-life, or kFreqHalfLife on a freq card without one
+    bool freq_evict() const { return evict_policy_ == policy::EvictPolicy::Freq; }
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };

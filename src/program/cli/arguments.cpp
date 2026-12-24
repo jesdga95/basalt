@@ -109,6 +109,12 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                           : text == "all" ? basalt::kernels::cpu::PoolAffinity::All
                                           : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores
         break;
+    case Flag::expert_evict:
+        if (!basalt::core::policy::evict_policy_from_name(text.c_str(), o.evict_policy)) {
+            basalt::log::error("basalt", "--expert-evict: unknown policy '%s'", text.c_str());
+            return 2;
+        }
+        break;
     case Flag::expert_cache: {
         const char* value = args.next(row.name);
         if (std::strcmp(value, "auto") == 0) { o.expert_cache = -1; break; }

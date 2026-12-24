@@ -220,6 +220,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
+    s.evict_policy = flags_.evict_policy;
     s.admit_margin = kAdmitMargin;
     if (n == 41 && s.n_expert == 512)
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));

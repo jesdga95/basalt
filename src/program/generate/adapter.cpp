@@ -404,6 +404,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
                                                 lreq.expert_profile, err))
         return false;
     lreq.expert_cache = o.expert_cache;
+    lreq.evict_policy = o.evict_policy;
     lreq.resident_budget = o.resident_budget;
     lreq.pool_workers = o.pool_workers;
     lreq.pool_affinity = o.pool_affinity;

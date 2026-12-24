@@ -353,6 +353,7 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.lend_segment = kExpertLendSegment;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
+    s.evict_policy = req_.evict_policy;
     s.admit_margin = kAdmitMargin;
     // A prompt chunk's experts run batched per expert (prompt_moe.hpp), and a second card takes its share of them in
     // buffers of its own, sized for the longest chunk and the widest staged expert.

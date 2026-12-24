@@ -145,6 +145,14 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     free_b = free_b > planned_vram_on_dev ? free_b - planned_vram_on_dev : 0;
     p.free_b = free_b;
     one_each_ = p.one_each;
+    // The card's class decides the victim policy: the big card keeps its experts by use counts, the small one by
+    // last use.  A freq card counts lookups even when the model asked for no half-life of its own.
+    evict_policy_ = core::policy::resolve_evict_policy(s_.evict_policy, total_b);
+    victim_half_life_ = s_.victim_half_life > 0 ? (uint64_t) s_.victim_half_life
+                        : freq_evict() ? (uint64_t) core::policy::kFreqHalfLife
+                                       : 0;
+    basalt::log::info(s_.area.c_str(), "expert eviction: %s (%.0f MiB VRAM)",
+                      core::policy::evict_policy_name(evict_policy_), (double) total_b / (1 << 20));
     if (!load_rank(err)) return false;
     if (p.any_per_expert) init_ram_classes();
     p.unified = core::current_device_unified_memory();
@@ -568,7 +576,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (core::policy::look_half_life(s_.victim_half_life, homes_, frozen()) > 0) looks_.assign(stamp_.size(), 0);
+    if (victim_half_life_ > 0 || core::policy::look_half_life(s_.victim_half_life, homes_, frozen()) > 0)
+        looks_.assign(stamp_.size(), 0);
     if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);

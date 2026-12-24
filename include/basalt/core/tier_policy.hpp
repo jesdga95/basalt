@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace basalt::core::policy {
@@ -68,6 +69,42 @@ inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, 
 /// `last` is the token + 1 of the previous miss of an expert (0 = never); true when it falls within `window` tokens.
 inline bool repeat_miss(uint64_t last, uint64_t token, int window) {
     return last != 0 && token + 1 - last <= (uint64_t) window;
+}
+
+/// How the main card picks the expert that gives way: by use counts (`freq`: the fewest lookups first, with the
+/// victim_half_life decay), by last use (`lru`: the stamp), or `auto`: freq on a card of kFreqVramThreshold or more,
+/// lru below it.
+enum class EvictPolicy { Auto, Freq, Lru };
+
+/// The VRAM from which a card keeps its experts by use counts: the RTX PRO 6000 class. Below it (RTX PRO 4000,
+/// RTX 3500 Ada) the last-used stamp is the better victim.
+inline constexpr uint64_t kFreqVramThreshold = 48ull << 30;
+
+/// Tokens after which the use counts halve when a freq card's model set no victim_half_life of its own.
+inline constexpr int kFreqHalfLife = 256;
+
+inline EvictPolicy resolve_evict_policy(EvictPolicy p, uint64_t total_b) {
+    if (p != EvictPolicy::Auto) return p;
+    return total_b >= kFreqVramThreshold ? EvictPolicy::Freq : EvictPolicy::Lru;
+}
+
+inline const char* evict_policy_name(EvictPolicy p) {
+    switch (p) {
+    case EvictPolicy::Freq: return "freq";
+    case EvictPolicy::Lru: return "lru";
+    default: return "auto";
+    }
+}
+
+/// Reads the --expert-evict value; false for anything but auto, freq or lru.
+inline bool evict_policy_from_name(const char* text, EvictPolicy& out) {
+    if (text == nullptr) return false;
+    const std::string_view name(text);
+    if (name == "auto") out = EvictPolicy::Auto;
+    else if (name == "freq") out = EvictPolicy::Freq;
+    else if (name == "lru") out = EvictPolicy::Lru;
+    else return false;
+    return true;
 }
 
 /// Which CPU lookup the SSD share counts: one whose blob has no RAM place (the CPU reads it from the mapped file), or whose
@@ -593,6 +630,21 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;
         if (best < 0 || stamp[e] < stamp[best]) best = e;
+    }
+    return best;
+}
+
+/// `pick_victim` for a card that picks by use counts: the fewest lookups first, the least recently used among equals
+/// (yields_before). `looks[e]` are the decayed counts of the same (layer, expert) rows as `idx`.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                       const int* busy, int n_busy) {
+    int best = -1;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (skip) continue;
+        if (best < 0 || yields_before(looks[e], stamp[e], looks[best], stamp[best])) best = e;
     }
     return best;
 }

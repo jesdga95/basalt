@@ -208,6 +208,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
+    s.evict_policy = req_->evict_policy;
     s.admit_margin = kAdmitMargin;
     if (n == 42 && s.n_expert == 512)   // the measured per-layer demand spreads the card's expert VRAM (kLayerSlotWeights)
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));

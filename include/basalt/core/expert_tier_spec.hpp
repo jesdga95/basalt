@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/multi_gpu.hpp"
 
@@ -101,6 +102,10 @@ struct ExpertTierSpec {
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
     /// over hundreds of tokens keeps its slot through a run of experts that come once.
     int victim_half_life = 0;
+    /// How the main card picks the expert that gives way: auto (by the card's total VRAM: freq on a card of
+    /// core::policy::kFreqVramThreshold, lru below), freq (use counts) or lru (last use). freq without a
+    /// victim_half_life takes core::policy::kFreqHalfLife.
+    policy::EvictPolicy evict_policy = policy::EvictPolicy::Auto;
     /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
     /// ran them. Main card homes are always the same in every layer.

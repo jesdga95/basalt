@@ -205,6 +205,7 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
         lay.gelu = true;
         s.layers.push_back(lay);
     }
+    s.evict_policy = req.evict_policy;
     s.path = req.paths.front();
     s.fd = fd_;
     s.range = pack_.experts_range;
