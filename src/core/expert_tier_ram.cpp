@@ -4,13 +4,13 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/region_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-#include "../kernels/cpu/sectors/landing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -202,6 +202,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
+            } else if (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) {
+                // Pure copies-only with no file spill: no GPU home is ever evicted to RAM and no file refill occurs.
+                spare_[(size_t) l] = -1;
             } else {
                 spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
             }
@@ -209,14 +212,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
+    // the layout: one span per layer, each with its swap spare (or exact bytes when spare_ is unused)
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
+        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * ((uint64_t) cover_ + extra_slot);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
@@ -232,7 +236,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * ((uint64_t) cover_ + extra_slot);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -295,103 +300,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     return true;
 }
 
-// Each private plane has one writer, either during the load or at attach.
-bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
-    if (read_layout_settled_) return true;   // includes rollback to the ordinary layout
-    std::function<void(int)> none;
-    return plan_mxfp4(target_layers, err, nullptr, none);
-}
-
-bool ExpertTier::plan_mxfp4(int target_layers, std::string& err, core::LoadPlan* reads,
-                            std::function<void(int)>& on_layer) {
-    using namespace kernels::cpu::sectors;
-    if (target_layers < 1 || target_layers >= n_layers_ || s_.n_embd != 768 || s_.n_ff != 4096 ||
-        homes_.file || !homes_.main || !cover_ || homes_.peer || !peers_.empty() || split_stage() || s_.shared_pool ||
-        s_.diag_tier_ram >= 0 || s_.diag_tier_vram >= 0 || !fmt_at_.empty() ||
-        !pool_ || pool_->active_workers() < 2 || !kernels::cpu::cpu_avx512_ok())
-        return true;
-    int device = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
-        err = "checking the resident MXFP4 device";
-        return false;
-    }
-    if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
-    Placement fallback;
-    auto landing = reads ? std::make_shared<Landing>((size_t) target_layers) : nullptr;
-    auto& plan = landing ? landing->all : fallback;
-    // Nothing is rearranged until every plane in every target layer is accounted for.
-    for (int l = 0; l < target_layers; ++l) {
-        const auto& f = fmt_[(size_t) l];
-        if (f.down_sectors || f.sparse_down || f.bytes != 2 * kPlane || f.gu_type != GGML_TYPE_MXFP4 ||
-            f.d_type != GGML_TYPE_MXFP4 || f.up_type != GGML_TYPE_MXFP4 || f.relu2_cap != 16.f ||
-            f.up_off || f.up_row != 408 || f.down_off != kPlane || f.d_row != kStride || f.h_bytes != 4352 ||
-            f.act_bytes != 816 || f.tail || s_.layers[(size_t) l].has_per_expert() ||
-            s_.layers[(size_t) l].blob_bytes != f.bytes) return true;
-        for (int e = 0; e < n_expert_; ++e) {
-            const int32_t slot = res_[(size_t) l * n_expert_ + e];
-            if ((slot >= 0) == pinned(l, e)) return true;   // require exactly one private home
-            auto* p = slot >= 0 ? const_cast<uint8_t*>(slot_ptr(slot)) : ram_ptr(l, e);
-            if (!p) return true;
-            if (slot >= 0) plan.device.push_back(p + kPlane);
-            else if (landing) landing->add(l, p + kPlane);
-            else plan.host.push_back(p + kPlane);
-        }
-    }
-    if (!Placement::distinct(plan.host) || !Placement::distinct(plan.device)) return true;
-    if (landing) {
-        if (plan.host.size() != (size_t) target_layers * cover_ ||
-            plan.device.size() != (size_t) target_layers * homes_.main) return true;
-        on_layer = [this, landing](int l) { landing->landed(*pool_, l); };
-        // Publish after readers join and streams synchronize, before plan_ext duplicates homes.
-        reads->after_reads([this, landing, device, target_layers](std::string& why) {
-            int current = -1;
-            if (cudaGetDevice(&current) != cudaSuccess || current != device) {
-                why = "unexpected device for the resident layout";
-                return false;
-            }
-            const auto result = landing->finish(*pool_, kernels::resident_mxfp4);
-            if (result == Landing::Result::Failed) {
-                why = "incomplete MXFP4 placement during the model read";
-                return false;
-            }
-            if (result == Landing::Result::Packed) {
-                for (int l = 0; l < target_layers; ++l) fmt_[(size_t) l].down_sectors = true;
-                basalt::log::info(s_.area.c_str(), "MXFP4 sectors during load in %d target layers, %zu RAM, %zu GPU homes",
-                                  target_layers, landing->all.host.size(), landing->all.device.size());
-            } else {
-                basalt::log::info(s_.area.c_str(), "restored ordinary MXFP4 layout for extended exponent range");
-            }
-            read_layout_settled_ = true;
-            return true;
-        });
-        return true;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    if (!plan.apply(*pool_, false)) {
-        err = "arranging resident MXFP4 experts";
-        return false;
-    }
-    if (plan.rejected.load(std::memory_order_relaxed)) {
-        if (!plan.apply(*pool_, true)) {
-            err = "restoring resident MXFP4 experts";
-            return false;
-        }
-        basalt::log::info(s_.area.c_str(), "restored ordinary MXFP4 layout for extended exponent range");
-        return true;
-    }
-    for (int l = 0; l < target_layers; ++l) fmt_[(size_t) l].down_sectors = true;
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    basalt::log::info(s_.area.c_str(), "MXFP4 sectors in %d target layers, %zu RAM, %zu GPU, %.3f s",
-                      target_layers, plan.host.size(), plan.device.size(), dt);
-    return true;
-}
-
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
     if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
-    init_sparse_down();
+    if (!init_sparse_down(err)) return false;
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -402,13 +315,13 @@ bool ExpertTier::attach(std::string& err) {
     return true;
 }
 
-// Permute every RAM expert's MXFP4 down matrix column-major once before seeding card copies so CPU, GPU decode, and
-// prompt staging share one layout with no per-transfer unpermute.
-void ExpertTier::init_sparse_down() {
+// Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
+// so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
+bool ExpertTier::init_sparse_down(std::string& err) {
     namespace kc = kernels::cpu;
-    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
-    if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
-    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
+    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
+    if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
+    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
@@ -416,23 +329,80 @@ void ExpertTier::init_sparse_down() {
             f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
             f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
             s_.layers[(size_t) l].blob_bytes != f.bytes)
-            return;
+            return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
-    std::atomic<int> next{0};
-    std::vector<std::thread> workers;
-    for (int t = 0; t < n_threads; ++t)
-        workers.emplace_back([&] {
-            for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
-                for (int e = 0; e < n_expert_; ++e)
-                    kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
-        });
-    for (std::thread& w : workers) w.join();
+    if (homes_.main > 0) {
+        std::vector<uint8_t*> dev_downs;
+        dev_downs.reserve((size_t) n_layers_ * (size_t) homes_.main);
+        for (int l = 0; l < n_layers_; ++l) {
+            const size_t down_off = fmt_[(size_t) l].down_off;
+            for (int64_t s = base_lo_[(size_t) l]; s < base_lo_[(size_t) l] + base_n(l); ++s) {
+                if (owner_[(size_t) s] < 0) continue;
+                dev_downs.push_back(const_cast<uint8_t*>(slot_ptr((int32_t) s)) + down_off);
+            }
+        }
+        if (!dev_downs.empty()) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!core::device_memory(-1, free_b, total_b, why) || free_b <= down_bytes) {
+                basalt::log::warn(s_.area.c_str(),
+                                  "sparse column-major W_down disabled: insufficient free VRAM (%llu bytes for %zu)",
+                                  (unsigned long long) free_b, down_bytes);
+                return true;
+            }
+            size_t max_slots = std::min<size_t>(64, dev_downs.size());
+            max_slots = std::min(max_slots, std::max<size_t>(1, (size_t) ((free_b / 4) / down_bytes)));
+            uint8_t* vram_scratch = nullptr;
+            size_t scratch_bytes = 0;
+            for (size_t slots = max_slots; slots >= 1; slots /= 2) {
+                const size_t bytes = slots * down_bytes;
+                if (cudaMalloc(&vram_scratch, bytes) == cudaSuccess) {
+                    scratch_bytes = bytes;
+                    break;
+                }
+                (void) cudaGetLastError();
+            }
+            if (!vram_scratch) {
+                basalt::log::warn(s_.area.c_str(),
+                                  "sparse column-major W_down disabled: no VRAM scratch for %zu bytes", down_bytes);
+                return true;
+            }
+            cudaError_t ce = core::permute_mxfp4_down_colmajor_batch(dev_downs.data(), (int) dev_downs.size(), s_.n_embd,
+                                                                     s_.n_ff, vram_scratch, scratch_bytes, nullptr);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(nullptr);
+            cudaFree(vram_scratch);
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = s_.name + ": sparse column-major W_down GPU permute failed (" + cudaGetErrorString(ce) + ")";
+                return false;
+            }
+        }
+    }
+    if (cover_ > 0) {
+        const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
+        std::atomic<int> next{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < n_threads; ++t)
+            workers.emplace_back([&] {
+                for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
+                    for (int e = 0; e < n_expert_; ++e)
+                        if (ram_idx_[(size_t) l * n_expert_ + e] >= 0)
+                            kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd,
+                                                            s_.n_ff);
+            });
+        for (std::thread& w : workers) w.join();
+    }
     sparse_down_ = true;
     for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
-    basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s", n_layers_,
-                      n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (homes_.main > 0)
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
+                          n_layers_, homes_.main, cover_, dt);
+    else
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
+                          n_layers_, n_expert_, dt);
+    return true;
 }
 
 bool ExpertTier::stage_evictions(size_t tail, int& first, std::string& err) {

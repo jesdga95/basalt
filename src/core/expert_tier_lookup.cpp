@@ -237,7 +237,8 @@ uint64_t ExpertTier::ram_bytes() const {
     for (int l = 0; l < n_layers_; ++l)
         n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                  ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
+                 : (uint64_t) (cover_ + ((!spare_.empty() && spare_[(size_t) l] >= 0) ? 1 : 0)) *
+                       s_.layers[(size_t) l].blob_bytes;
     return n;
 }
 
