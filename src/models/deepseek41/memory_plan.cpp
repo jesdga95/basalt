@@ -27,12 +27,15 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     struct Read {
         Pack pack;
+        DsparkExperts draft_experts;
         std::string err;
         bool ok = false;
     };
     const Read& read = ask.reads->get<Read>([&](Read& r) {
         r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
         if (req.paths.empty()) r.err = "no model path";
+        if (r.ok && req.draft && !r.pack.dspark.empty())
+            r.draft_experts = dspark_resolve_experts(dspark_ranking_path(req.profile_dir), req.draft_experts);
     });
     if (!read.ok) {
         p.reason = "deepseek41: " + read.err;
@@ -108,8 +111,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0;
-        const auto experts = dspark_resolve_experts(dspark_ranking_path(req.profile_dir), req.draft_experts);
-        if (dspark_weight_bytes(m.pack_, experts, dsp, err)) c.weights += dsp;
+        if (dspark_weight_bytes(m.pack_, read.draft_experts, dsp, err)) c.weights += dsp;
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);

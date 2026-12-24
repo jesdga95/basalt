@@ -632,6 +632,8 @@ def add_dspark(a) -> None:
     dspark = Path(a.dspark)
     try:
         m = ModelFile(str(pack), one_file=True)
+        if "dspark/gguf" in m.sections:
+            raise ValueError("pack already has a dspark/gguf section")
         raw = m.read("meta")
         if hashlib.sha256(raw).digest() != m.sections["meta"][2]:
             raise ValueError("section meta does not match its SHA-256")

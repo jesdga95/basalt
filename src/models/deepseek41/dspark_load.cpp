@@ -246,6 +246,10 @@ DsparkExperts dspark_resolve_experts(const std::string& ranking, int asked) {
         } else if (core::read_expert_profile(core::FileRange{ranking, 0, bytes}, kStages, kExperts, ranked, slots,
                                             selection.problem)) {
             keep = asked;
+        } else {
+            basalt::log::warn("basalt deepseek41",
+                              "DSpark ranking rejected (%s). Keeping all %d experts per stage for --draft-experts %d",
+                              selection.problem.c_str(), kExperts, asked);
         }
     }
     selection.stages = dspark_kept_experts(ranked, kStages, kExperts, keep);
