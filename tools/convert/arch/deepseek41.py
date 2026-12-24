@@ -8,9 +8,12 @@ MXFP4 or MXFP8 values) in a section of its own so it can be read by row with O_D
 """
 from __future__ import annotations
 
+import os
 import re
 import struct
+from contextlib import nullcontext
 from pathlib import Path
+from typing import BinaryIO
 
 from . import Arch, gguf_stem, register
 
@@ -220,7 +223,7 @@ def _dspark_geometry(t) -> tuple[int, int] | None:
     return BLOCK_GEOMETRY.get(t.type_name)
 
 
-def check_dspark(path: Path, target_kv: dict | None = None) -> None:
+def check_dspark(path: Path, target_kv: dict | None = None, *, stream: BinaryIO | None = None) -> None:
     """Check a standalone drafter and its payload bounds without reading weights."""
     from gguf_reader import GGUFFile
     from model_sections import ConvertError
@@ -232,8 +235,9 @@ def check_dspark(path: Path, target_kv: dict | None = None) -> None:
             super()._parse(fh)
 
     try:
-        g = DSparkGGUF(path)
-        available = path.stat().st_size - g.data_start
+        with (path.open("rb") if stream is None else nullcontext(stream)) as f:
+            g = DSparkGGUF(path, stream=f)
+            available = os.fstat(f.fileno()).st_size - g.data_start
     except (ValueError, KeyError, OSError, struct.error, OverflowError) as e:
         raise ConvertError(f"{path}: {e}") from e
     check_dspark_tensors(g, target_kv, available=available)

@@ -600,9 +600,12 @@ def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[di
     try:
         with path.open("rb") as f:
             before = stamp(os.fstat(f.fileno()))
-            deepseek41.check_dspark(path, target_kv)
-            record = source_record(path)
-            digest = None if dry else hashlib.file_digest(f, "sha256").digest()
+            deepseek41.check_dspark(path, target_kv, stream=f)
+            record = source_record(path, stream=f)
+            digest = None
+            if not dry:
+                f.seek(0)
+                digest = hashlib.file_digest(f, "sha256").digest()
             if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
                 raise S.ConvertError(f"{path}: DSpark input changed during preflight")
     except OSError as e:

@@ -8,9 +8,10 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 import struct
-from typing import Any
+from typing import Any, BinaryIO
 
 GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
+MAX_METADATA_ARRAY = 1 << 24  # match the C++ GGUF reader
 
 # ggml_type values; 42 = Q2_0, the routed-expert encoding, absent from gguf-py; 43 = llama.cpp's F8_E4M3 (one E4M3 code per value, no
 # scale: the Hy4 Engram table), named F8_E4M3_RAW here because 44 = F8_E4M3 (one E4M3 code per value,
@@ -73,15 +74,20 @@ class TensorInfo:
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, *, stream: BinaryIO | None = None):
+        """Read the header from a path or a caller-owned stream."""
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.meta_types: dict[str, str] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
-        with self.path.open("rb") as fh:
-            self._parse(fh)
+        if stream is None:
+            with self.path.open("rb") as fh:
+                self._parse(fh)
+        else:
+            stream.seek(0)
+            self._parse(stream)
         self.data_start = self._data_start
 
     # ------------------------------------------------------------------ internals
@@ -123,6 +129,8 @@ class GGUFFile:
         if name == "array":
             (et,) = struct.unpack("<I", fh.read(4))
             (count,) = struct.unpack("<Q", fh.read(8))
+            if count > MAX_METADATA_ARRAY:
+                raise ValueError(f"{self.path.name}: implausible array length {count}")
             ename, esize = GGUF_META[et]
             if ename == "string":
                 return [self._str(fh) for _ in range(count)], "array:string"
