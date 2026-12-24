@@ -29,6 +29,7 @@ struct Geometry {
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
+    int adapter_rank = 0;                         ///< the highest rank of a start's adapters (at least 1); 0: it has none
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
     LayerShape shape(int l) const {

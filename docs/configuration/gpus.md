@@ -233,7 +233,6 @@ main card that holds every expert a peer holds copies only.
     chunk short enough to be read routed-only on a slower peer, and a prompt that arrives while other slots decode stay on the main
     card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
-  - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)). The head share prices its two crossings
   at the peer card measured host link rate and the solo window width, so a peer on a narrow link takes no head share.

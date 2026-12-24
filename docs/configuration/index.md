@@ -5,8 +5,8 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
-- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [frozen tier and reproducible mode](placement.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
+- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Adapters and control vectors](#adapters-and-control-vectors)
+- Pages: [models and the router](models.md), [adapters](adapters.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [frozen tier and reproducible mode](placement.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
 
 ## How settings are given
 
@@ -305,20 +305,14 @@ In `/metrics`, `conversation.bytes` also includes the retained pageable reuse bu
 
 Diagnostic flags: [diagnostics](diagnostics.md).
 
-## Control vectors
+## Adapters and control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+[Adapters](adapters.md) beside a model, each a model name of its own: LoRA adapters, and control vectors on the residual stream.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add"}` or a list | off | Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
 
 ## Thinking in Responses output
 
