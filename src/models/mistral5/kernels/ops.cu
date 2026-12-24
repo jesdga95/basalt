@@ -481,7 +481,6 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t 
                  heads, out + (size_t) sg.row0 * heads * kGdpV);
 }
 
-
 // MV values summed over the warp together (MV a power of two at most 16): each stage swaps half of a lane's values with its
 // partner's, so a stage costs half the shuffles of the one before, then the last sums over the lanes left; value j ends in
 // every lane as the sum of all lanes' x[j]. The values' sums associate in this order, not warp_sum's.
