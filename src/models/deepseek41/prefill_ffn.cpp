@@ -1,4 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/core/lab_clock.hpp"
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -16,6 +18,8 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     stop_prefetch();
     next_reads_.reset();
     if (copy_) cudaStreamSynchronize(copy_);
+    if (votes_dev_) cudaFree(votes_dev_);   // behind the last sync of the layers' stream
+    if (votes_) cudaFreeHost(votes_);
     for (auto ev : file_free_) if (ev) cudaEventDestroy(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
@@ -51,6 +55,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 bool PrefillFfnImpl::init(std::string& err) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
+    if (!ctx_.reserve()) {
+        err = "out of device memory for the prompt's products";
+        return false;
+    }
     all_stq_ = !m_.pack().experts.empty();
     for (const ExpertLayer& e : m_.pack().experts) {
         if (layer_is_exl3(e)) {
@@ -234,6 +242,12 @@ static double prompt_skip() {
     static const double v = [] { const char* p = std::getenv("LAB_PROMPT_SKIP"); return p != nullptr ? std::atof(p) : 0.0; }();
     return v;
 }
+// LAB_PROMPT_POWER=4: the experts are judged by the sum of the fourth powers of their parts of the tokens' weights instead of the weight itself, and LAB_PROMPT_SKIP is a part of that
+// sum: what is lost follows the fourth power (research-moe/math/README.md), so many light uses matter less than one heavy one
+static int prompt_power() {
+    static const int v = [] { const char* p = std::getenv("LAB_PROMPT_POWER"); return p != nullptr ? std::clamp(std::atoi(p), 1, 4) : 1; }();
+    return v;
+}
 // the largest part of its own weight a word may lose, and the same for special marks and a conversation's first words
 static double prompt_loss() {
     static const double v = [] { const char* p = std::getenv("LAB_PROMPT_LOSS"); return p != nullptr ? std::atof(p) : 1.0; }();
@@ -244,11 +258,13 @@ static double prompt_mark() {
     return v;
 }
 
-void PrefillFfnImpl::lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0) {
+void PrefillFfnImpl::lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0, bool more) {
     if (prompt_skip() <= 0.0) return;
     // DeepSeek's marks are the ids 0 to 2 and 128798 up; four first words, because every later word looks at them
-    lab_mark_.assign((size_t) n_tokens, 0);
-    for (int t = 0; t < n_tokens; ++t) lab_mark_[(size_t) t] = pos0 + t < 4 || (tokens[t] >= 0 && tokens[t] < 3) || tokens[t] >= 128798;
+    if (!more) lab_mark_.clear();
+    const size_t r0 = lab_mark_.size();
+    lab_mark_.resize(r0 + (size_t) n_tokens, 0);
+    for (int t = 0; t < n_tokens; ++t) lab_mark_[r0 + (size_t) t] = pos0 + t < 4 || (tokens[t] >= 0 && tokens[t] < 3) || tokens[t] >= 128798;
 }
 
 static bool stage_ok(cudaError_t rc, std::string& err) {
@@ -431,18 +447,23 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         std::vector<float> hw((size_t) T * K);
         if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
         std::vector<std::pair<double, int>> file;
-        double all = 0.0, lost = 0.0;
+        double all = 0.0, lost = 0.0, weight = 0.0, weight_lost = 0.0, fourth = 0.0, fourth_lost = 0.0;
         int left = 0;
+        std::vector<double> sum((size_t) T, 0.0), gone((size_t) T, 0.0), one((size_t) g_.n_expert, 0.0), four((size_t) g_.n_expert, 0.0);
+        for (int p = 0; p < T * K; ++p) sum[(size_t) (p / K)] += hw[(size_t) p];
         for (int e : used) {
             double s = 0.0;
-            for (int32_t p : by[(size_t) e]) s += hw[(size_t) p];
+            for (int32_t p : by[(size_t) e]) {
+                const double w1 = hw[(size_t) p], part = w1 / (sum[(size_t) (p / K)] + 1e-30);
+                one[(size_t) e] += w1, four[(size_t) e] += part * part * part * part;
+                s += prompt_power() == 1 ? w1 : std::pow(part, prompt_power());
+            }
+            weight += one[(size_t) e], fourth += four[(size_t) e];
             all += s;
             const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
             if (!src.dev && !src.pinned && !src.peer && next_piece(il, e) < 0) file.push_back({s, e});
         }
         std::sort(file.begin(), file.end());
-        std::vector<double> sum((size_t) T, 0.0), gone((size_t) T, 0.0);
-        for (int p = 0; p < T * K; ++p) sum[(size_t) (p / K)] += hw[(size_t) p];
         const size_t shift = lab_mark_.size() > (size_t) T ? lab_mark_.size() - (size_t) T : 0;   // late layers take the chunk's last rows only
         const auto most = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] ? prompt_mark() : prompt_loss(); };
         for (const auto& [s, e] : file) {
@@ -455,14 +476,15 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             if (!fits) continue;
             for (int32_t p : by[(size_t) e]) gone[(size_t) (p / K)] += hw[(size_t) p];
             lost += s;
+            weight_lost += one[(size_t) e], fourth_lost += four[(size_t) e];
             ++left;
             for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;
             by[(size_t) e].clear();
         }
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return by[(size_t) e].empty(); }), used.end());
         if (il % 10 == 0)
-            basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %zu experts from the file left out, %.2f%% of the weight", il, T,
-                              left, file.size(), 100.0 * lost / all);
+            basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %zu experts from the file left out, %.2f%% of the weight, %.2f%% of its fourth powers", il, T,
+                              left, file.size(), 100.0 * weight_lost / weight, 100.0 * fourth_lost / fourth);
     }
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
@@ -730,6 +752,33 @@ void PrefillFfnImpl::next_routed(int il, const std::vector<std::vector<int32_t>>
         if (n->expert >= 0 && (n->layer != il || next_reads_->drop(&n->job) || by[(size_t) n->expert].empty())) n->expert = -1;
 }
 
+// LAB_PROMPT_VOTES=N: while the cards work on a layer the drive reads the N experts of the next one, at most, that this layer's rows would weigh the heaviest there. More would stand in
+// the way of what that layer turns out to need.
+static int prompt_votes_most() {
+    static const int n = [] { const char* v = std::getenv("LAB_PROMPT_VOTES"); return v != nullptr ? std::atoi(v) : 0; }();
+    return n;
+}
+void PrefillFfnImpl::votes(int il, int T, const float* x, float* logits, float* gate32, void* stream) {
+    votes_layer_ = -1;
+    if (prompt_votes_most() <= 0 || !tier_ || prompt_skip() <= 0.0 || next_most() < 0) return;
+    core::OnDevice here(device_);
+    const int E = g_.n_expert;
+    if (votes_dev_ == nullptr) {
+        if (cudaMalloc((void**) &votes_dev_, (size_t) E * 4) != cudaSuccess || cudaMemset(votes_dev_, 0, (size_t) E * 4) != cudaSuccess ||
+            cudaHostAlloc((void**) &votes_, (size_t) (E + 1) * 4, cudaHostAllocMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        std::memset(votes_, 0, (size_t) (E + 1) * 4);
+    }
+    const DevTensor *gate = m_.tensor(il, "ffn_gate_inp.weight"), *bias = m_.tensor(il, "exp_probs_b.bias");
+    if (gate == nullptr || bias == nullptr) return;
+    if (gate->type == 30) kernels::router_widen((const uint16_t*) gate->ptr, gate32, (int64_t) E * (int64_t) g_.n_embd, stream);
+    kernels::f32_rows_dot(x, gate->type == 30 ? gate32 : (const float*) gate->ptr, logits, T, E, (int64_t) g_.n_embd, stream);
+    prompt_votes(logits, (const float*) bias->ptr, T, E, g_.n_used, prompt_power(), votes_dev_, votes_, ++votes_seq_, stream);
+    votes_layer_ = il;
+}
+
 // `used`: the experts the main card computes, in the products' order.
 void PrefillFfnImpl::next_need(int il, const std::vector<int>& used) {
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
@@ -744,7 +793,30 @@ void PrefillFfnImpl::next_need(int il, const std::vector<int>& used) {
     // the next layer's experts that are not at hand, by their uses in the prompts before: one is worth a read when this chunk probably uses it.
     // Uses fade by half in LAB_PROMPT_HEAT tokens, so h uses mean about h * T / 700 in a chunk of T. Before the first prompt: the profile's order
     const int nl = tl + 1;
-    if (next_most() > 0 && nl < run_layers_ && (size_t) nl < layer_tokens_.size() && layer_tokens_[(size_t) nl] >= 256) {
+    if (votes_layer_ == il + 1 && nl < run_layers_) {   // the next layer's own router has looked at this layer's rows: what it would read, the most valuable first
+        const ExpertLayer& en = m_.pack().experts[(size_t) (il + 1)];
+        bool there = false;
+        for (int s = 0; s < 1 << 18 && !there; ++s) {   // a few milliseconds at most
+            there = *(const volatile uint32_t*) (votes_ + g_.n_expert) == votes_seq_;
+            if (!there) platform::cpu_relax();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (there && !layer_is_exl3(en) && !en.has_per_expert() && slot_ >= (en.blob_bytes + 4095) / 4096 * 4096 + 4096) {
+            std::vector<std::pair<float, int>> want;
+            double all = 0.0, rest = 0.0;
+            for (int e = 0; e < g_.n_expert; ++e) {
+                all += votes_[e];
+                if (votes_[e] > 0.0f && from_file(nl, e)) want.push_back({votes_[e], e}), rest += votes_[e];
+            }
+            std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            int taken = 0;
+            for (const auto& w : want) {
+                if (rest <= prompt_skip() * all || ++taken > prompt_votes_most()) break;
+                rest -= w.first;
+                guess_.push_back(w.second);
+            }
+        }
+    } else if (next_most() > 0 && nl < run_layers_ && (size_t) nl < layer_tokens_.size() && layer_tokens_[(size_t) nl] >= 256) {
         const ExpertLayer& en = m_.pack().experts[(size_t) (il + 1)];
         if (!layer_is_exl3(en) && !en.has_per_expert() && slot_ >= (en.blob_bytes + 4095) / 4096 * 4096 + 4096) {
             const float T = (float) layer_tokens_[(size_t) nl];

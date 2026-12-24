@@ -377,6 +377,7 @@ void native_grouped_set_mma_hint(bool on) {
     t_gu_mma_hint = on ? 1 : 0;
 }
 int native_grouped_set_tokens(int tokens) { return std::exchange(t_tokens, tokens); }
+int native_grouped_set_spare(int sms) { return std::exchange(t_spare_sms, sms); }
 
 namespace {
 

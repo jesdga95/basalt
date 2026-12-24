@@ -236,6 +236,68 @@ public:
         ahead_ = EngramReads{};
     }
 
+    bool run_parts(std::vector<PrefillPart>& parts, std::string& err, const model::PrefillCallbacks& callbacks) override {
+        cancel_ahead();
+        cut_ = 0;
+        left_rows_ = false;
+        std::vector<int> at(parts.size(), 0);
+        const int yl = skip_layer();
+        const auto far = [&](size_t i) -> int {   // how many of a part's next rows need no layer past yl
+            const PrefillPart& p = parts[i];
+            const int64_t cut = yl > 0 ? prefillp::far_below(p.pos0 + p.n, g_.n_layers, yl, kWindow) : 0;
+            return (int) std::clamp<int64_t>(cut - (p.pos0 + at[i]), 0, p.n - at[i]);
+        };
+        std::vector<size_t> order(parts.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return far(a) > far(b); });
+        for (PrefillPart& p : parts) {
+            p.left = false;
+            if (p.pos0 == 0) {
+                p.hist->clear();
+                for (int c = 0; c < nc_; ++c) p.ops[c]->reset();
+            }
+            if ((int64_t) p.hist->size() != p.pos0) {
+                err = "positions must be consecutive from 0 (the session keeps one sequence)";
+                return false;
+            }
+        }
+        struct Leave {   // a chunk of one conversation is what everything else runs
+            std::vector<Seg>& s;
+            ~Leave() { s.clear(); }
+        } leave{segs_};
+        struct Uncut {
+            int64_t& c;
+            ~Uncut() { c = 0; }
+        } uncut{cut_};
+        int read = 0;
+        for (;;) {   // each chunk takes the parts in their order, as many rows as it holds; the last one may go on in the next
+            segs_.clear();
+            std::vector<int32_t> tokens, none;
+            cut_ = 0;
+            for (size_t i : order) {
+                const int n = std::min(parts[i].n - at[i], cap_ - (int) tokens.size());
+                if (n <= 0) continue;
+                if (segs_.empty()) {
+                    cut_ = std::min(far(i), n);
+                    parts[i].left = parts[i].left || cut_ > 0;
+                }
+                segs_.push_back({&parts[i], (int) i, at[i], n, (int) tokens.size()});
+                tokens.insert(tokens.end(), parts[i].tokens + at[i], parts[i].tokens + at[i] + n);
+            }
+            if (segs_.empty()) return true;
+            err_.clear();
+            const bool ok = chunk(tokens.data(), nullptr, (int) tokens.size(), 0, 0, none, nullptr, 0, nullptr);
+            if (!ok) sync_streams();
+            if (!ok) {
+                err = err_.empty() ? "deepseek41: prefill failed" : err_;
+                return false;
+            }
+            for (const Seg& s : segs_) at[(size_t) s.part] += s.n;
+            read += (int) tokens.size();
+            if (callbacks.progress) callbacks.progress(read);
+        }
+    }
+
     void open_split_shares(int total_tokens, bool allow_skip = true) override {
         if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
         if (split_share_[0] || split_share_[1] || split_stq_[0] || split_stq_[1]) {
@@ -465,6 +527,15 @@ public:
     }
 
 private:
+    // lab: the conversations of the chunk that runs, when several share it (run_parts): each one's rows, from r0 of the chunk on
+    struct Seg {
+        PrefillPart* p;
+        int part, at, n, r0;
+        int64_t pos0() const { return p->pos0 + at; }
+        const int32_t* tokens() const { return p->tokens + at; }
+    };
+    std::vector<Seg> segs_;
+
     // The Engram rows of a chunk, requested ahead of it into one of the host's two read sets (`set`). A ticket left open
     // holds the reader's pointer into it.
     struct EngramReads {
@@ -517,15 +588,20 @@ private:
         r.set = other.set == 0 ? 1 : 0;
         r.tickets.assign(en.layers.size(), {});
         r.open.assign(en.layers.size(), 1);
-        int32_t prev[8] = {0};
         const int np = en.hash.n_gram - 1;
-        for (int j = 0; j < np; ++j) {
-            const int64_t q = pos0 - np + j;
-            prev[j] = q >= 0 ? hist[(size_t) q] : 0;
-        }
+        const auto hash = [&](size_t k, const int32_t* toks, int n, int64_t p0, const std::vector<int32_t>& before, int32_t* ids) {
+            int32_t prev[8] = {0};
+            for (int j = 0; j < np; ++j) {
+                const int64_t q = p0 - np + j;
+                prev[j] = q >= 0 ? before[(size_t) q] : 0;
+            }
+            engram_hash(en.hash, (int) k, toks, n, p0, p0 == 0 ? nullptr : prev, ids);
+        };
         for (size_t k = 0; k < en.layers.size(); ++k) {
             std::vector<int32_t> ids((size_t) T * n_cols);
-            engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
+            if (segs_.empty()) hash(k, tokens, T, pos0, hist, ids.data());
+            for (const Seg& s : segs_)   // (a part's earlier chunks are in its history by now)
+                hash(k, s.tokens(), s.n, s.pos0(), *s.p->hist, ids.data() + (size_t) s.r0 * (size_t) n_cols);
             std::vector<uint32_t> rows(ids.begin(), ids.end());
             r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
         }
@@ -726,8 +802,11 @@ private:
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
-            for (int c = 0; c < nc_; ++c)
-                if (cd_[c].ffn) cd_[c].ffn->lab_rows(tokens, T, pos0);
+            for (int c = 0; c < nc_; ++c) {
+                if (!cd_[c].ffn) continue;
+                if (segs_.empty()) cd_[c].ffn->lab_rows(tokens, T, pos0);
+                for (const Seg& s : segs_) cd_[c].ffn->lab_rows(s.tokens(), s.n, s.pos0(), s.r0 > 0);
+            }
             if (cd_[0].ffn && n0 > 0)
                 cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
@@ -822,7 +901,9 @@ private:
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
             if (cd.ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
-            if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            if (layer_tap && segs_.empty()) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            for (const Seg& s : segs_)
+                if (const int off = std::max(0, r0 - s.r0); s.p->tap && off < s.n) s.p->tap(il, cd.x + (size_t) (s.r0 + off) * 4 * n, s.n - off, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
@@ -834,9 +915,17 @@ private:
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
-            if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-            if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+            if (il == yl && cut > 0 && segs_.empty() && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
+            if (il == yl && cut > 0 && !segs_.empty() &&
+                !segs_[0].p->ops[card]->attention_part(*op_[card], segs_[0].part, 0, il, segs_[0].pos0(), cut, cd.normed, nullptr, st, err)) return fail(err);
+            if (Tf > 0 && segs_.empty() && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
+            for (const Seg& s : segs_) {
+                const int off = std::max(0, r1 - s.r0), at = s.r0 + off;   // (only the first one's rows can lie before the cut)
+                if (Tf > 0 && off < s.n &&
+                    !s.p->ops[card]->attention_part(*op_[card], s.part, at, il, s.pos0() + off, s.n - off, cd.normed + (size_t) at * n, cd.attn + (size_t) at * n, st, err))
+                    return fail(err);
+            }
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
@@ -862,6 +951,7 @@ private:
                 }
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
+                    if (Tf >= 256 && n % 32 == 0 && il + 1 < n_run && m_.card_of(il + 1) == card && !embd) cd.ffn->votes(il + 1, Tf, nx, cd.rlogits, cd.gate32, st);   // lab
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
@@ -899,7 +989,11 @@ private:
             core::OnDevice there(dev_[(size_t) c]);
             timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
         }
-        if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
+        for (const Seg& s : segs_) {
+            s.p->hist->insert(s.p->hist->end(), s.tokens(), s.tokens() + s.n);
+            if (s.p->done && !s.p->done(s.n, s.pos0(), err)) return fail(err);
+        }
+        if (chunk_done && segs_.empty() && !chunk_done(T, pos0, err)) return fail(err);
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
             for (int il = 0; il < n_run; ++il) {

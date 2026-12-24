@@ -203,6 +203,21 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// lab: ids[from..to) is about to be read, after ids[0..from): what the read takes from the drive for the tokens alone may be asked for now.
+    virtual void prefill_soon(const int32_t* ids, int64_t from, int64_t to) {
+        (void) ids;
+        (void) from;
+        (void) to;
+    }
+    /// lab: whether prefill_group reads several sessions' prompt parts in one pass. A slot then enters with any length of its text unread, and a round reads what waits together.
+    virtual bool prefill_groups() const { return false; }
+    /// lab: prefill_chunk for `n` sessions of this model at once, ss[0] being this one: each request's tokens at its own position.
+    virtual Result prefill_group(ModelSession* const* ss, const PrefillRequest* rq, int n) {
+        (void) ss;
+        (void) rq;
+        (void) n;
+        return {Status::NotImplemented, ""};
+    }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

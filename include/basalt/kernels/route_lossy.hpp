@@ -25,6 +25,8 @@ struct ResidentTabs {
     float wait_ram = 0.f;   ///< lab: the same for an expert held in RAM (table value 1): below it the CPU does not compute it either
     int ram_most = 0;         ///< lab: above 0, a layer's processor computes at most so many experts of a window for certain, the heaviest ones (the sum of the cubes of their parts of the rows' weights)
     float ram_under = 0.f;    ///< lab: ... a further one is left out in the rows where it carries less than this part
+    float card_under = 0.f;   ///< lab: an expert on a card is left out where every row that chose it gives it less than this part of its weight (not in rows with care, nor while
+                              ///< the limit for missing ones is a low one: a reply's start)
     float wait_draft = 0.f; ///< lab: above 0, the drafts' rows (all but a window's first) wait for a missing expert only from this part on
     /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows
     /// whose bit is set in [2] (LAB_LOOK, LAB_WAIT_START). Read by every launch, so that a replayed graph sees this window's values.

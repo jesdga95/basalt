@@ -104,7 +104,47 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
     h[i] = __half_as_ushort(__float2half_rn(v));
 }
 
+// one block a row, a thread an expert (n_expert <= 512)
+__global__ void __launch_bounds__(512) k_prompt_votes(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert, int k, int power, float* __restrict__ sums) {
+    __shared__ float s_b[512], s_w[16];
+    const int e = threadIdx.x;
+    float b = -INFINITY, w = 0.f;
+    if (e < n_expert) {
+        const float x = logits[(size_t) blockIdx.x * n_expert + e];
+        w = sqrtf(x > 20.f ? x : logf(1.f + expf(x)));
+        b = w + (bias != nullptr ? bias[e] : 0.f);
+        if (isnan(b)) b = -INFINITY;
+    }
+    s_b[e] = b;
+    __syncthreads();
+    int rank = 0;
+    if (e < n_expert)
+        for (int j = 0; j < n_expert && rank < k; ++j) rank += s_b[j] > b || (s_b[j] == b && j < e);
+    const bool in = e < n_expert && rank < k;
+    if (in) s_w[rank] = w;
+    __syncthreads();
+    if (!in) return;
+    float sum = 0.f;
+    for (int j = 0; j < k; ++j) sum += s_w[j];
+    float part = w / (sum + 1e-20f), worth = 1.f;
+    for (int i = 0; i < power; ++i) worth *= part;
+    atomicAdd(&sums[e], worth);
+}
+
+__global__ void k_votes_out(float* sums, float* out, int n, uint32_t seq) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = sums[i], sums[i] = 0.f;
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile uint32_t*) (out + n) = seq;
+}
+
 }  // namespace
+
+void prompt_votes(const float* logits, const float* bias, int n_tokens, int n_expert, int k, int power, float* sums, float* out, uint32_t seq, void* stream) {
+    if (n_tokens < 1 || n_expert > 512 || k > 16) return;
+    k_prompt_votes<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, n_expert, k, power, sums);
+    k_votes_out<<<1, 128, 0, (cudaStream_t) stream>>>(sums, out, n_expert, seq);
+}
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* extra) {

@@ -66,6 +66,13 @@ public:
     /// The defaults run the single-token ops one after another; an implementation may batch them.
     virtual bool attention_batch(int layer, int64_t pos0, int n_tokens, const int32_t* tokens, const float* x,
                                  float* out, int n_embd, void* stream, std::string& err);
+    /// lab: attention_batch for this conversation's rows in a chunk that several share: conversation `part`, from row `r0` of the chunk on, in the workspaces that `lead` opened.
+    /// Without `out`: compress_batch.
+    virtual bool attention_part(LayerOps& lead, int part, int r0, int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) {
+        (void) lead; (void) part; (void) r0; (void) layer; (void) pos0; (void) n_tokens; (void) x; (void) out; (void) stream;
+        err = "deepseek41: this layer ops implementation reads one conversation at a time";
+        return false;
+    }
     virtual bool routed_experts_batch(int layer, int64_t pos0, int n_tokens, const float* x, const int32_t* ids,
                                       const float* weights, int k, float* out, int n_embd, void* stream,
                                       std::string& err);
@@ -78,6 +85,8 @@ public:
         err = "deepseek41: this layer ops implementation has no batched compressor";
         return false;
     }
+    /// lab: LAB_STATE=1: a sum over what each layer keeps of the first `positions` tokens, to compare two ways of reading them.
+    virtual std::string lab_state(int64_t positions) { (void) positions; return {}; }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }

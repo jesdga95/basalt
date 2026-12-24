@@ -88,6 +88,7 @@ constexpr int g_gu_mma = 0;
 thread_local int t_gu_mma_hint = 0;
 // The most tokens the activations of this thread's grouped calls hold (native_grouped_set_tokens; 0: not known)
 thread_local int t_tokens = 0;
+thread_local int t_spare_sms = 0;   // native_grouped_set_spare
 // Whether native_gu_mma_kernel runs on the current device at L's shapes: int8 MMA with device code for it in this
 // build, n_embd in whole chunks (rows 4-byte aligned), the shared memory without opt-in
 bool gu_mma_usable(const NativeExpertLayout& L) {
@@ -201,7 +202,9 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     }
     if constexpr (TG == 19) {
         if (allow_mma && g_gu2 && !g_old_kernels && gu2_usable(L, 160) && iq1w::gu_takes(L, t_tokens)) {
-            iq1w::gu_kernel<<<iq1w::sms(), 32 * iq1w::kWarps, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            const int blocks = std::max(1, iq1w::sms() - t_spare_sms);
+            if (t_tokens <= iq1w::kTok) iq1w::gu_kernel<<<blocks, 32 * iq1w::kWarps, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else iq1w::gu_wide_kernel<<<blocks, 32 * iq1w::kWarps, sizeof(iq1w::Wide), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
     }

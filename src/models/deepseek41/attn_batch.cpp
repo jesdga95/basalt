@@ -76,6 +76,8 @@ public:
         for (void* p : allocs_) cudaFree(p);
         for (Fixed& f : fixed_)
             if (f.host) cudaFreeHost(f.host);
+        for (Part& p : parts_)
+            if (p.tail.host) cudaFreeHost(p.tail.host);
     }
 
     bool init(std::string& err) {
@@ -119,21 +121,25 @@ public:
             mmq::iota(ident_, (int64_t) S, nullptr);
             cudaDeviceSynchronize();
         }
+        ok = ok && ctx_.reserve();
         if (!ok) err = "out of device memory for the batched attention";
         return ok;
     }
 
     bool run(int il, int64_t pos0, int T, const float* x, float* out, void* stream, std::string& err) override {
         cudaStream_t st = (cudaStream_t) stream;
-        if (pos0 + T > max_pos_ || T > cap_) {
+        if (pos0 + T > max_pos_ || r0_ + T > cap_) {
             err = "deepseek41: the chunk exceeds the compressed cache capacity";
             return false;
         }
-        if (il == 0 || chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, st);
+        place(il == 0, pos0, T, st);
         for (int s0 = 0; s0 < T; s0 += kSub) {
             const int S = std::min(kSub, T - s0);
             const float* xs = x + (size_t) s0 * kAttnEmbd;
-            select_fixed(S, stream);
+            if (!select_fixed(S, stream)) {
+                err = "out of memory for the batched attention's index arrays";
+                return false;
+            }
             if (!dense_in(il, s0, S, xs, stream, err)) return false;
             if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
             if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
@@ -142,21 +148,49 @@ public:
     }
 
     bool compress_only(int il, int64_t pos0, int T, const float* x, void* stream, std::string& err) override {
-        if (pos0 + T > max_pos_ || T > cap_) {
+        if (pos0 + T > max_pos_ || r0_ + T > cap_) {
             err = "deepseek41: the chunk exceeds the compressed cache capacity";
             return false;
         }
-        if (chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, (cudaStream_t) stream);
+        place(false, pos0, T, (cudaStream_t) stream);
         for (int s0 = 0; s0 < T; s0 += kSub)
             if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
         return true;
     }
 
+    void part(int part, int r0, const AttnCaches& c) override {
+        if ((size_t) part >= parts_.size()) parts_.resize((size_t) part + 1);
+        part_ = (size_t) part;
+        r0_ = r0;
+        c_ = c;
+    }
+
 private:
+    struct Fixed {
+        int32_t *dev = nullptr, *host = nullptr;
+        int S = -1;
+    };
+    // What stands on the card for a conversation's rows: the arrays of its T rows, from 5 r0 of the buffer on. `tail`: the index arrays of its last sub-chunk (the first conversation's are
+    // fixed_[1]): the copies of a chunk's layers run long after they were queued, so conversations with tails of different lengths cannot take turns in one host array.
+    struct Part {
+        int64_t pos0 = -1;
+        int n = 0, r0 = 0;
+        Fixed tail;
+    };
+    void place(bool fresh, int64_t pos0, int T, cudaStream_t st) {
+        const Part& p = parts_[part_];
+        const bool stands = !fresh && p.pos0 == pos0 && p.n == T && p.r0 == r0_;
+        d_pos_ = d_pos_buf_ + (size_t) 5 * (size_t) r0_;
+        d_start_ = d_pos_ + T;
+        d_n_ = d_start_ + T;
+        d_lim_[0] = d_n_ + T;
+        d_lim_[1] = d_lim_[0] + T;
+        if (!stands) upload_positions(pos0, T, st);
+    }
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {
         if (pos_live_) cudaEventSynchronize(pos_copied_);
-        int32_t* pos = h_pos_;
+        int32_t* pos = h_pos_ + (size_t) 5 * (size_t) r0_;
         int32_t* start = pos + T;
         int32_t* n = start + T;
         int32_t* l1 = n + T;
@@ -169,26 +203,20 @@ private:
             l1[t] = p + 1;
             l2[t] = (p + 1) / 2;
         }
-        d_pos_ = d_pos_buf_;
-        d_start_ = d_pos_ + T;
-        d_n_ = d_start_ + T;
-        d_lim_[0] = d_n_ + T;
-        d_lim_[1] = d_lim_[0] + T;
-        cudaMemcpyAsync(d_pos_buf_, h_pos_, (size_t) 5 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_pos_, pos, (size_t) 5 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaEventRecord(pos_copied_, st);
         pos_live_ = true;
-        chunk_pos0_ = pos0;
-        chunk_n_ = T;
+        parts_[part_].pos0 = pos0;
+        parts_[part_].n = T;
+        parts_[part_].r0 = r0_;
     }
 
-    struct Fixed {
-        int32_t *dev = nullptr, *host = nullptr;
-        int S = -1;
-    };
-
     // Points wo_ids_ / bounds_ at the arrays for S tokens, uploading them the first time S is seen.
-    void select_fixed(int S, void* stream) {
-        Fixed& f = fixed_[S == kSub ? 0 : 1];
+    bool select_fixed(int S, void* stream) {
+        Fixed& f = S != kSub && part_ > 0 ? parts_[part_].tail : fixed_[S == kSub ? 0 : 1];
+        const size_t bytes = (size_t) (kAttnGroups * kSub + 16) * 4;
+        if (f.dev == nullptr && !alloc(&f.dev, bytes)) return false;
+        if (f.host == nullptr && cudaMallocHost((void**) &f.host, bytes) != cudaSuccess) return false;
         if (f.S != S) {
             f.S = S;
             int32_t* h = f.host;
@@ -202,6 +230,7 @@ private:
         }
         wo_ids_ = f.dev;
         bounds_ = f.dev + (size_t) kAttnGroups * S;
+        return true;
     }
 
     // y[S][rows] = x . W^T for one dense matrix (x already quantized for its type)
@@ -352,10 +381,10 @@ private:
                     ia.w_proj = (const uint16_t*) ipj->ptr;
                     ia.rope_freq = c_.freq[1];
                     ia.comp_ik = (*c_.comp_ik)[(size_t) ks];
-                    ia.cand_ids = cand_ + (size_t) (s0 + g0) * kMaxCandBlocks;
-                    ia.cand_n = cand_n_ + s0 + g0;
-                    ia.out_ids = ids_ + (size_t) (s0 + g0) * kTopK;
-                    ia.out_n = idn_ + s0 + g0;
+                    ia.cand_ids = cand_ + (size_t) (r0_ + s0 + g0) * kMaxCandBlocks;
+                    ia.cand_n = cand_n_ + r0_ + s0 + g0;
+                    ia.out_ids = ids_ + (size_t) (r0_ + s0 + g0) * kTopK;
+                    ia.out_n = idn_ + r0_ + s0 + g0;
                     indexer_select_batch(ia, qr_ + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
                                          stream);
                 }
@@ -376,7 +405,7 @@ private:
             if (ratio) {
                 a.comp = (*c_.comp_kv)[(size_t) kv_source(il)];
                 a.comp_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-                a.sel = ids_ + (size_t) (s0 + l0) * kTopK;
+                a.sel = ids_ + (size_t) (r0_ + s0 + l0) * kTopK;
                 a.n_sel = sel;
                 a.comp_limit = d_lim + l0;
             }
@@ -403,8 +432,9 @@ private:
     const Geometry& g_;
     AttnCaches c_;
     int cap_, max_pos_;
-    int64_t chunk_pos0_ = -1;
-    int chunk_n_ = 0;
+    std::vector<Part> parts_ = std::vector<Part>(1);
+    size_t part_ = 0;
+    int r0_ = 0;
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;

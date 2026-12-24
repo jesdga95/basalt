@@ -609,6 +609,8 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     static const int ram_most = std::getenv("LAB_RAM_MOST") != nullptr ? std::atoi(std::getenv("LAB_RAM_MOST")) : 0;   // lab: with LAB_RAM_UNDER=part
     static const float ram_under = std::getenv("LAB_RAM_UNDER") != nullptr ? (float) std::atof(std::getenv("LAB_RAM_UNDER")) : 0.f;
     t.ram_most = ram_most, t.ram_under = ram_under;
+    static const float card_under = std::getenv("LAB_CARD_UNDER") != nullptr ? (float) std::atof(std::getenv("LAB_CARD_UNDER")) : 0.f;
+    t.card_under = card_under;
     static const float wait_draft = std::getenv("LAB_WAIT_DRAFT") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_DRAFT")) : 0.f;   // lab: for the drafts' rows (1: they never wait)
     t.wait_draft = wait_draft;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];

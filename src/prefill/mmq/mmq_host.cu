@@ -84,6 +84,19 @@ struct CachingPool : ggml_cuda_pool {
         *actual_size = size;
         return p;
     }
+    bool reserve(size_t size) override {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto & b : bufs)
+            if (b.size >= size) return true;
+        const basalt::core::OnDevice od(device);
+        void * p = nullptr;
+        if (cudaMalloc(&p, size) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        bufs.push_back({p, size, false});
+        return true;
+    }
     void free(void * ptr, size_t) override {
         std::lock_guard<std::mutex> lk(mu);
         for (auto & b : bufs)

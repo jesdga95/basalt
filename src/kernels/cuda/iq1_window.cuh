@@ -10,11 +10,13 @@
 namespace iq1w {
 
 constexpr int kTok = 6, kCalls = 160;   // tokens a block stages, calls of 32 values a gate row
+constexpr int kTokWide = 10;            // ... with more shared memory than a kernel gets unasked (a window that chats share)
 constexpr int kWarps = 24;              // warps of the one block a SM
 
+template<int TOK>
 struct Acts {
-    uint32_t w[kTok][8][kCalls];             // the activations: word j of call k
-    float d[kTok][kCalls], y[kTok][kCalls];  // a call's scale, and the sum of its values (below 2^13: exact)
+    uint32_t w[TOK][8][kCalls];            // the activations: word j of call k
+    float d[TOK][kCalls], y[TOK][kCalls];  // a call's scale, and the sum of its values (below 2^13: exact)
 };
 
 // the 128-byte lines of [a, a + bytes) asked for into L2, one a lane (bytes <= 31 lines)
@@ -24,8 +26,8 @@ __device__ __forceinline__ void ask(const uint8_t* a, int bytes, int lane) {
 }
 
 // gu2::rows2 with the staged activations: rows r, r + 1 for the entries e .. e + n - 1 (n <= NC)
-template<int NC>
-__device__ __forceinline__ void rows2(const uint8_t* rowA, int rb, int r, int e, int n, const int32_t* __restrict__ ent_tok, const Acts& sx,
+template<int NC, int TOK>
+__device__ __forceinline__ void rows2(const uint8_t* rowA, int rb, int r, int e, int n, const int32_t* __restrict__ ent_tok, const Acts<TOK>& sx,
                                       float* __restrict__ dst, int n_ff, const uint32_t* grid, int lane) {
     using F = gu2::Fmt2<19>;
     const uint8_t* rowB = rowA + rb;
@@ -66,13 +68,10 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int rb, int r, int e,
     }
 }
 
-__global__ void __launch_bounds__(32 * kWarps, 1) gu_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                                                            const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                                                            const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate,
-                                                            float* __restrict__ up) {
-    pdl_launch_dependents();   // as native_gu2_kernel
-    __shared__ alignas(16) uint32_t grid[2048];
-    __shared__ Acts sx;
+template<int TOK>
+__device__ __forceinline__ void gu_block(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                         const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* __restrict__ gate,
+                                         float* __restrict__ up, uint32_t* grid, Acts<TOK>& sx) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, n_ff = (int) L.n_ff, rb = (int) L.gu_row, ng = *n_groups;
     for (int i = tid; i < 1024; i += 32 * kWarps) ((uint2*) grid)[i] = ((const uint2*) iq1s_grid_gpu)[i];
     int T = 0;   // the window's tokens that some expert is asked for
@@ -99,11 +98,35 @@ __global__ void __launch_bounds__(32 * kWarps, 1) gu_kernel(const unsigned long 
         const int r = row >= n_ff ? row - n_ff : row;
         for (int e = grp_start[g]; e < e1; e += 3) {
             const int n = min(3, e1 - e);
-            if (n == 1) rows2<1>(wr, rb, r, e, 1, ent_tok, sx, dst, n_ff, grid, lane);
-            else if (n == 2) rows2<2>(wr, rb, r, e, 2, ent_tok, sx, dst, n_ff, grid, lane);
-            else rows2<3>(wr, rb, r, e, 3, ent_tok, sx, dst, n_ff, grid, lane);
+            if (n == 1) rows2<1, TOK>(wr, rb, r, e, 1, ent_tok, sx, dst, n_ff, grid, lane);
+            else if (n == 2) rows2<2, TOK>(wr, rb, r, e, 2, ent_tok, sx, dst, n_ff, grid, lane);
+            else rows2<3, TOK>(wr, rb, r, e, 3, ent_tok, sx, dst, n_ff, grid, lane);
         }
     }
+}
+
+__global__ void __launch_bounds__(32 * kWarps, 1) gu_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                            const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                                            const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate,
+                                                            float* __restrict__ up) {
+    pdl_launch_dependents();   // as native_gu2_kernel
+    __shared__ alignas(16) uint32_t grid[2048];
+    __shared__ Acts<kTok> sx;
+    gu_block<kTok>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up, grid, sx);
+}
+
+struct alignas(16) Wide {
+    uint32_t grid[2048];
+    Acts<kTokWide> sx;
+};
+__global__ void __launch_bounds__(32 * kWarps, 1) gu_wide_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                                                 const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate,
+                                                                 float* __restrict__ up) {
+    pdl_launch_dependents();
+    extern __shared__ Wide iq1w_wide[];
+    Wide& s = iq1w_wide[0];
+    gu_block<kTokWide>(grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up, s.grid, s.sx);
 }
 
 // row_dot_sub8 of 72 calls with the grid in shared memory
@@ -193,13 +216,27 @@ inline int sms() {
     }
     return v;
 }
+// May the current device's kernels take the wide one's shared memory? Asked once for each.
+inline bool wide() {
+    static std::atomic<int> known[64];   // 1: yes, 2: no
+    int dev = 0, most = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        const bool ok = cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && most >= (int) sizeof(Wide) &&
+                        cudaFuncSetAttribute(gu_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Wide)) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        known[dev].store(v = ok ? 1 : 2, std::memory_order_release);
+    }
+    return v == 1;
+}
 inline bool on() {   // lab: LAB_IQ1=0: Basalt's own
     static const bool v = [] { const char* e = std::getenv("LAB_IQ1"); return e == nullptr || e[0] != '0'; }();
     return v;
 }
 // whether L's gate and up rows are of the staged shape; `tokens`: the most a window has
 inline bool gu_takes(const NativeExpertLayout& L, int tokens) {
-    return on() && tokens >= 1 && tokens <= kTok && L.n_embd == 32 * kCalls && L.n_ff % 2 == 0 && L.up_row == L.gu_row && L.up_off == (size_t) L.n_ff * L.gu_row && sms() > 0;
+    return on() && tokens >= 1 && (tokens <= kTok || (tokens <= kTokWide && wide())) && L.n_embd == 32 * kCalls && L.n_ff % 2 == 0 && L.up_row == L.gu_row && L.up_off == (size_t) L.n_ff * L.gu_row && sms() > 0;
 }
 inline bool down_takes(const NativeExpertLayout& L) { return on() && L.n_ff == 32 * kDownSub8Calls; }
 

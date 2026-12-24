@@ -46,6 +46,10 @@ void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream)
 /// dst[r][c] = x_f16[tok[r]][c] for r < rows, c < n (row-major FP16 gather).
 void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 
+/// lab: out[e] (mapped, [n_expert]) = the sum over T rows of the fourth power of the part expert e gets of the row's weight, for the k experts each row would choose (sqrt(softplus) of its
+/// logits, chosen with `bias`); then out[n_expert] = seq. `sums`: device scratch [n_expert].
+void prompt_votes(const float* logits, const float* bias, int n_tokens, int n_expert, int k, int power, float* sums, float* out, uint32_t seq, void* stream);
+
 /// h[r][k] = fp16(silu(min(g, limit)) * clamp(u, -limit, limit)) over interleaved gu[r][2*k] = g, gu[r][2*k+1] = u
 /// (the layout exl3_dequant_gu_f16 produces). When limit <= 0, plain SwiGLU.
 void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
@@ -67,10 +71,17 @@ public:
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
     /// lab: the words of the chunk about to start, for the prompt shortcut (LAB_PROMPT_SKIP): marks and first words lose nothing.
-    virtual void lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0) {
+    /// `more`: the rows of a further conversation behind those of the last call (a chunk that several share).
+    virtual void lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0, bool more = false) {
         (void) tokens;
         (void) n_tokens;
         (void) pos0;
+        (void) more;
+    }
+    /// lab: LAB_PROMPT_VOTES=1: layer `layer`'s router looks at the rows of the layer before it (x: [T][n_embd]) and says which experts will probably matter there: the drive reads the
+    /// missing ones among them while this layer is computed. A guess decides nothing: the layer's own router does. `logits`: scratch [T][n_expert], `gate32`: scratch for its gate.
+    virtual void votes(int layer, int n_tokens, const float* x, float* logits, float* gate32, void* stream) {
+        (void) layer, (void) n_tokens, (void) x, (void) logits, (void) gate32, (void) stream;
     }
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;

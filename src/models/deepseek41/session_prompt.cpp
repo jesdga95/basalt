@@ -131,13 +131,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             laps.room(m_, nc_);
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
+            take_soon(false);
             laps.lap("shares");
             laps.room(m_, nc_);
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             laps.lap("run");
             laps.room(m_, nc_);
+            take_soon(true);
             kv_valid_ = (int64_t) hist_.size();
+            say_state("alone");
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
                 close_prompt_path();
@@ -160,6 +163,115 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {model::Status::Error, err};
         }
     }
+    return {};
+}
+
+// lab: LAB_ROWS_SOON=1: the word table's rows of a text are asked for when its request arrives, not when the pass begins: 48 small reads a token, half a second for 3,000 tokens. The
+// reader keeps them (its cache of rows), where the pass finds them.
+void Session::prefill_soon(const int32_t* ids, int64_t from, int64_t to) {
+    static const bool on = [] { const char* v = std::getenv("LAB_ROWS_SOON"); return v != nullptr && v[0] == '1'; }();
+    const EngramInfo& en = m_.pack().engram;
+    const int n = (int) std::min<int64_t>(to - from, 8192), cols = en.hash.n_cols(), np = en.hash.n_gram - 1;
+    if (!on || en.layers.empty() || n < 32 || np > 8) return;
+    take_soon(true);
+    int32_t prev[8] = {0};
+    for (int j = 0; j < np; ++j)
+        if (const int64_t q = from - np + j; q >= 0) prev[j] = ids[q];
+    const size_t one = (size_t) n * (size_t) cols;
+    std::vector<int32_t> id(one);
+    std::vector<uint32_t> rows(one);
+    soon_raw_.resize(one * en.row_bytes * en.layers.size());
+    for (size_t k = 0; k < en.layers.size(); ++k) {
+        engram_hash(en.hash, (int) k, ids + from, n, from, from == 0 ? nullptr : prev, id.data());
+        rows.assign(id.begin(), id.end());
+        soon_.push_back(m_.engram_reader().issue(rows.data(), rows.size(), soon_raw_.data() + k * one * en.row_bytes));
+    }
+}
+
+void Session::take_soon(bool all) {
+    std::string ignored;
+    for (size_t k = 0; k < soon_.size(); ++k)
+        if (soon_[k].id && (all || k == 0 || m_.engram_reader().ready(soon_[k]))) m_.engram_reader().collect(soon_[k], ignored), soon_[k] = {};
+    if (!all) return;
+    soon_.clear();
+    std::vector<uint8_t>().swap(soon_raw_);
+}
+
+// lab: LAB_STATE=file: sums over what each layer keeps of the text read so far (window / compressed rows / open group)
+void Session::say_state(const char* how) {
+    static const char* const path = std::getenv("LAB_STATE");
+    std::FILE* const f = path != nullptr && *path != 0 ? std::fopen(path, "a") : nullptr;
+    if (f == nullptr) return;
+    for (int c = 0; c < nc_; ++c)
+        std::fprintf(f, "%s %lld card %d:%s\n", how, (long long) hist_.size(), c, op_[(size_t) c]->lab_state((int64_t) hist_.size()).c_str());
+    std::fclose(f);
+}
+
+// lab: the prompt parts of several conversations in one pass (Prefill::run_parts), on this session's workspaces. Each keeps its caches, history and drafter rows, and what the experts
+// compute for a row does not depend on the rows beside it.
+model::Result Session::prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) {
+    std::vector<Session*> s((size_t) n);
+    int total = 0;
+    std::string err;
+    LabLaps laps;
+    for (int i = 0; i < n; ++i) {
+        s[(size_t) i] = static_cast<Session*>(ss[i]);
+        Session& c = *s[(size_t) i];
+        if (!prefillp::may_resume(rq[i].pos, (int64_t) c.hist_.size(), c.whole_from_)) return {model::Status::Error, kSkippedRows};
+        c.sync_rewind(rq[i].pos);
+        if (!c.flush_features(rq[i].pos, err)) return {model::Status::Error, err};
+        c.in_prompt_ = false;
+        c.reopen_plan_ = 0;
+        c.reply_from_ = -1;
+        for (int k = 0; k < nc_; ++k) cudaStreamSynchronize(c.stream_on(k));   // its caches are read on this session's streams from here on
+        total += rq[i].n_tokens;
+    }
+    settle_tier();
+    forget_tier_use();
+    if (total > prefillp::kShortPrompt) release_short_prompt();
+    open_prompt_path(total);
+    if (total >= kLendTierTokens) lend_tiers(prefill_lend_bytes(total));
+    for (int i = 0; i < n; ++i)
+        if (!s[(size_t) i]->ensure_positions(rq[i].pos + rq[i].n_tokens, err)) return positions_failed(err);
+    if (!prefill_ && !make_prefill_fit(total, err)) {
+        err.clear();
+        short_prompt_ = false;
+        lend_tiers(prefill_lend_bytes(total));
+        if (!make_prefill_fit(total, err)) {
+            err.clear();
+            lend_tiers();
+            if (!make_prefill_fit(total, err)) return prompt_no_room(err);
+        }
+    }
+    laps.lap("workspace");
+    laps.room(m_, nc_);
+    if (split_) prefill_->open_split_shares(total, /*allow_skip=*/false);
+    std::vector<PrefillPart> parts((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        PrefillPart& p = parts[(size_t) i];
+        Session& c = *s[(size_t) i];
+        for (int k = 0; k < 2; ++k) p.ops[k] = c.op_[(size_t) (nc_ > 1 ? k : 0)].get();
+        p.tokens = rq[i].tokens;
+        p.n = rq[i].n_tokens;
+        p.pos0 = rq[i].pos;
+        p.hist = &c.hist_;
+        if (c.drafter_) p.tap = c.layer_tap(), p.done = c.chunk_tap();
+        c.take_soon(false);
+    }
+    if (!prefill_->run_parts(parts, err, rq[0])) return prompt_failed(err);
+    laps.lap("run");
+    for (int i = 0; i < n; ++i) {
+        Session& c = *s[(size_t) i];
+        c.take_soon(true);
+        c.kv_valid_ = (int64_t) c.hist_.size();
+        if (parts[(size_t) i].left) c.whole_from_ = prefillp::whole_from(rq[i].pos + rq[i].n_tokens, kWindow);
+        c.say_state("together");
+    }
+    close_prompt_path();
+    laps.lap("close");
+    laps.room(m_, nc_);
+    laps.say(total);
+    basalt::log::info("basalt deepseek41", "lab group read: %d conversations, %d tokens in one pass", n, total);
     return {};
 }
 
@@ -385,7 +497,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     }
-    if (const int own = lab_own_chunk(tokens); lab_tight() >= 0 && tokens <= own && (!fit.chunk || own < fit.chunk) &&
+    if (const int own = lab_own_chunk(tokens); lab_tight() >= 0 && tokens <= own && (!fit.chunk || own < fit.chunk || fit.chunk < tokens) &&   // one pass, where it has room: a second one reads most experts again
                                                prefillp::chunk_bytes(d, own, tokens) + margin <= free_b)
         fit.chunk = own, plan_t = tokens;
     if (!fit.chunk) {
@@ -550,7 +662,12 @@ void Session::close_prompt_path(bool reset_prompt) {
 // the card whose layer tapped, where the resolver stands for that card's rows).
 void Session::tap_features() {
     if (!drafter_) return;
-    prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
+    prefill_->layer_tap = layer_tap();
+    prefill_->chunk_done = chunk_tap();
+}
+
+std::function<void(int, const float*, int, void*)> Session::layer_tap() {
+    return [this](int il, const float* x, int T, void* st) {
         const int card = m_.card_of(il);
         if (il == feat_first_on_[(size_t) card] && card == drafter_card_) drafter_->after_staging(st);
         const int slot = drafter_->feature_slot(il);
@@ -560,7 +677,10 @@ void Session::tap_features() {
         dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
                        dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);
     };
-    prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
+}
+
+std::function<bool(int, int64_t, std::string&)> Session::chunk_tap() {
+    return [this](int T, int64_t pos0, std::string& err) {
         staged_ = false;
         feat_pos0_ = pos0 + T - tap_rows_;
         feat_n_ = tap_rows_;

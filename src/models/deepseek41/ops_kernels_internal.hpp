@@ -243,12 +243,17 @@ public:
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
+    bool attention_part(LayerOps& lead, int part, int r0, int il, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) override;
+    AttnCaches caches();
+    std::string lab_state(int64_t positions) override;
     bool open_batch(int max_tokens, std::string& err) override;
     void close_batch() override;
     bool batch_open(std::string& err) const;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
-        return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
+        if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+        batch_->part(0, 0, caches());
+        return batch_->compress_only(il, pos0, n_tokens, x, stream, err);
     }
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
     void commit_window(int64_t next_pos, void* stream) override;

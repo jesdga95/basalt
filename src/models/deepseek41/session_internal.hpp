@@ -234,6 +234,15 @@ public:
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    // lab: LAB_GROUP_READ=1: what several slots have yet to read runs as one pass: an expert that more than one of them needs is read once
+    bool prefill_groups() const override {
+        static const bool on = [] { const char* v = std::getenv("LAB_GROUP_READ"); return v != nullptr && v[0] == '1'; }();
+        return on && m_.sessions() > 1;
+    }
+    model::Result prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) override;
+    void prefill_soon(const int32_t* ids, int64_t from, int64_t to) override;
+    int prompt_fold_window() const override { return prefill_groups() ? max_window() : 1; }
+    bool prompt_fold_with_company() const override { return true; }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its caches, window ring and compressor state (its layer ops),
@@ -247,6 +256,7 @@ public:
     bool measured_rounds() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
+    bool split_pipeline_draft_on_stage1() const override { return split_ && drafter_ && drafter_card_ == head_; }
 
 protected:
     const char* batch_name() const override { return "deepseek41"; }
@@ -257,7 +267,11 @@ protected:
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
     bool batch_stage0_capable() const override {
-        return split_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
+        // lab: LAB_TWO_WINDOWS=1: with the drafter on the head card as well. All the rows it reads come from layers of that card, and it drafts before the next window's second
+        // half goes there (split_pipeline_draft_on_stage1)
+        static const bool lab = [] { const char* v = std::getenv("LAB_TWO_WINDOWS"); return v != nullptr && v[0] == '1'; }();
+        const bool beside = !drafter_ || drafter_card_ == 0 || (lab && drafter_card_ == head_ && feat_first_on_[0] < 0);
+        return split_ && beside && cs_[0].dev != cs_[(size_t) head_].dev;
     }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
@@ -290,6 +304,12 @@ private:
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
+    void say_state(const char* how);   // lab
+    void take_soon(bool all);          // lab: prefill_soon's reads: the first Engram layer's have landed (all: every one)
+    std::vector<uint8_t> soon_raw_;
+    std::vector<ngram::PleReader::Ticket> soon_;
+    std::function<void(int, const float*, int, void*)> layer_tap();   // what of a chunk's rows this conversation's drafter reads later
+    std::function<bool(int, int64_t, std::string&)> chunk_tap();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card

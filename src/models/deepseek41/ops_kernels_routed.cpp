@@ -158,7 +158,9 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     }
     auto* const plan = static_cast<CardPlan*>(ex_plan_);
     make_card_plan(plan_ids_, held, tier_->card_addrs(tl), N, K, plan, stream);
+    const int spare = kernels::native_grouped_set_spare(far ? 1 : 0);   // the wait for the other card's result stands beside them
     kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], plan->ptr, plan->start, &plan->ng, plan->dst, plan->tok, N, N, ex_xq_, ex_scr_, ex_rows_, stream);
+    kernels::native_grouped_set_spare(spare);
     static const bool check = std::getenv("LAB_PLAN_CHECK") != nullptr;   // lab: the host makes the same plan and compares
     static cudaStream_t check_st[2] = {};
     static cudaEvent_t check_ev[2] = {};

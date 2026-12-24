@@ -116,7 +116,7 @@ public:
     bool init(std::string& err);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
-    void lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0) override;
+    void lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0, bool more = false) override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
@@ -307,6 +307,11 @@ private:
     std::vector<int> need_, guess_;             // this layer's experts from the file in the products' order; the next layer's likeliest
     size_t need_at_ = 0, guess_at_ = 0;
     int need_layer_ = -1;
+    // LAB_PROMPT_VOTES: what the next layer's router says about this layer's rows
+    float *votes_dev_ = nullptr, *votes_ = nullptr;   // the sums on the card; mapped: [n_expert] and the number of the last ones written
+    uint32_t votes_seq_ = 0;
+    int votes_layer_ = -1;
+    void votes(int il, int T, const float* x, float* logits, float* gate32, void* stream) override;
     bool next_open();
     void next_routed(int il, const std::vector<std::vector<int32_t>>& by);
     void next_need(int il, const std::vector<int>& used);

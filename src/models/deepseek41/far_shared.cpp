@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <utility>
 
 namespace basalt::models::deepseek41 {
 
@@ -141,12 +142,19 @@ bool FarShared::capture(Way& w, int T, std::string& err) {
 bool FarShared::begin(int card, int T, void* stream) {
     Way& w = way_[card];
     if (T < 1 || T > kRows || w.graph[T] == nullptr) return false;
-    const uint32_t from = w.last + 1;
+    w.from = w.last + 1;
     w.last += (uint32_t) (w.hi - w.lo);
-    put_words(&from, w.near_from, 1, stream);
+    w.T = T;
+    put_words(&w.from, w.near_from, 1, stream);
+    return true;
+}
+
+bool FarShared::start(int card) {
+    Way& w = way_[card];
+    if (w.T == 0) return false;
     core::OnDevice there(w.far_dev);
-    put_words(&from, w.far_from, 1, w.st);
-    return cudaGraphLaunch(w.graph[T], w.st) == cudaSuccess;
+    put_words(&w.from, w.far_from, 1, w.st);
+    return cudaGraphLaunch(w.graph[std::exchange(w.T, 0)], w.st) == cudaSuccess;
 }
 
 void FarShared::send(int card, int il, int T, const void* xq, void* stream) const {

@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace basalt::kernels {
@@ -254,6 +255,13 @@ bool launch_kq_rows(const void* weights, const void* x_q8_1, float* y, int n_in,
             if constexpr (NCOLS >= 3) {
                 const dim3 g = grid(4, 4, rows);
                 launch_pdl(native_kq_rows_kernel<F, NCOLS, 9, 5, 4, false, 1>, g, dim3(WARP, 4), 0, s, w, x, y, n_out, rows);
+                return true;
+            }
+            return false;
+        case 24:   // the wide rows of a word table's projection: 12 steps of 6 columns fill the block's shared memory, more go to the exact layout
+            if constexpr (std::is_same_v<F, Q5KTraits> && NCOLS >= 4 && NCOLS <= 6) {
+                const dim3 g = grid(4, 4, rows);
+                launch_pdl(native_kq_rows_kernel<F, NCOLS, 24, 6, 4, false, 1>, g, dim3(WARP, 4), 0, s, w, x, y, n_out, rows);
                 return true;
             }
             return false;
