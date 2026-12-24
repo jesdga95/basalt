@@ -1,6 +1,7 @@
 // src/models/mistral5/vision_test.cpp - a picture's plan and preprocessing against mistral_common 1.13.1's ImageEncoder
 // (its cell grid, its block of tokens, and the processed array's sums and three sampled values) for three synthetic
 // pictures: one upscaled to its cells, one within the limit, one shrunk to 1,540 pixels.
+#include "basalt/platform/memory.hpp"
 #include "models/mistral5/vision.hpp"
 
 #include <cmath>
@@ -57,6 +58,44 @@ int main() {
         std::printf("%s %dx%d: %dx%d, %d rows, sum %.4f (want %.4f), abs %.4f (want %.4f), samples %.5f %.5f %.5f\n",
                     ok ? "ok" : "FAIL", t.w, t.h, W, H, p.block_rows(), sum, t.sum, abs, t.abs, s0, s1, s2);
         fail += !ok;
+    }
+    // Verify shared planner/loader decision for full-pin vs. 2-layer streaming ring.
+    {
+        Geometry g;
+        g.n_embd = 3072;
+        g.v_layers = 30;
+        g.v_width = 2048;
+        g.v_ff = 6144;
+        g.v_patch = 14;
+        const uint64_t full = ImageEncoder::staged_bytes_full(g);
+        const uint64_t ring = ImageEncoder::staged_bytes_ring(g);
+        const uint64_t kGiB = 1ull << 30;
+
+        basalt::platform::HostMemory ample;
+        ample.host_available = ample.host_pinnable = 16 * kGiB;
+        ample.cgroup_available = ample.cgroup_limit = 16 * kGiB;
+        ample.available = ample.pinnable = 16 * kGiB;
+        const bool ok_ample = ImageEncoder::can_pin_all(g, ample, 4 * kGiB) &&
+                              ImageEncoder::staged_bytes(g, ample, 4 * kGiB) == full;
+
+        basalt::platform::HostMemory tight_leaf;
+        tight_leaf.host_available = tight_leaf.host_pinnable = 16 * kGiB;
+        tight_leaf.cgroup_available = tight_leaf.cgroup_limit = 1 * kGiB;
+        tight_leaf.available = tight_leaf.pinnable = 1 * kGiB;
+        const bool ok_leaf = !ImageEncoder::can_pin_all(g, tight_leaf, 0) &&
+                             ImageEncoder::staged_bytes(g, tight_leaf, 0) == ring;
+
+        basalt::platform::HostMemory tight_res;
+        tight_res.host_available = tight_res.host_pinnable = 10 * kGiB;
+        tight_res.cgroup_available = tight_res.cgroup_limit = 10 * kGiB;
+        tight_res.available = tight_res.pinnable = 10 * kGiB;
+        const bool ok_res = !ImageEncoder::can_pin_all(g, tight_res, 4 * kGiB) &&
+                            ImageEncoder::staged_bytes(g, tight_res, 4 * kGiB) == ring;
+
+        const bool ok_pin = full > ring && ok_ample && ok_leaf && ok_res;
+        std::printf("%s pin budget: full=%.2f MiB ring=%.2f MiB ample=%d tight_leaf=%d tight_res=%d\n",
+                    ok_pin ? "ok" : "FAIL", full / 1048576.0, ring / 1048576.0, ok_ample, ok_leaf, ok_res);
+        fail += !ok_pin;
     }
     return fail ? 1 : 0;
 }

@@ -401,7 +401,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
         } else {
-            p.host.pinned += ImageEncoder::staged_bytes(g);
+            platform::HostMemory vis_hm;
+            const bool have_hm = platform::host_available_memory(vis_hm);
+            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
+                                     : ImageEncoder::staged_bytes_ring(g);
         }
     }
     c.weights = d.bytes + adapters.dense;
@@ -441,6 +444,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     t.resident_budget = req.resident_budget;
+    if (req.mmap_experts) t.diag_tier_ram = 0;
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);
