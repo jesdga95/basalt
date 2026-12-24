@@ -54,6 +54,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;
+    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;
     case Flag::diag_logits: o.diag_logits = text; break;
@@ -215,6 +216,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::vision_external: o.vision = true; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
     case Flag::prompt_cache_every: o.prompt_cache_every = v.number; break;
+    case Flag::late_edit_checkpoint: o.late_edit_checkpoint = true; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
@@ -291,9 +293,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::kv: o.kv = text; break;
     case Flag::kv_resident: {
         const std::string val = args.next(row.name);
-        if (val == "host") {
+        if (val == "host" || val == "auto") {
             o.kv_resident = 0;
             o.kv_host_vmm = true;
+            o.kv_host_vmm_auto = (val == "auto");
             break;
         }
         int64_t n = -1;
@@ -301,11 +304,12 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         const char* const e = b + val.size();
         const auto [ptr, ec] = std::from_chars(b, e, n);
         if (val.empty() || ec != std::errc{} || ptr != e || n < 0) {
-            basalt::log::error("basalt", "--kv-resident needs a nonnegative integer or 'host' (got '%s')", val.c_str());
+            basalt::log::error("basalt", "--kv-resident needs a nonnegative integer, 'host', or 'auto' (got '%s')", val.c_str());
             return 2;
         }
         o.kv_resident = n;
         o.kv_host_vmm = false;
+        o.kv_host_vmm_auto = false;
         break;
     }
     case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
@@ -379,9 +383,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)
         o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
-    if (adapter != nullptr && o.kv_host_vmm && !adapter->kv_resident_host()) {
+    if (adapter != nullptr && o.kv_host_vmm &&
+        (o.kv_host_vmm_auto ? !adapter->kv_resident_auto() : !adapter->kv_resident_host())) {
+        const char* mode = o.kv_host_vmm_auto ? "auto" : "host";
         basalt::log::error("basalt", "%s", basalt::core::refuse_settings(
-            std::string("--kv-resident host is not supported by ") + adapter->arch()).c_str());
+            std::string("--kv-resident ") + mode + " is not supported by " + adapter->arch()).c_str());
         return 2;
     }
     if (adapter != nullptr)

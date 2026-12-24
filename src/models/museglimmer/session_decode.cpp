@@ -6,6 +6,7 @@ namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
+    keep_before(r.pos);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
@@ -128,6 +129,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    keep_before(0);
     if (stale_) {
         err = stale().message;
         return false;
@@ -238,9 +240,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     return {};
 }
 
-// the KV format and the weights' placement (a community row reads both): every weight on the card
+// the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
-    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) + " host_weight_bytes=0 host_embedding_bytes=0 " +
+    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+           " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.host_embedding_bytes()) + " " +
            program::spill_words({});
 }
 
@@ -269,6 +272,7 @@ model::Result Session::copy_logits(int row, float* out) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    keep_before(n);
     hist_.assign(tokens, tokens + n);
     return {};
 }
