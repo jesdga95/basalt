@@ -53,8 +53,10 @@ public:
     /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `all_devices`: map host VMM on all cards
     /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).  `host_devices`: the
     /// cards that may read the arena (the model's cards); null with `all_devices` = every visible host-mappable card.
+    /// `card_slots`: what the caller's own expert slots hold of the current card.  WDDM's limit on host VMM follows the
+    /// VRAM that the rest of the model leaves, so it counts them as free.
     bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true,
-                  const std::vector<int>* host_devices = nullptr);
+                  const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }

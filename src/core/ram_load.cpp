@@ -417,7 +417,8 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices, const std::vector<int>* host_devices) {
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices, const std::vector<int>* host_devices,
+                             uint64_t card_slots) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -448,7 +449,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // that cudaMemGetInfo() does not deduct incrementally until it abruptly fails with code 2 (out of memory).
             // Bound cumulative host VMM per track from each mapped card's real free local VRAM (NVML when available,
             // falling back to cudaMemGetInfo) so single, peer, and split all fall back cleanly to pageable RAM
-            // whenever dense weights or large contexts leave tight VRAM headroom.
+            // whenever dense weights or large contexts leave tight VRAM headroom.  The caller's own expert slots fill what
+            // those leave, and NVML counts them from their zeroing on, so they are added back.
             const auto min_mapped_vram = [&](uint64_t& min_nvml_vf, uint64_t& min_cuda_vf, bool& has_nvml) -> bool {
                 if constexpr (!platform::kBoundHostRegistration) {
                     min_nvml_vf = min_cuda_vf = ~uint64_t(0);
@@ -467,7 +469,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         if (sw) (void) cudaSetDevice(cur_dev);
                         if (e != cudaSuccess) { (void) cudaGetLastError(); return false; }
                         min_cuda_vf = std::min<uint64_t>(min_cuda_vf, (uint64_t) vf);
-                        if (nvml_ok) min_nvml_vf = std::min<uint64_t>(min_nvml_vf, (uint64_t) nf);
+                        if (nvml_ok) min_nvml_vf = std::min<uint64_t>(min_nvml_vf, (uint64_t) nf + (sw ? 0 : card_slots));
                         else has_nvml = false;
                         return true;
                     };

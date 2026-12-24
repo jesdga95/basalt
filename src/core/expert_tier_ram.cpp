@@ -227,11 +227,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     const bool scoped = !host_devices.empty();
     const bool all_devices = scoped ? host_devices.size() > 1 : !peers_.empty();
     const std::vector<int>* scope = scoped ? &host_devices : nullptr;
+    const uint64_t card_slots = (uint64_t) cache_.mapped_bytes();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
