@@ -189,7 +189,7 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+        return (m_.slots() == 1 || m_.tp2()) && m_.drafts() == kMaxDrafts ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
@@ -254,6 +254,9 @@ public:
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    /// A tensor pair reads a prompt with no slot running in one part, as a single slot does (its passes take up to four
+    /// chunks); the grid holds only beside running slots.
+    int prefill_alone_rows() const override { return m_.tp2() ? 0 : prefill_window_rows(); }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
@@ -475,6 +478,7 @@ private:
     int win_rows_ = 0;
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
+    uint64_t win_log_ = 0;                   // tensor mode: its window's choice log (TpExpertStore::end_window_r0)
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;

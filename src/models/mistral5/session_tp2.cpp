@@ -66,10 +66,13 @@ void lay_tp_own(TpOwn& o, const Geometry& g, int rows, A&& a) {
     o.pick = (int32_t*) a((size_t) (2 * rows + 8) * 4);
 }
 
+// The drafter's own rows: its picks' log probabilities, its io, and the state its first step reads (a window's
+// draft-in-verify leaves it there for the session's next draft, so it is the session's, not the shared chain scratch's).
 template <class A>
-void lay_tp_draft_own(Drafts& d, A&& a) {
+void lay_tp_draft_own(Drafts& d, const Geometry& g, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);
+    d.hin = (float*) a((size_t) g.n_embd * 4);
 }
 
 uint64_t tp_fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -78,7 +81,7 @@ uint64_t tp_fixed_bytes(const Geometry& g, bool mtp, int rows) {
     lay_tp_own(o, g, rows, b);
     if (mtp) {
         Drafts d;
-        lay_tp_draft_own(d, b);
+        lay_tp_draft_own(d, g, b);
     }
     return b.at;
 }
@@ -139,9 +142,9 @@ bool Session::init_tp2(std::string& err) {
         lay_tp_own(o, g_, R, b);
         if (mtp) {
             const Drafts& d = m_.batch(rank).draft;
-            ds.w = d.w, ds.hin = d.hin, ds.cat = d.cat, ds.x = d.x, ds.res = d.res, ds.logits = d.logits,
-            ds.lp_scr = d.lp_scr, ds.screen = d.screen;
-            lay_tp_draft_own(ds, b);
+            ds.w = d.w, ds.cat = d.cat, ds.x = d.x, ds.res = d.res, ds.logits = d.logits, ds.lp_scr = d.lp_scr,
+            ds.screen = d.screen;
+            lay_tp_draft_own(ds, g_, b);
         }
         gs = o.gs, gs_win = o.gs_win, gconv = o.gconv, rec_in = o.rec_in, rec_conv = o.rec_conv, rec_ab = o.rec_ab;
         tap = o.tap, h_last = o.h_last, pick = o.pick;
@@ -378,7 +381,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     const int n = (int) kept;
     const bool full_win = (n == win_rows_);
     div_ready_ = false;
-    m_.tp_experts()->settle_rows(win_row0_, n);
+    m_.tp_experts()->settle_rows(win_log_, win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
@@ -928,7 +931,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
     // Both ranks have launched before issue_copies binds rank 1 copy stream waits to done_ev[1][l].
     ex->issue_copies(m_.tp_worker());
-    ex->end_window_r0(rows, stream_);
+    win_log_ = ex->end_window_r0(rows, stream_);
     if (!ok0 || !ok1) {
         m_.tp_recover_or_exit(2000);
         err = !ok0 ? e0 : e1;

@@ -539,7 +539,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     std::string err;
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
-    if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
+    if (req.sessions > kTpMaxSlots)
+        return fail("--gpu-mode tensor runs at most " + std::to_string(kTpMaxSlots) + " slots (--max-running)");
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
@@ -714,9 +715,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             return fail("tensor-mode sharded draft head 2-bit screen out of VRAM");
     }
 
-    // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
-    slots_ = 1;
-    batch_rows_ = 0;
+    // every slot a session of its own; its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
+    slots_ = std::max(1, req.sessions);
+    batch_rows_ = 0;   // the slots' windows run in turn
     verify_rows_ = verify_window_rows(req, drafts_);
     // the main head's 2-bit verify proxy, split as the head is
     const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
@@ -770,9 +771,11 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
 
     // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
     const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
+    // the pool: one conversation of the whole context and every slot's own region (continuous.md)
     const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
-    kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
+    const uint64_t slots_fixed = (uint64_t) slots_ * (slot_fixed + (4ull << 20));
+    kv_pool_[0].pool.set_budget(cells + slots_fixed);
+    kv_pool_[1].pool.set_budget(cells + slots_fixed);
     const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
@@ -780,8 +783,11 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
+    // every slot past the first: its pool region, its own buffers beside it and room for its window graphs
+    const uint64_t more0 = tp_more_slot_bytes(slots_, slot_fixed, logits_r0 + vhead_scr_b);
+    const uint64_t more1 = tp_more_slot_bytes(slots_, slot_fixed, logits_r1 + vhead_scr_b);
+    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom + more0;
+    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom + more1;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
@@ -939,10 +945,10 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
     if (!dp0 || !dp1) return {model::Status::Error, "mistral5: " + (!dp0 ? de0 : de1)};
 
     if (!shared_init_tp2(err)) return {model::Status::Error, "mistral5: " + err};
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
-    if (model::Result r = sessions.front()->prepare(); !r.ok()) return r;
+    for (int i = 0; i < slots_; ++i)   // a session a slot
+        if (auto s = make_session(*this, err)) sessions.push_back(std::move(s)); else return {model::Status::Error, "mistral5: " + err};
+    for (auto& x : sessions)
+        if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};
 }
 

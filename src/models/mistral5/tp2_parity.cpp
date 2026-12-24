@@ -7,7 +7,9 @@
 //   3) One card's live tier against its frozen one (printed as the noise floor, not gated), and the live tier
 //      (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
-// Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
+//   4) With --multi N only: N sessions on the pair, each one's greedy picks and logits alone against the same conversations
+//      interleaved, in one-row batch windows and in verify batch windows (frozen tier, bitwise).
+// Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N] [--multi N].
 // Exits 77 (skip) without two GPUs or a model path.
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -21,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -482,6 +485,180 @@ bm::LoadRequest make_req(const std::string& model_path, const std::string& profi
     return req;
 }
 
+
+// ---- Pass 4: several sessions on one tensor pair (frozen tier) ----
+// Each session's greedy tokens and first logits alone (the reference), then the same conversations interleaved window by
+// window (each session's own decode_window), then as batch windows of one row a session (decode_batch), then as batch
+// windows of verify rows (the reference's tokens as drafts, some rejected): every pick and the batch's logits bitwise
+// those of the session alone. A non-leader session's lazy logits after a greedy batch window are checked too.
+bool run_multi(bm::ModelAdapter& adapter, const std::string& model_path, const std::string& profile_path, int tier_vram,
+               int nslots, const std::vector<std::vector<int32_t>>& prompts, int n_gen, bool& all_ok) {
+    std::printf("=== mistral5_tp2_parity: Pass 4 (tensor mode, %d sessions, frozen tier) ===\n", nslots);
+    bm::LoadRequest req = make_req(model_path, profile_path, true, 4, true, tier_vram);
+    req.sessions = nslots;
+    bm::Started st;
+    bm::Result r = adapter.start(req, st);
+    if (!r.ok()) {
+        std::printf("tensor multi start failed: %s\n", r.message.c_str());
+        return false;
+    }
+    if ((int) st.sessions.size() != nslots) {
+        std::printf("tensor multi start made %zu sessions, not %d\n", st.sessions.size(), nslots);
+        return false;
+    }
+    const int64_t V = st.model->desc().n_vocab;
+    const int n = nslots;
+    std::vector<bm::ModelSession*> ss;
+    for (auto& x : st.sessions) ss.push_back(x.get());
+    const auto prompt = [&](int i) -> const std::vector<int32_t>& { return prompts[(size_t) i % prompts.size()]; };
+    bk::SamplerParams sp;
+    sp.greedy = true;
+    sp.temperature = 0.0f;
+    sp.seed = 1;
+    const auto prefill = [&](int i) -> bool {
+        ss[(size_t) i]->kv_trim(0);
+        const std::vector<int32_t>& p = prompt(i);
+        bm::PrefillRequest pr;
+        pr.tokens = p.data();
+        pr.n_tokens = (int) p.size() - 1;
+        pr.pos = 0;
+        const bm::Result e = ss[(size_t) i]->prefill_chunk(pr);
+        if (!e.ok()) std::printf("  [s%d] prefill failed: %s\n", i, e.message.c_str());
+        return e.ok();
+    };
+    // the reference: each session alone, one row a window
+    std::vector<std::vector<int32_t>> ref((size_t) n);
+    std::vector<std::vector<float>> ref_logits((size_t) n, std::vector<float>((size_t) V));
+    for (int i = 0; i < n; ++i) {
+        if (!prefill(i)) return false;
+        int32_t cur = prompt(i).back();
+        int64_t pos = (int64_t) prompt(i).size() - 1;
+        for (int k = 0; k < n_gen + 4; ++k) {
+            int32_t next = -1;
+            bm::DecodeRequest dr;
+            dr.tokens = &cur, dr.n_tokens = 1, dr.pos = pos, dr.next_token = &next, dr.sampling = &sp;
+            if (k == 0) dr.logits = ref_logits[(size_t) i].data();
+            if (const bm::Result e = ss[(size_t) i]->decode_window(dr); !e.ok()) {
+                std::printf("  [s%d] solo step %d failed: %s\n", i, k, e.message.c_str());
+                return false;
+            }
+            ref[(size_t) i].push_back(next);
+            cur = next, ++pos;
+        }
+        ss[(size_t) i]->kv_trim(0);
+    }
+    const auto report = [&](const char* what, const std::vector<int>& match, bool logits_ok) {
+        bool ok = logits_ok;
+        std::string line;
+        for (int i = 0; i < n; ++i) {
+            ok = ok && match[(size_t) i] == n_gen;
+            line += " s" + std::to_string(i) + "=" + std::to_string(match[(size_t) i]) + "/" + std::to_string(n_gen);
+        }
+        std::printf("  multi  %-9s:%s logits %s -> %s\n", what, line.c_str(), logits_ok ? "bitwise" : "DIFFER", ok ? "PASS" : "FAIL");
+        all_ok = all_ok && ok;
+    };
+    // interleaved: each session's own windows in turn, and as one-row batch windows (a start whose slots batch)
+    const bool batches = ss[0]->batch_rows() >= n;
+    if (!batches) std::printf("  multi  batch windows: none at this start (its slots run in turn)\n");
+    for (int mode = 0; mode < (batches ? 2 : 1); ++mode) {
+        for (int i = 0; i < n; ++i)
+            if (!prefill(i)) return false;
+        std::vector<int32_t> cur((size_t) n), next((size_t) n);
+        std::vector<int64_t> pos((size_t) n);
+        std::vector<int> match((size_t) n, 0);
+        std::vector<std::vector<float>> logits((size_t) n, std::vector<float>((size_t) V));
+        for (int i = 0; i < n; ++i) cur[(size_t) i] = prompt(i).back(), pos[(size_t) i] = (int64_t) prompt(i).size() - 1;
+        for (int k = 0; k < n_gen; ++k) {
+            std::vector<bm::DecodeRequest> rq((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                bm::DecodeRequest& dr = rq[(size_t) i];
+                dr.tokens = &cur[(size_t) i], dr.n_tokens = 1, dr.pos = pos[(size_t) i], dr.next_token = &next[(size_t) i];
+                dr.sampling = &sp;
+                if (k == 0) dr.logits = logits[(size_t) i].data();
+            }
+            if (mode == 0) {
+                for (int i = 0; i < n; ++i)
+                    if (const bm::Result e = ss[(size_t) i]->decode_window(rq[(size_t) i]); !e.ok()) {
+                        std::printf("  [s%d] turn step %d failed: %s\n", i, k, e.message.c_str());
+                        return false;
+                    }
+            } else if (const bm::Result e = ss[0]->decode_batch(ss.data(), rq.data(), n); !e.ok()) {
+                std::printf("  batch step %d failed: %s\n", k, e.message.c_str());
+                return false;
+            }
+            for (int i = 0; i < n; ++i) {
+                match[(size_t) i] += next[(size_t) i] == ref[(size_t) i][(size_t) k];
+                cur[(size_t) i] = ref[(size_t) i][(size_t) k], ++pos[(size_t) i];   // teacher-forced: a miss does not cascade
+            }
+            if (mode == 1 && k == 1 && n > 1) {   // a non-leader's lazy logits after a greedy batch window
+                std::vector<float> lazy((size_t) V);
+                if (!ss[1]->copy_logits(0, lazy.data()).ok() ||
+                    (int32_t) (std::max_element(lazy.begin(), lazy.end()) - lazy.begin()) != next[1]) {
+                    std::printf("  multi  lazy logits of session 1 after a batch window -> FAIL\n");
+                    all_ok = false;
+                }
+            }
+        }
+        bool lok = true;
+        for (int i = 0; i < n; ++i)
+            lok = lok && std::memcmp(logits[(size_t) i].data(), ref_logits[(size_t) i].data(), (size_t) V * 4) == 0;
+        report(mode == 0 ? "turns" : "batch1", match, lok);
+    }
+    // verify windows in one batch: each session's window its reference continuation (2..4 rows, the composition changing
+    // every step), session 0's third row a wrong draft every third step (two rows kept)
+    if (batches && ss[0]->batch_rows() >= 4 * n) {
+        for (int i = 0; i < n; ++i)
+            if (!prefill(i)) return false;
+        std::vector<int> at((size_t) n, 0), match((size_t) n, 0);
+        std::vector<int64_t> pos((size_t) n);
+        for (int i = 0; i < n; ++i) pos[(size_t) i] = (int64_t) prompt(i).size() - 1;
+        int bad = 0;
+        for (int step = 0; step < 64; ++step) {
+            bool done = true;
+            for (int i = 0; i < n; ++i) done = done && at[(size_t) i] >= n_gen;
+            if (done) break;
+            std::vector<std::vector<int32_t>> win((size_t) n), out((size_t) n);
+            std::vector<bm::DecodeRequest> rq;
+            std::vector<bm::ModelSession*> grp;
+            std::vector<int> who, wrong;
+            for (int i = 0; i < n; ++i) {
+                const int a = at[(size_t) i];
+                if (a >= n_gen) continue;
+                const int rows = 2 + (i + step) % 3;
+                std::vector<int32_t>& w = win[(size_t) i];
+                w.push_back(a == 0 ? prompt(i).back() : ref[(size_t) i][(size_t) a - 1]);
+                for (int j = 0; j + 1 < rows; ++j) w.push_back(ref[(size_t) i][(size_t) (a + j)]);
+                int wr = rows;
+                if (i == 0 && step % 3 == 2 && rows >= 3) w[2] = (w[2] + 1) % (int32_t) V, wr = 2;
+                out[(size_t) i].assign((size_t) rows, -1);
+                bm::DecodeRequest dr;
+                dr.tokens = w.data(), dr.n_tokens = rows, dr.pos = pos[(size_t) i], dr.row_tokens = out[(size_t) i].data();
+                dr.sampling = &sp;
+                rq.push_back(dr), grp.push_back(ss[(size_t) i]), who.push_back(i), wrong.push_back(wr);
+            }
+            if (const bm::Result e = grp[0]->decode_batch(grp.data(), rq.data(), (int) grp.size()); !e.ok()) {
+                std::printf("  verify batch step %d failed: %s\n", step, e.message.c_str());
+                return false;
+            }
+            std::vector<int> kept;
+            for (size_t g = 0; g < who.size(); ++g) {
+                const int i = who[g], a = at[(size_t) i], keep = std::min(wrong[g], n_gen - a);
+                for (int j = 0; j < keep; ++j) {
+                    if (out[(size_t) i][(size_t) j] == ref[(size_t) i][(size_t) (a + j)]) ++match[(size_t) i];
+                    else if (bad++ < 4)
+                        std::printf("    s%d step %d row %d: %d != ref %d\n", i, step, j, out[(size_t) i][(size_t) j],
+                                    ref[(size_t) i][(size_t) (a + j)]);
+                }
+                at[(size_t) i] += keep, pos[(size_t) i] += keep;
+                kept.push_back(keep);
+            }
+            (void) grp[0]->decode_kept(grp.data(), kept.data(), (int) grp.size());
+        }
+        report("verify", match, true);
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -495,12 +672,14 @@ int main(int argc, char** argv) {
     std::string link_mode;
     bool quick = false;
     bool tier_vram_given = false;
+    int multi = 0;   // --multi N: only Pass 4, N sessions
     int tier_vram = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--quick") quick = true;
         else if (arg == "--link" && i + 1 < argc) link_mode = argv[++i];
         else if (arg == "--tier-vram" && i + 1 < argc) { tier_vram = std::atoi(argv[++i]); tier_vram_given = true; }
+        else if (arg == "--multi" && i + 1 < argc) multi = std::atoi(argv[++i]);
         else model_path = arg;
     }
     if (!link_mode.empty() && link_mode != "auto") m5::tensor_link_mode() = link_mode;
@@ -552,6 +731,14 @@ int main(int argc, char** argv) {
     std::vector<FixtureResult> one_live(4);
     std::vector<int32_t> live_spec_conv;
     std::vector<float> live_spec_logits1;
+
+    if (multi > 0) {
+        bool ok = true;
+        if (!run_multi(*adapter, model_path, profile_path, tier_vram, multi, {conv_ids, struct_ids, prose_ids}, n_gen_short, ok))
+            return 1;
+        std::printf("mistral5_tp2_parity: %s\n", ok ? "ALL PASSED" : "FAILED");
+        return ok ? 0 : 1;
+    }
 
     // ---- Pass 1: 1-GPU baseline (frozen tier) ----
     std::printf("=== mistral5_tp2_parity: Pass 1 (1-GPU reference) ===\n");

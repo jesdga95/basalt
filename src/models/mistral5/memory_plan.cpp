@@ -128,8 +128,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.experts_total = (int64_t) layers * g.n_expert;
     for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
     p.host.available = ask.host_available;
-    if (req.sessions > 1) {
-        p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
+    if (req.sessions > kTpMaxSlots) {
+        p.why = "mistral5: --gpu-mode tensor runs at most " + std::to_string(kTpMaxSlots) + " slots (--max-running)";
     } else if (req.vision) {
         p.why = "mistral5: --gpu-mode tensor does not support --vision";
     } else if (req.kv_floor != 0) {
@@ -234,10 +234,11 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.total = ask.cards[(size_t) r].total;
         c.reserve = floor;
         c.weights = d.bytes[r];
+        const uint64_t more = tp_more_slot_bytes(std::max(1, req.sessions), slot_fixed, logits[r] + vhead_scr);   // the slots past the first
         c.kv = cells - lendable + slot_fixed;
         c.kv_full = cells + slot_fixed;
         c.kv_per_token = cell_bytes(lg, kv, mtp);
-        c.workspace = logits[r] + scratch[r] + vhead_scr;
+        c.workspace = logits[r] + scratch[r] + vhead_scr + more;
         c.runtime = kContextBytes + link_bytes + (side - floor);
         const uint64_t at_open =
             c.free > c.weights + kContextBytes + link_bytes ? c.free - c.weights - kContextBytes - link_bytes : 0;
