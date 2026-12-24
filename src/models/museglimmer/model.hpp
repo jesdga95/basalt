@@ -200,7 +200,8 @@ inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int r
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0,
+                     const model::loop::Config& lc = {}, int loop_rank = 0);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
@@ -211,7 +212,7 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows);
+                      bool mx8 = false, int rows = kRows, const model::loop::Config& lc = {}, int loop_rank = 0);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -223,7 +224,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
                 int l0 = 0, int l1 = -1, const model::loop::Config& lc = {});
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
+                      const model::loop::Config& lc = {}, int loop_rank = 0);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);

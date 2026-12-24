@@ -282,6 +282,7 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> eager_;                         // the shapes whose capture failed: they run direct from then on
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;

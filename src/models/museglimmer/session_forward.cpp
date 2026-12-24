@@ -38,11 +38,26 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         body(rows, head, logits_, tree);
         return check(err);
     }
+    if (eager_.count(key)) {   // a shape whose capture failed runs direct from then on
+        body(rows, head, logits_, tree);
+        return check(err);
+    }
     core::CapturedGraph gr;
-    if (!gr.begin(stream_, err)) return false;
+    // A shape that does not capture runs eager (the visit list's loop kernels are capture-safe; a driver refusal must not
+    // take the window down)
+    if (!gr.begin(stream_, err)) {
+        (void) cudaGetLastError();
+        eager_.insert(key);
+        body(rows, head, logits_, tree);
+        return check(err);
+    }
     body(rows, head, logits_, tree);
-    if (!gr.end(stream_, err)) return false;
-    if (!gr.launch(stream_, err)) return false;
+    if (!gr.end(stream_, err) || !gr.launch(stream_, err)) {
+        (void) cudaGetLastError();
+        eager_.insert(key);
+        body(rows, head, logits_, tree);
+        return check(err);
+    }
     graphs_.emplace(key, std::move(gr));
     return check(err);
 }

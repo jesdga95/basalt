@@ -9,6 +9,7 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
+#include "basalt/models/museglimmer/loop_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -28,14 +29,20 @@ struct Geometry;
 struct DraftState;
 struct Mat;
 
+// Rows of a looped visit's MLP staged at a time: gate and up as two FP32 products, their deltas, SwiGLU and down
+// (design 3, checklist 5).  Each row's bits do not depend on the block (fp4_dense's products and quantize are per token).
+constexpr int kLoopMlpRows = 256;
+
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
 public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
-    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; with a loop adapter whose config is
+    /// `lc` the loop buffers, sized for a widest rank `loop_rank`).
+    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                          const model::loop::Config& lc = {}, int loop_rank = 0);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -82,10 +89,18 @@ public:
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
+    /// A looped visit's LoRA delta on `target` into y's rows (ldy apart) from x (ldx apart); a no-op without one.
+    void loop_delta(const LoopStep& v, int target, const float* x, int64_t ldx, float* y, int64_t ldy, int rows,
+                    cudaStream_t st);
+    /// A chunk over the looped adapter's visit list (design 6.2): the prompt path's NVFP4 forward with the entry/mixer
+    /// kernels before a visit, the LoRA deltas on the FP32 product rows, each visit's own KV slot and pass 0 once.
+    void forward_loop(const model::loop::Adapter& lp, int l0, int l1, int rows, int64_t pos0, const int32_t* pos,
+                      const std::vector<SegKv>& caches, cudaStream_t st, bool paced);
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                const model::loop::Config* lc = nullptr, int loop_rank = 0);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -123,6 +138,15 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    // the looped adapter (null: the stock path): its visit list and the chunk's loop buffers
+    const model::loop::Adapter* lp_ = nullptr;
+    std::vector<LoopStep> steps_;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr;   // [C][E] FP32: R entering core_lb, and after core_le - 1
+    float* lora_tmp_ = nullptr;                        // [C][max rank]
+    basalt::kernels::LoopScratch loop_sc_;             // the shared loop kernels' row-driver scratch
+    float *mlp_gate_ = nullptr, *mlp_up_ = nullptr, *mlp_h_ = nullptr;   // [kLoopMlpRows][F]
+    void *mlp_act_ = nullptr, *mlp_actd_ = nullptr;    // the block's FP4 planes for gate/up and for down
+    float *mlp_gs_ = nullptr, *mlp_gsd_ = nullptr;     // and their token scales [kLoopMlpRows]
 };
 
 }  // namespace basalt::models::museglimmer

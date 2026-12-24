@@ -2,7 +2,9 @@
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/model/loop/kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -38,7 +40,8 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
+                        const model::loop::Config* lc, int loop_rank) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -99,12 +102,33 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         zero_ = c.take<float>(1);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
+    R_anchor_ = R_mprev_ = lora_tmp_ = nullptr;
+    mlp_gate_ = mlp_up_ = mlp_h_ = nullptr;
+    mlp_act_ = mlp_actd_ = nullptr;
+    mlp_gs_ = mlp_gsd_ = nullptr;
+    loop_sc_ = bk::LoopScratch{};
+    if (lc != nullptr && lc->on()) {
+        const int rank = std::max(loop_rank, 1);
+        R_anchor_ = c.take<float>(C * E);
+        R_mprev_ = c.take<float>(C * E);
+        lora_tmp_ = c.take<float>(C * (size_t) rank);
+        float* const sc = c.take<float>(bk::loop_scratch_floats((int64_t) C, 1, (int64_t) E, rank).total());
+        if (c.base && sc != nullptr) loop_sc_ = bk::loop_scratch_at(sc, (int64_t) C, 1, (int64_t) E, rank);
+        mlp_gate_ = c.take<float>((size_t) kLoopMlpRows * F);
+        mlp_up_ = c.take<float>((size_t) kLoopMlpRows * F);
+        mlp_h_ = c.take<float>((size_t) kLoopMlpRows * F);
+        mlp_act_ = c.take<uint8_t>(fp4d::act_bytes(kLoopMlpRows, (int64_t) E));
+        mlp_actd_ = c.take<uint8_t>(fp4d::act_bytes(kLoopMlpRows, (int64_t) F));
+        mlp_gs_ = c.take<float>(kLoopMlpRows);
+        mlp_gsd_ = c.take<float>(kLoopMlpRows);
+    }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
+                           const model::loop::Config& lc, int loop_rank) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, lc.on() ? &lc : nullptr, loop_rank);
     return c.at;
 }
 
@@ -123,6 +147,9 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
+    lp_ = m.loop();
+    steps_.clear();
+    if (lp_ != nullptr && lp_->on()) steps_ = loop_steps(m.geo(), lp_, 0, m.geo().n_layers);
     const bool use_draft = m.has_drafter();
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
@@ -180,7 +207,9 @@ bool PromptPath::unpark(std::string& err) {
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
     const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    const model::loop::Config lc = lp_ != nullptr ? lp_->config() : model::loop::Config{};
+    const int rank = lp_ != nullptr ? lp_->max_rank() : 0;
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, lc.on() ? &lc : nullptr, rank);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -188,7 +217,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, lc.on() ? &lc : nullptr, rank);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -249,6 +278,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                          cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
+    if (lp_ != nullptr && lp_->on()) {
+        forward_loop(*lp_, l0, l1, rows, pos0, pos, caches, st, paced);
+        return;
+    }
     const bool mx8 = m.pack().mx8;
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
@@ -362,6 +395,129 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+    }
+}
+
+// A looped visit's LoRA delta on `target`: y += B (A x) on the visit's FP32 product rows (design 3).
+void PromptPath::loop_delta(const LoopStep& v, int target, const float* x, int64_t ldx, float* y, int64_t ldy, int rows,
+                            cudaStream_t st) {
+    const bk::LoopLora* const w = lp_ != nullptr ? lp_->lora(v, target) : nullptr;
+    if (w == nullptr) return;
+    std::string ke;
+    if (!bk::loop_lora_rows(*w, x, ldx, y, ldy, rows, lora_tmp_, st, ke))
+        throw std::runtime_error(std::string("museglimmer prompt: the looped adapter's ") + kLoopTargetNames[target] + " LoRA: " + ke);
+}
+
+// A chunk over the looped adapter's visit list (design 6.2, checklist 5): the NVFP4 prompt forward, pass 0 once per layer
+// (each visit its own KV slot), the entry/mixer kernels before a visit, the LoRA deltas on the targets' FP32 product rows.
+// A visit without a LoRA set takes the stock arithmetic: pass 0 stays bit-identical to the unlooped path.
+void PromptPath::forward_loop(const model::loop::Adapter& lp, int l0, int l1, int rows, int64_t pos0, const int32_t* pos,
+                              const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const int E = g.n_embd, F = g.n_ff;
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd;
+    if (m.pack().mx8 || m.pack().has_stq)
+        throw std::runtime_error("museglimmer prompt: a looped adapter runs only on the NVFP4 pack");
+    float* const out = tmp_;
+    bk::PdlScope pdl(false, true);
+    constexpr int kSlice = 4;
+    int vi = 0, total = 0;
+    for (const LoopStep& v : steps_)
+        if (v.layer >= l0 && v.layer < l1) ++total;
+    for (const LoopStep& v : steps_) {
+        if (v.layer < l0 || v.layer >= l1) continue;
+        if (paced && vi % kSlice == 0) {
+            const int i = vi / kSlice;
+            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
+            model::beside_take(((int64_t) rows * std::min(kSlice, total - vi) + total - 1) / total);
+        }
+        const int l = (int) v.layer;
+        const LayerWeights& w = m.layer(l);
+        const LayerShape& s = w.sh;
+        if (v.kv_slot < 0) throw std::runtime_error("museglimmer prompt: layer " + std::to_string(l) + " has no KV slot");
+        const SegKv& kv = caches[(size_t) v.kv_slot];
+        // ANCHOR: R entering core_lb on pass 0
+        if (v.save_anchor &&
+            cudaMemcpyAsync(R_anchor_, x_, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+            throw std::runtime_error("museglimmer prompt: copying the anchor failed");
+        // the workspace entry and the cross-pass mixer on the FP32 residual rows
+        const bk::LoopEntry* const le = v.entry ? lp.entry(v) : nullptr;
+        const bk::LoopMixer* const lm = v.mixer >= 0 ? lp.mixer(v) : nullptr;
+        if (le != nullptr || lm != nullptr) {
+            std::string ke;
+            if ((le != nullptr && !bk::loop_entry_rows(*le, R_anchor_, R_mprev_, x_, rows, 1, E, loop_sc_, st, ke)) ||
+                (lm != nullptr && !bk::loop_mixer_rows(*lm, R_mprev_, x_, rows, 1, E, loop_sc_, st, ke)))
+                throw std::runtime_error("museglimmer prompt: layer " + std::to_string(l) +
+                                         (le != nullptr ? " entry: " : " mixer: ") + ke);
+        }
+        const bool looped = v.lora >= 0;
+        // the attention input: normed FP32 rows (needed by a LoRA visit's delta) and the product's FP4 planes
+        if (looped) fp4d::rms_norm_quantize(x_, w.attn_norm, g.rms_eps, rows, E, a4_, gs_, tmp_, st);
+        else fp4d::rms_norm_quantize(x_, w.attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
+        fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        if (looped) {   // q, k, v (and the attention gate): the qgkv slices, before attn_prep
+            for (const int t : {kLoopQ, kLoopK, kLoopV, kLoopAttnGate}) {
+                LoopSlice sl;
+                if (!loop_decode_slice(g, t, sl) || sl.product != LoopProduct::qgkv)
+                    throw std::runtime_error("museglimmer prompt: no qgkv slice for target " + std::to_string(t));
+                loop_delta(v, t, tmp_, E, qg_ + sl.offset, QG, rows, st);
+            }
+        }
+        Prep p;
+        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+        p.q_out = qp_;
+        p.kv.c[0] = kv;
+        attn_prep(p, rows, st);
+        AttnPrompt a;
+        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = kv;
+        a.out = att_;
+        if (a.kv_type != KvType::F16 && rows >= 128 && pos0 + rows >= 4096) {
+            a.stage_k = tmp_;
+            a.stage_v = mlp_;
+            a.stage_bytes = stage_bytes_;
+        }
+        attn_prompt(a, rows, st);
+        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+        if (looped) loop_delta(v, kLoopO, att_, qd, out, E, rows, st);
+        add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+        if (looped) {
+            // gate and up as two FP32 products, their deltas, SwiGLU and one quantized down product, in row blocks
+            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+            for (int r0 = 0; r0 < rows; r0 += kLoopMlpRows) {
+                const int nb = std::min(kLoopMlpRows, rows - r0);
+                const float* const xn = tmp_ + (size_t) r0 * E;
+                fp4d::quantize_static(xn, nb, E, E, w.in_gate_up, mlp_act_, mlp_gs_, st);
+                fp4d::product(w.gate.w, w.gate.scale, F, E, mlp_act_, mlp_gs_, nb, mlp_gate_, F, false, st);
+                fp4d::product(w.up.w, w.up.scale, F, E, mlp_act_, mlp_gs_, nb, mlp_up_, F, false, st);
+                loop_delta(v, kLoopGate, xn, E, mlp_gate_, F, nb, st);
+                loop_delta(v, kLoopUp, xn, E, mlp_up_, F, nb, st);
+                bk::swiglu_scaled(mlp_gate_, mlp_up_, nullptr, nullptr, mlp_h_, nb, F, F, st);
+                fp4d::quantize_static(mlp_h_, nb, F, F, w.in_down, mlp_actd_, mlp_gsd_, st);
+                float* const dst = mlp_ + (size_t) r0 * E;
+                fp4d::product(w.down.w, w.down.scale, E, F, mlp_actd_, mlp_gsd_, nb, dst, E, false, st);
+                loop_delta(v, kLoopDown, mlp_h_, F, dst, E, nb, st);
+            }
+        } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
+            fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        } else {
+            throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
+        }
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+        ffn_end(fe, rows, E, st);
+        // M: R after the core's last visit of every pass but the last
+        if (v.save_mprev &&
+            cudaMemcpyAsync(R_mprev_, x_, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+            throw std::runtime_error("museglimmer prompt: copying M failed");
+        for (int j = 0; j < kTaps; ++j)
+            if (kTapLayers[j] == l && v.final) drafter_tap(j, x_, rows, st);
+        if (paced && (vi % kSlice == kSlice - 1 || vi + 1 == total)) cudaEventRecord(pace_[(vi / kSlice) % 2], st);
+        ++vi;
     }
 }
 
