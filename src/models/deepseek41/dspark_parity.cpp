@@ -5,6 +5,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -438,36 +439,68 @@ void parity_iq2_experts(cudaStream_t stream, const std::array<const std::vector<
     check(cudaStreamSynchronize(stream), "IQ2 grouped experts");
     const auto got = out.down();
     const auto inputs = q8_1_values(dxq.down(), x.size());
+    const auto active = [&](int token) { return token % kT < live[token / kT]; };
 
-    // Dequantize each row and accumulate in double, with an unrounded hidden reference.
-    const auto dot = [&](const uint8_t* weights, const float* input, int length) {
-        float row[kIn];
-        dequant(weights, row, length);
+    // The grouped scratch keeps Q8_1 in live entry order and has no accessor for the clamped activation.
+    // Rebuild it with the per-pair projections and clamped quantizer, in the same pair order as the output.
+    const auto rounded_hidden = [&] {
+        const size_t input_row_bytes = native_q8_1_bytes(kIn, 1), hidden_row_bytes = native_q8_1_bytes(kFF, 1);
+        Dev<float> gate(kFF), up(kFF);
+        Dev<uint8_t> hq(kPairs * hidden_row_bytes);
+        check(cudaMemsetAsync(hq.p, 0, hq.n, stream), "IQ2 rounded hidden zero");
+        for (int pair = 0; pair < kPairs; ++pair) {
+            const int token = pair / kK;
+            if (!active(token)) continue;
+            const auto* input = dxq.p + (size_t) token * input_row_bytes;
+            const auto* expert = dw.p + (size_t) ids[pair] * layout.bytes;
+            iq_mmvq(kIq2, expert, input, gate.p, kIn, kFF, 1, stream);
+            iq_mmvq(kIq2, expert + layout.up_off, input, up.p, kIn, kFF, 1, stream);
+            swiglu_clamped_q8_1(gate.p, up.p, kClamp, hq.p + (size_t) pair * hidden_row_bytes, kFF, stream);
+        }
+        check(cudaStreamSynchronize(stream), "IQ2 rounded hidden reference");
+        return q8_1_values(hq.down(), (size_t) kPairs * kFF);
+    }();
+
+    // Dequantize each weight row and accumulate in double for both hidden references.
+    const auto dot = [](const float* row, const float* input, int length) {
         double value = 0;
         for (int i = 0; i < length; ++i) value += (double) row[i] * input[i];
         return value;
     };
-    const auto active = [&](int token) { return token % kT < live[token / kT]; };
     std::vector<float> expected(got.size()), hidden(kFF);
+    std::vector<double> rounded_expected(got.size());
+    float row[kIn];
     for (int pair = 0; pair < kPairs; ++pair) {
         const int token = pair / kK;
         if (!active(token)) continue;
         const auto* input = inputs.data() + (size_t) token * kIn;
         const auto* expert = experts.data() + (size_t) ids[pair] * layout.bytes;
         for (int r = 0; r < kFF; ++r) {
-            const double gate = std::min(dot(expert + (size_t) r * layout.gu_row, input, kIn), (double) kClamp);
-            const double up = std::clamp(dot(expert + layout.up_off + (size_t) r * layout.up_row, input, kIn),
-                                         -(double) kClamp, (double) kClamp);
+            dequant(expert + (size_t) r * layout.gu_row, row, kIn);
+            const double gate = std::min(dot(row, input, kIn), (double) kClamp);
+            dequant(expert + layout.up_off + (size_t) r * layout.up_row, row, kIn);
+            const double up = std::clamp(dot(row, input, kIn), -(double) kClamp, (double) kClamp);
             hidden[r] = (float) (gate / (1.0 + std::exp(-gate)) * up);
         }
-        for (int r = 0; r < kOut; ++r)
-            expected[(size_t) pair * kOut + r] = (float) dot(expert + layout.down_off + (size_t) r * layout.d_row,
-                                                          hidden.data(), kFF);
+        const auto* rounded = rounded_hidden.data() + (size_t) pair * kFF;
+        for (int r = 0; r < kOut; ++r) {
+            const size_t index = (size_t) pair * kOut + r;
+            dequant(expert + layout.down_off + (size_t) r * layout.d_row, row, kFF);
+            expected[index] = (float) dot(row, hidden.data(), kFF);
+            rounded_expected[index] = dot(row, rounded, kFF);
+        }
     }
     const auto error = dstest::compare(got, expected, 1e-2);
     std::printf("IQ2 CPU reference      rms_rel %.2e max_abs %.2e max_rel %.2e\n",
                 error.rms_rel, error.max_abs, error.max_rel);
     verdict("IQ2 Q8_1 hidden vs unrounded CPU", error, 3e-2);
+    // IQ2_XXS truncates the scaled integer subtotal in each 32-value part before FP32 accumulation.
+    constexpr double kDownTol = 5e-4;
+    const auto rounded_error = dstest::compare(got, rounded_expected, 1e-2);
+    const bool rounded_ok = rounded_error.rms_rel < kDownTol;
+    std::printf("IQ2 down vs rounded-hidden CPU  rms_rel %.2e (limit %.2e) max_abs %.2e max_rel %.2e (floor 1e-2)  %s\n",
+                rounded_error.rms_rel, kDownTol, rounded_error.max_abs, rounded_error.max_rel, rounded_ok ? "ok" : "FAIL");
+    if (!rounded_ok) ++failures;
 
     // Independent routing metadata for the existing native expert kernel.
     std::vector<unsigned long long> pointers;
@@ -506,6 +539,8 @@ void parity_iq2_experts(cudaStream_t stream, const std::array<const std::vector<
     dspark_iq2_replay(layout, dw, dxq, dgroup, scratch, out, droutes, ids, live, got, stream);
 
     const double usec = dstest::bench_stream_us(dispatch, 100);
+    std::printf("DSpark IQ2 grouped geometry: %d rows, %d potential pairs, %zu live pairs, %zu distinct experts\n",
+                kTokens, kPairs, dest.size(), pointers.size());
     dstest::bench_line("DSpark IQ2 grouped experts", usec, (double) pointers.size() * layout.bytes);
     parity_iq2_load(stream, experts, dw, layout, dx, dxq, dlive, kTokens, mx);
 }
