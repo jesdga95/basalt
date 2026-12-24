@@ -538,9 +538,6 @@ def request_tools(req: dict):
                 if isinstance(found, list):
                     for entry in found:
                         redeclare(entry)
-    choice = req.get("tool_choice")
-    if choice == "none":
-        return None, names, skipped
     return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
 
 

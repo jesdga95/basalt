@@ -45,14 +45,14 @@ class Config(Files):
         path = self.file({"alias": "tone/1, new", "base": "Qwen4", "adapter": ["a", {"file": "b.gguf", "scale": 0.8}]},
                          {**BASE, "adapter": "always"},
                          {"alias": "steered", "base": "Qwen4", "temperature": 0.2, "reasoning-effort": "low",
-                          "adapter": {"file": "~/v.gguf", "mode": "project", "layers": [4, 44]}},
+                          "adapter": {"file": "~/v.gguf", "mode": "project", "layers": [4, 44], "decode-only": True}},
                          engine={"top-p": 0.9, "kv": "int8"})
         settings = model_settings(build_parser(), ["--config", path])
         self.assertEqual(len(settings), 1)
         a, _, words, _ = settings[0]
         got = [words[i + 1] for i, w in enumerate(words) if w == "--adapter"]
         self.assertEqual(got, [f"{self.here}/always", f"{self.here}/a,name=tone/1%2C%20new", f"{self.here}/b.gguf,scale=0.8,name=tone/1%2C%20new",
-                               f"{Path.home()}/v.gguf,layers=4-44,mode=project,name=steered"])
+                               f"{Path.home()}/v.gguf,layers=4-44,mode=project,decode-only=1,name=steered"])
         self.assertEqual([(e.alias, own.temperature, own.top_p, own.reasoning_effort) for e, own in a.adapters],
                          [("tone/1, new", None, 0.9, None), ("steered", 0.2, 0.9, "low")])
         self.assertEqual([x for x in start_items(words, []) if x.startswith("adapter")], [f"adapter={self.here}/always"])
@@ -74,6 +74,9 @@ class Config(Files):
                 ([BASE, {**one, "adapter": {"file": "a", "scale": True}}], "models[1].adapter", "scale is a number other than 0"),
                 ([BASE, {**one, "adapter": {"file": "a", "layers": [5, 4]}}], "models[1].adapter", "layers is [first, last]"),
                 ([BASE, {**one, "adapter": "a,scale=2"}], "models[1].adapter", "cannot be given to the engine"),
+                ([BASE, {**one, "adapter": "a,decode-only=1"}], "models[1].adapter", "cannot be given to the engine"),
+                ([BASE, {**one, "adapter": {"file": "a", "decode-only": 1}}], "models[1].adapter", "decode-only is true or false"),
+                ([BASE, {**one, "adapter": [{"file": "a", "decode-only": True}, "b"]}], "models[1].adapter", "decode-only must match"),
                 ([{**BASE, "adapter": {"path": "a"}}], "models[0].adapter", "'path' is not a setting of an adapter")):
             found = problems(self.file(*entries))
             self.assertEqual([e["path"] for e in found], [path], found)

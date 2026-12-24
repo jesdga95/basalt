@@ -366,6 +366,7 @@ bool read(const std::vector<File>& files, const Places& places, uint64_t max_byt
 bool parse(const std::string& value, std::vector<Named>& out, std::string& err) {
     File f;
     std::string name;
+    bool decode_only = false;
     size_t end = value.size();
     std::set<std::string> seen;
     const auto number = [](const std::string& s, double& v) {
@@ -377,7 +378,9 @@ bool parse(const std::string& value, std::vector<Named>& out, std::string& err) 
         const std::string item = value.substr(comma + 1, end - comma - 1);
         const size_t eq = item.find('=');
         const std::string key = item.substr(0, eq), text = eq == std::string::npos ? "" : item.substr(eq + 1);
-        if (eq == std::string::npos || (key != "scale" && key != "layers" && key != "mode" && key != "name")) break;
+        if (eq == std::string::npos ||
+            (key != "scale" && key != "layers" && key != "mode" && key != "decode-only" && key != "name"))
+            break;
         if (!seen.insert(key).second) { err = key + " is given twice"; return false; }
         if (key == "scale") {
             double v = 0;
@@ -396,6 +399,10 @@ bool parse(const std::string& value, std::vector<Named>& out, std::string& err) 
         } else if (key == "mode") {
             if (text != "add" && text != "project") { err = "mode=" + text + ", expected add or project"; return false; }
             f.mode = text;
+        } else if (key == "decode-only") {
+            if (text == "1" || text == "true") decode_only = true;
+            else if (text == "0" || text == "false") decode_only = false;
+            else { err = "decode-only=" + text + ", expected 1, 0, true or false"; return false; }
         } else {
             if (text.empty() || text.find_first_of(" \t\r\n") != std::string::npos) { err = "a name is one word"; return false; }
             name = text;
@@ -405,16 +412,59 @@ bool parse(const std::string& value, std::vector<Named>& out, std::string& err) 
     f.path = value.substr(0, end);
     if (f.path.empty()) { err = "no file is named"; return false; }
     for (Named& n : out)
-        if (n.name == name) { n.files.push_back(f); return true; }
-    out.push_back({name, {f}});
+        if (n.name == name) {
+            if (n.decode_only != decode_only) {
+                err = "decode-only must match across every file of the same adapter";
+                return false;
+            }
+            n.files.push_back(f);
+            return true;
+        }
+    out.push_back({name, {f}, decode_only});
     return true;
+}
+
+bool validate_decode_only(const Adapter& adapter, const Places& places, const std::string& name, std::string& err) {
+    const std::string label = name.empty() ? std::string("adapter") : "adapter " + name;
+    if (adapter.at.empty()) {
+        err = label + ": decode-only adapter has no residual factors";
+        return false;
+    }
+    for (const Factors& f : adapter.at) {
+        if (f.place < 0 || (size_t) f.place >= places.list.size() ||
+            places.list[(size_t) f.place].kind != Place::Kind::Residual) {
+            err = label + ": decode-only applies only to control vectors (not weight or embedding LoRAs)";
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t decode_only_id(uint64_t base_id) {
+    const uint8_t tag = 1;
+    uint64_t h = std::max<uint64_t>(detail::mix(base_id, &tag, sizeof tag), 1);
+    if (h == base_id) h = h == UINT64_MAX ? 1 : h + 1;
+    return h;
 }
 
 bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err) {
     out = Cost{};
     for (const Named& n : named) {
         Cost one;
-        if (!measure(n.files, places, one, err)) return false;
+        const bool ok = detail::with_files(n.files, places, err, [&](const std::map<int, detail::Sum>& sums) {
+            if (n.decode_only) {
+                detail::require(!sums.empty(), "decode-only adapter has no residual factors");
+                for (const auto& [at, m] : sums)
+                    detail::require(places.list[(size_t) at].kind == Place::Kind::Residual,
+                                    "decode-only applies only to control vectors (not weight or embedding LoRAs)");
+            }
+            for (const auto& [at, m] : sums) {
+                const bool experts = places.list[(size_t) at].experts > 0;
+                (experts ? one.experts : one.dense) += m.bytes;
+                if (!experts) one.rank = std::max(one.rank, m.rank);
+            }
+        });
+        if (!ok) return false;
         out.dense += one.dense;
         out.experts += one.experts;
         out.rank = std::max(out.rank, one.rank);

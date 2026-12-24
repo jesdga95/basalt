@@ -59,6 +59,7 @@ bool Session::run_rows_impl(const int32_t* tokens, int R, int64_t pos0, int head
         return false;
     }
     if (!ensure_positions(pos0 + R, err)) return false;   // before anything changes: a refusal leaves the state as it was
+    cells_valid_ = std::min(cells_valid_, pos0);
     hist_.resize((size_t) pos0);   // a position before the end drops the rows after it
     hist_.insert(hist_.end(), tokens, tokens + R);
     place_rope(pos0, R);   // [vision]

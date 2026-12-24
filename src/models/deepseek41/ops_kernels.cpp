@@ -414,13 +414,18 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         if (fixed_.backed() < 1) {
             bool refused = false;
             ok = fixed_.back(1, pool, nullptr, refused, e, keep);
+            if (!ok) pool_short_ = refused || fixed_.out_of_memory();
+            if (!fixed_.usable()) { err = e; return false; }
         }
         for (int il = 0; il < g_.n_layers && ok; ++il) {
             if (pk_[(size_t) il].empty()) continue;
             bool refused = false;
             ok = pk_[(size_t) il].back(rows_of(il, positions), pool, nullptr, refused, e, keep);
+            if (!ok) pool_short_ = refused || pk_[(size_t) il].out_of_memory();
+            if (!pk_[(size_t) il].usable()) { err = e; return false; }
         }
         if (ok) {
+            pool_short_ = false;
             backed_positions_ = positions;
             return true;
         }

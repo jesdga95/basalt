@@ -206,9 +206,8 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
     check_launch("doorbell_wait");
 }
 
-__global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) {
-    while (*word != value) spin_pause();
-    __threadfence_system();
+__global__ void wait_word_kernel(const uint32_t* word, uint32_t value) {
+    doorbell_spin(word, value, nullptr, 1);
 }
 
 void wait_word(const uint32_t* word, uint32_t value, void* stream) {
@@ -277,13 +276,27 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     }
 }
 namespace {
-__global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
-                                    int64_t w4, const int32_t* __restrict__ count) {
-    const int64_t r = blockIdx.x;
+__device__ __forceinline__ void scatter_rows_stage(const float4* __restrict__ src, float4* dst,
+                                                   const int32_t* __restrict__ rows, int64_t w4,
+                                                   const int32_t* __restrict__ count, int64_t r) {
     if (count && r >= *count) return;
     const float4* s = src + r * w4;
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
+}
+__device__ __forceinline__ void signal_word_if_nonzero_stage(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
+    const uint32_t val = *val_ptr;
+    if (val != 0u) {
+        __threadfence_system();
+        doorbell_store_release(dst, val);
+    }
+}
+__global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
+                                    int64_t w4, const int32_t* __restrict__ count) {
+    scatter_rows_stage(src, dst, rows, w4, count, blockIdx.x);
+}
+__global__ void signal_word_if_nonzero_kernel(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
+    signal_word_if_nonzero_stage(dst, val_ptr);
 }
 }  // namespace
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
@@ -295,6 +308,16 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
+    check_launch("scatter_rows_f32");
+}
+void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {
+    if (dst == nullptr || val_ptr == nullptr) return;
+    if (((uintptr_t) dst & 3) != 0 || ((uintptr_t) val_ptr & 3) != 0) {
+        basalt::log::error("basalt", "signal_word_if_nonzero: pointers must be 4-byte aligned");
+        std::exit(1);
+    }
+    signal_word_if_nonzero_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst, val_ptr);
+    check_launch("signal_word_if_nonzero");
 }
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
     if (n <= 0) return;

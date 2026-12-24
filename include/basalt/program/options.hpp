@@ -150,7 +150,9 @@ struct CommonOptions {
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
-    bool kv_host_vmm = false;          ///< --kv-resident host: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool kv_host_vmm = false;          ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool kv_host_vmm_auto = false;     ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
+    bool mmap_experts = false;         ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     bool diag_sleep_refuse = false;    ///< --diag-sleep-refuse: a SLEEP is refused after the peer tiers sleep
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
@@ -183,6 +185,8 @@ struct CommonOptions {
     int prompt_cache = model::flag_default::prompt_cache;
     /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
+    /// --serve: keep a completed prompt pass for edits near the end of a long document.
+    bool late_edit_checkpoint = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;

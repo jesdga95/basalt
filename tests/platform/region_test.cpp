@@ -96,6 +96,13 @@ int main() {
     }
 #endif
 
+    constexpr uint64_t GiB = 1ull << 30;
+    check(pin_reserve(0, PinMapping::SingleVmm) == GiB + GiB / 2 &&
+          pin_reserve(47 * GiB, PinMapping::SingleVmm) == GiB + GiB / 2 &&
+          pin_reserve(100 * GiB, PinMapping::SingleVmm) == 2 * GiB + GiB / 2,
+          "single-adapter host VMM keeps a 512 MiB cushion above the larger of 1 GiB and two percent");
+    check(pin_reserve(100 * GiB) == 5 * GiB && pin_reserve(100 * GiB, PinMapping::Shared) == 5 * GiB,
+          "portable registrations and shared mappings keep five percent");
     uint64_t limit = 0;
     std::string why;
     const bool budgeted = pin_budget(limit, why);

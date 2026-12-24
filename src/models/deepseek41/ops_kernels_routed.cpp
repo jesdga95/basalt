@@ -24,10 +24,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         return false;
     }
     cudaStream_t st = (cudaStream_t) stream;
-    // Submit pending copies before arming the next share.
+    // Submit pending copies before arming the next share. Flush the primary stream first so a deferred peer wait
+    // overlaps the already-queued head graph of this layer.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
-    if (peer && !peer->prepare_for_copy_pump(err)) return false;
+    if (peer) {
+        (void) cudaStreamQuery(st);
+        if (!peer->prepare_for_copy_pump(err)) return false;
+    }
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
     if (peer) {
         kernels::NativeExpertLayout limited = L;
@@ -64,21 +68,28 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
-    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-    // experts it fetched over its own link are planned beside the ones it holds
-    if (peer) {
-        int32_t kind[kLookupK] = {};
-        for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-        if (!peer->raise(tl, h_ids_, kind, err)) return false;
-    }
-    // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
-    // the experts still being read from the file follow it
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
         cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
         reading = reading || lk.reading[i];
         on_peer = on_peer || lk.peer[i];
     }
+    const bool p2p_direct = peer != nullptr && peer->p2p_output();
+    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading;
+    uint32_t peer_seq = 0;
+    if (p2p_join) {
+        peer_seq = ++sc_->peer_join_seq;
+        if (peer_seq == 0) peer_seq = ++sc_->peer_join_seq;
+    }
+    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
+    // experts it fetched over its own link are planned beside the ones it holds
+    if (peer) {
+        int32_t kind[kLookupK] = {};
+        for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
+        if (!peer->raise(tl, h_ids_, kind, err, peer_seq)) return false;
+    }
+    // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
+    // the experts still being read from the file follow it
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
@@ -145,7 +156,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (ng == 0) return true;
         gstart[ng] = ne;
         int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
-        constexpr int kMaxRateBuckets = 32;
+        constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
         kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
         int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
         bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
@@ -284,8 +295,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // launch and the next layer's are off the path from the last rows to the sum
     WindowRowPtrs rp{};
     for (int r = 0; r < T * K; ++r)
-        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
-    if (cpu || reading || on_peer) {
+        rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
+                      ? ex_rows_ + (size_t) r * n
+                      : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+    if (p2p_join) {
+        kernels::wait_word(d_peer_join_, peer_seq, stream);
+    } else if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
@@ -307,7 +322,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    if (peer && !peer->finish(nullptr, err)) return false;
+    // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
+    // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
+    // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
+    const bool defer_peer_finish =
+        p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
+    if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
@@ -362,10 +382,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         return false;
     }
     cudaStream_t st = (cudaStream_t) stream;
-    // Submit pending copies before arming the next share.
+    // Submit pending copies before arming the next share. Flush the primary stream first so a deferred peer wait
+    // overlaps the already-queued head graph of this layer.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
-    if (peer && !peer->prepare_for_copy_pump(err)) return false;
+    if (peer) {
+        (void) cudaStreamQuery(st);
+        if (!peer->prepare_for_copy_pump(err)) return false;
+    }
     tier_->pump(tl, 0);
     if (peer) {
         kernels::NativeExpertLayout limited = L;
@@ -378,21 +402,28 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
-    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-    // experts it fetched over its own link are planned beside the ones it holds
-    if (peer) {
-        int32_t kind[kLookupK] = {};
-        for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
-        if (!peer->raise(tl, lk.experts, kind, err)) return false;
-    }
-    // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
-    // the experts still being read from the file follow it
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {
         cpu = cpu || (!lk.dev[k] && !lk.peer[k] && !lk.reading[k] && !lk.dropped[k]);
         reading = reading || lk.reading[k];
         on_peer = on_peer || lk.peer[k];
     }
+    const bool p2p_direct = peer != nullptr && peer->p2p_output();
+    const bool p2p_join = p2p_direct && peer->p2p_signal() && on_peer && !cpu && !reading;
+    uint32_t peer_seq = 0;
+    if (p2p_join) {
+        peer_seq = ++sc_->peer_join_seq;
+        if (peer_seq == 0) peer_seq = ++sc_->peer_join_seq;
+    }
+    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
+    // experts it fetched over its own link are planned beside the ones it holds
+    if (peer) {
+        int32_t kind[kLookupK] = {};
+        for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
+        if (!peer->raise(tl, lk.experts, kind, err, peer_seq)) return false;
+    }
+    // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
+    // the experts still being read from the file follow it
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
@@ -576,8 +607,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // launch and the next layer's are off the path from the last rows to the sum
     RowPtrs rp{};
     for (int k = 0; k < K; ++k)
-        rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
-    if (cpu || reading || on_peer) {
+        rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
+                      ? ex_rows_ + (size_t) k * g_.n_embd
+                      : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+    if (p2p_join) {
+        kernels::wait_word(d_peer_join_, peer_seq, stream);
+    } else if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
@@ -598,7 +633,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    if (peer && !peer->finish(nullptr, err)) return false;
+    // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
+    // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
+    // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
+    const bool defer_peer_finish =
+        p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
+    if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
