@@ -4,6 +4,7 @@
 #include "basalt/model/pack_json.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 namespace basalt::models::hy4flash {
@@ -171,6 +172,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         e.present = true;
         e.file_offset = sec->offset;
+        std::memcpy(e.sha256, sec->sha256, sizeof e.sha256);
         e.rows = rj->u64();
         const uint64_t rb = rbj->u64(), rv = rvj->u64();
         e.row_bytes = (uint32_t) rb;

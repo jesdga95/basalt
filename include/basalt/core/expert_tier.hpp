@@ -26,9 +26,12 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/prefetch_budget.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
+
+#include <array>
 
 #include <atomic>
 #include <cstdint>
@@ -69,6 +72,8 @@ struct ExpertTierSpec {
     std::string path;           ///< the pack
     int fd = -1;                ///< a descriptor of it
     FileRange range;            ///< the experts section
+    std::vector<std::string> spill_paths;   ///< --expert-spill-path: secondary expert-spill sidecars
+    std::array<uint8_t, 32> experts_sha256{};   ///< optional SHA-256 of the primary experts section
     /// The cards the load received: in gpu-mode peer the cards after the main one are the second cards, each holding a
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
@@ -495,6 +500,17 @@ public:
     bool all_on_main() const;
     /// The experts only the file holds.
     program::ExpertSpill spill() const;
+    /// Records one observed layer compute shadow (microseconds) for compute-budgeted lookahead sizing.
+    void observe_layer_compute_us(double compute_us) { prefetch_budget_.observe_compute_us(compute_us); }
+    /// Maximum speculative lookahead slabs that fit inside the observed layer compute shadow and idle queue headroom.
+    int prefetch_budget(int max_misses, int idle_slots, double min_confidence = 0.0,
+                        double predicted_confidence = 1.0) const {
+        const uint64_t slab = s_.layers.empty() ? 0 : s_.layers[0].blob_bytes;
+        return prefetch_budget_.budget(reads_.effective_bw_bps(), slab, max_misses, idle_slots, min_confidence,
+                                       predicted_confidence);
+    }
+    /// Number of active backing drives serving file-backed experts (1 = single-pack fast path).
+    size_t spill_drive_count() const { return reads_.drive_count(); }
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
@@ -764,6 +780,7 @@ private:
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
+    core::PrefetchBudgetTracker prefetch_budget_; ///< self-calibrating compute-shadow lookahead budget
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     FileReads::ReadState read_states_[kMaxK] = {};
     int read_index_[kMaxK] = {};                 ///< lookup entry -> blob in the current batch (duplicate picks share a blob)

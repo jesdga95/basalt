@@ -71,6 +71,8 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
+    std::string ple_path;             ///< --ple-path: validated PLE/Engram sidecar file on a separate drive
+    std::string expert_spill_path;    ///< --expert-spill-path: comma-separated secondary expert-spill sidecar files
     int64_t engram_cache_rows = model::flag_default::ple_row_cache;
     bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
     int diag_rows = model::flag_default::diag_rows;

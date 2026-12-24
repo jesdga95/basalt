@@ -54,6 +54,7 @@ struct EngramInfo {
     int n_gram = 3, n_head = 8, pad_token_id = 0;
     std::vector<uint64_t> mult, primes, offsets;
     std::vector<int32_t> token_map;
+    uint8_t sha256[32] = {};
     int n_cols() const { return (n_gram - 1) * n_head; }
 };
 

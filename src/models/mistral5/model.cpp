@@ -622,6 +622,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.path = req.paths.front();
     s.fd = fd_;
     s.range = pack_.experts_range;
+    s.spill_paths = req.expert_spill_paths;
+    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;

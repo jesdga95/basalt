@@ -79,6 +79,11 @@ public:
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out) const;
     ngram::PleReader& engram_reader() const { return *engram_; }
+    const std::vector<std::string>& expert_spill_paths() const { return flags_.expert_spill_paths; }
+    const uint8_t* experts_sha256() const {
+        const auto* sec = pack_.file.find("experts");
+        return sec != nullptr ? sec->sha256 : nullptr;
+    }
     /// The tier's descriptor: the MoE layers only (the tier's layer 0 is the first of them), over the 1536-wide latent.
     /// With a layer split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
     core::ExpertTierSpec tier_spec(int card = 0) const;

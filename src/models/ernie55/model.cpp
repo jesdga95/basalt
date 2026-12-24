@@ -131,6 +131,8 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.path = path_;
     s.fd = fd_;
     s.range = pack_.experts_range;
+    s.spill_paths = flags_.expert_spill_paths;
+    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
     if (cards() == 1) {
         s.gpus = gpus_;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device

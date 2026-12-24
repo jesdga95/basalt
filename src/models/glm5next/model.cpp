@@ -335,6 +335,8 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.path = path_;
     s.fd = read_fd_;
     s.range = pack_.experts_range;
+    s.spill_paths = req_.expert_spill_paths;
+    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
     s.gpus = req_.gpus;
     s.diag_tier_ram = req_.diag_tier_ram;
     s.diag_tier_vram = req_.diag_tier_vram;
@@ -437,6 +439,8 @@ core::ExpertTierSpec GlmModel::draft_spec() const {
     s.layers.assign(1, {e.gu_type, e.d_type, e.offset, e.blob_bytes,
                         dl < (int) g.clamp_exp.size() ? g.clamp_exp[(size_t) dl] : 0.f});
     s.range = pack_.mtp_experts_range;
+    s.spill_paths.clear();
+    s.experts_sha256.fill(0);
     // The card room it asks for is deliberately small. A draft is one row, its picks are `n_used` experts of a block
     // the model's own 45 layers compete with for the card, and the RAM tier reads the rest of them anyway: the room
     // the drafter leaves is room the model's tier keeps for the tokens that have to be computed either way.

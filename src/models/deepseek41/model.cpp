@@ -8,6 +8,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/sidecar.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
@@ -168,10 +169,22 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
+        std::string engram_path = e.path;
+        uint64_t engram_off = e.file_offset;
+        bool engram_mapped = true;
+        if (!tiers_.ple_path.empty()) {
+            if (!core::resolve_ple_sidecar(tiers_.ple_path, e.rows, e.row_bytes, e.sha256, engram_off, err))
+                return false;
+            engram_path = tiers_.ple_path;
+            engram_mapped = false;
+            basalt::log::info("basalt deepseek41", "engram sidecar: %s (offset %llu)", engram_path.c_str(),
+                              (unsigned long long) engram_off);
+        }
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+            if (!engram_ram_.open(engram_path, engram_off, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart,
+                                  plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
         } else {
@@ -182,8 +195,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
                 err = "not enough RAM for --ple-row-cache";
                 return false;
             }
-            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
+            if (!engram_->open(engram_path, engram_off, e.rows, 256, cache_rows, err, e.row_bytes, engram_mapped))
+                return false;
         }
+    } else if (!tiers_.ple_path.empty()) {
+        basalt::log::warn("basalt deepseek41", "--ple-path ignored: this pack has no Engram table");
     }
     return true;
 }
@@ -251,6 +267,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.path = pack_.experts_range.path;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
+    s.spill_paths = tiers_.expert_spill_paths;
+    if (const auto* sec = pack_.file.find("experts")) std::copy_n(sec->sha256, 32, s.experts_sha256.begin());
     if (cards() == 1) {
         s.gpus = gpus_;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device

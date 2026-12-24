@@ -631,6 +631,13 @@ basalt_embed_manifest(ple_reader_ram_test)
 basalt_cpu_test(NAME ple_reader_ram_test COMMAND ple_reader_ram_test)
 set_tests_properties(ple_reader_ram_test PROPERTIES TIMEOUT 60)
 
+add_executable(ple_sidecar_test tests/ngram/ple_sidecar_test.cpp src/ngram/ple_reader.cpp src/core/sidecar.cpp)
+target_link_libraries(ple_sidecar_test PRIVATE platform warnings Threads::Threads)
+target_include_directories(ple_sidecar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_embed_manifest(ple_sidecar_test)
+basalt_cpu_test(NAME ple_sidecar_test COMMAND ple_sidecar_test)
+set_tests_properties(ple_sidecar_test PROPERTIES TIMEOUT 60)
+
 add_executable(ple_reader_concurrency_test tests/ngram/ple_reader_concurrency_test.cpp src/ngram/ple_reader.cpp)
 target_link_libraries(ple_reader_concurrency_test PRIVATE platform warnings Threads::Threads)
 target_include_directories(ple_reader_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -70,6 +70,7 @@ struct EngramInfo {
     int row_values = 256;
     std::vector<int> layers;       ///< model layers with an Engram
     EngramHashParams hash;
+    uint8_t sha256[32] = {};
 };
 
 struct Pack {
