@@ -467,7 +467,7 @@ private:
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
         // plain rounds (arm 1) must beat drafted ones by kPlainMargin: a near tie (noise on a small edge) keeps drafting
-        const int best = preferred(value_[key_][0], value_[key_][1], kPlainMargin);
+        const int best = preferred(value_[key][0], value_[key][1], kPlainMargin);
         if (runs_[key] < due_[key]) return best;
         retry_ = true;
         ++retries_[key];

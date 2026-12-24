@@ -651,6 +651,37 @@ int run_batch_plan_test() {
         }
         check(drafted_overhead > 640 * 3 / 4,
               "SpecPolicy: per-round overhead keeps drafting when plain only wins inside the round");
+        // Overhead is counted once: passing it separately gives the same policy as folding it into the round time
+        basalt::program::serve::SpecPolicy separate_overhead, folded_overhead;
+        bool overhead_same = true;
+        for (int i = 0; i < 64; ++i) {
+            const bool d1 = separate_overhead.draft(8);
+            const bool d2 = folded_overhead.draft(8);
+            overhead_same = overhead_same && d1 == d2;
+            separate_overhead.observe(100, 10.0, 2.0, 3, 2);
+            folded_overhead.observe(100, 12.0, 3, 2);
+        }
+        check(overhead_same && separate_overhead.describe() == folded_overhead.describe(),
+              "SpecPolicy: round overhead is counted once and equals folding it into round ms");
+        // Alternating slot widths keep their own arm decisions and observations across class transitions
+        basalt::program::serve::SpecPolicy alternating;
+        int drafted4 = 0, drafted8 = 0;
+        for (int block = 0; block < 8; ++block) {
+            for (int i = 0; i < 64; ++i) {
+                const bool d = alternating.draft(8);
+                drafted8 += d;
+                alternating.observe(100, 100.0 / (d ? 0.28 : 0.35));
+            }
+            for (int i = 0; i < 64; ++i) {
+                const bool d = alternating.draft(4);
+                drafted4 += d;
+                alternating.observe(100, 100.0 / (d ? 0.40 : 0.30));
+            }
+        }
+        const std::string alt = alternating.describe();
+        check(drafted4 > 400 && drafted8 < 180 && alt.find(" [2: ") != std::string::npos &&
+                  alt.find(" [6: ") != std::string::npos,
+              "SpecPolicy: alternating slot widths keep their own measurements and decisions");
         // A retry run is judged on its fresh mean: an arm that recovers during a retry is not locked out by its stale one
         basalt::program::serve::SpecPolicy recover;
         int drafted_after = 0;
