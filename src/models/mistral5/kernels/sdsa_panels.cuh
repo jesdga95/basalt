@@ -11,12 +11,12 @@ static_assert(kPanelWords == 4224 && kIdxDim == 128 && kIdxHeads == 4);
 // A 128-key tile stores eight 16-byte panels in MMA B-operand order,
 // followed by the original 128 fp32 scales. Out-of-bounds tail rows are zero.
 __global__ void idx_key_panels_kernel(const uint8_t* __restrict__ src, int64_t stride, uint32_t* __restrict__ panels,
-                                      int count) {
+                                      int count, int k_start = 0) {
     bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int tile = (int) blockIdx.x;
     uint32_t* dst = panels + (size_t) tile * kPanelWords;
-    const int base = tile * kKeyPanel;
+    const int base = k_start + tile * kKeyPanel;
 #pragma unroll 4
     for (int j = threadIdx.x >> 5; j < kKeyPanel; j += 8) {
         const int row = base + j;
@@ -97,7 +97,7 @@ template <bool kStream, PanelMode Mode = PanelMode::Full>
 __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     const uint4* __restrict__ query, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
     const uint32_t* __restrict__ panel, float* __restrict__ scores, int64_t ld, PanelScreen screen,
-    int k_tile_off = 0, int n_tiles = 0) {
+    int k_tile_off = 0, int n_tiles = 0, int panel_base_tile = 0) {
     bk::pdl_wait();
     // Consecutive filter blocks read the same key tile for neighboring query panels.
     const unsigned tile = Mode == PanelMode::Filter ? blockIdx.y : blockIdx.x;
@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     constexpr int kBufs = Mode == PanelMode::Full ? 2 : 1;
     __shared__ __align__(16) uint32_t key[kBufs][4096];
     __shared__ float scale[kBufs][kKeyPanel];
-    const int first_tile = Mode == PanelMode::Sample ? (int) source : (k_tile_off + start_ti);
+    const int first_tile = Mode == PanelMode::Sample ? (int) source : (k_tile_off - panel_base_tile + start_ti);
     panel_tile_issue<Mode>(key[0], scale[0], panel + (size_t) first_tile * kPanelWords, column);
     if constexpr (Mode != PanelMode::Sample) cp_async_commit();
     int buf = 0;
@@ -153,7 +153,8 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
         if constexpr (Mode == PanelMode::Full) {
             if (has_next) {
                 panel_tile_issue<Mode>(key[buf ^ 1], scale[buf ^ 1],
-                                       panel + (size_t) (k_tile_off + next_ti) * kPanelWords, column);
+                                       panel + (size_t) (k_tile_off - panel_base_tile + next_ti) * kPanelWords,
+                                       column);
                 cp_async_commit();
             }
         }
@@ -406,10 +407,10 @@ bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos,
     const PanelScreen buffers{cuts, counts, kept};
     const int groups = rows / 32, first = live - rows + 32;
     bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Sample>, dim3(kSampleKeys / kKeyPanel, groups), dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(first), buffers, 0, 0);
+                   q, qw, pos, K, keys, scores, int64_t(first), buffers, 0, 0, 0);
     bk::launch_pdl(idx_screen_cut, dim3(rows), dim3(kTopThreads), 0, st, scores, first, cuts, counts);
     bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Filter>, dim3(groups, (live + kKeyPanel - 1) / kKeyPanel),
-                   dim3(256), 0, st, q, qw, pos, K, keys, scores, int64_t(live), buffers, 0, 0);
+                   dim3(256), 0, st, q, qw, pos, K, keys, scores, int64_t(live), buffers, 0, 0, 0);
     bk::launch_pdl(idx_finish_screen, dim3(rows), dim3(kTopThreads), 0, st, kept, counts, pos, retry, sel);
     check("idx_panel_select");
     // Recover one panel at a time in the same 32 score rows. Both stages skip

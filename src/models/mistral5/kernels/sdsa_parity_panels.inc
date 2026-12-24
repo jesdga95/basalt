@@ -54,6 +54,8 @@ void fill_sentinel_f32(float* dst, size_t n, float val, cudaStream_t st) {
     }
 }
 
+void test_idx_panels_split(cudaStream_t st);
+
 void test_idx_panels_parity(cudaStream_t st) {
     constexpr int kH = 4;
     constexpr int kMaxRows = 1024;
@@ -246,6 +248,79 @@ void test_idx_panels_parity(cudaStream_t st) {
     for (void* p : {(void*) packed.idx, (void*) strided.idx, (void*) d_kw, (void*) d_kn, (void*) d_kb,
                     (void*) d_kpos, (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_ref, (void*) d_got,
                     (void*) d_kpan, (void*) d_qpan, (void*) d_pos})
+        cudaFree(p);
+    test_idx_panels_split(st);
+}
+
+void test_idx_panels_split(cudaStream_t st) {
+    // Exercise split k_panels (> 699,008-key w.go cliff) plus partial final chunk and 2-level merge (kNkc > kIdxTopkMergeFan).
+    constexpr int kH = 4, kTop = 2048, kRows = 32;
+    constexpr int kChunk = 104448, kSplit = 5 * kChunk, kKeys = 860160;
+    constexpr int kNkc = (kKeys + kChunk - 1) / kChunk;
+    constexpr int kGroups = kNkc > kIdxTopkMergeFan ? (kNkc + kIdxTopkMergeFan - 1) / kIdxTopkMergeFan : 0;
+    constexpr int kPrepChunk = 65536;
+    static_assert(kSplit == 522240 && (kSplit % 128) == 0 && kNkc == 9 && kGroups == 2);
+    SdsaCache cache{};
+    cache.fmt = KvFmt::Fp8;
+    cache.cs = 0;
+    cache.idx = zeros<uint8_t>((size_t) kKeys * kIdxRowBytes);
+    auto kn = rnd(kIdxDim, 0.5f, 1.5f, 913), kb = rnd(kIdxDim, -0.2f, 0.2f, 914);
+    auto q_raw = rnd((size_t) kRows * kH * kIdxDim, -2.f, 2.f, 915);
+    float *d_kn = dev(kn), *d_kb = dev(kb), *d_q = dev(q_raw);
+    float *d_qf = zeros<float>((size_t) kRows * kH * kIdxDim), *d_qw = zeros<float>((size_t) kRows * kH);
+    for (int p0 = 0; p0 < kKeys; p0 += kPrepChunk) {
+        const int n = std::min(kPrepChunk, kKeys - p0);
+        auto kw = rnd((size_t) n * (kIdxDim + kH), -2.f, 2.f, 920 + p0 / kPrepChunk);
+        std::vector<int32_t> kp((size_t) n);
+        std::iota(kp.begin(), kp.end(), p0);
+        float* d_kw = dev(kw);
+        int32_t* d_kp = dev(kp);
+        idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kp, n, 0,
+                    0.04419417f, cache, nullptr, nullptr, st);
+        if (p0 == 0)
+            idx_prepare(d_q, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kp, kRows, kH,
+                        0.04419417f, cache, d_qf, d_qw, st);
+        cudaFree(d_kw);
+        cudaFree(d_kp);
+    }
+    std::vector<int32_t> pos_h((size_t) kRows);
+    for (int r = 0; r < kRows; ++r)
+        pos_h[(size_t) r] = r == 0 ? 400000 : r == 1 ? (kSplit - 1) : r == 2 ? kSplit : r == 3 ? (8 * kChunk - 1) : (kKeys - 1 - (r & 3) * 137);
+    int32_t* d_pos = dev(pos_h);
+    float* d_qpan = zeros<float>(idx_panel_query_bytes(kRows) / sizeof(float));
+    uint32_t* d_klo = zeros<uint32_t>(idx_panel_key_bytes(kSplit) / sizeof(uint32_t));
+    uint32_t* d_khi = zeros<uint32_t>(idx_panel_key_bytes(kKeys - kSplit) / sizeof(uint32_t));
+    float* d_ref = zeros<float>((size_t) kRows * kKeys);
+    float* d_kc = zeros<float>((size_t) kRows * kChunk);
+    int32_t* d_sel_ref = zeros<int32_t>((size_t) kRows * kTop);
+    int32_t* d_sel_got = zeros<int32_t>((size_t) kRows * kTop);
+    void* d_ref_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kRows, kTop, kKeys), 256));
+    const size_t kc_scr_b = (size_t) kRows * (kNkc + kGroups) * ((size_t) kTop * sizeof(uint64_t) + sizeof(int)) + 4096;
+    void* d_kc_scr = zeros<uint8_t>(kc_scr_b);
+    idx_scores(d_qf, d_qw, d_pos, kRows, kH, kTop, cache, kKeys, d_ref, kKeys, st);
+    idx_topk(d_ref, kKeys, d_pos, kRows, kTop, kKeys, d_sel_ref, d_ref_scr, st);
+    idx_panels_split(cache, kSplit, kKeys, d_qf, kRows, d_qpan, d_klo, d_khi, st);
+    for (int i = 0; i < kNkc; ++i) {
+        const int k0 = i * kChunk, kcnt = std::min(kChunk, kKeys - k0);
+        const bool hi = k0 >= kSplit;
+        idx_panel_scores_kchunk(d_qpan, d_qw, d_pos, kRows, kTop, hi ? d_khi : d_klo, k0, kcnt, d_kc, kChunk, st,
+                                hi ? kSplit : 0);
+        idx_topk_kchunk(d_kc, kChunk, d_pos, kRows, kTop, kChunk, i, kNkc, d_kc_scr, st);
+    }
+    idx_topk_kchunk_merge(d_pos, kRows, kTop, kChunk, kNkc, d_sel_got, d_kc_scr, st);
+    ck(cudaStreamSynchronize(st), "idx_panels_split parity");
+    const auto h_ref = host(d_sel_ref, (size_t) kRows * kTop), h_got = host(d_sel_got, (size_t) kRows * kTop);
+    size_t diffs = 0;
+    for (int r = 0; r < kRows; ++r)
+        for (int j = 0; j < kTop; ++j)
+            if (h_ref[(size_t) r * kTop + j] != h_got[(size_t) r * kTop + j]) ++diffs;
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "idx_panels_split >700K (keys=%d split=%d nkc=%d diffs=%zu)", kKeys, kSplit, kNkc, diffs);
+    std::printf("%s\n", msg);
+    expect(diffs == 0, msg);
+    for (void* p : {(void*) cache.idx, (void*) d_kn, (void*) d_kb, (void*) d_q, (void*) d_qf, (void*) d_qw,
+                    (void*) d_pos, (void*) d_qpan, (void*) d_klo, (void*) d_khi, (void*) d_ref, (void*) d_kc,
+                    (void*) d_sel_ref, (void*) d_sel_got, d_ref_scr, d_kc_scr})
         cudaFree(p);
 }
 

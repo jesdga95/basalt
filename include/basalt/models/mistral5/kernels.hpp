@@ -302,13 +302,19 @@ constexpr size_t idx_panel_query_bytes(int rows) {
 /// into MMA-order panels. `keys` holds at least idx_panel_key_bytes(count) bytes and `queries` at least
 /// idx_panel_query_bytes(rows) bytes; both must be 16-byte aligned.
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream);
+/// Pack query panels for `rows` (positive multiple of 32) and causal keys [0, count) split at `k_split`
+/// (positive multiple of 128) into separate `keys_lo` and `keys_hi` buffers (16-byte aligned).
+void idx_panels_split(const SdsaCache& c, int k_split, int count, const float* qf, int rows, float* queries,
+                      uint32_t* keys_lo, uint32_t* keys_hi, void* stream);
 /// Score a 32-aligned subrange of prepared query panels (`rows`, positive multiple of 32) against key panels bounded
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
 /// Score a 32-aligned subrange against one key-panel slice [k_offset, k_offset + k_count), writing columns [0, k_count).
+/// `panel_k_offset` is the absolute key index at `keys[0]` (multiple of 128; 0 for a full panel buffer).
 void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
-                             const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream);
+                             const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream,
+                             int panel_k_offset = 0);
 /// Row group width (multiple of 32, capped to max_pass) for K-chunked prompt indexer passes.
 int idx_kchunk_rows(int max_pass, void* stream);
 /// Select top_k candidates for K-chunk index `kc` from scores [rows][ld] holding keys [kc*k_chunk, (kc+1)*k_chunk).

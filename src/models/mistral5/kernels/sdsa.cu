@@ -794,7 +794,7 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
         throw std::runtime_error("mistral5 idx_panels: buffers must be 16-byte aligned");
     const cudaStream_t st = (cudaStream_t) stream;
     bk::launch_pdl(idx_key_panels_kernel, dim3((unsigned) ((count + kKeyPanel - 1) / kKeyPanel)), dim3(256), 0, st,
-                   c.idx, idx_stride(c), keys, count);
+                   c.idx, idx_stride(c), keys, count, 0);
     bk::launch_pdl(idx_query_panels_kernel, dim3((unsigned) (rows / 32)), dim3(256), 0, st,
                    reinterpret_cast<const float4*>(qf), reinterpret_cast<uint4*>(queries));
     check("idx_panels");
@@ -808,7 +808,7 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
     const bool cs = panel_use_stream_stores(rows, ld, stream);
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, panel_score_grid(rows, n_tiles, stream),
                    dim3(256), 0, (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores,
-                   ld, PanelScreen{}, 0, n_tiles);
+                   ld, PanelScreen{}, 0, n_tiles, 0);
     check("idx_panel_scores");
 }
 
