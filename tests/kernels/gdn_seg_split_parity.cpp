@@ -1,6 +1,6 @@
 // tests/kernels/gdn_seg_split_parity.cpp - dec_gdn_gates, then dec_gdn_rec_seg_split (split kernel per segment, then
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
-// segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, the
+// segment mixes up to the batch window's 16 rows, with and without SegDst, three widths and both output gates, the
 // norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
@@ -205,14 +205,16 @@ int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, small{2560, 16, 32};
+    const Geo big{5120, 16, 48}, med{4096, 16, 32}, small{2560, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
-    for (const Geo& g : {big, small, Geo{2048, 16, 32}}) check_added(g.n_embd, g.h_v);
-    for (const Geo& g : {big, small})
+    for (const Geo& g : {big, med, small, Geo{2048, 16, 32}}) check_added(g.n_embd, g.h_v);
+    for (const Geo& g : {big, med, small})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
-    for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
+    for (const Geo& g : {big, med})
+        for (const auto& m : mixes) run(g, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
-    for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
+    for (const Geo& g : {big, med})
+        for (const auto& m : mixes) run(g, m, true, GdnGate::Silu, true, true);
     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

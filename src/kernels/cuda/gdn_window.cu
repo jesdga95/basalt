@@ -831,7 +831,7 @@ static int mapped_heads(const DecRecArgs& a) {
     return a.nk * (a.h_v / a.h_k);
 }
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 4096 || n_embd == 5120; }
 
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
@@ -842,6 +842,7 @@ static void by_rows(int max_t, L launch) {
 template<template<int, int> class K, class L>
 static void by_width(int n_embd, int max_t, L launch) {
     if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
+    else if (n_embd == 4096) by_rows<K, 16>(max_t, launch);
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
@@ -889,6 +890,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok > kSegMaxT) {
         if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
         else if (a.n_embd == 2560) launch_tree32<10>(a, n_tok, grid, block, s);
+        else if (a.n_embd == 4096) launch_tree32<16>(a, n_tok, grid, block, s);
         else launch_tree32<20>(a, n_tok, grid, block, s);
     } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
         const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
@@ -924,6 +926,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
         launch_pdl(a.ab_add != nullptr ? added : plain, grid, dim3(128), 0, s, a, n_tok, gates);
     };
     if (a.n_embd == 5120) launch(gates_kernel<20, false>, gates_kernel<20, true>);
+    else if (a.n_embd == 4096) launch(gates_kernel<16, false>, gates_kernel<16, true>);
     else if (a.n_embd == 2048) launch(gates_kernel<8, false>, gates_kernel<8, true>);
     else launch(gates_kernel<10, false>, gates_kernel<10, true>);
     check_gdn(cudaGetLastError(), "dec_gdn_gates");

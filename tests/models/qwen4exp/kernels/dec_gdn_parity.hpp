@@ -252,44 +252,45 @@ struct CpuSeg {
 };
 inline CpuSeg cpu_seg(const std::vector<float>& st0, const std::vector<float>& qkv, const std::vector<float>& z,
                const std::vector<float>& cw, const std::vector<float>& gamma, const std::vector<float>& gate,
-               const std::vector<float>& beta, int n) {
+               const std::vector<float>& beta, int n, int hk = HK, int hv = HV) {
+    const int nc = 2 * hk * S + hv * S, nz = hv * S;
     CpuSeg r;
-    r.h.assign((size_t) n * C, 0.f);
-    r.y.assign((size_t) n * ZV, 0.f);
-    const float* hist = st0.data() + (size_t) S * HV * S;
+    r.h.assign((size_t) n * nc, 0.f);
+    r.y.assign((size_t) n * nz, 0.f);
+    const float* hist = st0.data() + (size_t) S * hv * S;
     for (int t = 0; t < n; ++t) {
-        for (int c = 0; c < C; ++c) {
+        for (int c = 0; c < nc; ++c) {
             double win[4];
             for (int j = 0; j < 4; ++j) {
                 const int src = t + j;
-                win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+                win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * nc + c];
             }
             double sum = 0;
             for (int j = 0; j < 4; ++j) sum += win[j] * cw[(size_t) c * 4 + j];
-            r.h[(size_t) t * C + c] = (float) (sum / (1.0 + std::exp(-sum)));
+            r.h[(size_t) t * nc + c] = (float) (sum / (1.0 + std::exp(-sum)));
         }
-        for (int hd = 0; hd < 2 * HK; ++hd) {
+        for (int hd = 0; hd < 2 * hk; ++hd) {
             double ss = 0;
-            for (int i = 0; i < S; ++i) ss += (double) r.h[(size_t) t * C + hd * S + i] * r.h[(size_t) t * C + hd * S + i];
+            for (int i = 0; i < S; ++i) ss += (double) r.h[(size_t) t * nc + hd * S + i] * r.h[(size_t) t * nc + hd * S + i];
             const double sc = 1.0 / std::sqrt(ss + EPS);
-            for (int i = 0; i < S; ++i) r.h[(size_t) t * C + hd * S + i] = (float) (r.h[(size_t) t * C + hd * S + i] * sc);
+            for (int i = 0; i < S; ++i) r.h[(size_t) t * nc + hd * S + i] = (float) (r.h[(size_t) t * nc + hd * S + i] * sc);
         }
     }
-    std::vector<double> sd(st0.begin(), st0.begin() + (size_t) S * HV * S);
-    const int qk = S * HK;
+    std::vector<double> sd(st0.begin(), st0.begin() + (size_t) S * hv * S);
+    const int qk = S * hk;
     for (int t = 0; t < n; ++t)
-        for (int hd = 0; hd < HV; ++hd) {
-            const int qh = hd % HK;
-            const float* ht = &r.h[(size_t) t * C];
-            const double g = std::exp((double) gate[(size_t) t * HV + hd]), b = beta[(size_t) t * HV + hd];
+        for (int hd = 0; hd < hv; ++hd) {
+            const int qh = hd % hk;
+            const float* ht = &r.h[(size_t) t * nc];
+            const double g = std::exp((double) gate[(size_t) t * hv + hd]), b = beta[(size_t) t * hv + hd];
             std::vector<double> oc(S);
             for (int j = 0; j < S; ++j) {
                 double kv = 0;
-                for (int i = 0; i < S; ++i) kv += sd[((size_t) i * HV + hd) * S + j] * ht[qk + qh * S + i];
+                for (int i = 0; i < S; ++i) kv += sd[((size_t) i * hv + hd) * S + j] * ht[qk + qh * S + i];
                 const double delta = (ht[2 * qk + hd * S + j] - g * kv) * b;
                 double o = 0;
                 for (int i = 0; i < S; ++i) {
-                    double& v = sd[((size_t) i * HV + hd) * S + j];
+                    double& v = sd[((size_t) i * hv + hd) * S + j];
                     v = g * v + ht[qk + qh * S + i] * delta;
                     o += v * ht[qh * S + i];
                 }
@@ -299,8 +300,8 @@ inline CpuSeg cpu_seg(const std::vector<float>& st0, const std::vector<float>& q
             for (int j = 0; j < S; ++j) ss += oc[j] * oc[j];
             const double scale = 1.0 / std::sqrt(ss / S + EPS);
             for (int j = 0; j < S; ++j) {
-                const double zz = z[(size_t) t * ZV + hd * S + j];
-                r.y[(size_t) t * ZV + hd * S + j] = (float) (oc[j] * scale * gamma[j] * (1.0 / (1.0 + std::exp(-zz))));
+                const double zz = z[(size_t) t * nz + hd * S + j];
+                r.y[(size_t) t * nz + hd * S + j] = (float) (oc[j] * scale * gamma[j] * (1.0 / (1.0 + std::exp(-zz))));
             }
         }
     return r;
@@ -346,6 +347,7 @@ inline double max_err(const float* a, const float* b, size_t n) {
 }
 
 bool parity_wide(cudaStream_t s, bool timing);
+bool parity_width_4096(cudaStream_t s, bool timing);
 void bench(cudaStream_t s);
 void bench_seg(cudaStream_t s);
 

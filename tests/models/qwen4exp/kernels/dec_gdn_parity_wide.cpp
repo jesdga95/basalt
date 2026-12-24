@@ -365,6 +365,136 @@ bool parity_wide(cudaStream_t s, bool timing) {
     return ok;
 }
 
+// ---- width 4096 with 32 value heads (Qwen3.5-9B): every row bitwise the same at any window length, one cluster per head
+// (across the 16/17 row boundary) and split; the gates, the rows and a tree's branches against the CPU
+bool parity_width_4096(cudaStream_t s, bool timing) {
+    constexpr int E = 4096, V = 32, VD = V * S, CC = 2 * HK * S + VD, W = kDecMaxT;
+    const size_t SF = (size_t) S * VD + (size_t) CC * 3;
+    if (!dec_gdn_rec_supported(E) || dec_gdn_rec_supported(1024)) {
+        std::printf("dec_gdn_rec_supported: 4096 %d (want 1), 1024 %d (want 0)\n", dec_gdn_rec_supported(E), dec_gdn_rec_supported(1024));
+        return false;
+    }
+    std::mt19937 rng(47);
+    const std::vector<float> st0 = randn(SF, 0.1f, rng), cw = randn((size_t) CC * 4, 0.5f, rng), dt = randn(V, 1.f, rng),
+                             qkv = randn((size_t) W * CC, 1.f, rng), z = randn((size_t) W * VD, 1.f, rng), x = randn((size_t) W * E, 1.f, rng);
+    std::vector<float> sa = randn(V, 1.f, rng), gam = randn(S, 0.1f, rng);
+    for (auto& v : sa) v = -std::exp(v);
+    for (auto& v : gam) v += 1.f;
+    std::vector<uint16_t> wa((size_t) V * E), wb(wa.size());
+    std::normal_distribution<float> nd(0.f, 0.03f);
+    for (auto& v : wa) v = bf16(nd(rng));
+    for (auto& v : wb) v = bf16(nd(rng));
+    DecRecArgs a;
+    a.state = upload(st0); a.qkv = upload(qkv); a.conv_w = upload(cw); a.x = upload(x); a.w_alpha = upload(wa); a.w_beta = upload(wb);
+    a.dt = upload(dt); a.ssm_a = upload(sa); a.z = upload(z); a.gamma = upload(gam);
+    a.C = CC; a.n_embd = E; a.h_k = HK; a.h_v = V; a.eps = EPS;
+    DecRecArgs full = a, part = a;
+    const size_t yq_row = (size_t) VD / 32 * 36;
+    const auto clear_rows = [&](const DecRecArgs& r, int T) {
+        CK(cudaMemsetAsync(r.h, 0xff, (size_t) T * CC * 4, s)); CK(cudaMemsetAsync(r.gate, 0xff, (size_t) T * V * 4, s));
+        CK(cudaMemsetAsync(r.beta, 0xff, (size_t) T * V * 4, s)); CK(cudaMemsetAsync(r.y, 0xff, (size_t) T * VD * 4, s));
+        CK(cudaMemsetAsync(r.yq, 0xff, T * yq_row, s));
+    };
+    for (DecRecArgs* r : {&full, &part}) {
+        CK(cudaMalloc(&r->h, (size_t) W * CC * 4)); CK(cudaMalloc(&r->gate, (size_t) W * V * 4)); CK(cudaMalloc(&r->beta, (size_t) W * V * 4));
+        CK(cudaMalloc(&r->y, (size_t) W * VD * 4)); CK(cudaMalloc(&r->yq, W * yq_row + 64));
+        r->o = r->y;
+        clear_rows(*r, W);
+    }
+    const auto rec = [&](const DecRecArgs& r, int T, bool split) {
+        if (!split) return dec_gdn_rec(r, T, s);
+        dec_gdn_rec_split(r, T, s);
+        dec_gdn_rec_norm(r, T, s);
+    };
+    rec(full, W, false);
+    long long d = 0;
+    double ma = 0;
+    for (bool split : {false, true})
+        for (int T = 1; T <= (split ? kSegMaxT : W); ++T) {
+            clear_rows(part, T);
+            rec(part, T, split);
+            CK(cudaStreamSynchronize(s));
+            d += cmp_f("4096 h", full.h, part.h, (size_t) T * CC, ma) + cmp_f("4096 gate", full.gate, part.gate, (size_t) T * V, ma) +
+                 cmp_f("4096 beta", full.beta, part.beta, (size_t) T * V, ma) + cmp_f("4096 y", full.y, part.y, (size_t) T * VD, ma) +
+                 cmp_b("4096 yq", full.yq, part.yq, T * yq_row);
+        }
+    // the gates in double: cpu_seg takes them from the card, and they alone read all n_embd columns
+    const std::vector<float> g = down(full.gate, (size_t) W * V), b = down(full.beta, (size_t) W * V);
+    const auto num = [](uint16_t v) { const uint32_t u = (uint32_t) v << 16; float f; std::memcpy(&f, &u, 4); return (double) f; };
+    double eg = 0;
+    for (int t = 0; t < W; ++t)
+        for (int hd = 0; hd < V; ++hd) {
+            double u = dt[hd], v = 0;
+            for (int i = 0; i < E; ++i) {
+                u += num(wa[(size_t) hd * E + i]) * x[(size_t) t * E + i];
+                v += num(wb[(size_t) hd * E + i]) * x[(size_t) t * E + i];
+            }
+            const size_t k = (size_t) t * V + hd;
+            eg = std::max({eg, std::fabs(g[k] / (std::log1p(std::exp(u)) * sa[hd]) - 1.0), std::fabs(b[k] * (1.0 + std::exp(-v)) - 1.0)});
+        }
+    const CpuSeg c = cpu_seg(st0, qkv, z, cw, gam, g, b, W, HK, V);
+    const double eh = max_err(down(full.h, c.h.size()).data(), c.h.data(), c.h.size()), ey = max_err(down(full.y, c.y.size()).data(), c.y.data(), c.y.size());
+    // a binary tree: each node against the CPU over its root path
+    double et = 0;
+    std::vector<int32_t> parents(W);
+    for (int t = 0; t < W; ++t) parents[t] = t == 0 ? -1 : (t - 1) / 2;
+    int32_t* tree = upload(parents);
+    part.tree_parent = tree;
+    for (int T : {kSegMaxT, W}) {
+        clear_rows(part, T);
+        rec(part, T, false);
+        CK(cudaStreamSynchronize(s));
+        const std::vector<float> ty = down(part.y, (size_t) T * VD), tg = down(part.gate, (size_t) T * V), tb = down(part.beta, (size_t) T * V);
+        for (int t = 0; t < T; ++t) {
+            std::vector<int> path;
+            for (int u = t; u >= 0; u = parents[u]) path.insert(path.begin(), u);
+            const auto rows = [&](const std::vector<float>& v, int n) {
+                std::vector<float> r;
+                for (int u : path) r.insert(r.end(), v.begin() + (size_t) u * n, v.begin() + (size_t) (u + 1) * n);
+                return r;
+            };
+            const CpuSeg r = cpu_seg(st0, rows(qkv, CC), rows(z, VD), cw, gam, rows(tg, V), rows(tb, V), (int) path.size(), HK, V);
+            const double e = max_err(ty.data() + (size_t) t * VD, r.y.data() + (path.size() - 1) * VD, VD);
+            et = std::isfinite(e) ? std::max(et, e) : INFINITY;
+        }
+    }
+    part.tree_parent = nullptr;
+    const bool ok = d == 0 && eg < 1e-4 && eh < 1e-4 && ey < 1e-3 && et < 1e-3;
+    std::printf("width 4096, 32 value heads: rows across window lengths %s; CPU max rel err gates %.2g conv %.2g recurrence %.2g tree %.2g: %s\n",
+                d == 0 ? "bitwise" : "DIFF", eg, eh, ey, et, ok ? "ok" : "FAIL");
+    if (timing) {
+        cudaEvent_t begin, end;
+        CK(cudaEventCreate(&begin)); CK(cudaEventCreate(&end));
+        const std::pair<int, bool> windows[] = {{8, false}, {16, false}, {16, true}, {17, false}, {W, false}};
+        for (const auto& [T, split] : windows) {
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            rec(part, T, split);
+            CK(cudaStreamEndCapture(s, &graph));
+            CK(cudaGraphInstantiate(&exec, graph, 0));
+            for (int i = 0; i < 5; ++i) CK(cudaGraphLaunch(exec, s));
+            CK(cudaEventRecord(begin, s));
+            for (int i = 0; i < 100; ++i) CK(cudaGraphLaunch(exec, s));
+            CK(cudaEventRecord(end, s));
+            CK(cudaEventSynchronize(end));
+            float ms;
+            CK(cudaEventElapsedTime(&ms, begin, end));
+            const double bytes = SF * 4.0 + V * E * 4.0 + T * (E + CC + VD * 2 + CC + V * 2) * 4.0;
+            std::printf("dense T=%d H=%d HV=%d %s cache-warm %.2f us, %.1f effective GB/s\n", T, E, V, split ? "split+norm" : "cluster",
+                        ms * 10.0, bytes / (ms * 10.0) / 1e3);
+            CK(cudaGraphExecDestroy(exec)); CK(cudaGraphDestroy(graph));
+        }
+        CK(cudaEventDestroy(begin)); CK(cudaEventDestroy(end));
+    }
+    for (const void* p : {(const void*) a.state, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x, (const void*) a.w_alpha,
+                          (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma, (const void*) tree})
+        CK(cudaFree(const_cast<void*>(p)));
+    for (const DecRecArgs& r : {full, part})
+        for (void* p : {(void*) r.h, (void*) r.gate, (void*) r.beta, (void*) r.y, r.yq}) CK(cudaFree(p));
+    return ok;
+}
+
 void bench(cudaStream_t s) {
     std::mt19937 rng(7);
     constexpr int NL = 12;   // distinct layers per graph: far more weight than the L2 holds
