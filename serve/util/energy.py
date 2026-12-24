@@ -1,13 +1,13 @@
 """The GPU energy of the work the server does, attributed to the requests that did it.
 
 The hardware sampler integrates each card's measured draw once a second (`serve/util/telemetry.py`); this takes each
-card's joules of that sample and hands them to the requests of the model running on that card, split evenly because
-one card answers several requests at once when the batch is full. Joules never cross cards: two loaded models on two
-cards do not pay for each other's idle draw, and a model that spans cards (a peer expert tier, a numbered vision
-sidecar) pays for every card it holds. A request's share rides its own status dict and settles into the totals, the
-request's row and `/metrics` with it; seconds with nothing running belong to no request, so an idle server attributes
-nothing. What a card drew in total, idle included, is its own figure: `energy_j` on each hardware reading, independent
-of what anyone requested.
+card's joules of that sample and hands them to the requests running on the replica that holds that card, split evenly
+because one card answers several requests at once when the batch is full. Joules never cross cards: a busy replica of
+a pooled model does not pay for an idle sibling's card, two loaded models do not pay for each other, and a single
+replica spanning cards (a peer expert tier, a numbered vision sidecar) pays for every card it holds. A request's share
+rides its own status dict and settles into the totals, the request's row and `/metrics` with it; seconds with nothing
+running belong to no request, so an idle server attributes nothing. What a card drew in total, idle included, is its
+own figure: `energy_j` on each hardware reading, independent of what anyone requested.
 
 Attribution is a snapshot estimate, one sample at a time: the meter splits each sample's joules across the requests
 running when it sampled, so a request that finished entirely between two samples is charged nothing, and a share
@@ -62,18 +62,18 @@ class EnergyMeter:
         below; each carries its start's generation and the credit waits for the service's lock and checks it, so a
         share never lands on a request that did not run in the interval it pays for.
 
-        A card's joules go only to the requests of a model that holds that card (`Router.cards`): within one model any
-        of its requests may have drawn from any of its cards, so they share them; a card no model worked on spends
-        its joules for nobody."""
+        A card's joules go only to the requests running on a replica that holds that card (`card_indices`): in a
+        replica pool each replica draws from its own cards, so a busy replica is not charged for an idle sibling's,
+        and a card nothing ran on spends its joules for nobody."""
         sampler = getattr(self.router.shared, "telemetry", None)
         if sampler is None:
             return
         with sampler.lock:
             drawn = self.joules(sampler.now.get("gpus") or [])
-        running = []        # (its model's cards, its replica, its status, its generation) for every request at work
+        running = []        # (its replica's cards, its replica, its status, its generation) for every request at work
         for svc in self.router.services:
-            cards = self.router.cards(svc)
             for replica in self.router.replicas_for(svc):
+                cards = replica.card_indices()
                 with replica.status_lock:
                     running += [(cards, replica, st, st.get("energy_gen")) for st in replica.running_states()]
         for index, joules in drawn.items():

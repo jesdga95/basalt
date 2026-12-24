@@ -100,9 +100,6 @@ class FakeRouter:
     def replicas_for(self, service):
         return [service]
 
-    def cards(self, service):
-        return frozenset(getattr(service, "gpu_indices", None) or [getattr(service, "gpu_index", 0) or 0])
-
 
 class Split(unittest.TestCase):
     """A second of GPU energy goes to the requests the engine was working on, and nowhere else."""
@@ -181,6 +178,42 @@ class Split(unittest.TestCase):
             sampler.now["gpus"][1]["energy_j"] = 90.0       # what the idle neighbour's card drew
         m.tick()
         self.assertEqual(st["energy_j"], 40.0)
+
+    def test_a_pool_replica_pays_only_for_its_own_card(self):
+        """Two replicas of one model, one card each (gpu-mode pool): the busy replica is charged for the card it ran
+        on, not for the pool's other card, and the idle replica's draw belongs to nobody."""
+        first, second = self.service(), self.service()
+        first.gpu_indices, second.gpu_indices = [0], [1]          # as server.py names each replica's card
+        first.gpu_index, second.gpu_index = 0, 1
+        second.share_model_state(first)                           # a pool: one model's bookkeeping, two replicas
+        sampler = FakeSampler(0.0, (0, 1))
+        m = EnergyMeter(FakeRouter(first, sampler))
+        m.router.replicas_for = lambda svc: [first, second]       # both replicas of the one service
+        a = self.start(first)                                     # only the first replica works
+        m.tick()                                                  # baseline for both cards
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 20.0             # its card
+            sampler.now["gpus"][1]["energy_j"] = 90.0             # its idle sibling's
+        m.tick()
+        self.assertEqual(a["energy_j"], 20.0)
+
+    def test_each_pool_replica_takes_the_draw_of_its_own_card(self):
+        """The same pool with both replicas busy: each request pays for its own card's second, in the card's own
+        proportion, so the pair adds up to the two cards' draw and no more."""
+        first, second = self.service(), self.service()
+        first.gpu_indices, second.gpu_indices = [0], [1]
+        first.gpu_index, second.gpu_index = 0, 1
+        second.share_model_state(first)
+        sampler = FakeSampler(0.0, (0, 1))
+        m = EnergyMeter(FakeRouter(first, sampler))
+        m.router.replicas_for = lambda svc: [first, second]
+        a, b = self.start(first), self.start(second)
+        m.tick()                                                  # baseline
+        with sampler.lock:
+            sampler.now["gpus"][0]["energy_j"] = 20.0
+            sampler.now["gpus"][1]["energy_j"] = 110.0            # the second card ran a busier second
+        m.tick()
+        self.assertEqual((a["energy_j"], b["energy_j"]), (20.0, 110.0))
 
     def test_a_model_holding_two_cards_pays_for_both(self):
         """A model spanning cards (a peer expert tier) is charged every one of them, since any of its requests may
