@@ -848,19 +848,12 @@ void run_single_mxfp8_strips(const StqDenseMat& m, const uint8_t* a_codes, const
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: weight strip pool too small");
     const int total = (int) m.rows;
     // One strip's exact bytes: its codes, then its per-32-K scales, each region 256-byte aligned.
+    // Reusing one slot keeps the dequantized MXFP8 strip L2-resident across rounds on the single stream.
     const size_t codes_max = align256((size_t) strip_max * (size_t) m.K);
-    const size_t strip_bytes = codes_max + align256((size_t) strip_max * (size_t) (m.K >> 5));
-    // Two disjoint halves let a later strip's dequantization land away from the strip whose GEMM may still be
-    // reading; used only when both halves fit, so strip_max never shrinks and the pool never grows.
-    const size_t pool_step = align256(strip_bytes);
-    const bool ping_pong = w_pool_bytes >= 2u * strip_bytes;
-    if (ping_pong && (size_t) 2 * pool_step > w_pool_bytes)
-        throw std::runtime_error("stq_prompt_mxfp8: ping-pong weight strip pool bounds");
-    for (int si = 0, r0 = 0; r0 < total; r0 += strip_max, ++si) {
+    uint8_t* w_codes = w_pool;
+    uint8_t* w_scales = w_pool + codes_max;
+    for (int r0 = 0; r0 < total; r0 += strip_max) {
         const int strip = std::min(strip_max, total - r0);
-        uint8_t* slot_pool = ping_pong ? w_pool + (size_t) (si & 1) * pool_step : w_pool;
-        uint8_t* w_codes = slot_pool;
-        uint8_t* w_scales = slot_pool + codes_max;
         launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, 0, 1, st);
         launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, (int) m.K, M, r0, strip, 1, 0, M, st);
     }
@@ -894,18 +887,12 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
     const bool fused = gate.rate_n == up.rate_n;
     const int F = (int) gate.rows;
     const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
-    const size_t strip_bytes = codes_max + align256((size_t) n_mat * (size_t) strip_max * (size_t) (K >> 5));
-    const size_t pool_step = align256(strip_bytes);
-    const bool ping_pong = w_pool_bytes >= 2u * strip_bytes;
-    if (ping_pong && (size_t) 2 * pool_step > w_pool_bytes)
-        throw std::runtime_error("stq_prompt_mxfp8: ping-pong gate/up strip pool bounds");
-    for (int si = 0, f0 = 0; f0 < F; f0 += strip_max, ++si) {
+    uint8_t* w_codes = w_pool;
+    uint8_t* w_scales = w_pool + codes_max;
+    for (int f0 = 0; f0 < F; f0 += strip_max) {
         const int strip = std::min(strip_max, F - f0);
         float* g_out = sc.u_gu;
         float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
-        uint8_t* slot_pool = ping_pong ? w_pool + (size_t) (si & 1) * pool_step : w_pool;
-        uint8_t* w_codes = slot_pool;
-        uint8_t* w_scales = slot_pool + codes_max;
         if (n_mat == 2) {
             if (fused) {
                 launch_dequant(gate, &up, w_codes, w_scales, f0, strip, 0, 2, st);

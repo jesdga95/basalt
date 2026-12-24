@@ -5,8 +5,8 @@
 //   - blocking row-invariance & chunk-split gate: exact 32-bit identity across M = 1, 16, 17, 64, 128, 129, 513, 2048
 //     and across 2048 vs (500 + 1548) chunk splits
 //   - fused stripped gate+up+SwiGLU+down prompt MLP parity and M-invariance
-//   - untied mixed-rate gate/up MLP (one fused n_mat = 2 GEMM over multi-strip ping-pong slots) at both GEMM
-//     tile paths, and a small-pool run whose strips stay single-buffered
+//   - untied mixed-rate gate/up MLP (one fused n_mat = 2 GEMM across strips) at both GEMM tile paths,
+//     and a small-pool run exercising the n_mat = 2 -> 1 fallback
 //   - optional --bench microbenchmark (M = 64, 512, 2048, TFLOP/s)
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -284,11 +284,11 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
 }
 
 // Untied mixed-rate gate/up (gate.rate_n != up.rate_n): the two dequantizations fill the two halves of one
-// n_mat = 2 strip and a single fused GEMM follows, over several strips (so the ping-pong slots alternate) at
-// both GEMM tile paths: M <= kTmMinRows takes the 128x128 tiles, M > kTmMinRows the TMA 128x256 tiles.
+// n_mat = 2 strip and a single fused GEMM follows across strips at both GEMM tile paths: M <= kTmMinRows takes
+// the 128x128 tiles, M > kTmMinRows the TMA 128x256 tiles.
 void test_mixed_rate_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, const char* tag, double tol) {
     mg::stq_set_prompt_mode(mg::StqPromptMode::Mxfp8All);
-    constexpr int E = 512, F = 4608;   // F > kStripRows: several strips, the ping-pong slots alternate
+    constexpr int E = 512, F = 4608;   // F > kStripRows: exercises multiple strips across both GEMM paths
     struct Case {
         const char* name;
         int gate_n, up_n, down_n;
@@ -356,12 +356,9 @@ void test_mixed_rate_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, const 
     }
 }
 
-// A gate/up weight pool below two strips' bytes stays single-buffered: the strips reuse one buffer across
-// their rounds and the run is still correct (no error, parity against the reference).
+// A small gate/up weight pool (128-row strip of two matrices) stays valid and matches the f64 reference.
 void test_small_pool_mlp(cudaStream_t st, const char* tag, double tol) {
     mg::stq_set_prompt_mode(mg::StqPromptMode::Mxfp8All);
-    // Carved for 128 rows at E = F = 512: after the activations, the gate/up weight pool holds a single
-    // 128-row strip of two matrices -- below 2 * strip_bytes -- so the ping-pong cannot engage.
     constexpr int E = 512, F = 512, M = 128;
     const size_t sc_bytes = mg::stq_prompt_scratch_bytes(M, E, F);
     void* sc_buf = nullptr;
