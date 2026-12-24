@@ -144,6 +144,20 @@ basalt_embed_manifest(first_token_timing_test)
 basalt_cpu_test(NAME first_token_timing_test COMMAND first_token_timing_test)
 set_tests_properties(first_token_timing_test PROPERTIES TIMEOUT 30)
 
+add_executable(serving_session_test tests/program/serving_session_test.cpp tests/program/serving_session_edges.cpp
+    tests/program/serving_session_lifetime.cpp)
+target_include_directories(serving_session_test PRIVATE src ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(serving_session_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(serving_session_test)
+basalt_cpu_test(NAME serving_session_test COMMAND serving_session_test)
+set_tests_properties(serving_session_test PROPERTIES TIMEOUT 120)
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME serving_prompt_protocol_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/serving_prompt_protocol_test.py
+                          $<TARGET_FILE:serving_session_test>)
+  set_tests_properties(serving_prompt_protocol_test PROPERTIES TIMEOUT 30)
+endif()
+
 # the engine log helper: the line each level renders (CPU only)
 add_executable(log_test tests/core/log_test.cpp)
 target_include_directories(log_test PRIVATE include)
@@ -521,6 +535,8 @@ add_executable(grammar_tests
   tests/program/grammar_guard_test.cpp
   tests/program/grammar_guard_forms_test.cpp
   tests/program/grammar_guard_drafts_test.cpp
+  tests/program/grammar_guard_calls_test.cpp
+  tests/program/grammar_guard_replies_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
   tests/program/grammar_schema_pattern_test.cpp
@@ -533,6 +549,7 @@ add_executable(grammar_tests
   tests/program/grammar_llama_schema_cases_b.cpp
   tests/program/grammar_llama_schema_cases_c.cpp)
 target_include_directories(grammar_tests PRIVATE src/program/grammar)
+target_compile_definitions(grammar_tests PRIVATE BASALT_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)

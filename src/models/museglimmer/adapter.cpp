@@ -46,11 +46,15 @@ public:
         f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
+        f.text_never = {"</atemp", "</atemi", "</atemf"};   // </atemparameter> and the like: the closing tag without its colon
         f.trigger = "<atem:function_calls>";
+        f.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
         f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
+        f.call_note = " constrain=";
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.

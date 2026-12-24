@@ -83,27 +83,52 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
     std::fflush(stdout);
 }
 
-void Runtime::prompt_command(const std::string& cmd) {
+void Runtime::prompt_free_input(const std::string& cmd) {
     const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
-    if (cmd.rfind("PFREE ", 0) == 0) {
+    {
         std::lock_guard<std::mutex> lk(gent_mu);
         const auto it = prompts.find(handle);
-        // A read that gave way waits in its slot for the request holding `partial_owner`. Once that prompt is freed the
-        // request has gone, unless it holds the same prompt again under a new handle (after a wait for KV room) and
-        // the read waits for that one. Else the part read stays as the slot's idle conversation, for the pool to take.
+        uint64_t replacement = 0;
+        if (it != prompts.end()) {
+            const auto again = std::find_if(prompts.begin(), prompts.end(), [&](const auto& p) {
+                return p.first != handle && p.second.media == it->second.media && p.second.ids == it->second.ids;
+            });
+            if (again != prompts.end()) replacement = again->first;
+            prompts.erase(it);
+        }
+        if (handle != 0) freed_partial_owners_.emplace_back(handle, replacement);
+    }
+    std::lock_guard<std::mutex> lk(in_mu);
+    in_cv.notify_one();
+}
+
+void Runtime::drain_partial_releases() {
+    std::vector<std::pair<uint64_t, uint64_t>> released;
+    {
+        std::lock_guard<std::mutex> lk(gent_mu);
+        if (freed_partial_owners_.empty()) return;
+        released.swap(freed_partial_owners_);
+    }
+    // A read that gave way waits in its slot for the request holding `partial_owner`. Once that prompt is freed the
+    // request has gone, unless it holds the same prompt again under a new handle (after a wait for KV room) and
+    // the read waits for that one. Else the part read stays as the slot's idle conversation, for the pool to take.
+    for (const auto& [handle, replacement] : released) {
         for (BSlot& sl : bs) {
             if (!sl.partial || sl.partial_owner == 0 || sl.partial_owner != handle) continue;
-            auto again = prompts.end();
-            if (it != prompts.end())
-                again = std::find_if(prompts.begin(), prompts.end(), [&](const auto& p) {
-                    return p.first != handle && p.second.media == it->second.media && p.second.ids == it->second.ids;
-                });
-            if (again != prompts.end()) sl.partial_owner = again->first;
+            if (replacement != 0) sl.partial_owner = replacement;
             else sl.end_partial();
         }
-        if (it != prompts.end()) prompts.erase(it);
+    }
+}
+
+void Runtime::prompt_command(const std::string& cmd) {
+    if (cmd.rfind("PFREE ", 0) == 0) {
+        prompt_free_input(cmd);
+        drain_partial_releases();
         return;
     }
+    drain_partial_releases();
+    const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
     HeldPrompt p;
     {
         std::lock_guard<std::mutex> lk(gent_mu);
@@ -119,6 +144,53 @@ void Runtime::prompt_command(const std::string& cmd) {
     for (const SlotMeet& m : slot_meets(p.ids, p.media))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held) +
                  (m.turn ? ":turn" : "");
+    std::printf("%s\n", reply.c_str());
+    std::fflush(stdout);
+}
+
+void Runtime::prompt_heads(const std::string& cmd) {
+    std::istringstream input(cmd);
+    std::string name, own_word, others, extra;
+    input >> name >> own_word >> others;
+    auto number = [](const std::string& word, uint64_t& value) {
+        if (word.empty() || word.find_first_not_of("0123456789") != std::string::npos) return false;
+        char* end = nullptr;
+        errno = 0;
+        value = std::strtoull(word.c_str(), &end, 10);
+        return errno == 0 && end == word.c_str() + word.size() && value != 0;
+    };
+    uint64_t handle = 0;
+    std::vector<uint64_t> candidates;
+    bool valid = name == "PHEAD" && number(own_word, handle) && !(input >> extra);
+    for (size_t at = 0; valid && at < others.size();) {
+        const size_t comma = others.find(',', at);
+        uint64_t candidate = 0;
+        valid = number(others.substr(at, comma == std::string::npos ? comma : comma - at), candidate) &&
+                candidates.size() < prompts_cap();
+        if (!valid) break;
+        candidates.push_back(candidate);
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+        if (at == others.size()) valid = false;
+    }
+    if (!valid) {
+        std::printf("PHEAD ERR bad request: expected a prompt handle and a bounded list of handles\n");
+        std::fflush(stdout);
+        return;
+    }
+    std::string reply = "PHEAD " + std::to_string(handle);
+    {
+        std::lock_guard<std::mutex> lock(gent_mu);
+        const auto own = prompts.find(handle);
+        for (const uint64_t candidate : candidates) {
+            const auto other = prompts.find(candidate);
+            int64_t shared = 0;
+            if (own != prompts.end() && other != prompts.end() && handle != candidate)
+                shared = shared_start(own->second.ids.data(), (int64_t) own->second.ids.size(),
+                                      other->second.ids.data(), (int64_t) other->second.ids.size());
+            reply += " " + std::to_string(candidate) + ":" + std::to_string(shared);
+        }
+    }
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);
 }

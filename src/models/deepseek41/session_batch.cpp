@@ -63,6 +63,9 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& e
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) {
+    batch_cells_.clear();
+    for (int i = 0; i < v.n; ++i)
+        batch_cells_.emplace_back(static_cast<Session*>(v.ss[i]), v.reqs[i].pos + v.reqs[i].n_tokens);
     const size_t n = (size_t) g_.n_embd;
     ToCard c0(*this, 0);   // the rows feed layer 0, which the first card runs: with a split they ride its stream
     const cudaStream_t st = split_ ? stream_ : (cudaStream_t) v.stream;
@@ -168,6 +171,9 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 // where the engine is served.
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     const bool ok = synced == cudaSuccess;
+    if (ok)
+        for (const auto& [session, end] : batch_cells_) session->kv_valid_ = end;
+    batch_cells_.clear();
     set_card(0);
     return ok;
 }
@@ -204,7 +210,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     }
     hist_.resize((size_t) pos);
     hist_.insert(hist_.end(), tokens, tokens + T);
-    kv_valid_ = (int64_t) hist_.size();
+    kv_valid_ = std::min(kv_valid_, pos);
     if (!m_.pack().engram.layers.empty() && from < T) {
         engram_issue(tokens + from, T - from, pos + from, from, 1, true);
         engram_issue(tokens + from, T - from, pos + from, from, 1, false);
