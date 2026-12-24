@@ -888,7 +888,7 @@ static int bench_stq_w16_w18() {
     std::vector<cpu::Exl3Act> acts((size_t) kNT);
     const cpu::Exl3Act* ap[kNT];
     for (int t = 0; t < kNT; ++t) {
-        cpu::stq_prep(cpu::Exl3Isa::avx2, x.data() + (size_t) t * BH, suh.data(), BH, acts[(size_t) t]);
+        cpu::stq_prep(cpu::Exl3Isa::scalar, x.data() + (size_t) t * BH, suh.data(), BH, acts[(size_t) t]);
         ap[t] = &acts[(size_t) t];
     }
     std::printf("bench PAIR1 rows W16 vs W18 (%dx%d, median of 15 runs, GB/s of trellis weights)\n", BH, BF);

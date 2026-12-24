@@ -96,8 +96,7 @@ int vnni_bit_exact_check() {
     return failures;
 }
 
-// Direct SIMD PAIR1 rows check for every W16/W18 rate: AVX2, AVX2-VNNI and AVX-512 against scalar, bit for bit.
-// (NEON is reached through stq_rows in the ISA parity loop on Arm builds.)
+// Prepare one scalar input and compare every available SIMD implementation bit for bit.
 int simd_direct_check() {
     int failures = 0;
     constexpr int NIN = 256, NOUT = 256, kNT = 2;
@@ -109,7 +108,7 @@ int simd_direct_check() {
     cpu::Exl3Act act[kNT];
     const cpu::Exl3Act* ap[kNT];
     for (int t = 0; t < kNT; ++t) {
-        cpu::stq_prep(cpu::Exl3Isa::avx2, x.data() + (size_t) t * H, suh.data(), NIN, act[t]);
+        cpu::stq_prep(cpu::Exl3Isa::scalar, x.data() + (size_t) t * H, suh.data(), NIN, act[t]);
         ap[t] = &act[t];
     }
     for (const int window : {16, 18}) {
@@ -136,6 +135,8 @@ int simd_direct_check() {
             if (cpu::exl3_isa_ok(cpu::Exl3Isa::avx2)) {
                 cpu::exl3_detail::stq_rows_avx2(n, w.data(), NIN, ap, kNT, gp, 0, NOUT, window);
                 cmp("avx2");
+            }
+            if (cpu::cpu_avxvnni_ok()) {
                 cpu::exl3_detail::stq_rows_avx2_vnni(n, w.data(), NIN, ap, kNT, gp, 0, NOUT, window);
                 cmp("avx2-vnni");
             }
@@ -143,9 +144,13 @@ int simd_direct_check() {
                 cpu::exl3_detail::stq_rows_avx512(n, w.data(), NIN, ap, kNT, gp, 0, NOUT, window);
                 cmp("avx512");
             }
+            if (cpu::exl3_isa_ok(cpu::Exl3Isa::neon)) {
+                cpu::stq_rows(cpu::Exl3Isa::neon, type, w.data(), NIN, ap, kNT, gp, 0, NOUT);
+                cmp("neon");
+            }
         }
     }
-    std::printf("direct SIMD PAIR1 rows bit-exact vs scalar (21 W16 + 11 W18 rates, AVX2/VNNI/AVX-512): %s\n",
+    std::printf("direct SIMD PAIR1 rows bit-exact vs scalar (25 W16 + 11 W18 rates): %s\n",
                 failures ? "FAIL" : "ok");
     return failures;
 }
