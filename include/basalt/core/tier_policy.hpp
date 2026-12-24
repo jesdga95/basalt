@@ -113,31 +113,96 @@ inline bool evict_policy_from_name(const char* text, EvictPolicy& out) {
 
 /// The service of one window of routed lookups, by source: the main card's VRAM, the second card(s), the RAM tier and
 /// the pack file. It is the tier's hits_, peer_hits_, ram_hits_ and file_hits_ over the window; every routed lookup is
-/// served by exactly one of them, so lookups() is the window's routed expert count.
+/// served by exactly one of them, so lookups() is the window's routed expert count. The bytes of the served experts
+/// are counted beside the hits: a v8 layer sizes every expert of its own, so bytes weigh a source's share where hits
+/// alone would treat a big and a small expert as equal.
 struct EvictWindow {
     uint64_t main = 0;   ///< served by the main card's VRAM
     uint64_t peer = 0;   ///< served by a second card
     uint64_t ram = 0;    ///< served from the pinned RAM tier
     uint64_t file = 0;   ///< read from the pack file
+    uint64_t peer_bytes = 0, ram_bytes = 0, file_bytes = 0;   ///< bytes of those served experts
     uint64_t lookups() const { return main + peer + ram + file; }
 };
 
-/// The fetch cost of each source in units of one second-card fetch, the start defaults for our hardware: a main card
-/// hit costs nothing (the expert sits where the GPU computes it), a peer fetch is one PCIe copy, a RAM read one host
-/// read of the same bytes and a file read one SSD read. They are named so the measurements (bus shares, read
-/// timings) can replace them; nothing here is fitted.
+/// The fallback fetch cost of each source in units of one second-card fetch: a main card hit costs nothing (the
+/// expert sits where the GPU computes it), a peer fetch is one PCIe copy, a RAM read one host read of the same bytes
+/// and a file read one SSD read. They apply only to a source no measurement covers yet (EvictCosts): the measured
+/// price replaces them as soon as a transfer of that source has been timed.
 inline constexpr double kEvictCostPeer = 1.0;
 inline constexpr double kEvictCostRam = 2.0;
 inline constexpr double kEvictCostFile = 10.0;
 
-/// One window's fetch cost, and per routed lookup: the score the policy choice compares (lower is better; it folds
-/// the hit rate and the per-source cost into one number, a main card hit being free).
+/// Placeholder until measurement: the nanoseconds one fallback weight unit stands for, so an unmeasured source and a
+/// measured one can share one window's cost. While every source is unmeasured only the weights' ratio matters and
+/// this value cancels; it never picks between them.
+inline constexpr double kFallbackNsPerWeight = 1000.0;
+
+/// One source's measured transfer cost: moving averages of nanoseconds per byte and per transfer over the samples a
+/// tier feeds where a transfer's duration already occurs (a file read batch, a peer refill wait, a CPU batch join).
+/// Unmeasured until the first sample with bytes and time.
+struct TransferCost {
+    static constexpr double kAlpha = 0.125;   ///< weight of the newest sample
+    uint64_t samples = 0, bytes = 0, ns = 0;
+    double ns_per_byte = 0.0, ns_per_transfer = 0.0;
+    void add(uint64_t b, uint64_t t) {
+        if (b == 0 || t == 0) return;
+        ++samples;
+        bytes += b;
+        ns += t;
+        const double pb = (double) t / (double) b, pt = (double) t;
+        ns_per_byte = samples == 1 ? pb : ns_per_byte + kAlpha * (pb - ns_per_byte);
+        ns_per_transfer = samples == 1 ? pt : ns_per_transfer + kAlpha * (pt - ns_per_transfer);
+    }
+    bool measured() const { return samples > 0; }
+};
+
+/// The CBO's cost model: what each source's transfers measured, and whether the cards reach each other.
+struct EvictCosts {
+    TransferCost peer, ram, file;
+    /// The main card reaches the second card device to device (CUDA peer access). Without it the
+    /// second card's copies cross pinned host memory (PeerExperts queues its expert copies as
+    /// H2D/D2H between pinned host memory and the slot), so a peer fetch never costs less than
+    /// the RAM path for the same bytes.
+    bool peer_p2p = true;
+
+    /// The fallback price of one hit from a source (nanoseconds).
+    static double fallback_per_hit(double weight) { return weight * kFallbackNsPerWeight; }
+    double ram_per_hit() const { return ram.measured() ? ram.ns_per_transfer : fallback_per_hit(kEvictCostRam); }
+    double file_per_hit() const { return file.measured() ? file.ns_per_transfer : fallback_per_hit(kEvictCostFile); }
+    double peer_per_hit() const { return peer.measured() ? peer.ns_per_transfer : fallback_per_hit(kEvictCostPeer); }
+
+    /// The cost of `hits` served lookups of one source: bytes times the measured ns per byte, else hits times the
+    /// per-transfer price (measured or fallback).
+    static double source_cost(const TransferCost& c, double fallback, uint64_t hits, uint64_t bytes) {
+        if (c.measured() && bytes > 0) return (double) bytes * c.ns_per_byte;
+        if (c.measured()) return (double) hits * c.ns_per_transfer;
+        return (double) hits * fallback;
+    }
+    double window_cost(const EvictWindow& w) const {
+        double peer_cost = source_cost(peer, fallback_per_hit(kEvictCostPeer), w.peer, w.peer_bytes);
+        if (!peer_p2p) {   // the peer path goes through host memory: it cannot be cheaper than the RAM path
+            const double ram_path = source_cost(ram, fallback_per_hit(kEvictCostRam), w.peer, w.peer_bytes);
+            if (ram_path > peer_cost) peer_cost = ram_path;
+        }
+        return peer_cost + source_cost(ram, fallback_per_hit(kEvictCostRam), w.ram, w.ram_bytes) +
+               source_cost(file, fallback_per_hit(kEvictCostFile), w.file, w.file_bytes);
+    }
+    double window_cost_per_lookup(const EvictWindow& w) const {
+        return w.lookups() == 0 ? 0.0 : window_cost(w) / (double) w.lookups();
+    }
+};
+
+/// One window's fetch cost, and per routed lookup, with the fallback weights alone (no measurement): the score the
+/// policy choice compared before it learned the sources' prices.
 inline double evict_cost(const EvictWindow& w) {
     return (double) w.peer * kEvictCostPeer + (double) w.ram * kEvictCostRam + (double) w.file * kEvictCostFile;
 }
 inline double evict_cost_per_lookup(const EvictWindow& w) {
     return w.lookups() == 0 ? 0.0 : evict_cost(w) / (double) w.lookups();
 }
+inline double evict_cost(const EvictWindow& w, const EvictCosts& c) { return c.window_cost(w); }
+inline double evict_cost_per_lookup(const EvictWindow& w, const EvictCosts& c) { return c.window_cost_per_lookup(w); }
 
 /// The sliding window of one policy's measured scores: the last kEvictSamples windows it ran, each with the window
 /// index it ran at. A sample older than kEvictHorizon windows is not compared: the workload may have changed.
@@ -188,6 +253,40 @@ inline constexpr int kEvictWarmup = 1;
 /// Routed expert lookups in one scored window (the tier closes a window when it served this many).
 inline constexpr uint64_t kEvictWindowLookups = 32768;
 
+/// The rows a window counts as decode: a decode step's rows (one token, a verify window, a batch of requests) stay
+/// at or below this, a prompt chunk goes above it. The tier's CPU share takes at most kMaxRows (64) rows of one
+/// window, so 64 is also the widest row set it books in one go. Placeholder until a model names its phase: the
+/// row count is the only signal the tier gets, so a prompt chunk no wider than this is counted as decode.
+inline constexpr uint64_t kEvictDecodeRows = 64;
+
+/// The two phases' windows: the decode window the policy is scored on, and the prompt window counted apart (a
+/// prompt streams every expert and says nothing about which victim policy fits decode).
+struct EvictPhaseWindows {
+    EvictWindow decode, prompt;
+    bool prompt_phase = false;
+    uint64_t prompt_lookups = 0;   ///< prompt lookups seen so far, for the report (never scored)
+
+    /// Starts a window of `n_tokens` rows; the previous prompt window's lookups add to the report's count.
+    void begin(uint64_t n_tokens) {
+        prompt_lookups += prompt.lookups();
+        prompt = {};
+        prompt_phase = n_tokens > kEvictDecodeRows;
+    }
+    /// The window the current phase counts into.
+    EvictWindow& active() { return prompt_phase ? prompt : decode; }
+    /// Every prompt lookup so far, the open window's included.
+    uint64_t prompt_seen() const { return prompt_lookups + prompt.lookups(); }
+    /// Takes the decode window when it reached kEvictWindowLookups: true and `out` filled then.
+    bool take_full(EvictWindow& out) {
+        if (decode.lookups() < kEvictWindowLookups) return false;
+        out = decode;
+        decode = {};
+        return true;
+    }
+    /// Discards a partial decode window (a phase change: too small and too mixed to compare).
+    void drop_partial() { decode = {}; }
+};
+
 /// Whether `challenger` clearly beats `incumbent` at `window`: both have kEvictMinSamples fresh samples and the
 /// challenger's mean is kEvictLead (relative) below the incumbent's.
 inline bool evict_clearly_better(const EvictStats& challenger, const EvictStats& incumbent, uint64_t window) {
@@ -211,14 +310,17 @@ public:
         : cold_(cold_start), incumbent_(cold_start), running_(cold_start) {}
 
     /// Folds one finished window, served by current(), and returns the policy of the next window.
-    EvictPolicy observe(const EvictWindow& w) {
+    /// The fallback weights alone score it (no measured source price yet).
+    EvictPolicy observe(const EvictWindow& w) { return observe(w, EvictCosts{}); }
+    /// The same with the measured price of each source: the window is scored by EvictCosts::window_cost.
+    EvictPolicy observe(const EvictWindow& w, const EvictCosts& costs) {
         if (w.lookups() == 0) return running_;   // nothing served: no evidence
         const uint64_t now = window_++;
         if (mode_ == Mode::Warmup || mode_ == Mode::ProbeWarmup) {
             if (--left_ <= 0) mode_ = mode_ == Mode::Warmup ? Mode::Run : Mode::Probe;
             return running_;
         }
-        stats_[index(running_)].add(now, evict_cost_per_lookup(w));
+        stats_[index(running_)].add(now, evict_cost_per_lookup(w, costs));
         if (mode_ == Mode::Probe) {
             last_probe_ = now;
             probed_ = true;

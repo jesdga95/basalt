@@ -135,6 +135,89 @@ int main() {
         }
     }
 
+    // measured transfer costs: the moving averages per source, the fallback until one is measured, and the peer
+    // link's floor
+    {
+        TransferCost c;
+        CHECK(!c.measured() && c.samples == 0);
+        c.add(1000, 5000);   // 5 ns/byte, 5000 ns per transfer
+        CHECK(c.measured() && c.samples == 1 && c.bytes == 1000 && c.ns == 5000);
+        CHECK(std::abs(c.ns_per_byte - 5.0) < 1e-12 && std::abs(c.ns_per_transfer - 5000.0) < 1e-12);
+        c.add(1000, 1000);   // 1 ns/byte: the newest sample moves the mean by kAlpha only
+        CHECK(std::abs(c.ns_per_byte - (5.0 + TransferCost::kAlpha * (1.0 - 5.0))) < 1e-12);
+        CHECK(std::abs(c.ns_per_transfer - (5000.0 + TransferCost::kAlpha * (1000.0 - 5000.0))) < 1e-12);
+        c.add(0, 100);      // no bytes: not a sample
+        c.add(100, 0);      // no time: not a sample
+        CHECK(c.samples == 2);
+
+        // cold start: nothing measured, the old weights alone in the named placeholder unit
+        const EvictCosts cold;
+        CHECK(cold.peer_p2p);   // the header's default matches the old weights; the tier sets it from CUDA
+        for (const EvictWindow& w : {EvictWindow{10, 0, 0, 0}, EvictWindow{3, 4, 5, 6}, EvictWindow{0, 0, 0, 7}}) {
+            CHECK(std::abs(cold.window_cost(w) - kFallbackNsPerWeight * evict_cost(w)) < 1e-9);
+            CHECK(std::abs(cold.window_cost_per_lookup(w) - kFallbackNsPerWeight * evict_cost_per_lookup(w)) < 1e-9);
+        }
+
+        // measured: a slow peer (TB-like) and a fast RAM tier price the same bytes apart
+        EvictCosts m;
+        m.peer.add(1u << 20, 10u << 20);   // 10 ns/byte
+        m.ram.add(1u << 20, 1u << 20);     // 1 ns/byte
+        m.file.add(1u << 20, 20u << 20);   // 20 ns/byte
+        EvictWindow pw;
+        pw.peer = 100;
+        pw.peer_bytes = 1u << 20;
+        EvictWindow rw;
+        rw.ram = 100;
+        rw.ram_bytes = 1u << 20;
+        CHECK(std::abs(m.window_cost(pw) - (double) (10u << 20)) < 1e-6);
+        CHECK(std::abs(m.window_cost(rw) - (double) (1u << 20)) < 1e-6);
+        CHECK(m.window_cost(pw) > m.window_cost(rw));   // the score prefers the RAM-served window
+        CHECK(m.window_cost_per_lookup(pw) > m.window_cost_per_lookup(rw));
+        EvictChooser mc(EvictPolicy::Freq);
+        CHECK(mc.observe(pw, m) == EvictPolicy::Freq);   // one window never flips the choice
+
+        // no P2P: the peer path crosses host memory, so it is never cheaper than the RAM path for its bytes
+        EvictCosts np;
+        np.peer.add(1u << 20, 1u << 20);   // an optimistically cheap peer measurement
+        np.ram.add(1u << 20, 8u << 20);    // 8 ns/byte
+        np.peer_p2p = false;
+        CHECK(std::abs(np.window_cost(pw) - (double) (8u << 20)) < 1e-6);   // floored at the RAM path
+        np.peer_p2p = true;
+        CHECK(std::abs(np.window_cost(pw) - (double) (1u << 20)) < 1e-6);  // P2P: its own measurement
+    }
+
+    // phase separation and the fixed window cap: prompt lookups are counted apart, the decode window closes at
+    // exactly kEvictWindowLookups
+    {
+        EvictPhaseWindows w;
+        w.begin(1);   // a decode step
+        CHECK(!w.prompt_phase);
+        w.active().ram += 5;
+        CHECK(w.decode.ram == 5 && w.prompt.lookups() == 0);
+        w.begin(512);   // a prompt chunk: counted apart, never in the scored window
+        CHECK(w.prompt_phase);
+        CHECK(w.decode.ram == 5);   // kept until it closes or is dropped
+        w.active().file += 7;
+        CHECK(w.prompt.file == 7 && w.decode.file == 0);
+        CHECK(w.prompt_seen() == 7);   // the open prompt window counts in the report too
+        w.begin(1);   // decode resumes; the prompt's lookups stay for the report
+        CHECK(!w.prompt_phase && w.prompt_lookups == 7 && w.prompt_seen() == 7);
+        w.drop_partial();
+        CHECK(w.decode.lookups() == 0);
+
+        w.begin(1);
+        EvictWindow out;
+        CHECK(!w.take_full(out));
+        w.active().main = kEvictWindowLookups - 1;
+        CHECK(!w.take_full(out));
+        w.active().main = kEvictWindowLookups;
+        CHECK(w.take_full(out) && out.lookups() == kEvictWindowLookups);
+        CHECK(w.decode.lookups() == 0);
+        w.begin(1000);   // a prompt window never closes the decode one
+        w.active().file = kEvictWindowLookups;
+        CHECK(!w.take_full(out));
+    }
+
     // freq vs lru on synthetic streams, with the engine's decay: every half_life tokens the counts halve
     {
         constexpr int n_expert = 16, slots = 4, half_life = 64, win = 100;
