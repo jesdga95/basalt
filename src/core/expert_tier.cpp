@@ -368,7 +368,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // reads, so only the layers count)
         core::FileCache cache;
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        if (!ram_given) {
+        // A resident budget caps the RAM tier, but need not leave enough room for the cache.
+        if (s_.diag_tier_ram < 0 && (!unified || !ram_given)) {
             const uint64_t ram_avail = ram_avail_for(usable, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, main_homes), plan_extra, true,
@@ -679,8 +680,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
         // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
         // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
-        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
-        // user's to choose, and the reads stay cached and concurrent.
+        // the RAM guard then holds or stops them), so they go around it. With an explicit tier the reads stay
+        // cached and concurrent.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);

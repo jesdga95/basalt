@@ -34,7 +34,7 @@ void PeerExperts::set_capacity(int64_t) {}
 uint64_t PeerExperts::device_overhead_bytes(int64_t, int64_t) { return 0; }
 }  // namespace basalt::core
 
-// The single-card dry run must never enter the tensor-mode path.
+// The single-card and peer dry runs must never enter the tensor-mode path.
 namespace basalt::kernels {
 bool mx_screen_supported(int) noexcept { std::abort(); }
 size_t mx_screen_bytes(int, int64_t) { std::abort(); }
@@ -86,18 +86,25 @@ int main() {
     ask.context = 32768;
     ask.kv = "fp8";
     int failures = 0;
-    const auto check = [&](uint64_t budget, int ram, int gpu, int cache = 0) {
+    const auto check = [&](uint64_t budget, int ram, int gpu, int cache = 0, int peer = 0) {
         ask.req.resident_budget = budget;
         ask.req.expert_cache = cache;
         ask.host_available = available;
         basalt::model::MemoryPlan p;
         basalt::models::mistral5::plan_memory(ask, p);
-        if (p.reason.empty() && p.why.empty() && p.cards.size() == 1 && p.cards[0].experts == gpu * layers &&
-            p.host.expert_bytes == ram * unit && p.host.experts == (experts - gpu) * layers) return;
-        std::fprintf(stderr, "budget %llu cache %d: got %llu RAM bytes and %lld card slots, wanted %llu and %d. %s %s\n",
+        // A spill here needs the 4 GiB floor (two full layers are smaller). Count the spare and its pins too.
+        const uint64_t pinned = p.host.expert_bytes + unit;
+        const uint64_t used = basalt::core::plan_reserve(basalt::platform::ram_reserve()) + pinned +
+                              basalt::core::pin_tracking_bytes(pinned);
+        const bool cache_fits = ram + gpu + peer >= experts || used + basalt::core::kMinFileCacheBytes <= available;
+        if (p.reason.empty() && p.why.empty() && p.cards.size() == (peer ? 2u : 1u) && p.cards[0].experts == gpu * layers &&
+            (!peer || p.cards[1].experts == peer * layers) && p.host.expert_bytes == ram * unit &&
+            p.host.experts == (experts - gpu - peer) * layers && cache_fits) return;
+        std::fprintf(stderr, "budget %llu cache %d: got %llu RAM bytes and %lld/%lld card slots, wanted %llu and %d/%d. %s%s %s\n",
                      (unsigned long long) budget, cache, (unsigned long long) p.host.expert_bytes,
-                     p.cards.empty() ? -1LL : (long long) p.cards[0].experts, (unsigned long long) (ram * unit),
-                     gpu * layers, p.reason.c_str(), p.why.c_str());
+                     p.cards.empty() ? -1LL : (long long) p.cards[0].experts,
+                     p.cards.size() < 2 ? 0LL : (long long) p.cards[1].experts, (unsigned long long) (ram * unit),
+                     gpu * layers, peer * layers, cache_fits ? "" : "cache floor lost. ", p.reason.c_str(), p.why.c_str());
         ++failures;
     };
     // The card holds 143 copies per layer or 86 homes. One byte short of full RAM coverage switches to homes.
@@ -111,9 +118,20 @@ int main() {
     check(0, experts, 16, 448);
     check(30 * GiB, 344, 16, 448);
 
-    // Live RAM after both reserves, pin tracking and one spare. Only automatic placement keeps the file-cache floor.
+    // Keep the file cache beside both reserves, pin tracking and one spare, even with a large cap.
     available = 12 * GiB;
     check(0, 43, 86);
-    check(30 * GiB, 88, 86);
+    check(GiB, 11, 86);
+    check(4 * GiB, 43, 86);   // 45 slots fit the cap alone
+    check(30 * GiB, 43, 86);
+
+    // A second card holds another 86 experts per layer. The resident cap still applies to the remaining experts.
+    ask.req.gpus.mode = basalt::program::GpuMode::Peer;
+    ask.req.gpus.cards = {{0, {}, 0, "main", 14 * GiB}, {1, {}, 1, "peer", 8 * GiB}};
+    ask.req.peer_reserve_mib = 512;
+    ask.cards.push_back({1, 1, 8 * GiB, 8 * GiB});
+    check(0, 43, 86, 0, 86);
+    check(GiB, 11, 86, 0, 86);
+    check(4 * GiB, 43, 86, 0, 86);
     return failures ? 1 : 0;
 }
