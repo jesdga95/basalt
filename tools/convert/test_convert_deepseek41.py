@@ -1,7 +1,9 @@
 """A tiny synthetic deepseek41 GGUF converted end to end: sections, meta, expert layout and the Engram section."""
 import contextlib
+import hashlib
 import io
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
+import convert_job  # noqa: E402
 import convert_splice  # noqa: E402
 import model_file  # noqa: E402
 import verify_pack  # noqa: E402
@@ -662,6 +665,32 @@ class DSparkValidationTest(unittest.TestCase):
         self.draft.write_bytes(next(g.chunks()))
         return GGUFFile(self.draft)
 
+    def test_preflight_reads_the_header_fingerprint_and_digest_from_one_open(self):
+        header = self.write_header()
+        payload = bytes(range(256))
+        original = self.draft.read_bytes() + payload
+        self.draft.write_bytes(original)
+        edge = 64
+        target = {"tokenizer.ggml.tokens": TOKENS}
+        with (patch.object(Path, "open", autospec=True, side_effect=Path.open) as open_file,
+              patch.object(deepseek41, "check_dspark_tensors") as validate,
+              patch.object(convert_job, "FINGERPRINT_BYTES", edge)):
+            record, digest = convert_splice.dspark_source(self.draft, target)
+        open_file.assert_called_once_with(self.draft, "rb")
+        validate.assert_called_once()
+        parsed, target_kv = validate.call_args.args
+        self.assertEqual(parsed.metadata, header.metadata)
+        self.assertEqual(parsed.tensors, header.tensors)
+        self.assertEqual(target_kv, target)
+        self.assertEqual(validate.call_args.kwargs, {"available": len(payload)})
+        self.assertEqual(record, {
+            "path": self.draft.name,
+            "size": len(original),
+            "fingerprint_sha256_first_last_64mib_and_size": hashlib.sha256(
+                original[:edge] + original[-edge:] + struct.pack("<Q", len(original))).hexdigest(),
+        })
+        self.assertEqual(digest, hashlib.sha256(original).digest())
+
     def test_accepts_mxfp4_iq2_and_per_stage_mixed_formats(self):
         for types in (("MXFP4",) * 3, ("IQ2_XXS",) * 3, ("MXFP4", "IQ2_XXS", "MXFP4")):
             with self.subTest(types=types):
@@ -803,6 +832,22 @@ class DSparkValidationTest(unittest.TestCase):
         self.draft.write_bytes(head)
         with self.assertRaisesRegex(ConvertError, "duplicate GGUF metadata key dflash.block_count"):
             check_dspark(self.draft)
+
+    def test_gguf_metadata_array_length_boundary(self):
+        key = b"test.array"
+        prefix = struct.pack("<4sIQQQ", b"GGUF", 3, 0, 1, len(key)) + key + struct.pack("<II", 9, 0)
+        limit = 1 << 24
+
+        class ArrayHeader(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell() == len(prefix) + 8:
+                    raise EOFError("reading array payload")
+                return super().read(size)
+
+        with self.assertRaisesRegex(EOFError, "reading array payload"):
+            GGUFFile(self.draft, stream=ArrayHeader(prefix + struct.pack("<Q", limit)))
+        with self.assertRaisesRegex(ValueError, "implausible array length"):
+            GGUFFile(self.draft, stream=ArrayHeader(prefix + struct.pack("<Q", limit + 1)))
 
 
 if __name__ == "__main__":
