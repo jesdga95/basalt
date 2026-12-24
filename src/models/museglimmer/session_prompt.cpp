@@ -47,7 +47,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
                 staged = next > 0;
                 if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
             } catch (const std::exception& e) {
@@ -178,7 +178,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         try {
             if (m_.tensor()) tensor_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
-            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }

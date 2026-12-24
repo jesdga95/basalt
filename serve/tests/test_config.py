@@ -17,7 +17,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
     CONFIG_VERSION,
-    ENGINE_VALUE_FORMS,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
     SAMPLING_KEYS,
@@ -131,14 +130,14 @@ class ConfigFile(unittest.TestCase):
     def test_bench_takes_only_engine_settings_and_gpu_selection(self):
         path = conf({"server": {"port": 9000, "open": True},
                      "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
-                                "resident-experts": True, "control-vector-layer-range": [3, 9]},
+                                "resident-experts": True, "peer-reserve-mib": [300, 900]},
                      "models": [{"model": "my pack.basalt", "alias": "demo", "seed": 7, "vision": "cpu",
                                  "max-running": 2, "kv-pool": "full", "resident-experts": False, "kv": "fp16"}]})
-        flags = {"--control-vector-layer-range", "--kv", "--max-running", "--kv-pool"}
+        flags = {"--peer-reserve-mib", "--kv", "--max-running", "--kv-pool"}
         with mock.patch("serve.config.engine_flags_of", return_value=flags):
             self.assertEqual(bench_args(path, "basalt"),
                              ["--model", str(Path(path).parent / "my pack.basalt"), "--gpu", "0,1", "--gpu-mode",
-                              "split", "--gpu-share", "3,1", "--control-vector-layer-range", "3", "9",
+                              "split", "--gpu-share", "3,1", "--peer-reserve-mib", "300,900",
                               "--kv", "fp16", "--max-running", "2", "--kv-pool", "full"])
 
     def test_bench_requires_a_working_flag_check(self):
@@ -382,14 +381,7 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [entry], "engine": {"model": "x"}}, "in a model entry"),
                          ({"models": [entry], "engine": {"spec": None}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"spec": ""}}, "expected a string or number"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": []}}, "must be a list \\[start, end\\], got \\[\\]"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": "4 44"}},
-                          'control-vector-layer-range must be a list \\[start, end\\], got "4 44"'),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": [4]}}, "must be a list"),
                          ({"models": [entry], "engine": {"kv": ["int8", "x"]}}, 'kv takes one value, got \\["int8", "x"\\]'),
-                         ({"models": [entry, {"model": "b", "control-vector-layer-range": 4}]}, "must be a list"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": [4, [44]]}}, "expected a string or number"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": [4, True]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"kv": {"a": 1}}}, "expected a string or number"),
                          ({"models": [entry], "engine": []}, "must be an object")):
             with self.assertRaisesRegex(ValueError, msg, msg=str(obj)):
@@ -415,11 +407,10 @@ class ConfigFile(unittest.TestCase):
                                                 "build left out"):
             check_engine_flags(["--kv-resident", "40960"], known, "x")
 
-    def test_list_values_become_words(self):
+    def test_values_become_words(self):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
-            "control-vector-layer-range": [4, 44], "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
-        self.assertEqual(engine, ["--control-vector-layer-range", "4", "44", "--kv", "int8", "--resident-experts",
-                                  "--rate", "0.5"])
+            "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
+        self.assertEqual(engine, ["--kv", "int8", "--resident-experts", "--rate", "0.5"])
 
 
 class Precedence(unittest.TestCase):
@@ -472,14 +463,6 @@ class Precedence(unittest.TestCase):
         self.assertEqual(file_words, ["--on"])
         self.assertEqual(cli_words, ["--resident-experts"])
 
-    def test_cli_passes_a_two_value_flag_as_typed(self):
-        _, _, _, cli_words = parse(["--control-vector-layer-range", "4", "44", "--resident-experts"])
-        self.assertEqual(cli_words, ["--control-vector-layer-range", "4", "44", "--resident-experts"])
-        _, _, file_words, cli_words = parse(["--control-vector-layer-range", "1", "2"],
-                                            {"engine": {"control-vector-layer-range": [4, 44]}})
-        self.assertEqual(file_words + cli_words, ["--control-vector-layer-range", "4", "44",
-                                                  "--control-vector-layer-range", "1", "2"])
-
     def test_negative_value_words(self):
         _, _, _, cli_words = parse(["--vram-reserve-mib", "-1", "--x=-2"])
         self.assertEqual(cli_words, ["--vram-reserve-mib", "-1", "--x", "-2"])
@@ -515,10 +498,10 @@ class Precedence(unittest.TestCase):
 
     def test_startup_items(self):
         self.assertEqual(start_items(["--max-context", "32768", "--resident-experts", "--kv", "int8",
-                                      "--control-vector-layer-range", "4", "44", "--pool-workers", "8",
+                                      "--pool-workers", "8",
                                       "--vram-reserve-mib", "500", "--conversation-cache-disk-mib", "32768"],
                                      ["--spec", "7", "--pool-workers", "12"]),
-                         ["ctx=32768", "resident-experts", "kv=int8", "control-vector-layer-range=4,44", "reserve=500MiB",
+                         ["ctx=32768", "resident-experts", "kv=int8", "reserve=500MiB",
                           "disk-cache=32768MiB", "spec=7", "pool=12"])
         self.assertEqual(start_items([], [], grammar=(False, "cli")), ["grammar=off"])
         self.assertEqual(start_items([], []), [])
@@ -803,7 +786,7 @@ class EveryOption(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=flag):
                     load_config_file(conf({"engine": {flag: 1}}), build_parser())
                 continue
-            if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
+            if flag == "--adapter":   # a form of its own (test_adapters.py)
                 continue
             cli = [flag, "5"] if takes_value else [flag]
             cfgv = 5 if takes_value else True

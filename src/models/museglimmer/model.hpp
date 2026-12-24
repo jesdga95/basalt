@@ -4,6 +4,7 @@
 // blocks (Pack::mx8), the MLP's gate and up stacked.
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -96,6 +97,9 @@ public:
     }
 
     const Pack& pack() const { return pack_; }
+    /// The adapters served beside the weights; null: none.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
+    const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l, int rank = 0) const { return rank == 0 ? layers_[(size_t) l] : tensor_layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
@@ -196,6 +200,8 @@ private:
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;
+    adapter::Bank bank_;
+    float* ones_ = nullptr;
     uint64_t weight_bytes_ = 0;
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
