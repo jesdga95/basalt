@@ -26,13 +26,32 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
+  This also applies when automatic placement moves work to temporary GPU copies during a reply.
+  Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
+- **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
+  Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
+  scored exactly, with the whole head's bits; the other rows keep their approximate logits. The margin is measured, not
+  a proven bound: `mx_vhead_parity` finds no row of the true top 64 left out. With pinned experts, one card gave the whole
+  head's tokens in eight requests of 250 (greedy, seeded with four `top_k` settings, a JSON schema). Log probabilities,
+  grammar redraws, copied logits and one-card batch windows read the whole head, so the scores below do too.
+  On one card a `min_p` list with no `top_k` and no `top_p` reads the two stages as well: the rows within 7 logits of the best,
+  which hold every token a `min_p` of 0.001 keeps, are scored exactly with a margin of 12: on
+  synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
+  tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
-  itself reads the FP8 key and value rows.
+  itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
+  queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
+  Each query scores every visible key and keeps a prefix of the score order, breaking ties by position.
+  A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
+- **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
+  `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
+  If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries
+  the whole window with the original logits and draw counters.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
@@ -70,6 +89,34 @@ scales) is the format the model was trained in.
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
 
+## Tensor mode
+
+`--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each layer between two cards and sums the halves:
+
+- **Decode sums:** over P2P each card rounds its FP32 partial to BF16 the same way and the two are added card 0's first,
+  so both cards hold the same bits after every sum; over the host link the partials cross in FP32 and add card 0's first.
+  The halves split each product's dot products in another order than one card's kernels, so a few elements land one BF16 ulp
+  apart from a one-card run, and later layers carry that as any reordering would.
+- **Experts:** each routed expert is computed whole on the card or the CPU that holds it (the same q8_1 up activations and,
+  on an AVX2 or AVX-512 host with column-major sparse `W_down`, direct FP32 down accumulation as on one card), so which experts sit
+  where changes the rounding as it does on one card.
+- **Prompt:** chunks of 64 rows or more scan the DeltaProduct state in BF16 on the tensor cores, 16 rows at a time (about
+  3e-3 relative state error against FP64, where one card's FP32 scan is within 1e-6); smaller chunks and strip tails under
+  64 rows fall back to the FP32 scalar scan. Over P2P the residual is split by rows: each card adds its own FP32 partial to
+  the other's 8-bit (block-32) partial, one rounding per update; over the host link the partials cross in BF16. The latent
+  scatter-add of the routed experts uses FP32 atomics, so two runs of the same prompt can differ below 2e-6 while both cards
+  stay bitwise the same within a run.
+- **Drafting:** greedy output is the same with drafting on or off; `mistral5_tp2_parity` checks `--spec 4` against
+  `--spec 0` token for token, including a full 32-row verify window, and one card against two on the logits.
+
+Scored on the full 417-conversation suite (`--gpu 0,1 --gpu-mode tensor --kv fp8 --spec 0`, 491,059 assistant rows,
+`--quality-max-context 34000`): mean KLD **0.006056 ± 0.000162**, top-1 agreement **97.29 ± 0.06%**, PPL ratio
+**1.005346 ± 0.000207** (within 0.2σ of one card's 0.00601 ± 0.00016). On the 21-conversation `--smoke` subset (26,133 rows),
+`--kv int8 --spec 0` scores KLD **0.004800 ± 0.000390** (top-1 97.44 ± 0.23%, PPL ratio 1.003986 ± 0.000701) in tensor mode
+and **0.004842 ± 0.000395** (top-1 97.39 ± 0.21%) on one card; one-card `--kv fp8 --spec 0` with column-major sparse `W_down`
+scores **0.005252 ± 0.000405** (top-1 97.35 ± 0.20%) against **0.005370 ± 0.000414** (top-1 97.32 ± 0.25%) with q8_1 CPU down
+activations.
+
 ### AVX2 CPU experts
 
 On a Core Ultra 9 285K and one RTX 5090 at 475 W, the same 417 conversations were scored with 5,600 GPU expert
@@ -84,6 +131,26 @@ top 256 and 2,000 conversation bootstrap resamples. Each ± is one standard erro
 The paired changes were −0.000020 ± 0.000022 KLD and +0.015 ± 0.020 percentage points of top-1 agreement.
 The scorer bounds missing reference IDs by the last logged probability on each row. The column-major layout also
 changes the GPU decode and prompt kernels, so these scores cover the complete layout change.
+
+### Sparse column-major `W_down` for VRAM homes
+
+With fixed mixed homes (`150` VRAM / `362` RAM per layer, `--diag-tier-frozen`, FP8 KV, `--spec 0`, RTX 5090 at 475 W,
+CUDA 13.3, 417 conversations / 491,059 scored assistant rows against `ref_mistral5_nano_assistant.safetensors`,
+2,000 conversation bootstrap resamples), permuting the VRAM homes to the column-major layout lets them use
+`mxfp4_down_sparse.cuh` instead of the row-major dense kernel:
+
+| Metric | Row-major dense (`main`) | Column-major sparse (VRAM homes) | Paired delta |
+| --- | ---: | ---: | ---: |
+| Mean KLD | 0.00599909 ± 0.00015932 | 0.00600937 ± 0.00015746 | +0.00001028 ± 0.00002352 |
+| Top-1 agreement | 97.32089% ± 0.05968% | 97.30582% ± 0.05940% | −0.01507 ± 0.01874 pp |
+| PPL / BF16 | 1.005266 ± 0.000186 | 1.005458 ± 0.000200 | +0.01909 ± 0.01061% relative |
+
+KLD and top-1 match within noise; relative PPL increases by about 1.8 standard errors. Because
+`mxfp4_down_sparse.cuh` accumulates full 32-element blocks in `int32` across contiguous group order (while the dense
+kernel reduces 16-element half-blocks in lane-interleaved order), this is not bitwise equivalent and greedy output can
+diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` RAM / `150` copies matched all 747
+tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
+prose `5.813 → 4.362`.
 
 ## Reproduce
 

@@ -21,7 +21,8 @@ void reclaim(CardRoom& r, uint64_t bytes) {
 }
 
 bool MemoryPlan::fits_full() const {
-    if (!why.empty()) return false;
+    // A peer can hold copies of experts on another card while others still run on the CPU.
+    if (!why.empty() || host.experts > 0) return false;
     int64_t held = 0;
     for (const CardMemory& c : cards) held += c.experts_full;
     return held >= experts_total;
@@ -84,25 +85,35 @@ TierFit plan_tier(const TierAsk& a) {
     avail_hm.cgroup_available = a.cgroup_available;
     avail_hm.cgroup_limit = a.cgroup_limit;
     avail_hm.available = avail_hm.pinnable = std::min(a.host_available, a.cgroup_available);
+    const uint64_t plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve;
     const uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
+    platform::HostMemory phys_hm = avail_hm;   // the same room without the commit bound, for the file cache's keep
+    if (a.host_physical > a.host_available) phys_hm.host_available = phys_hm.host_pinnable = a.host_physical;
+    phys_hm.available = phys_hm.pinnable = std::min(phys_hm.host_available, a.cgroup_available);
+    const uint64_t usable_phys = platform::ram_usable(phys_hm, a.ram_reserve, true);
     uint64_t tier_extra = 0;
+    const bool ram_given = a.resident_budget > 0;
     const auto ram_slots = [&] {
-        const uint64_t places = core::ram_tier_room(usable, tier_extra, true) / f.one_each_ram;
-        return (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
+        if (a.diag_tier_ram >= 0) return std::min(a.diag_tier_ram, a.n_expert);
+        const uint64_t places = core::ram_tier_room(usable, plan_extra + tier_extra, true) / f.one_each_ram;
+        const int available = (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
+        return ram_given ? (int) core::policy::slots_beside(a.resident_budget, 0, f.one_each_ram, available) : available;
     };
     platform::HostMemory total_hm;
     total_hm.host_available = total_hm.host_pinnable = a.host_total;
     total_hm.cgroup_available = a.cgroup_limit;
     total_hm.cgroup_limit = a.cgroup_limit;
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
-    const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers);
+    const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
-    const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    const int ram_cap = a.diag_tier_ram >= 0 ? a.diag_tier_ram
+                        : ram_given          ? -1
+                                             : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
-    if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
+    if (h.file > 0 && a.diag_tier_ram < 0) {   // size beside the file cache before applying the resident cap
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
-        tier_extra = core::file_cache_keep(usable, 0, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
+        tier_extra = core::file_cache_keep(usable, usable_phys, plan_extra, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
         h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     }
     f.room = main_homes;

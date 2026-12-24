@@ -1,6 +1,8 @@
 // src/models/qwen4exp/kernels/dec_moe_host.cuh - the decode MoE tail's launchers, on dec_moe.cuh and dec_moe_kernels.cuh (one TU: dec_moe.cu).
 #pragma once
 
+#include <atomic>
+
 namespace basalt::kernels {
 
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
@@ -115,13 +117,12 @@ __global__ void dm_mix_publish_kernel(const uint4* __restrict__ xq, int n16, con
     for (int i = threadIdx.x; i < x16; i += blockDim.x) x_m[i] = x[i];
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        *(volatile uint32_t*) seq_m = word;
+        doorbell_store_release(seq_m, word);
     }
 }
 
 __global__ void dm_mix_wait_kernel(const volatile uint32_t* done_m, uint32_t ring) {
-    while (*done_m < ring) spin_pause();
+    while (doorbell_load_relaxed(const_cast<const uint32_t*>(done_m)) < ring) spin_pause();
     __threadfence_system();
 }
 
@@ -137,7 +138,7 @@ void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, 
 
 __global__ void dm_mix_combine_kernel(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count) {
     if (threadIdx.x == 0)
-        while (*done_m < ring) spin_pause();
+        while (doorbell_load_relaxed(const_cast<const uint32_t*>(done_m)) < ring) spin_pause();
     __syncthreads();
     __threadfence_system();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) out[i] += __ldcv(part_m + i);
@@ -223,16 +224,21 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
     return s;
 }
 
-size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
+size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff, bool exl) {
     // two rows buffers (the warm-up alternates them): q8_1 rows, or f16 rows (the bigger) for the tile kernels
-    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + dec_moe_xh_bytes(n_embd) +
-           sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxRows * kDmPredExperts * sizeof(float) +
-           kDmCap * sizeof(unsigned long long) + dec_moe_xh_bytes(n_embd) + 256;
+    size_t b = (size_t) kDmCap * n_ff * 2 * sizeof(float) + dec_moe_xh_bytes(n_embd) +
+               sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxRows * kDmPredExperts * sizeof(float) +
+               kDmCap * sizeof(unsigned long long) + dec_moe_xh_bytes(n_embd) + 256;
+    if (exl)   // the EXL3/STQ activation rows and multi-stage scratch past the second row buffer
+        b += 256 + (size_t) kVerifyDmMaxRows * (size_t) n_embd * sizeof(float) +
+             exl3_expert_scratch_bytes(kDmCap, n_embd, n_ff);
+    return b;
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {
-    if (d == nullptr || d[0] == 0u) return "";
-    const uint32_t r = d[0];
+    if (!d) return "";
+    const uint32_t r = std::atomic_ref<const uint32_t>(d[0]).load(std::memory_order_acquire);
+    if (!r) return "";
     const char* why = r == 1u ? "a wait past the limit" : r == 2u ? "a group of more entries than tokens"
                     : r == 3u ? "released by the host" : "unknown";
     const char* where = d[5] == 1u ? "waiting for a group's gate/up items" : d[5] == 2u ? "at a grid barrier" : "planning";
@@ -283,11 +289,15 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 
 bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, has_peer)) return true;
-    // float-row layers: engine_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
-    return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
+    // float-row layers: engine_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them;
+    // CUDA0 reads them through the grouped kernels and the peer's EXL3 product reads the peer's entries (uniform layers: dm_init
+    // keeps mixed-rate layers on the host-planned tail).
+    (void) has_peer;
+    return f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 
-static const void* dm_peer_fn(bool q2, bool mix = false, bool tile = false) {
+static const void* dm_peer_fn(bool q2, bool mix = false, bool tile = false, bool exl = false) {
+    if (exl) return mix ? dm_peer_fn_x_m1() : dm_peer_fn_x_m0();
     if (tile) return mix ? dm_peer_fn_t_m1() : dm_peer_fn_t_m0();
     if (mix) return q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
     return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
@@ -307,9 +317,9 @@ bool dec_moe_peer_tile_ok() {
 
 size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd * 2; }
 
-int dec_moe_peer_blocks(bool q2, bool tile, bool mix) {
+int dec_moe_peer_blocks(bool q2, bool tile, bool mix, bool exl) {
     int dev = 0, sms = 0, coop = 0, per = 0;
-    const void* fn = dm_peer_fn(q2, mix, tile);   // the mixer split's kernel takes fewer blocks a multiprocessor
+    const void* fn = dm_peer_fn(q2, mix, tile, exl);   // the mixer split's kernel takes fewer blocks a multiprocessor
     if (tile && !dm_peer_tile_prepare(fn)) {
         cudaGetLastError();
         return 0;
@@ -324,13 +334,13 @@ int dec_moe_peer_blocks(bool q2, bool tile, bool mix) {
     return sms * per;
 }
 
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2, bool tile) {
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2, bool tile, bool exl) {
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
-    const void* fn = dm_peer_fn(q2, a.mixl != nullptr, tile);
+    const void* fn = dm_peer_fn(q2, a.mixl != nullptr, tile, exl);
     if (a.mixl != nullptr) {   // the mixer split's kernel holds fewer blocks a multiprocessor than the rings' one
-        const int cap = dec_moe_peer_blocks(q2, tile, true);
+        const int cap = dec_moe_peer_blocks(q2, tile, true, exl);
         if (cap > 0) blocks = std::min(blocks, cap);
     }
     if (tile && !dm_peer_tile_prepare(fn)) {

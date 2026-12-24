@@ -140,6 +140,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
     }
+    if (ss_->adapter >= 0) {   // the window's rows, and the segment they are to an adapted recurrence
+        std::fill_n(h_ad_, T, ss_->adapter);
+        h_segf_[0] = SegRow{gdn_layer0(g, *ss_), 0, 0, T, T, 0, (int32_t) pos0, nullptr};
+    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) (h_flag_ + 8) = 0;
@@ -173,7 +177,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!tp_peer_->refresh_ar(err)) return false;
             if (!tp_peer_->capture(T, err) || !tp_peer_->capture_commit(T, err)) return false;
         }
-        set_head_keep(T <= basalt::kernels::TpSync::kHeadMaxT ? head_keep() : 0);
+        set_head_keep(T <= basalt::kernels::kQwenHeadKeepMaxT ? head_keep() : 0);
         if (!tp_peer_->run_begin(T, tokens, pos0, err)) {
             tp_peer_->release_gpu_waits(5000);
             return false;
@@ -233,11 +237,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
     { std::string pe; (void) ple_async_join(pe); }
+    // diag() treats the "verify window" prefix as current ring state. Until
+    // stage_inputs has run, the ring can still describe the preceding window.
+    progress_at("preparing verify inputs at position", pos0);
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || (T > solo_max_t(*ss_) && (T != series_rows_ || ss_->adapter >= 0))) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
         err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
@@ -255,6 +262,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
         }
     }
+    // Make room before refresh_ar selects the variant. The loan can move experts out of VRAM.
+    if (T == series_rows_ && !exec_[T] && !exec_nr_[T] && graph_room && !graph_room(kBatchGraphBytes, err)) return false;
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(T, err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -262,6 +271,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     decode_events().record(DecodeEvents::kRunEntry, cs_, 1);
     if (!staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
+    progress_at("verify window: staging work at position", pos0);
     const bool ple_on = ss.ple.ready() && ple_stage();
     static const bool ple_check = basalt::core::exp_flag("ple_dev", 0) == 2;   // both gathers, compared at the end
     const bool do_ple = ple_on && tp_rank_ != 1 && (ple_dev_ == nullptr || ple_check);   // the host's gather
@@ -298,7 +308,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // an async commit still running: the window's first node waits for it once the commit's begin kernel has run (the
     // device then knows the epoch); if that does not happen within moments, the window follows the commit on the device
-    if (!tail) order_after_commit(false);   // a host-planned window has no lazy node: the pending layers land here
+    // A host-planned window has no lazy node. A small graph also cannot claim the remaining
+    // work of a wider commit. In either case drain it on the commit stream before this window.
+    if (!tail || last_keep_ > std::max(solo_max_t(), T)) order_after_commit(false);
     else if (!finisher_on() || (commit_pending_ && !commit_begun()))
         order_after_commit(true);
     if (after != nullptr) cudaStreamWaitEvent(cs_, after, 0);   // behind another verifier's work on the same state
@@ -309,7 +321,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (tp_sync_ == nullptr) set_head_keep(head_keep());
+    // Match the recorded head. A wide series scores the whole vocabulary here, so it must
+    // neither launch the peer screen nor wait for a list from the ordinary split graph.
+    if (tp_sync_ == nullptr) set_head_keep(hs_two_ && T > solo_max_t() ? 0 : head_keep());
     if (!hs_launch(T, err)) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
@@ -325,7 +339,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    progress_at("verify window: launching graph at position", pos0);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);

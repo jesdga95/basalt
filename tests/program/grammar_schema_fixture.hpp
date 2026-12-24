@@ -49,4 +49,5 @@ void test_empty_invoke_close();
 void test_optional_after_undeclared();
 void test_unordered_nested_objects();
 void test_mixed_union_and_param_close_exclusion();
+void test_pattern_shorthand_classes();
 }  // namespace grammar_schema_test

@@ -1,15 +1,25 @@
 """The server's own routes: /props, the control bodies, the console's pages, logs and events, model lookups."""
 from __future__ import annotations
 
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
+from serve.config_edit import Conflict
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
+from serve.security import may_save, on_this_machine, own_page
+from serve.startup import RETRY_AFTER_S
 
 
+CONFIG_ROUTES = {
+    "/api/config/read": "the config can be read",
+    "/api/config/check": "a config can be checked",
+    "/api/config/merge": "a config edit can be merged",
+    "/api/config/save": "the config can be changed",
+}
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
@@ -19,6 +29,60 @@ def page_routes(router, shared):
     """The mixin over make_handler's router and shared."""
     class PageRoutes:
         """The Handler methods behind the console's own routes and the model lookups."""
+
+        def _health(self):
+            if router.registering and not router.services:
+                return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
+                                        "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
+            shown = router.shown()
+            load = shown.load_progress()
+            body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
+                    "images": shown.vision is not None, "api_key": bool(shared.api_key),
+                    "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                    "percent": load.get("percent") if load else None, "swap": router.swap_status(),
+                    **router.extra_fields()}
+            if shown.loading and getattr(shared, "health_loading_503", False):
+                # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
+                pct = body["percent"]
+                message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
+                    (load or {}).get("kind"), "loading the model's weights")
+                return self._json(503, {**body, "status": "loading",
+                                        "progress": pct / 100.0 if isinstance(pct, (int, float)) else None,
+                                        "message": message},
+                                  {"Retry-After": str(RETRY_AFTER_S)})
+            self._json(200, body)
+
+        def _status(self):
+            shown = router.shown()
+            with shown.status_lock:
+                s = dict(shown.status)
+                live = list(shown.live_reqs.values())
+                if live:                          # batch mode: self.status is a start-time copy;
+                    st = dict(live[-1][0])        # serve the newest request
+                    st.setdefault("started", shown.status.get("started"))
+                    s.update(st)
+                elif not s.get("busy"):           # no request running: a finished copy is stale
+                    s.update(phase=None, generated=0)
+                # the rate belongs to the service, as in metrics(): any running request decoding,
+                # though the one shown may still be reading its prompt
+                decoding = any(st.get("first_token") is not None for st, _ in live) or \
+                           (not live and s.get("first_token"))
+            now = time.time()
+            if s.get("busy"):
+                s["elapsed_s"] = round(now - s["started"], 1)
+                if decoding:
+                    s["tokens_per_s"] = round(shown._tok_s(), 1)
+                    s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
+            for k in ("started", "first_token"):
+                s.pop(k, None)
+            self._json(200, s)
+
+        def _v1_status(self):
+            status = router.shown().v1_status() if router.services else {"service": "basalt"}
+            startup = {"startup": router.registry.status()} if router.registry is not None else {}
+            build = router.build()
+            self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
+                             **router.extra_fields()})
 
         def _props(self):
             name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
@@ -174,7 +238,82 @@ def page_routes(router, shared):
             view = getattr(shared, "settings_view", None)
             if not view:
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
-            self._json(200, view)
+            editor = getattr(shared, "config_editor", None)
+            self._json(200, editor.view(view) if editor else view)
+
+        def _salty_change(self, path: str, req: dict) -> None:
+            """POST /api/salty/propose {target, changes or remove}: what a change to the config file would do, with nothing written.
+            POST /api/salty/save, the same and `revision`, makes it. 409 when the file is another one by now, with the change proposed again against it."""
+            editor = getattr(shared, "config_editor", None)
+            if editor is None:
+                return self._json(409, {"error": {"message": "this server's settings are not known"}})
+            save = path == "/api/salty/save"
+            if set(req) - {"target", "changes", "remove", *(["revision"] if save else [])}:
+                raise ValueError('send {"target": BLOCK, "changes": {KEY: VALUE}}, or {"target": BLOCK, "remove": true}')
+            target, changes, remove = req.get("target"), req.get("changes"), req.get("remove") or False
+            if not isinstance(remove, bool):
+                raise ValueError("remove: true or false")
+            if not own_page(self.headers):
+                return self._json(403, {"error": {"message": "the config can be changed only from the server's own page"}})
+            local = may_save(self.client_address, self.headers, shared.api_key, shared.host_names)
+            if not save:
+                return self._json(200, editor.propose(target, changes, local, remove))
+            if not local:
+                return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
+                                                             "browser on the server's own machine or its private network"}})
+            if router.registering:                       # the start still reads the file for its models
+                return self._json(503, {"error": {"message": "the server is still starting: save again in a moment"}})
+            try:
+                done = editor.save(target, changes, req.get("revision"), remove)
+            except Conflict as e:
+                try:
+                    again = {"proposal": editor.propose(target, changes, local, remove)}
+                except ValueError:                       # the change no longer fits the file
+                    again = {}
+                return self._json(409, {"error": {"message": str(e)}, **again})
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"the config file can't be written: {e.strerror or e}"}})
+            keys = ", ".join(c["key"] for c in done["changes"])
+            print(f"[server] {done['file']}: {keys} changed from the console, the file before is {done['backup']} "
+                  "(used at the next start)", flush=True)
+            self._json(200, done)
+
+        def _config_text(self, what: str, req: dict) -> None:
+            """The console's config editor, all POSTs of the server's own page: read {revision?} gives the file as text; check {text}
+            its problems by line, or {target, changes or remove} the text a change of Salty's makes; merge {base, text, picks?} an
+            edit put on the file as it is now, or with one of Salty's changes too; save {text, revision} writes it, 409 when the file is another one by now."""
+            editor = getattr(shared, "config_text", None)
+            if editor is None:
+                return self._json(409, {"error": {"message": "this server's settings are not known"}})
+            if not own_page(self.headers):
+                return self._json(403, {"error": {"message": "the config is shown only to the server's own page"}})
+            here = on_this_machine(self.client_address, self.headers)
+            local = may_save(self.client_address, self.headers, shared.api_key, shared.host_names)
+            if what == "read":
+                return self._json(200, editor.read(req.get("revision"), local))
+            if what == "check" and "target" in req:
+                return self._json(200, editor.preview(req["target"], req.get("changes"), req.get("remove") is True, local))
+            if what == "check":
+                return self._json(200, editor.check(req.get("text"), local, here))
+            if what == "merge":
+                change = (req["target"], req.get("changes"), req.get("remove") is True) if "target" in req else None
+                return self._json(200, editor.merge(req.get("base"), req.get("text"), req.get("picks"), local, change))
+            if what != "save":
+                return self._json(404, {"error": {"message": "not found"}})
+            if not local:
+                return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
+                                                             "browser on the server's own machine or its private network"}})
+            if router.registering:                       # the start still reads the file for its models
+                return self._json(503, {"error": {"message": "the server is still starting: save again in a moment"}})
+            try:
+                done = editor.save(req.get("text"), req.get("revision"), here)
+            except Conflict as e:
+                return self._json(409, {"error": {"message": str(e)}})
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"the config file can't be written: {e.strerror or e}"}})
+            print(f"[server] {done['file']}: edited in the console, the file before is {done['backup']} (used at the next start)",
+                  flush=True)
+            self._json(200, done)
 
         def _unsupported(self, family: str) -> None:
             """The 501 for an OpenAI family this server does not implement, naming what it does serve."""

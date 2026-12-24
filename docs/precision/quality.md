@@ -70,6 +70,10 @@ is the prompt read: a solo request reads a part of up to `--short-read` tokens t
 batched, and the two are different computations ([prefill](qwen38-flash-next.md#prefill)). The check therefore runs
 with `--short-read 0`.
 
+`--prompt-cache-every` adds stops inside a long message, and where a read is cut decides how it rounds. A read resumed at a stop
+gives the same rows as a fresh read with the same stops, not always the rows of one read whole; which stops a read gets depends on
+what was cached before it. Its measured cost: [Qwen4-35B-A3B](qwen4-35b-a3b.md#checkpoints-inside-a-message---prompt-cache-every).
+
 ## Wikitext KLD
 
 The KLD and PPL numbers in the model precision pages come from wikitext KLD: wikitext-2 against a llama.cpp KL-divergence base.

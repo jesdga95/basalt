@@ -13,6 +13,40 @@ using namespace basalt::model::pack_json;
 
 }  // namespace
 
+bool text_table(Pack& p, std::string& err) {
+    const Geometry& g = p.geo;
+    const TensorRef* embd = p.find("token_embd.weight");
+    p.mx8 = embd && embd->type == kTypeMxfp8;
+    if (!p.mx8) return true;
+    const int64_t E = g.n_embd, F = g.n_ff, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    const auto want = [&](const std::string& name, int64_t rows, int64_t K) {
+        const TensorRef* t = p.find(name + ".weight");
+        if (t && t->type == kTypeMxfp8 && K % 128 == 0 && rows % 16 == 0 && t->shape.size() == 2 && (int64_t) t->shape[0] == K &&
+            (int64_t) t->shape[1] == rows && t->bytes == mx8_bytes(rows, K))
+            return true;
+        err = "an 8-bit pack's " + name + ".weight" +
+              (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    };
+    if (!want("token_embd", g.vocab_rows(), E) || !want("output", g.vocab_rows(), E)) return false;
+    for (int l = 0; l < g.n_layers; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        if (!want(b + "attn_qgkv", 2 * qd + 2 * kd, E) || !want(b + "attn_output", E, qd) || !want(b + "ffn_gate_up", 2 * F, E) ||
+            !want(b + "ffn_down", E, F))
+            return false;
+    }
+    for (const auto& [name, t] : p.tensors) {   // the tower's (v.) and the drafter's (dflash.) tensors are an NVFP4 pack's
+        if (name.starts_with("v.") || name.starts_with("dflash.")) continue;
+        int n = 0;
+        if (name.ends_with(".scale") || name.ends_with(".input_scale") || name.find(".ffn_gate.") != std::string::npos ||
+            name.find(".ffn_up.") != std::string::npos || stq_pair_type(t.type, n)) {
+            err = "an 8-bit pack holds no " + name;
+            return false;
+        }
+    }
+    return true;
+}
+
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
@@ -155,6 +189,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
+    }
+    if (!text_table(p, err)) {
+        err = path + ": " + err;
+        return false;
     }
     if (p.has_stq) {
         const Json* sm = meta.get("stq");

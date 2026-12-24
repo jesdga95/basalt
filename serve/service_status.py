@@ -264,7 +264,10 @@ class ServiceStatus:
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "started": int(self.started_at), "totals": totals,
-                "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                # the configured tier sizes under the engine's reported figures: the panel shows a tier as off
+                # from the start, and the engine's CONV lines overwrite the figures when they arrive
+                "conversation": {**(getattr(self.engine, "conv_cfg", None) or {}),
+                                 **(getattr(self.engine, "conversation", None) or {})},
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 

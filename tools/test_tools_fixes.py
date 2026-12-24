@@ -306,6 +306,40 @@ class TestBatchIdentity(unittest.TestCase):
 
 
 class TestGreedyIdentity(unittest.TestCase):
+    def test_solo_completion_requires_a_matching_count_and_a_real_finish(self):
+        for records in (["DONE 0 2 0 0 error"], ["DONE 0 2 0 0 stop"], ["T 42", "DONE 1 2 0 0 cancel"],
+                        ["T 42", "DONE 2 2 0 0 length"], ["T 42", "DONE 1 2 0 0 length"], ["T 42", "DONE"],
+                        ["T 42", "DONE bad 2 0 0 stop"], ["T foo", "DONE 1 2 0 0 stop"]):
+            with self.subTest(records=records), tempfile.TemporaryDirectory() as td, mock.patch.object(gi.subprocess, 'Popen') as popen:
+                proc = popen.return_value
+                proc.stdout = io.StringIO('READY\n' + '\n'.join(records) + '\n')
+                proc.wait.return_value = 0
+                self.assertIsNone(gi.run('ref', 'mock', [], ['1,2'], 2, Path(td)))
+                engine = mock.Mock()
+                engine.read.side_effect = records
+                with self.assertRaises(RuntimeError):
+                    gi.Engine.gen(engine, '1,2', 2)
+
+    def test_solo_accepts_eos_and_effective_limit(self):
+        for records in (["T 42", "DONE 1 2 0 0 stop"], ["RESUME 0 2 1", "T 42", "DONE 1 2 0 0 length"]):
+            engine = mock.Mock()
+            engine.read.side_effect = records
+            self.assertEqual(gi.Engine.gen(engine, '1,2', 2), [42])
+
+    def test_failed_completions_are_not_greedy_identity(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gi.subprocess, 'Popen') as popen:
+            def start(*args, **kwargs):
+                proc = mock.Mock(stdout=io.StringIO('READY\n' + 'DONE 0 2 0 0 error\n' * len(gi.PROMPTS)))
+                proc.wait.return_value = 0
+                return proc
+            popen.side_effect = start
+            for name in gi.PROMPTS:
+                (Path(td) / (name + '.ids')).write_text('1,2')
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                result = gi.main(['a', 'b', '--model', 'mock', '--fixtures', td])
+            self.assertEqual(result, 2)
+            self.assertNotIn('GREEDY IDENTICAL', out.getvalue())
+
     def _make_pack(self, path: Path, arch: str) -> None:
         w = mf.ModelWriter(str(path))
         w.add_bytes("meta", json.dumps({"version": 2, "gguf_kv": {"general.architecture": arch}}).encode())
@@ -338,6 +372,35 @@ class TestGreedyIdentity(unittest.TestCase):
             self.assertNotIn("--short-read", got, arch)
             self.assertNotIn("--adapt-swaps", got, arch)
             self.assertEqual(got[got.index("--max-running") + 1], str(gi.SLOTS), arch)
+
+
+class TestChunkWindowAgreement(unittest.TestCase):
+    def test_chunk_relative_to_window(self):
+        import numpy as np
+        import chunk_window_agreement as cw
+
+        win = np.log([[0.9, 0.1]])
+        chunk = np.log([[0.5, 0.5]])
+        self.assertAlmostEqual(cw.kl(win, chunk)[0], 0.5108256238)
+        self.assertEqual(cw.kl(win, win)[0], 0.0)
+
+    def test_full_rows(self):
+        import chunk_window_agreement as cw
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", CW_KEEP_DIR=td), \
+                mock.patch.object(cw, "session") as session:
+            def score(*args):
+                Path(td, "chunk-window-win.bin").write_bytes(
+                    b"".join(struct.pack("=qiff", pos, 1, -1.0, -0.5) for pos in range(1, 66)))
+
+            session.side_effect = score
+            args = ("binary", "model", [1] * 67, 1, Path(td), "win", [])
+            rows = cw.score_stream(*args)
+            self.assertEqual(rows.shape, (64, 2))
+            self.assertEqual(rows[0, 1], -0.5)
+            session.side_effect = lambda *a: Path(td, "chunk-window-win.bin").touch()
+            with self.assertRaises(ValueError):
+                cw.score_stream(*args)
 
 
 class TestPplGate(unittest.TestCase):

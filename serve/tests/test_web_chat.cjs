@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
 const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
-  chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
+  chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatProposalText, chatCard, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
 const tight = s => s.replace(/>\s+</g, "><");
 const h = tight(chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```"));
@@ -40,7 +40,7 @@ assert.ok(r("- **b** item").includes("<li><strong>b</strong> item</li>"));
 const root = path.join(__dirname, "..", "..");
 assert.ok(!fs.existsSync(path.join(root, "serve", "web", "chat-primer.md")), "the static primer is gone");
 assert.ok(SALTY_PROMPT.length <= 1500 && /^You are Salty/.test(SALTY_PROMPT) && !/short for|Basalty/i.test(SALTY_PROMPT), `prompt is ${SALTY_PROMPT.length} chars`);
-assert.deepEqual(SALTY_TOOLS.map(t => t.function.name), ["live_state", "search_docs", "read_doc"]);
+assert.deepEqual(SALTY_TOOLS.map(t => t.function.name), ["live_state", "search_docs", "read_doc", "suggest_config"]);
 assert.ok(SALTY_TOOLS.every(t => t.type === "function" && t.function.parameters.type === "object"));
 assert.deepEqual(SALTY_TOOLS[2].function.parameters.required, ["path"]);
 const conv = [{ role: "user", content: "hi", extra: 1 }, { role: "assistant", content: "yo", reasoning: "r" }, { role: "user", content: "q" }];
@@ -134,7 +134,7 @@ const run = async (script, opts = {}) => {
   const msgs = [{ role: "user", content: "q" }], sent = [], ran = [], lasts = [];
   const out = await chatRun({ msgs, on: opts.on !== false, capText: "CAP", max: opts.max,
     stream: async (m, messages, last) => { sent.push(messages); lasts.push(!!last); const r = script(sent.length - 1, m); if (r.throw) throw r.throw; m.content += r.text || ""; return r; },
-    exec: async c => { ran.push(c.function.name); if (opts.abortIn) throw Object.assign(new Error("x"), { name: "AbortError" }); return `result of ${c.function.name}`; } });
+    exec: async c => { ran.push(c.function.name); if (opts.abortIn) throw Object.assign(new Error("x"), { name: "AbortError" }); return opts.result || `result of ${c.function.name}`; } });
   return { out, msgs, sent, ran, lasts };
 };
 let lp = await run(i => i === 0 ? { finish: "tool_calls", calls: [call("c1", "live_state", {}), call("c2", "search_docs", { query: "peer" })] } : { finish: "stop", text: "done" });
@@ -176,6 +176,66 @@ assert.match(chatLiveState("Live server state", { config_path: "/c/basalt.json",
   /^Live server state\n\nConfig file \/c\/basalt.json, as written:\n\{"version":2,"models":\[\{"model":"m","kv":"fp8"\}\]\}\n\nCommand line: --config \/c\/basalt.json$/);
 assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv", "int8"] }), 'S\n\nStarted without a config file.\n\nCommand line: --model "/m/a b.gguf" --kv int8');
 assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
+
+// a saved change is told apart from what the server runs with, and the model reads which keys it may suggest
+const edited = chatLiveState("S", { config: { models: [] }, config_on_disk: { models: [{ kv: "int8" }] }, command_line: [], packs: ["/m/A.basalt", "/m/B.basalt"] });
+assert.match(edited, /newer than the settings the server runs with\. After a restart it runs with:\n\{"models":\[\{"kv":"int8"\}\]\}/);
+assert.match(edited, /that the config does not use:\n\/m\/A\.basalt\n\/m\/B\.basalt$/);
+
+/* ---- a config change: what the model is told, and the card ---- */
+const prop = { target: "models[0]", block: "entry", name: "q<b>", file: "basalt_config.json", revision: "r1",
+  changes: [{ key: "gpu", from: 0, to: [0, 1] }, { key: "gpu-mode", from: null, to: "peer" }, { key: "spec", from: 4, to: null }], notes: [] };
+const told = chatProposalText(prop);
+assert.match(told, /^Not applied yet\. .*the entry of q<b>: gpu from 0 to \[0,1\], gpu-mode to "peer", remove spec\. Apply there opens it in the config editor, and nothing is written until they press Save/);
+assert.match(chatProposalText({ ...prop, paste: "remote", notes: [{ kind: "own", key: "kv", names: ["a", "b"] }, { kind: "command-line", key: "gpu" }] }),
+  /can't be applied from here \(this browser may not save\).*a, b set kv in their own entry.*--gpu on the server's command line wins/);
+const T = (k, p) => k.replace("chat.", "") + (p ? JSON.stringify(p) : "");
+const bar = html => html.slice(html.indexOf('class="cfb"')), code = html => (/<code>(.*?)<\/code>/s.exec(html) || [])[1];
+let cardHtml = chatCard({ p: prop, state: "open" }, 7, T);
+assert.equal(code(cardHtml), '<span class="rm">- &quot;gpu&quot;: 0</span><span class="ad">+ &quot;gpu&quot;: [0, 1]</span>'
+  + '<span class="ad">+ &quot;gpu-mode&quot;: &quot;peer&quot;</span><span class="rm">- &quot;spec&quot;: 4</span>', "one line for each value: old, new, added, removed");
+assert.match(cardHtml, /^<div class="cfg" role="group" title="cfgEntry[^"]*q&lt;b&gt;[^"]*" aria-label="cfgEntry[^"]*q&lt;b&gt;/, "the target is the card's name");
+assert.equal(bar(cardHtml).match(/<button/g).length, 1);
+assert.match(bar(cardHtml), /data-cs="7".*>cfgApply<\/button>/);
+assert.ok(!cardHtml.replace(/<div class="cfg"[^>]*>/, "").includes("q&lt;b&gt;") && !cardHtml.includes("cft"));
+assert.match(chatCard({ p: { ...prop, block: "engine" }, state: "open" }, 7, T), /aria-label="cfgEngine"/);
+assert.ok(code(chatCard({ p: { ...prop, changes: [{ key: "kv", from: "<i>", to: false }] }, state: "open" }, 7, T)).includes("&quot;&lt;i&gt;&quot;</span><span class=\"ad\">+ &quot;kv&quot;: false"));
+assert.match(bar(chatCard({ p: prop, state: "saving" }, 7, T)), /data-cs="7"[^>]* aria-disabled="true">/);
+const noted = { ...prop, notes: [{ kind: "own", key: "kv", names: ["a"] }, { kind: "command-line", key: "gpu" }] };
+const between = html => /<div class="cft">(.*?)<\/div>/.exec(html)[1];
+assert.match(between(chatCard({ p: noted, state: "open", changed: true, error: "<x>" }, 7, T)), /cfgOwn.*cfgCliWins.*cfgChanged.*class="er">cfgNotApplied.*&lt;x&gt;/);
+cardHtml = chatCard({ p: prop, state: "saved" }, 7, T);
+assert.ok(/cfgRestart<.*<svg.*<\/svg>cfgApplied</.test(bar(cardHtml)) && !/<button|cft/.test(cardHtml), cardHtml);
+assert.match(between(chatCard({ p: noted, state: "saved" }, 7, T)), /cfgOwn.*cfgCliWins/, "what keeps an applied change from working is still said");
+for (const [paste, key] of [["no-file", "cfgNoFile"], ["read-only", "cfgReadOnly"], ["remote", "cfgRemote"]]) {
+  cardHtml = chatCard({ p: { ...prop, paste, add: "A,\n<B>" }, state: "open" }, 7, T);
+  assert.ok(code(cardHtml) === "A,\n&lt;B&gt;" && between(cardHtml).includes(key) && between(cardHtml).includes("cfgRemove{&quot;keys&quot;:&quot;spec&quot;}"), cardHtml);
+  assert.ok(/data-copy.*monitor\.copy/.test(bar(cardHtml)) && !cardHtml.includes("data-cs"), "Copy in place of Apply");
+}
+assert.ok(!/<pre|<button|cfb/.test(chatCard({ p: { ...prop, paste: "read-only", add: "" }, state: "open" }, 7, T)), "only a key to remove: nothing to copy");
+// a model added or removed: its whole entry as new or old lines
+const entry = (op, a, b) => ({ ...prop, op, changes: [["model", "n.basalt"], ["alias", "<n>"]].map(([key, v]) => ({ key, from: a ? v : null, to: b ? v : null })) });
+cardHtml = chatCard({ p: entry("add", false, true), state: "open" }, 7, T);
+assert.equal(code(cardHtml), '<span class="ad">+ &quot;model&quot;: &quot;n.basalt&quot;</span><span class="ad">+ &quot;alias&quot;: &quot;&lt;n&gt;&quot;</span>');
+assert.match(cardHtml, /title="cfgAdd/);
+cardHtml = chatCard({ p: entry("remove", true, false), state: "open" }, 7, T);
+assert.ok(cardHtml.includes('title="cfgDrop') && code(cardHtml).startsWith('<span class="rm">- &quot;model&quot;') && !cardHtml.includes('"ad"'));
+cardHtml = chatCard({ p: { ...entry("remove", true, false), paste: "read-only", add: "" }, state: "open" }, 7, T);
+assert.ok(code(cardHtml).startsWith('<span class="rm">') && between(cardHtml).includes("cfgReadOnly") && !/cfgRemove|<button/.test(cardHtml), "by hand: the entry to take out");
+assert.match(chatProposalText(entry("add", false, true)), /in a card: a new entry for q<b>: model to "n\.basalt", alias to "<n>"\./);
+assert.match(chatProposalText(entry("remove", true, false)), /in a card: remove the entry of q<b>\./);
+// text in a page or a model's name can make the model call a tool, and no tool saves: only a press on the card does
+assert.deepEqual(SALTY_TOOLS.map(t => t.function.name).filter(n => /save|apply|write/.test(n)), []);
+assert.match(chatProposalText({ ...entry("add", false, true), pack: { gib: 180.5, cards: [{ index: 0, name: "RTX 5090", gib: 32 }] } }),
+  /The model file is 180\.5 GiB; the cards: 0 RTX 5090 \(32 GiB\)\. Warn the user if it is much larger/);
+assert.match(chatProposalText({ ...prop, pack: { gib: 3, cards: [] } }), /The model file is 3 GiB\. It takes/);
+assert.match(chatLiveState("S", { command_line: [], cards: [{ index: 0, name: "RTX 5090", gib: 32 }, { index: 1, name: "RTX 5060 Ti", gib: null }] }),
+  /^S\n\nCards a gpu setting can name, used or not: 0 RTX 5090 \(32 GiB\), 1 RTX 5060 Ti\n/);
+assert.match(SALTY_PROMPT, /API key: only on the command line, with --api-key or --api-key-file, never in the config file\. host, .* in the config file under "server", or on the command line/);
+// the loop keeps the card beside the tool's text, and only the text is sent
+lp = await run(i => i ? { finish: "stop", text: "ok" } : { finish: "tool_calls", calls: [call("c1", "suggest_config", {})] }, { result: { content: "told", card: { p: prop, state: "open" } } });
+assert.equal(lp.msgs[2].content, "told"); assert.equal(lp.msgs[2].card.state, "open");
+assert.deepEqual(lp.sent[1].at(-1), { role: "tool", tool_call_id: "c1", content: "told" });
 
 const BAD = /undefined|null|NaN|Infinity|\[object/;
 const state = { build: { version: "0.7.2", commit: "abc1234" }, engine: { model: "qwen4", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
@@ -365,6 +425,71 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     };
   }
 
+  // a suggested change in the drawer: Apply opens it in the config editor and posts nothing; the editor's Save (BTChat.apply)
+  // sends the change and the revision, never text; a conflict shows the new lines and waits
+  {
+    const msgs = () => [{ role: "user", content: "use both" }, { role: "assistant", content: "", tool_calls: [call("c1", "suggest_config", { target: "q" })] },
+      { role: "tool", tool_call_id: "c1", content: "told", card: { p: prop, state: "open" } }, { role: "assistant", content: "Here." }];
+    const settle = async h => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); return h.html().join(""); };
+    const boot = (answer, initialMsgs = msgs()) => {
+      const posts = [];
+      const h = bootChat({ initialMsgs, onFetch: async (url, o) => {
+        if (!o || o.method !== "POST") return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        posts.push([url, JSON.parse(o.body), o.headers["Content-Type"]]);
+        const [status, body] = answer(posts.length);
+        return { ok: status < 400, status, json: async () => body };
+      } });
+      const opened = [], msg = i => h.ctx.BTChat.state().msgs[i];
+      h.ctx.BTConfig = { open: m => opened.push(m), cards() {} };
+      h.ctx.BTChat.toggle(); h.flushRaf();
+      return { ...h, posts, opened, msg, saveIn: i => h.ctx.BTChat.apply(msg(i)) };
+    };
+    let h = boot(() => [200, { status: "saved", backup: "b.prev.json" }]), html = await settle(h);
+    assert.match(html, /<div class="cm a wc"><div class="bb">.*Here\.<\/p>\s*<div class="cfg"[^>]*title="Model: q&lt;b&gt;".*data-cs="2".*<\/div><\/div><\/div><\/div>$/s, "in the bubble, under the words");
+    h.click(["data-cs"], { cs: "2" }); await settle(h);
+    assert.deepEqual([h.opened.length, h.opened[0] === h.msg(2), h.posts.length, h.msg(2).card.state], [1, true, 0, "open"], "Apply opens the editor and writes nothing");
+    h.saveIn(2); h.saveIn(2);
+    html = await settle(h);
+    assert.deepEqual(h.posts, [["api/salty/save", { target: "models[0]", changes: { gpu: [0, 1], "gpu-mode": "peer", spec: null }, revision: "r1" }, "application/json"]], "two presses save once");
+    assert.ok(html.includes("Restart the server to use it.<") && html.includes("</svg>Applied<") && !html.includes("data-cs"), html);
+    assert.match(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).msgs[2].content, /^The user applied this change: .*after a restart.*b\.prev\.json/);
+
+    const newer = { ...prop, revision: "r2", changes: [{ key: "gpu", from: 1, to: [0, 1] }] };
+    h = boot(n => n === 1 ? [409, { error: { message: "changed" }, proposal: newer }] : [200, { backup: "b" }]);
+    h.saveIn(2); html = await settle(h);
+    assert.ok(html.includes("The file changed in the meantime") && html.includes("- &quot;gpu&quot;: 1<") && html.includes("data-cs"));
+    assert.equal(h.posts.length, 1, "a conflict never saves by itself");
+    h.saveIn(2); html = await settle(h);
+    assert.equal(h.posts[1][1].revision, "r2"); assert.ok(html.includes("</svg>Applied<") && !html.includes("in the meantime"));
+
+    // removing a model sends the removal, not its keys
+    const gone = msgs();
+    gone[2].card.p = entry("remove", true, false);
+    h = boot(() => [200, { backup: "b" }], gone);
+    h.saveIn(2); await settle(h);
+    assert.deepEqual(h.posts[0][1], { target: "models[0]", revision: "r1", remove: true });
+
+    // two changes in one reply: a card each, then the stats under the bubble; pressing one leaves the other
+    const twoMsgs = msgs();
+    twoMsgs[1].tool_calls.push(call("c2", "suggest_config", { target: "engine" }));
+    twoMsgs.splice(3, 0, { role: "tool", tool_call_id: "c2", content: "told", card: { p: { ...prop, block: "engine", target: "engine" }, state: "open" } });
+    twoMsgs[4].stats = { tokens: 5 };
+    h = boot(() => [200, { backup: "b" }], twoMsgs); html = await settle(h);
+    assert.match(html, /<div class="bb">.*data-cs="2".*data-cs="3".*<\/div><\/div><\/div><div class="st">5 tok/s);
+    h.saveIn(2); html = await settle(h);
+    assert.ok(!html.includes('data-cs="2"') && html.includes('data-cs="3"'));
+
+    h = boot(n => n === 1 ? [403, { error: { message: "no <key>" } }] : [200, { backup: "b" }]);
+    h.saveIn(2); html = await settle(h);
+    assert.ok(html.includes("Not applied: no &lt;key&gt;") && html.includes("data-cs"));
+    h.saveIn(2); html = await settle(h);
+    assert.ok(html.includes("</svg>Applied<") && !html.includes("Not applied"), "an error can be tried again");
+    h.click(["data-cs"], { cs: "2" }); assert.equal(h.opened.length, 0, "an applied card opens nothing");
+    // saved with an edit of the person's own
+    h = boot(() => [500, {}]); h.ctx.BTChat.applied(h.msg(2), "b"); html = await settle(h);
+    assert.ok(html.includes("</svg>Applied<") && !h.posts.length);
+  }
+
   // Bug 5a: private browsing (sessionStorage throws) reads API key from BTLock.key()
   {
     const seenAuth = [];
@@ -422,6 +547,25 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.click(["data-send"]);
     await new Promise(r => setImmediate(r));
     assert.ok(seenUrls.some(u => u === "http://127.0.0.1:9080/v1/chat/completions"), seenUrls.join(","));
+  }
+
+  // an error sent inside the stream (its headers were already out) ends the reply with the failure line, after the text that came
+  for (const text of ["Paris is the", ""]) {
+    const frames = [...(text ? [{ choices: [{ delta: { content: text } }] }] : []), { error: { type: "server_error", message: "not enough <VRAM>" } }];
+    const chunks = [": keep-alive\n\n", ...frames.map(f => `data: ${JSON.stringify(f)}\n\n`), "data: [DONE]\n\n"].map(s => new TextEncoder().encode(s));
+    const h = bootChat({
+      onFetch: async url => url.startsWith("api/docs/search") ? { ok: true, status: 200, json: async () => ({ results: [] }) }
+        : { ok: true, status: 200, body: { getReader: () => ({ read: async () => chunks.length ? { value: chunks.shift(), done: false } : { value: undefined, done: true } }) } },
+    });
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    h.flushRaf();
+    const html = h.html()[1];
+    assert.ok(html.includes('<p class="er">Request failed: not enough &lt;VRAM&gt;</p>'), html);
+    assert.ok(html.includes(text), "the text that came stays");
+    assert.equal(h.ctx.BTChat.state().msgs[1].content, text);
   }
 
   // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")
@@ -503,12 +647,14 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(h.html()[5].includes("chunk_4"), "live turn updated");
 
     // Finish stream
-    pushSSE('data: {"usage":{"completion_tokens":5},"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"timings":{"predicted_per_second":120,"prompt_ms":30},"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    pushSSE('data: {"usage":{"prompt_tokens":1006,"completion_tokens":5},"choices":[]}\n\n');
     pushSSE("data: [DONE]\n\n");
     closeSSE();
     await new Promise(r => setImmediate(r));
     h.flushRaf();
-    assert.ok(h.html()[5].includes("120.0"), "completed turn includes stats line");
+    assert.ok(h.html()[5].includes("1,006 in · 5 out · 120.0 tok/s · TTFT 30 ms"), "the usage frame labels both counts");
+    assert.ok(h.html()[1].includes("10 tok · "), "saved turns without input counts keep their stats");
 
     // Toggle thinking open on turn 1 -> ONLY turn 1 re-parses (body + think = 2 calls), other 5 turns hit cache
     h.resetParseCount();
@@ -532,6 +678,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.click([], { th: "1" }); // trigger draw(false)
     h.flushRaf();
     assert.ok(h.html()[0].includes("Edited <strong>prompt</strong>"), "edited user turn invalidates cache");
+
+    // A changed input count alone invalidates the cached footer.
+    const last = h.ctx.BTChat.state().msgs.at(-1);
+    last.stats.prompt = 0;
+    h.click([], { th: "1" });
+    h.flushRaf();
+    assert.ok(h.html()[5].includes("0 in · 5 out"), "zero input is different from an absent count");
 
     // Retry (replacing last assistant turn) invalidates cached turn
     const msgs = h.ctx.BTChat.state().msgs;

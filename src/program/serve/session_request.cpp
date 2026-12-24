@@ -55,7 +55,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
     if (most > neural) {
-        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
+        const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, fields);
         if (series > 0) {
             T = series + 1;
             from_sfx = true;
@@ -233,8 +234,24 @@ bool SessionRequest::release_room() {
     return true;
 }
 
+bool SessionRequest::capture_neutral_snap(int64_t to, ConvCheckpoint& out) {
+    if (to < 1) return false;
+    runtime_.ckd_finish();
+    out = {};
+    out.ids.assign(ids32.begin(), ids32.begin() + to);
+    out.imgs = runtime_.imgs_below(runtime_.req_imgs, to);
+    const basalt::model::Result r = rt_.save_running_now(out.state_a, to);
+    if (!r.ok()) {
+        runtime_.note_state_refused("a decode-only prompt snapshot", r.message);
+        out = {};
+        return false;
+    }
+    return true;
+}
+
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    if (r.ok()) r = rt_.session().set_history(c.ids.data(), (int64_t) c.ids.size());
     if (!r.ok()) runtime_.err = r.message;
     return r.ok();
 }
@@ -282,9 +299,12 @@ Flow SessionRequest::restore_image() {
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
-        // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
-        // back to the cache for a later turn instead of being lost.
-        if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
+        if (sized && incoming_lent) {
+            return_incoming();
+            drop_incoming();
+        } else if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
+            // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
+            // back to the cache for a later turn instead of being lost.
             repark_refused(*rt_.conversations, incoming, rt_.bs.size());
         } else {
             drop_incoming();
@@ -324,6 +344,9 @@ SessionRequest::DoneCounts SessionRequest::done_counts() {
 }
 
 void SessionRequest::progress_line(const char* tag, int64_t at_pos) {
+    // A line is emitted only after work has landed (a chunk or an image), so it counts as progress for the
+    // stall watchdog: a run of adjacent pictures beats here even when the model reports no progress itself.
+    basalt::core::progress_beat();
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     basalt::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
                            ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);

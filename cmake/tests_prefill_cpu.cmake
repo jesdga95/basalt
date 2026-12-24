@@ -54,11 +54,18 @@ if(BUILD_TESTING)
   set_tests_properties(prefill_route_count_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the prompt path's buffer layout against its sizing (no device memory), once per expert layout
   add_executable(prefill_layout_test tests/models/qwen4exp/prefill/prefill_layout_test.cpp)
+  target_include_directories(prefill_layout_test PRIVATE src)
   target_link_libraries(prefill_layout_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
-  foreach(_mode nvfp4 mixed kquant q2)
+  foreach(_mode nvfp4 mixed kquant fused q2)
     basalt_gpu_test(NAME prefill_layout_${_mode} COMMAND prefill_layout_test ${_mode})
     set_tests_properties(prefill_layout_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
+  # an adapter's places in a Qwen4-Exp model, and what a start without one takes
+  add_executable(qwen4exp_adapters_test tests/models/qwen4exp/adapters_test.cpp)
+  target_include_directories(qwen4exp_adapters_test PRIVATE src)
+  target_link_libraries(qwen4exp_adapters_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_embed_manifest(qwen4exp_adapters_test)
+  basalt_cpu_test(NAME qwen4exp_adapters_test COMMAND qwen4exp_adapters_test)
   # a stale residency entry in each fused path: the refusal, in the streamed walk's words
   add_executable(prefill_fused_refusal_test tests/models/qwen4exp/prefill/prefill_fused_refusal_test.cpp)
   target_include_directories(prefill_fused_refusal_test PRIVATE src)
@@ -120,6 +127,10 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME prefill_hc_up_mix_test COMMAND prefill_hc_up_mix_test --no-bench)
   basalt_gpu_test(NAME prefill_hc_up_mix_a3b_test COMMAND prefill_hc_up_mix_test --a3b --no-bench)
   set_tests_properties(prefill_hc_up_mix_test prefill_hc_up_mix_a3b_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(prefill_norm_rope_test tests/models/qwen4exp/prefill/prefill_norm_rope_test.cpp)
+  target_link_libraries(prefill_norm_rope_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_norm_rope_test COMMAND prefill_norm_rope_test)
+  set_tests_properties(prefill_norm_rope_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the hc up product on 8-bit rows (FP8 and int8) fused with the mix, against a double-precision reference
   add_executable(prefill_hc_up_mix_q_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_q_test.cpp)
   target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -163,6 +174,12 @@ if(BUILD_TESTING)
     target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   endif()
+  # the router's logits for a prompt chunk against the same call a few tokens at a time, bitwise (GPU, synthetic; --bench T)
+  add_executable(router_logits_parity tests/kernels/router_logits_parity.cpp)
+  target_include_directories(router_logits_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(router_logits_parity PRIVATE kernels warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME router_logits_parity COMMAND router_logits_parity)
+  set_tests_properties(router_logits_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # IQ1_S and the limited-SwiGLU expert pairs at the DeepSeek geometry, GPU and CPU tiers against a double reference
   add_executable(iq1s_parity tests/kernels/iq1s_parity.cpp)
   target_include_directories(iq1s_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -204,7 +221,8 @@ if(BUILD_TESTING)
     tests/models/qwen4exp/kernels/dec_moe_parity.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_support.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_two_card.cpp
-    tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp)
+    tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp
+    tests/models/qwen4exp/kernels/dec_moe_parity_exl3.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
@@ -212,6 +230,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_exl3 COMMAND dec_moe_parity --a3b-exl3)   # the peer's EXL3/STQ product vs the grouped kernels and a CPU reference
   # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
   add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
   target_include_directories(dec_moe_peer_tile_parity PRIVATE ${_gpu_include_directories})
@@ -280,6 +299,11 @@ if(BUILD_TESTING)
   target_link_libraries(ple_bf16_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
+  add_executable(ple_f8_parity tests/kernels/ple_f8_parity.cpp)
+  target_include_directories(ple_f8_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_f8_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  basalt_embed_manifest(ple_f8_parity)
+  basalt_cpu_test(NAME ple_f8_parity COMMAND ple_f8_parity)
   # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
   # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
   # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with
@@ -379,6 +403,7 @@ if(BUILD_TESTING)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
+  set_tests_properties(pool_stress pool_shared_test pool_native_test PROPERTIES SKIP_RETURN_CODE 77)
   # Inkling 2's GSQ-RCO expert types (IQ gate/up over Q2_0 / IQ4_NL down, softcapped SwiGLU) on the pool against a double
   # reference of the dequantized blob, and batch independence
   add_executable(inkling2_native_expert_cpu_parity tests/models/inkling2/native_expert_cpu_parity.cpp)

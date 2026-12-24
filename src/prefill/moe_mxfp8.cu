@@ -217,7 +217,8 @@ struct GemmArgs {
     size_t stride, w_off;
     const uint8_t* a_codes;
     const uint8_t* a_scales;
-    const int32_t *bounds, *blk_off, *ids, *dst_ids;
+    const int32_t *bounds, *blk_off, *ids, *dst_ids, *dst_tok;
+    const float* dst_weights;
     float* dst;
     uint16_t* dst_f16;
     int64_t ld_dst;
@@ -644,6 +645,28 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
             }
         }
+    } else if (a.dst_weights) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            if constexpr (W4) {
+                if (!mt_live[mt]) continue;
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int lr = base_m + mt * 16 + h * 8;
+                if (first + lr >= cnt) continue;
+                const int64_t tok = (int64_t) a.dst_tok[brow0 + lr];
+                const int64_t wi = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                const float wt = a.dst_weights[wi];
+                float* dst_r = a.dst + tok * a.ld_dst;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int col = rb * kBR + warp_n * 32 + r * 8 + 2 * tig;
+                    atomicAdd(dst_r + col + 0, acc[mt][r][2 * h] * wt);
+                    atomicAdd(dst_r + col + 1, acc[mt][r][2 * h + 1] * wt);
+                }
+            }
+        }
     } else {
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
@@ -839,6 +862,8 @@ void run(const Product& p, void* stream) {
     a.blk_off = p.blk_off;
     a.ids = p.ids;
     a.dst_ids = p.dst_ids;
+    a.dst_tok = p.dst_tok;
+    a.dst_weights = p.dst_weights;
     a.dst = p.dst;
     a.dst_f16 = p.dst_f16;
     a.ld_dst = p.ld_dst;
@@ -849,6 +874,10 @@ void run(const Product& p, void* stream) {
     a.gate_softcap = p.gate_softcap;
     a.up_softcap = p.up_softcap;
     a.gelu = p.gelu;
+    if (p.dst_weights && (!p.dst_tok || p.swiglu || p.relu2_act || p.dst_f16 || !p.dst)) {
+        basalt::log::error("basalt", "prefill mxfp8: weighted scatter-add takes plain FP32 dst + dst_tok");
+        std::exit(1);
+    }
     if (p.relu2_act) {
         if (p.swiglu) {
             basalt::log::error("basalt", "prefill mxfp8: the squared-ReLU planes take the plain product");

@@ -1,6 +1,7 @@
 // src/models/mistral5/kernels/residual_parity.hpp - the residual streams, their activation formats and the draft inputs.
 #pragma once
 
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
@@ -156,6 +157,26 @@ inline void test_residual(void (*expect)(bool, const char*)) {
         cudaFree(ds);
     }
     cudaFree(dz);
+
+    // Both router terms, including exact halfway inputs and a partial block.
+    for (int n : {1, 6143, 5 * 6144}) {
+        auto vals = seeded_uniform(n, -30.f, 30.f, 7);
+        vals[0] = 1.f + 1.f / 256.f;
+        if (n > 1) vals[1] = 1.f + 3.f / 256.f;
+        auto* in = dev(vals);
+        auto* split = zeros<uint16_t>(2 * n);
+        bf16_split(in, split, n, nullptr);
+        const auto got = host(split, 2 * n);
+        bool exact = true;
+        for (int i = 0; i < n; ++i) {
+            const uint16_t hi = basalt::kernels::bf16_from_f32(vals[i]);
+            const uint16_t lo = basalt::kernels::bf16_from_f32(vals[i] - basalt::kernels::f32_from_bf16(hi));
+            exact &= got[i] == hi && got[n + i] == lo;
+        }
+        expect(exact, "router BF16 split matches both rounded terms");
+        cudaFree(split);
+        cudaFree(in);
+    }
 
     // relu2
     auto x = rnd(4096, -30, 30, 7);

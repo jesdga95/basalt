@@ -55,9 +55,18 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.n_neural = 0;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
-            std::min<int64_t>(room, sl.max_new - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
-        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
+        const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
+        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+        const bool constrained = sl.guard && sl.guard->on();
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained);
+        const int extra = lone_round && greedy && !constrained
+            ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
+        const int rows = extra > lookup && extra <= available ? extra : lookup;
+        if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
+        const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
+        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, fields) : 0;
+        // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
+        if (rows > lookup && series + 1 != rows) series = 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
@@ -271,6 +280,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;
+    // A short tail after a shared round cannot amortize a new solo graph.
+    sl.solo_windows = lone_round ? sl.solo_windows + 1 : 0;
     std::string line = emit_a >= 0 ? ("BT " + std::to_string(b)) : std::string();
     const char* fin = nullptr;
     const int64_t sent0 = sl.produced;
@@ -519,14 +530,15 @@ void Runtime::end_slot(int b, const char* fin) {
     const bool was_swapped = sl.swapped;
     // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
     // (or cancelled while preempted) continues on the next turn instead of reading its prompt again.
-    if (was_swapped && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
+    // A decode-only slot's swapped cells hold steered live state, never parked under adapter 0.
+    if (was_swapped && !sl.decode_only && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
         basalt::core::SavedConversation image;
         image.live.ids = std::move(sl.ids);
         image.live.imgs = std::move(sl.imgs);
         image.live.state_a.assign(sl.swap_state.begin(), sl.swap_state.end());
         image.kv = std::move(sl.swap);
         image.checkpoints = std::move(sl.checks);
-        image.cvec = sl.cvec;
+        image.adapter = sl.adapter;
         const size_t bytes = image.bytes();
         const size_t tokens = image.live.ids.size();
         if (conversations->put(std::move(image), 0)) {
@@ -540,8 +552,39 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap_state.clear();
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
-    sl.cached = !was_swapped && o.prompt_cache > 0;
-    if (!sl.cached) drop_slot(b);
+    if (sl.decode_only) {
+        slot_session(b).set_adapter(0);
+        if (!was_swapped && o.prompt_cache > 0 && sl.neutral_snap.has_value()) {
+            ckd_finish();
+            if (restore_slot_checkpoint(b, *sl.neutral_snap)) {
+                sl.ids = std::move(sl.neutral_snap->ids);
+                sl.imgs = std::move(sl.neutral_snap->imgs);
+                sl.p = (int64_t) sl.ids.size();
+                sl.x = -1;
+                sl.adapter = 0;
+                sl.cached = true;
+                sl.checks.erase(std::remove_if(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& c) {
+                                    return c.ids.size() > sl.ids.size();
+                                }),
+                                sl.checks.end());
+            } else {
+                basalt::log::warn("basalt serve", "slot %d: restoring decode-only prompt snapshot failed (%s); slot dropped",
+                                  b, err.c_str());
+                err.clear();
+                sl.cached = false;
+                drop_slot(b);
+            }
+        } else {
+            sl.cached = false;
+            drop_slot(b);
+        }
+        sl.decode_adapter = 0;
+        sl.decode_only = false;
+        sl.neutral_snap.reset();
+    } else {
+        sl.cached = !was_swapped && o.prompt_cache > 0;
+        if (!sl.cached) drop_slot(b);
+    }
     sl.idle_busy = busy_now();
     sl.idle_wall = Clock::now();
     if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
@@ -556,6 +599,10 @@ void Runtime::drop_slot(int b) {
     sl.ids.clear();
     sl.imgs.clear();
     sl.checks.clear();
+    sl.decode_adapter = 0;
+    sl.decode_only = false;
+    sl.neutral_snap.reset();
+    slot_session(b).set_adapter(0);
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }

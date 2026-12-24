@@ -107,6 +107,13 @@ mode takes, is refused before the load and in `--gpu-plan`); the model states wh
 it (a split cut that fits is kept; without `gpu-share`, one that does not fit moves layers onto a card with room, and a
 part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
 
+Host VMM mappings for a RAM expert tier and its direct-staging ring are scoped to the model's cards (`ExpertTierSpec::gpus`):
+the access descriptors, cumulative pin budget (`host_vmm_pin_budget`) and mapped-VRAM limit
+(`min_mapped_vram`) cover only those cards, and each allocation is tracked per card when only one model card reads it.
+An extra host-mappable card visible to the process for an offloaded encoder or drafter is not a reader, so mapping the
+arena into it would consume that card's residency for nothing. With no card list, the helpers fall back to the previous
+behavior over the active host-mappable cards.
+
 ### What a model declares
 
 ```cpp
@@ -197,9 +204,11 @@ Model-specific peer behaviour worth knowing when extending:
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
-- **Muse Glimmer** split: a window runs one graph per card, the fp32 residual and the next layer's bf16 input crossing in
-  mapped page-locked memory, the final-normed rows back to the main card for the head; a prompt chunk or a picture runs each
-  card's prompt path in turn. Its window products plan by the main card's SM count and a later card's prompt products run the
+- **Muse Glimmer** split: each card runs its layers after the preceding card's CUDA event. The fp32 residual and bf16
+  attention input cross in mapped page-locked memory. A final graph on the main card handles the head and any returning
+  drafter taps. For a two-card NVFP4 text prompt, the main card can start the next chunk once the second has taken
+  the current input. A stop drains the started chunk and reports the completed rows. Other prompts and pictures run
+  each card's prompt path in turn. Window products plan by the main card's SM count and later prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs

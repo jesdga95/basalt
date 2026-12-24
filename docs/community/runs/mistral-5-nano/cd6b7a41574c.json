@@ -1,0 +1,37 @@
+{
+  "submitter": "HCube00",
+  "date": "2026-12-22",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.2,
+      "sm_mhz": 2528
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 103.5,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2976.6,
+  "prefill_64k_tps": 2939.1,
+  "decode_tps": 62.2,
+  "decode_conv_tps": 45.3,
+  "decode_struct_tps": 70.2,
+  "decode_prose_tps": 46.1,
+  "accept_conv_pct": 46.5,
+  "accept_struct_pct": 79.4,
+  "accept_prose_pct": 47.7,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "ASUS Ascent GX10 (GB10, sm_121), 121 GiB UMA; integrated GPU exposes no NVML limit, 140 W SoC TDP via --power-label 140; all experts resident, no SSD reads."
+}

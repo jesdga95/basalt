@@ -1,4 +1,5 @@
 #include "basalt/core/prompt_stage.hpp"
+#include <future>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../serve/admission.hpp"   // kSplitMinChunk
 #include "context.hpp"
@@ -7,7 +8,6 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -50,10 +50,10 @@ int split_plan(Context& context) {
             }
             const basalt::core::OnDevice on(st->dev);
             st->link_gbps = link_gbps(o.reproducible);
-            if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
-                basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
+            if (off == nullptr && context.adapters != nullptr && !context.adapters->upload(err)) {
+                basalt::log::warn("basalt generate", "prompt split: off (%s)", err.c_str());
                 err.clear();
-                off = "the control vector's tables on a tier card";
+                off = "the adapters' factors on a tier card";
             }
             if (off == nullptr) pstages.push_back(std::move(st));
         }
@@ -378,11 +378,32 @@ int prompt_split(Context& context) {
     }
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
-    if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    std::string draft_err;
+    std::future<bool> draft;
+    if (context.prepare_dmtp) {
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) return fatal_start_error("cannot identify the DMTP device");
+        draft = std::async([&, device] {
+            if (cudaSetDevice(device) != cudaSuccess) { draft_err = "cannot select the DMTP device"; return false; }
+            return context.prepare_dmtp(draft_err);
+        });
+    }
+    const bool placed = basalt::core::place_start(*context.loader, *context.reads, err);
+    const bool prepared = !draft.valid() || draft.get();
+    context.prepare_dmtp = {};
+    if (!placed) return fatal_start_error("reading the model: " + err);
+    if (!prepared) return fatal_start_error(draft_err);
+    // a pool attacher's shared n-gram table was mapped at open but its owner's bytes are awaited only
+    // now, after this replica's own pass: nothing above read them, and nothing below may yet
+    if (context.ple_table && !context.ple_table->await_ready(err)) return fatal_start_error(err);
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
     drive.d.peer = peer.valid() ? &peer : nullptr;
+    if (peer.valid() && context.adapters != nullptr && context.adapters->experts() && !peer.open_adapters(err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
 
     context.read_cap = read_cap;
     context.kSplitRefCells = &kSplitRefCells;

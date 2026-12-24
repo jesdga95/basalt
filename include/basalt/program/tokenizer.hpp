@@ -50,9 +50,16 @@ public:
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
                 const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
 
-    /// A plain token for this entire piece, when the tokenizer has an immutable whole-piece map.
+    /// Encode a short ordinary proposal from immutable byte BPE tables, even while another thread calls encode().
+    bool encode_proposal(std::string_view text, std::vector<int32_t>& out) const;
+
+    /// A plain token for this entire piece, without running merges or touching the encode cache.
     int32_t whole_id(std::string_view bytes) const {
-        return ignore_merges_ && !bytes.empty() ? whole_.find(bytes, raw_) : -1;
+        if (ignore_merges_) return bytes.empty() ? -1 : whole_.find(bytes, raw_);
+        // A single byte needs no merges in byte BPE. SentencePiece byte ids are fallbacks.
+        if (spm_ || bytes.size() != 1 || raw_.empty()) return -1;
+        const int32_t id = byte_id_[(uint8_t) bytes.front()];
+        return is_special(id) ? -1 : id;
     }
 
     /// The raw bytes one token stands for (empty for an id without a token).

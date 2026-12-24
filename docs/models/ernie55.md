@@ -49,7 +49,8 @@ residuals, and hybrid attention:
   `4.0 / 25.0`.
 - **DSpark:** 3-stage SWA-mHC speculative drafter tapping target layers `[40, 41, 42]`, proposing up to 7 tokens per verify window.
 - **Chat, reasoning and tools:** `serve/models/ernie55.py` implements Baidu's prompt template, `<ernie:think>` reasoning with
-  `reasoning_effort` (`none`, `low`, `medium`, `high`, `max`), and parallel `<ernie:tool_call>` XML tool calling.
+  `reasoning_effort` (`none`, `low`, `medium`, `high`, `max`), and parallel `<ernie:tool_call>` XML tool calling. When the request
+  offers no tools, a call stays in the thinking or answer as text.
 
 ## Memory
 

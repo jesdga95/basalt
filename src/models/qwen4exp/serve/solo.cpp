@@ -7,6 +7,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/system.hpp"
 #include "session.hpp"
 
 #include <utility>
@@ -18,16 +19,16 @@ using basalt::model::Status;
 
 bool Engine::solo_enter(int b, int64_t pos) {
     (void) pos;
-    if (!solo_allowed()) return false;
+    if (!solo_allowed() || (adapter_of(b) >= 0 && peer.valid())) return false;   // (a peer's share of a solo window has no adapter)
     std::string e;
-    if (solo_bound_ != nullptr && solo_b_ == b) return true;
+    if (solo_bound_ != nullptr && solo_b_ == b && solo_bound_->adapter == adapter_of(b)) return true;
     clear_solo_proposal();
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
     // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
     // window differs from the same window in a batch)
     if (solo_bound_ != nullptr) solo_leave(e);
-    make_view(rviews[(size_t) b], b);
-    basalt::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* view = &rview(b);
+    make_view(*view, b);
     basalt::core::SessionState* tp_view = nullptr;
     if (tp.active) {
         make_tp_view(tp_rviews[(size_t) b], b);
@@ -41,8 +42,11 @@ bool Engine::solo_enter(int b, int64_t pos) {
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
-        const int sets = ver.solo_set_count();
-        bool fresh = sets < kSoloSets;
+        const int sets = ver.solo_set_count(), alike = ver.solo_set_count(view);
+        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
+        // in warm_session so a width change during decode never has to update it.
+        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && alike > 0;
+        bool fresh = !reuse && alike < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
@@ -55,7 +59,7 @@ bool Engine::solo_enter(int b, int64_t pos) {
                     std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
             }
         }
-        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh) ||
+        if ((!fresh && alike == 0) || !ver.warm_session(view, e, fresh) ||
             (tp.active && !tp.ver.warm_session(tp_view, e, fresh))) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
@@ -133,10 +137,21 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
     const int drawn_n = std::exchange(solo_drawn_n_, 0);
+    drive.d.row_adapter = nullptr;
+    if (adapter_of(b) >= 0 && g.adapters->experts()) {
+        row_adapter.assign((size_t) std::max(r.n_tokens, 0), adapter_of(b));
+        drive.d.adapters = g.adapters;
+        drive.d.row_adapter = row_adapter.data();
+    }
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
-    if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
+    if (r.pos == 0) {
+        if (!commit_settle(e) || !ver.wait_commit(e)) return {Status::Error, e};
+        if (const Result zr = zero_slot(b, r.n_tokens); !zr.ok()) return zr;
+    }
+    if (r.pos > 0) { if (const Result pr = privatize_slot(b, r.pos); !pr.ok()) return pr; }
+    if (const Result br = ensure_slot_backed(b, r.pos + r.n_tokens); !br.ok()) return br;
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
         make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
         if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
@@ -146,10 +161,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     if (bslot_ss.empty()) {   // a start without slots has no batch round to run these: a window no round came before runs its own
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
         if (!rounded && !round_begin(1, e)) return {Status::Error, e};
-    } else if (solo_bound_ != &ss && solo_bound_ != &rviews[(size_t) b]) {
+    } else if (solo_bound_ != &ss && solo_bound_ != &rview(b)) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
-    if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Error, e};
+    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(), e)) return {Status::Error, e};
     basalt::kernels::SamplerParams sp = slot.sampling(r);
     solo_sp_ = sp;
     sp.n_drawn = 0;
@@ -217,7 +232,13 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         });
     }
     tp_recover(false);
+    // Usage decays by round. Keep a borrowed series at the weight of an ordinary full round
+    // so it cannot drown out the next prompt. Peer promotion uses an absolute margin in routed
+    // entries (kPromoteMargin), and a saved routing profile also counts every row.
+    if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
+        drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
@@ -330,8 +351,19 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
+    // A sampled solo window verifies against the dedicated solo proposal bank.
+    // Only draft() writes that bank. The batch graph writes the session's proposal instead.
+    // Restrict the default to native WDDM (StayAwake::supported() is false on Linux and WSL2).
+    // A solo miss can still reuse the session-independent graphs between attention calls.
+    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported() && dflash2.solo_batch_ready(sess, pos);
+    uint64_t batch_gen = 0;
+    if (use_batch_graph) {
+        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
+            return {Status::Error, e};
+        batch_gen = dflash2.launch_gen();
+    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
         return {Status::Error, e};
+    }
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
@@ -345,7 +377,10 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
-    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
+    const bool took = use_batch_graph
+                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
+                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
+    if (!took) {
         clear_solo_proposal();
         return {Status::Error, e};
     }

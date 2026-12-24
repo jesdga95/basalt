@@ -84,6 +84,14 @@ void synthetic() {
     std::string err;
     t.set_pretokenize(kQwen35);
     CHECK(t.load(vocab, merges, types, err));
+    CHECK(t.whole_id("7") == '7');
+    CHECK(t.whole_id("") == -1 && t.whole_id("ab") == -1);
+    {
+        Tokenizer digits;
+        CHECK(digits.load(R"({"0":0,"1":1,"2":2})", "", "[1,3,4]", err));
+        CHECK(digits.whole_id("0") == 0 && digits.whole_id("3") == -1);
+        CHECK(digits.whole_id("1") == -1 && digits.whole_id("2") == -1);
+    }
     std::vector<int32_t> ids;
     CHECK(t.encode("abc", false, {}, {}, ids, err));
     // lowest rank first: b+c (0) beats a+b (1), so a, bc
@@ -164,10 +172,22 @@ void synthetic() {
     whole.set_pretokenize(kQwen35);
     whole.set_ignore_merges(true);
     CHECK(whole.load(vocab, merges, types, err));
+    CHECK(whole.whole_id("abc") == 257);
     CHECK(whole.encode("abc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{257}));
     CHECK(whole.encode("abcx", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
+    // A proposal uses the same whole pieces and short merges as ordinary text, with its own scratch.
+    std::vector<int32_t> proposal;
+    for (const char* text : {"abc", "abcx", "ABC,42\nabcx,53\n", "<|ctl|><usr>"}) {
+        const std::string_view view(text);
+        CHECK(whole.encode(view, false, {{0, view.size()}}, {}, ids, err));
+        CHECK(whole.encode_proposal(view, proposal) && proposal == ids);
+    }
+    CHECK(!t.encode_proposal("abc", proposal));
+    CHECK(!whole.encode_proposal("", proposal));
+    CHECK(!whole.encode_proposal(std::string(513, 'a'), proposal));
+    CHECK(!whole.encode_proposal(std::string(49, 'x'), proposal));
     CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;

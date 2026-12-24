@@ -214,7 +214,7 @@ def calls(*items):
     return T.calls + "".join(items) + T.calls_end
 
 
-def parse(text, thinking, cuts=None, tools=None):
+def parse(text, thinking, cuts=None, tools=({"name": "ping"},)):
     """(reasoning, content, calls, streamed argument JSON per call) from feeding `text` in pieces."""
     p = Hy4Parser(T, thinking=thinking, tools=tools)
     pieces, last = [], 0

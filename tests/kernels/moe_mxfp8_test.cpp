@@ -724,6 +724,75 @@ int main(int argc, char** argv) {
         std::printf("FAIL MXFP4 column-major weights!\n");
         return 1;
     }
+    // Weighted scatter-add (dst_tok + dst_weights) parity vs explicit scatter + host weighted sum.
+    {
+        const int R = 768, C = 4096, tokens = 128, n = 16, k = 5, pairs = tokens * k;
+        const size_t mat = (size_t) R * (C / 32) * sizeof(block_mxfp4);
+        const size_t stride = (mat + 15) / 16 * 16;
+        std::vector<uint8_t> hw((size_t) n * stride, 0), hw_cm((size_t) n * stride, 0);
+        for (int j = 0; j < n; ++j) {
+            fill_mxfp4(hw.data() + j * stride, R, C, 700 + j);
+            const std::vector<uint8_t> c = to_colmajor(hw.data() + j * stride, R, C);
+            std::memcpy(hw_cm.data() + j * stride, c.data(), c.size());
+        }
+        std::mt19937 rng2(77);
+        std::normal_distribution<float> nd2(0.0f, 0.5f);
+        std::vector<float> hx((size_t) pairs * C), hrw(pairs);
+        for (float& v : hx) v = nd2(rng2);
+        for (float& v : hrw) v = 0.05f + 0.3f * std::abs(nd2(rng2));
+        std::vector<int32_t> hb(n + 1, 0), htok(pairs), hdst(pairs);
+        for (int j = 0; j < n; ++j) hb[j + 1] = hb[j] + pairs / n;
+        for (int i = 0; i < pairs; ++i) { htok[i] = i % tokens; hdst[i] = (i * 13 + 5) % pairs; }
+        uint8_t *dw, *dw_cm; float *dx, *drw, *dref, *dsum; void* da; int32_t *db, *dtok, *ddst, *dblk;
+        ck(cudaMalloc(&dw, hw.size()), "malloc"); ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&dw_cm, hw_cm.size()), "malloc");
+        ck(cudaMemcpy(dw_cm, hw_cm.data(), hw_cm.size(), cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&dx, hx.size() * 4), "malloc"); ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&drw, pairs * 4), "malloc"); ck(cudaMemcpy(drw, hrw.data(), pairs * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&dref, (size_t) pairs * R * 4), "malloc");
+        ck(cudaMalloc(&dsum, (size_t) tokens * R * 4), "malloc");
+        ck(cudaMalloc(&da, mx::act_bytes(pairs, C)), "malloc");
+        ck(cudaMalloc(&db, (n + 1) * 4), "malloc"); ck(cudaMemcpy(db, hb.data(), (n + 1) * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&dtok, pairs * 4), "malloc"); ck(cudaMemcpy(dtok, htok.data(), pairs * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&ddst, pairs * 4), "malloc"); ck(cudaMemcpy(ddst, hdst.data(), pairs * 4, cudaMemcpyHostToDevice), "cp");
+        ck(cudaMalloc(&dblk, (n + 1) * 4), "malloc");
+        mx::plan_blocks_w4(db, n, dblk, nullptr);
+        mx::quantize_tokens(dx, pairs, C, C, da, nullptr);
+        mx::Product pr{};
+        pr.base = dw; pr.stride = stride; pr.w_rows = R; pr.w_cols = C; pr.n = n; pr.act = da; pr.act_rows = pairs;
+        pr.bounds = db; pr.blk_off = dblk; pr.blocks = mx::max_blocks_w4(pairs, n); pr.dst_ids = ddst; pr.dst = dref;
+        pr.ld_dst = R; pr.w_mxfp4 = true;
+        mx::run(pr, nullptr);
+        std::vector<float> href((size_t) pairs * R), hsum((size_t) tokens * R);
+        ck(cudaMemcpy(href.data(), dref, href.size() * 4, cudaMemcpyDeviceToHost), "cp");
+        std::vector<double> exp_sum((size_t) tokens * R, 0.0);
+        for (int i = 0; i < pairs; ++i)
+            for (int r = 0; r < R; ++r)
+                exp_sum[(size_t) htok[i] * R + r] += (double) href[(size_t) hdst[i] * R + r] * (double) hrw[hdst[i]];
+        double worst_rm = 0.0, worst_cm = 0.0;
+        for (const bool cm : {false, true}) {
+            ck(cudaMemset(dsum, 0, (size_t) tokens * R * 4), "zero");
+            mx::Product pa = pr;
+            pa.base = cm ? dw_cm : dw;
+            pa.colmajor_w4 = cm;
+            pa.dst_tok = dtok;
+            pa.dst_weights = drw;
+            pa.dst = dsum;
+            mx::run(pa, nullptr);
+            ck(cudaDeviceSynchronize(), "scatter-add");
+            ck(cudaMemcpy(hsum.data(), dsum, hsum.size() * 4, cudaMemcpyDeviceToHost), "cp");
+            double worst = 0.0;
+            for (size_t i = 0; i < exp_sum.size(); ++i)
+                worst = std::max(worst, std::abs((double) hsum[i] - exp_sum[i]) / std::max(1.0, std::abs(exp_sum[i])));
+            (cm ? worst_cm : worst_rm) = worst;
+        }
+        std::printf("moe_mxfp8 weighted scatter-add: row-major max_rel=%.3e, colmajor_w4 max_rel=%.3e\n", worst_rm,
+                    worst_cm);
+        for (void* q : {(void*) dw, (void*) dw_cm, (void*) dx, (void*) drw, (void*) dref, (void*) dsum, da,
+                        (void*) db, (void*) dtok, (void*) ddst, (void*) dblk})
+            cudaFree(q);
+        if (worst_rm > 2e-6 || worst_cm > 2e-6) { std::printf("FAIL weighted scatter-add!\n"); return 1; }
+    }
     mxfp4_bench();
     colmajor_bench();
     std::printf("moe_mxfp8_test: PASS\n");

@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "basalt/program/grammar/tool_form.hpp"
 #include "json_value.hpp"
 
 namespace basalt::program::grammar {
@@ -148,8 +149,6 @@ private:
 std::string schema_document_to_gbnf(const SchemaDocument& doc);
 
 /// Free-text rule for raw parameters. Strict mode requires later parameters; reserve_object gives leading '{' to JSON.
-std::string free_text_rule(SchemaConverter& c, const std::string& text_end, const std::string& param_close,
-                           const std::string& param_open, const std::string& fn_close, bool strict = false,
-                           bool reserve_object = false);
+std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict = false, bool reserve_object = false);
 
 }  // namespace basalt::program::grammar

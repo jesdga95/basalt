@@ -7,11 +7,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
+#include "bf16_split.cuh"
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 
 #include <stdexcept>
@@ -96,13 +96,6 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
         y[i] = v * v;
-    }
-}
-
-__global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float hi = __uint_as_float((uint32_t) hl[i] << 16);
-        hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
     }
 }
 
@@ -460,10 +453,9 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 }
 
 template <int N, int Warps = kScanWarps>
-__global__ void __launch_bounds__(Warps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads,
-                                                                   float* __restrict__ out) {
+__global__ void __launch_bounds__(Warps * 32)
+gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
+                float* state_out, int rows, int heads, float* __restrict__ out) {
     bk::pdl_wait();
     scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
@@ -604,11 +596,9 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
 }
 
 template <int N, int kScanBlkWarps>
-__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
-                                                                                   const float* __restrict__ ab,
-                                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                                   float* __restrict__ state_out, int rows, int heads,
-                                                                                   float* __restrict__ out) {
+__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32)
+gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
+                       const float* state, float* state_out, int rows, int heads, float* __restrict__ out) {
     constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;
     constexpr int RS = kGdpK * (1 + N) + kScanRec + N * kScanBlkRows;   // a staged row's floats
     constexpr int REC = kGdpK * (1 + N), VOFF = REC + kScanRec;
@@ -714,6 +704,8 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
+        // Order every consumer's shared reads before the producer refills this slot.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         mbar_arrive(empty + sl);
     }
 #pragma unroll
@@ -789,6 +781,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
     bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
+}
+
+void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_split_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);
+    check("bf16_split");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {

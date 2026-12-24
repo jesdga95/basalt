@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -114,7 +115,7 @@ int main() {
         s4.diag_tier_ram = 12;
         s4.keep_homes = true;   // homes_.main = 24, homes_.ram = 12, homes_.file = 12
         s4.victim_half_life = 64;
-        core::ExpertTier tier4(s4);
+        auto tier4_p = std::make_unique<core::ExpertTier>(s4); auto& tier4 = *tier4_p;
         core::LoadPlan plan4;
         core::ExpertTier::Reserve res4;
         std::string err;
@@ -191,7 +192,7 @@ int main() {
         s5.diag_tier_vram = kExperts;
         s5.diag_tier_ram = 0;
         s5.keep_homes = true;   // homes_.main = kExperts, homes_.ram = 0, homes_.file = 0
-        core::ExpertTier tier5(s5);
+        auto tier5_p = std::make_unique<core::ExpertTier>(s5); auto& tier5 = *tier5_p;
         core::LoadPlan plan5;
         core::ExpertTier::Reserve res5;
         std::string err;
