@@ -31,13 +31,6 @@ struct Case {
     std::vector<float> dt, ssm_a, z, gamma, scale, bias, c, want, logits, masked;   // want and masked empty: no saved reference
 };
 
-float bf16(uint16_t v) {
-    const uint32_t u = (uint32_t) v << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
 Case random_case(int T, unsigned seed) {
     Case k;
     k.T = T;
@@ -104,9 +97,6 @@ std::vector<double> cpu_preview(const Case& k) {
             }
         }
         for (int t = 0; t < T; ++t) {
-            double u = k.dt[hd];
-            for (int i = 0; i < k.H; ++i) u += (double) k.x[(size_t) t * k.H + i] * bf16(k.alpha[(size_t) hd * k.H + i]);
-            const double decay = std::exp(k.ssm_a[hd] * std::log1p(std::exp(u)));
             std::vector<double> w((size_t) T + 1);
             for (int s = 0; s < T; ++s) {
                 for (int i = 0; i < S; ++i) w[s] += q[(size_t) t * S + i] * key[(size_t) s * S + i];
@@ -120,7 +110,7 @@ std::vector<double> cpu_preview(const Case& k) {
             for (int c = 0; c < S; ++c) {
                 double r = 0;
                 for (int i = 0; i < S; ++i) r += (double) k.state[((size_t) i * k.hv + hd) * S + c] * q[(size_t) t * S + i];
-                o[c] = w[T] / sum * decay / std::sqrt((double) S) * r;
+                o[c] = w[T] / sum / std::sqrt((double) S) * r;
                 for (int s = 0; s < T; ++s) o[c] += w[s] / sum * h[(size_t) s * k.C + 2 * k.hk * S + hd * S + c];
                 ss += o[c] * o[c];
             }

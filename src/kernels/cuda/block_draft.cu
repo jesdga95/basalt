@@ -44,7 +44,6 @@ struct DraftSmem {
     float qn[MAXT][S], kn[MAXT][S], v[MAXT][S];
     float part[2][MAXT][S];     // the state readout's two halves
     float red[NW][MAXT];
-    float decay[MAXT];
     float wl[MAXT][MAXT + 1];   // logits, then weights: the block's keys, then the history entry
 };
 
@@ -57,29 +56,12 @@ __global__ void __launch_bounds__(NT) block_draft_kernel(DecRecArgs a, const Gdn
     // a segment's rows and state; `a` itself is only read (a written argument block would be copied to the stack)
     const size_t r0 = segs ? (size_t) blockIdx.y * T : 0, v0 = r0 * a.h_v * S;
     const float* const state = segs ? segs[blockIdx.y].gdn + state_off : a.state;
-    const float* const xn = a.x + r0 * a.n_embd;
     const float* const qkv = a.qkv + r0 * a.C;
     const float* const zg = a.z + v0;
     float* const out = a.y ? a.y + v0 : nullptr;
     uint16_t* const out16 = a.y16 ? a.y16 + v0 : nullptr;
     const int head = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, col = tid % S, half = tid / S;
     const int qh = head % a.h_k, vd = S * a.h_v;
-    // ---- the history's decay: exp(ssm_a softplus(x . w_alpha + dt))
-    for (int t = 0; t < T; ++t) {
-        float u = 0.0f;
-        const float* x = xn + (size_t) t * a.n_embd;
-        const uint16_t* w = a.w_alpha + (size_t) head * a.n_embd;
-        for (int i = tid; i < a.n_embd; i += NT) u = fmaf(__uint_as_float((uint32_t) w[i] << 16), x[i], u);
-        u = warp_sum(u);
-        if (lane == 0) sm.red[warp][t] = u;
-    }
-    __syncthreads();
-    if (tid < T) {
-        float u = a.dt[head];
-        for (int w = 0; w < NW; ++w) u += sm.red[w][tid];
-        const float sp = u > 20.0f ? u : log1pf(__expf(u));
-        sm.decay[tid] = __expf(sp * a.ssm_a[head]);
-    }
     // ---- half 0 the head's q channels, half 1 its k channels; half 0 also its v columns
     const float* hist = state + (size_t) S * a.h_v * S;
     const auto channel = [&](int c, float (&y)[MAXT]) {
@@ -95,7 +77,6 @@ __global__ void __launch_bounds__(NT) block_draft_kernel(DecRecArgs a, const Gdn
     };
     float y[MAXT];
     channel((half ? S * a.h_k : 0) + qh * S + col, y);
-    __syncthreads();   // red is read
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= T) continue;
@@ -132,7 +113,7 @@ __global__ void __launch_bounds__(NT) block_draft_kernel(DecRecArgs a, const Gdn
         for (int s = 1; s <= T; ++s) m = fmaxf(m, l[s]);
         for (int s = 0; s <= T; ++s) z += l[s] = __expf(l[s] - m);
         for (int s = 0; s <= T; ++s) l[s] /= z;
-        l[T] *= sm.decay[tid] * rsqrtf((float) S);
+        l[T] *= rsqrtf((float) S);
     }
     // ---- the committed state's readout, half the key dimension in each half
     float o[MAXT] = {};
