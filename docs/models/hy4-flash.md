@@ -5,13 +5,37 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 
 ## Pack
 
-**Hy4.1-flash (experimental)** uses the same `hy_v4_flash` architecture identifier. Use its own BF16 GGUF
-and matching `--hf-dir`. To include DFly2.1, pass `--dfly` the last shard of
-[Tencent's checkpoint](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff),
-`model-00132-of-00132.safetensors`. Omit it for a target-only pack. The converter recognizes a `Hy4.1-flash`
-prefix in the GGUF name or filename. For generic names set `--name` explicitly. The native NVFP4 pack has run
-text generation and the [WikiText-2 comparison](../precision/hy4-flash.md#hy41-flash-nvfp4). Image processing
-remains unverified.
+### Hy4.1-flash from BF16
+
+**Q6_K is the default for all 41 routed expert layers** of Hy4.1-flash. Dense projections stay Q8_0,
+Engram tables use E4M3 and DFly2.1 uses its BF16 projections. The standard pack takes about 183.5 GiB
+on disk and loaded 122.1 GiB of weights in the [WikiText-2 comparison](../precision/hy4-flash.md#hy41-flash).
+Allow additional room for the context and working buffers. Image processing remains unverified.
+
+From the Basalt checkout, set `LLAMA` to a llama.cpp checkout with Hy4.1 support (tested with
+`3a4d30417`). Install the Python dependencies for both converters. Start with
+[Tencent's BF16 tensors](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff).
+The full BF16 GGUF takes another 409 GiB. Skip the download or GGUF export if you have those inputs.
+
+```sh
+HF="$PWD/Hy4.1-flash"
+hf download tencent/Hy4.1-flash --revision e08355106a4203e212bc512c809912a28d2509ff --local-dir "$HF"
+python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --outfile Hy4.1-flash-BF16.gguf
+python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --mmproj --outfile mmproj-Hy4.1-flash.gguf
+python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF" \
+    --mmproj mmproj-Hy4.1-flash.gguf --dfly "$HF/model-00132-of-00132.safetensors" \
+    --workers 16 --out Hy4.1-flash-Q6_K.basalt
+python3 tools/convert/convert.py --verify Hy4.1-flash-Q6_K.basalt --gguf Hy4.1-flash-BF16.gguf \
+    --hf-dir "$HF" --workers 16
+```
+
+The converter recognizes a `Hy4.1-flash` prefix in the BF16 GGUF name or filename. For generic filenames
+pass `--name "Hy4.1-flash Q6_K"`. Omit `--dfly` for a target-only pack. For text only, skip the projector
+export and replace `--mmproj mmproj-Hy4.1-flash.gguf` with `--no-vision`. For the smaller NVFP4 variant,
+add `--nvfp4` and change both output and verification filenames. The separate `--dense-q6k` option
+changes dense projections on the NVFP4 path. Rebuild from BF16 to change expert precision.
+
+### Attaching DFly2.1 to an existing INT4 pack
 
 For a target-only Hy4.1 INT4 pack whose config describes a separate FP8 drafter head, use the BF16
 checkpoint's shared-head drafter instead. Set `HF` to the BF16 checkpoint directory. This changes the
@@ -25,10 +49,12 @@ python3 tools/convert/convert.py --into Hy4.1-INT4-copy.basalt --undo-dir undo-d
 The converter compares the target and donor drafter settings, allowing the head and its provenance
 to differ. It preserves the original target config. The standalone FP8 drafter head remains unsupported.
 
-To save intermediate disk space during `--nvfp4` conversion, the BF16 GGUF can omit **all** routed expert
+### Smaller intermediate GGUF
+
+To save intermediate disk space during Q6_K or NVFP4 conversion, the BF16 GGUF can omit **all** routed expert
 matrices. Keep the routers and shared experts. Pass the original BF16 checkpoint as `--hf-dir` for both
 conversion and `--verify`. Basalt reads each expert's gate and up halves from the fused `gate_up_proj` and
-the matching `down_proj` from the checkpoint, then applies the same NVFP4 rounding as for a complete GGUF.
+the matching `down_proj` from the checkpoint, then applies the same rounding as for a complete GGUF.
 The source files must come from the same checkpoint revision. A partially populated expert set fails conversion.
 
 For the pinned Hy4.1 checkpoint, the 82 routed expert tensors each occupy their own shard. To prepare a smaller
@@ -38,31 +64,33 @@ index listing only the linked shards. Keep the original checkpoint intact. Run l
 `convert_hf_to_gguf.py` on the separate directory with `--outtype bf16 --no-ple`. This leaves the Engram
 metadata in the GGUF. Basalt reads the four BF16 tables from the original checkpoint in layer order.
 
-For a [WikiText KLD reference](../precision/quality.md), convert the **full** pinned checkpoint instead.
+### Building the BF16 reference
+
+For a [WikiText KLD reference](../precision/quality.md), use the **full** GGUF from the first example.
 The smaller GGUF above needs Basalt's checkpoint reader and cannot run by itself in llama.cpp. With
 llama.cpp `3a4d30417`, check the dry run for 1,380 tensors (about 438.8 GB), including 41 sets of
 gate, up and down expert weights and the combined Engram table. Use a separate output from Hy4-flash.
 Keep automatic BOS insertion off so each chunk uses the same first token that Basalt reads from the base.
 
 ```sh
-python3 "$LLAMA/convert_hf_to_gguf.py" "$HF" --outtype bf16 --outfile Hy4.1-flash-full-BF16.gguf
-llama-perplexity -m Hy4.1-flash-full-BF16.gguf -f wikitext-2-raw/wiki.test.raw --no-escape \
+llama-perplexity -m Hy4.1-flash-BF16.gguf -f wikitext-2-raw/wiki.test.raw --no-escape \
     --kl-divergence-base hy41flash-bf16-base.kld -c 512 -b 2048 -ub 2048 --chunks 100 \
     --override-kv tokenizer.ggml.add_bos_token=bool:false --cpu-moe -ot per_layer_token_embd=CPU \
     --load-mode mmap --no-repack
 ```
 
-The native conversion takes either GGUF with the matching checkpoint and projector.
-
-```sh
-python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF" --nvfp4 \
-    --mmproj mmproj-Hy4.1-flash.gguf --dfly "$HF/model-00132-of-00132.safetensors" --out Hy4.1-flash-NVFP4.basalt
-python3 tools/convert/convert.py --verify Hy4.1-flash-NVFP4.basalt --gguf Hy4.1-flash-BF16.gguf --hf-dir "$HF"
-```
+### Benchmarking DFly2.1
 
 To benchmark DFly2.1 alone, disable prompt lookup. Use the same fixtures and placement for plain decode.
 The drafter takes about 1.59 GiB of GPU memory. Check the expert counts in both logs and set `--expert-cache`
 to the smaller total in both runs. Freezing promotions alone leaves the initial capacities different.
+
+```sh
+for t in 0 8 8 0; do
+    bin/basalt-bench --model Hy4.1-flash-Q6_K.basalt -t conv,struct,prose --spec "$t" -- \
+        --suffix-draft 0 --expert-cache "$COPIES" --diag-tier-frozen
+done
+```
 
 ### Original Hy4-flash
 

@@ -1,5 +1,19 @@
 # Hy4-flash packs
 
+## Hy4.1-flash Q6_K pack
+
+[Convert from Tencent BF16](../models/hy4-flash.md#hy41-flash-from-bf16) to build
+`Hy4.1-flash-Q6_K.basalt`. The standard uses Q6_K for all 512 routed experts in each of layers 1–41.
+Each expert contains gate, up and down matrices in that order. Each row holds whole 256-value
+blocks of 210 bytes. There is no per-expert scale tail. The three 1,536 × 1,536 matrices take
+5,806,080 bytes per expert and 121,881,231,360 bytes in total. The layout records type 14 for both
+gate/up and down. The dense projections stay Q8_0, the head stays BF16 on disk and the Engram
+tables use E4M3. The optional `dfly` section holds the original BF16 DFly2.1 shard.
+
+`meta.quantized_from.expert_variant` selects the rounding used by verification, independently of
+`dense_variant`. Earlier BF16 conversions without this field use NVFP4. The `--nvfp4` option
+retains that expert format for Hy4.1. Already quantized GGUFs follow the existing import path.
+
 ## Hy4-flash NVFP4 pack
 
 The NVFP4 pack (`Hy4-flash-NVFP4.basalt`) comes from Tencent's
