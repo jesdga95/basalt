@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -38,6 +39,10 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             return false;
         planned_vram[stages[c].device] += probes[c].planned_vram_bytes;
     }
+    // lab: LAB_NO_HOMES=1: no expert has a fixed place on the card. All its slots are copies that follow use, they take the room
+    // a home leaves for long prompts, and a prompt borrows only as many as its workspaces need (lend)
+    if (std::getenv("LAB_NO_HOMES") != nullptr)
+        for (size_t c = 0; c < ns; ++c) probes[c].main_homes = 0;
 
     // One machine-wide host memory probe before any stage commits RAM in load_ram().
     platform::HostMemory hm;
