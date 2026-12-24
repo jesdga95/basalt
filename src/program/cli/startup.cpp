@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace basalt::program::cli {
 
@@ -28,8 +29,7 @@ namespace {
 // Resolves the registered adapter for the pack at `path`. When `quiet` is true, errors leave `adapter` null without
 // logging (used when `-h`/`--help` also appears in argv and may be a help request rather than a flag value).
 std::optional<int> resolve_adapter(const std::string& path, const model::ModelAdapter*& adapter,
-                                   program::PackIdentity& identity, bool quiet = false) {
-    basalt::core::ModelFile file;
+                                   program::PackIdentity& identity, core::ModelFile& file, bool quiet = false) {
     std::string err;
     if (!file.open(path, err, true) || !file.load_meta(err)) {
         if (quiet) return std::nullopt;
@@ -51,7 +51,7 @@ std::optional<int> resolve_adapter(const std::string& path, const model::ModelAd
 
 // The architecture named in the file --model gives; empty without one. An exit code when it cannot be used.
 std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*& adapter,
-                              program::PackIdentity& identity) {
+                              program::PackIdentity& identity, core::ModelFile& file) {
     std::string path;
     bool saw_help = false;
     for (int i = 1; i < argc; ++i) {
@@ -63,36 +63,48 @@ std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*&
         }
     }
     if (path.empty()) return std::nullopt;
-    return resolve_adapter(path, adapter, identity, saw_help);
+    return resolve_adapter(path, adapter, identity, file, saw_help);
 }
 
+// Some special token names have a pack-specific part denoted by one '*'.
+struct TokenPattern {
+    std::string_view name;
+    size_t star = name.find('*');
+
+    bool matches(std::string_view text) const {
+        if (star == std::string_view::npos) return text == name;
+        return text.size() >= name.size() - 1 && text.starts_with(name.substr(0, star)) && text.ends_with(name.substr(star + 1));
+    }
+};
+
 // What the flags left unset: each id is the pack's own token.
-void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
-    basalt::core::ModelFile file;
+void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o, const core::ModelFile& file) {
     std::string err;
     std::vector<uint8_t> text;
     basalt::core::Json vocab;
-    if (!file.open(o.model, err, true) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
-        !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err)) {
+    const model::TokenNames names = adapter.token_names();
+    // Only a few token names matter to startup. Keep wildcard candidates in map order
+    // so the first matching spelling and duplicate-key rules stay the same.
+    std::vector<TokenPattern> patterns;
+    for (const auto& name : names.eos) patterns.push_back({name});
+    for (const auto* name : {&names.turn, &names.image_pad, &names.video_pad, &names.reply_role, &names.system_role})
+        patterns.push_back({*name});
+    const auto wanted = [&](const std::string& key) {
+        for (const auto& pattern : patterns)
+            if (pattern.matches(key)) return true;
+        return false;
+    };
+    if (!basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
+        !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err, wanted)) {
         basalt::log::warn("basalt", "the pack's vocabulary cannot be read (%s): no end-of-turn or turn token", err.c_str());
         return;
     }
-    // a name with one `*` matches the first token whose text has that start and end (a model whose special tokens carry a suffix
-    // that differs between its files)
     auto id_of = [&](const std::string& name) -> int64_t {
-        const size_t star = name.find('*');
-        if (star == std::string::npos) {
-            const basalt::core::Json* v = vocab.get(name);
-            return v != nullptr ? (int64_t) v->u64() : -1;
-        }
-        const std::string head = name.substr(0, star), tail = name.substr(star + 1);
+        const TokenPattern pattern{name};
         for (const auto& [text, v] : vocab.members)
-            if (text.size() >= head.size() + tail.size() && text.compare(0, head.size(), head) == 0 &&
-                text.compare(text.size() - tail.size(), tail.size(), tail) == 0)
-                return (int64_t) v.u64();
+            if (pattern.matches(text)) return (int64_t) v.u64();
         return -1;
     };
-    const model::TokenNames names = adapter.token_names();
     if (o.eos_ids.empty())
         for (const std::string& name : names.eos)
             if (const int64_t id = id_of(name); id >= 0) o.eos_ids.push_back(id);
@@ -139,7 +151,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
     if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
     program::PackIdentity identity;
-    if (const auto code = find_model(argc, argv, adapter, identity)) return *code;
+    core::ModelFile file;
+    if (const auto code = find_model(argc, argv, adapter, identity, file)) return *code;
     auto fill_adapter_meta = [&](CommonOptions& opts) {
         opts.arch = adapter->arch();
         opts.model_name = identity.known ? identity.model : "";   // empty: the bench writes no community row
@@ -152,7 +165,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     // If another flag masked --model during the pre-scan, resolve now and re-parse into the adapter's options object.
     if (adapter == nullptr && !out->model.empty()) {
-        if (const auto code = resolve_adapter(out->model, adapter, identity)) return *code;
+        if (const auto code = resolve_adapter(out->model, adapter, identity, file)) return *code;
         out = adapter->make_options();
         fill_adapter_meta(*out);
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
@@ -162,17 +175,20 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (adapter != nullptr && o.gpu_plan) {
         o.plan_spec = adapter->planned_spec(o);
     } else if (adapter != nullptr) {
-        pack_tokens(*adapter, o);
+        // The pre-scan can see a different path when a flag consumes a model-looking argument.
+        std::string ferr;
+        if (file.path() != o.model && (!file.open(o.model, ferr, true) || !file.load_meta(ferr))) {
+            basalt::log::error("basalt", "--model: %s", ferr.c_str());
+            return 2;
+        }
+        pack_tokens(*adapter, o, file);
         // nothing would end a reply
         if (o.eos_ids.empty() && o.generates && (o.serve || (o.max_new > 0 && o.stop_eos))) {
             basalt::log::error("basalt", "this pack names no end-of-text token: give --eos-ids");
             return 2;
         }
-        basalt::core::ModelFile file;
-        std::string ferr;
-        const bool file_ok = !o.model.empty() && file.open(o.model, ferr, true) && file.load_meta(ferr);
-        basalt::program::grammar::set_tool_form(file_ok ? adapter->tool_form(file) : adapter->tool_form());
-        basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
+        basalt::program::grammar::set_tool_form(adapter->tool_form(file));
+        basalt::program::grammar::set_reply_form(adapter->reply_form(file));
     }
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving of a model that
@@ -195,7 +211,7 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         return 2;
     }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
-    if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
+    if (o.serve) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(basalt::platform::ram_reserve()));
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
     return std::nullopt;

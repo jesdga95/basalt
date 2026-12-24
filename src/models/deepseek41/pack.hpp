@@ -13,6 +13,7 @@
 namespace basalt::models::deepseek41 {
 
 struct Geometry {
+    int adapter_rank = 0;   ///< the highest rank an adapter has at a place; 0: the start has none
     int n_layers = 0, n_embd = 0, n_vocab = 0;
     int n_head = 0, head_dim = 0, rope_dim = 0, q_lora = 0, window = 0;
     int o_groups = 0, o_lora = 0;

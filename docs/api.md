@@ -7,8 +7,8 @@ then have no UI to draw). The browser checks the scripts and stylesheet against 
 `serve/api/openapi.py`. When updating a UI version, refresh its hashes from the matching npm package and
 check that both pages still render.
 
-- The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/messages` and
-  `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
+- The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/completions/stream`,
+  `/v1/messages` and `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
   tokenizer (`/tokenize`, `/detokenize`), the server's own figures (`/health`, `/metrics`, `/props`, `/slots`,
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
@@ -33,7 +33,34 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
+  kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
+  wins and becomes the pin; a request with no session identity uses the current date each render.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
+- `POST /v1/completions/stream` is a streaming-input session: its NDJSON body's first line is the request
+  object, and every line after is one input chunk (`{"prompt": text}` or `{"prompt_tokens": [ids]}`, optionally
+  with `"sampling"` overrides or a `"max_tokens"` cap). The body is read as it arrives - chunked or by
+  `Content-Length` - and each chunk continues the session's context while the session generates; the body's
+  end ends the input. Each chunk inherits the request's token cap unless it sets its own. With no cap,
+  or with `max_tokens` set to 0 or -1, the reply can use the space left after all inputs so far and the
+  previous replies. The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
+  at each chunk's end, `{"done": ...}` for the session); `"stream": false` answers the whole session as one
+  JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing. A token-id
+  session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with
+  token ids, which cannot represent that prefix exactly - such a request is refused. The model's own end
+  tokens still end each chunk, and text sessions take string stops as `/v1/completions` does.
+
+  ```bash
+  { printf '%s\n' '{"max_tokens": 64}'
+    printf '%s\n' '{"prompt": "The capital of France is"}'
+    printf '%s\n' '{"prompt": " and its largest city is"}'
+  } | curl -N -X POST http://127.0.0.1:8080/v1/completions/stream \
+        -H 'Content-Type: application/x-ndjson' -H "Authorization: Bearer $KEY" --data-binary @-
+  # data: {"chunk": 0, "text": "..."} per piece, {"chunk": 0, "done": {...}} at the chunk's end,
+  # {"done": {...}} for the session, data: [DONE] last. curl sends stdin whole (Content-Length);
+  # the chunks continue the session either way. A client that streams the body (chunked) instead
+  # feeds the session while it runs - the route reads both encodings alike.
+  ```
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,

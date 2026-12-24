@@ -58,7 +58,7 @@ but does not increase physical RAM. Freeing VRAM can reduce the spill.
 - **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 18 KiB with `--kv int8`, 16 KiB
   with `--kv fp8`, or 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
   normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), plus the drafter's
-  full layer (4 KiB fp16, 2.06 KiB int8 with `--kv int8`); the window layers' rings do not grow.
+  full layer (4 KiB fp16 with `--kv fp16`, 2.06 KiB int8 with the others); the window layers' rings do not grow.
 - **What the plan charges beside the experts:** the card's spare (1 GiB, or `--vram-reserve-mib N`, less the image
   encoder's modules), each slot's own buffers, and what the slots share: 768 MiB for the prompt path and the kernels'
   books, the batch-width scratch (128 MiB at a window of 320 rows, scaled down to the rows a lone slot can hold), the

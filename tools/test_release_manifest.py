@@ -30,6 +30,15 @@ def test_package_includes_bench_device_helper(tmp_path, windows):
     assert f"bin/basalt-device{suffix}" in executables
 
 
+def test_container_image_ships_every_release_tree():
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", "")
+    copied = {src for line in dockerfile.splitlines() if line.startswith("COPY --from=builder ") for src in line.split()[2:-1]}
+    readable = dockerfile.split("chmod -R a+rX,go-w ")[1].split("&&")[0].split()
+    trees = {tree.split("/")[0] for tree in package.TREES}
+    assert {f"/opt/basalt/{tree}" for tree in trees} <= copied
+    assert trees <= set(readable)
+
+
 def folder(tmp_path):
     a, meta = tmp_path / "a", tmp_path / "meta"
     a.mkdir(); meta.mkdir()

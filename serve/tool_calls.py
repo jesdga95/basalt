@@ -193,7 +193,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
     kind, name = tool_choice_of(tool_choice)
     if kind == "none":
         return None, None
-    if kind in ("auto", "none"):
+    if kind == "auto":
         return tools, None
     names = [t.get("name") for t in tools or []]
     if kind == "required":
@@ -375,11 +375,17 @@ def _string_object_union(schema) -> bool:
 
 
 def _resolve_mixed_parameter(root, schema):
-    """Resolve nested refs for mixed-parameter decoding, retaining the union's structure."""
+    """Resolve refs where the grammar writes text or a string-or-object union, retaining the union's structure."""
     mixed, types = _object_text_types(root, schema)
     if types == {"string", "object"} and not _text_kinds(mixed)[0]:
         return mixed
-    return schema
+    for k in ("oneOf", "anyOf", "allOf"):
+        if isinstance(mixed, dict) and isinstance(mixed.get(k), list):
+            branches = [_deref(root, b) for b in mixed[k]]
+            # The grammar reads string choices as text only where the union spells them itself, not through a ref.
+            if not any(isinstance(b, dict) and ("enum" in b or "const" in b) for b in branches):
+                mixed = dict(mixed, **{k: branches})
+    return mixed if _text_kinds(mixed)[0] else schema
 
 
 def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
@@ -427,7 +433,9 @@ def _tool_properties(tool: dict | None) -> dict:
                 merged[name] = {"anyOf": cur["anyOf"] + ([value] if value not in cur["anyOf"] else [])}
             else:
                 merged[name] = {"anyOf": [cur, value]}
-    return {k: _resolve_mixed_parameter(params, v) for k, v in merged.items()}
+    # The grammar's flattened variants keep the definitions but not the union: a ref into it is any JSON value there.
+    root = {k: params[k] for k in ("$defs", "definitions") if k in params}
+    return {k: _resolve_mixed_parameter(root, v) for k, v in merged.items()}
 
 
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:

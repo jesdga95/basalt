@@ -135,6 +135,9 @@ void test_message_per_call_form() {
     head_single.multiple_calls = false;
     head_single.include_head = true;
     auto one_head = Grammar::parse(tool_call_gbnf(tools, head_single, err), err);
+    ToolGrammarOptions take;
+    take.take_head = true;
+    auto g_take = Grammar::parse(tool_call_gbnf(tools, take, err), err);
     set_tool_form(saved);
     CHECK(g && one && g_head && one_head);
     if (!g || !one || !g_head || !one_head) return;
@@ -155,6 +158,8 @@ void test_message_per_call_form() {
     CHECK(!pre(g_head, " to=commentary<msg>wait"));
     CHECK(!pre(g_head, " to=ping<msg>" + fact5));
     CHECK(ok(one_head, " to=fact<msg>" + fact5) && !pre(one_head, " to=fact<msg>" + fact5 + "<eom>"));
+    CHECK(g_take && ok(g_take, fact5) && ok(g_take, " to=fact<msg>" + fact5 + "<eom><start>to=ping<msg>" + ping));   // with its header or without
+    CHECK(g_take && !pre(g_take, " to=ping<msg>" + fact5) && !pre(g_take, " to=user<msg>hi"));
 }
 
 // A reply of messages with their recipients in front: a JSON answer is held from its message's header on, the thinking
@@ -780,6 +785,87 @@ void test_mixed_union_and_param_close_exclusion() {
         const char* max_neg25 = R"({"type":"integer","maximum":-25})";
         for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
         for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
+    }
+
+    // A property that merges the object it sits in expands without end and is refused, with one error for all of them.
+    // The same allOf may be open twice while a $ref gets its name.
+    {
+        auto merging = [](const std::string& ref) {
+            const std::string all = R"({"allOf":[{"$ref":")" + ref + R"("},{"type":"object","properties":{"z":{"type":"integer"}}}]})";
+            return R"({"type":"object","properties":{"x":)" + all + R"(,"y":)" + all + "}}";
+        };
+        auto refused = [&](const std::string& schema) {
+            err.clear();
+            const std::string cyclic = "Cyclic $ref in allOf";
+            return json_schema_to_gbnf(schema, err).empty() && err.find(cyclic) != std::string::npos &&
+                   err.find(cyclic) == err.rfind(cyclic);
+        };
+        CHECK(refused(R"({"$ref":"#/$defs/n","$defs":{"n":)" + merging("#/$defs/n") + "}}"));
+        CHECK(refused(merging("#")));
+        auto twice = build(R"({"allOf":[{"$ref":"#/$defs/d"},{"type":"object","properties":{"q":{"type":"integer"}}}],"$defs":{"d":{
+            "type":"object","properties":{"x":{"allOf":[{"type":"object","properties":{"k":{"$ref":"#/$defs/d"}}},
+                                                        {"type":"object","properties":{"z":{"type":"integer"}}}]}}}}})");
+        CHECK(twice && ok(twice, R"({"x":{"k":{"x":{"k":{},"z":1}},"z":2},"q":1})") && !pre(twice, R"({"x":{"k":{"x":{"k":1)"));
+    }
+
+    // A property whose rule name equals a built-in one after sanitizing leaves the built-in rule in place.
+    {
+        const char* optional_text = R"({"anyOf":[{"type":"string"},{"type":"null"}]})";
+        auto two = [&](const std::string& name, const std::string& second) {
+            return build(R"({"type":"object","properties":{")" + name + "\":" + optional_text + R"(,"b":)" + second +
+                         R"(},"required":[")" + name + R"(","b"]})");
+        };
+        auto d = two("date_time", R"({"type":"string","format":"date-time"})");
+        CHECK(d && ok(d, R"({"date_time":"x","b":"2026-01-02T03:04:05Z"})") && !pre(d, R"({"date_time":"x","b":"")"));
+        auto n = two("decimal_part", R"({"type":"number"})");
+        CHECK(n && ok(n, R"({"decimal_part":"x","b":1.5})") && !pre(n, R"({"decimal_part":"x","b":1.")"));
+        auto i = two("integral_part", R"({"type":"integer"})");
+        CHECK(i && ok(i, R"({"integral_part":"x","b":15})") && !pre(i, R"({"integral_part":"x","b":")"));
+    }
+
+    // json_schema + tools uses tool_form().trigger_pattern when set, leaving drafts before <|message|> untriggered.
+    {
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "<atem:function_calls>\n";
+        tf.call_close = "</atem:function_calls>";
+        tf.fn_open = "<atem:invoke name=\"";
+        tf.fn_mid = "\">\n";
+        tf.fn_close = "</atem:invoke>\n";
+        tf.param_open = "<atem:parameter name=\"";
+        tf.param_mid_text = tf.param_mid_value = "\">";
+        tf.param_close = "</atem:parameter>\n";
+        tf.text_end = "</atem:parameter>";
+        tf.trigger = "<atem:function_calls>";
+        tf.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
+        tf.call_head = " to=";
+        tf.call_join = "<|eom|><|start|>assistant to=";
+        tf.call_join_end = "<|message|>";
+        ReplyForm rf;
+        rf.answer_header = " to=user<|message|>";
+        set_tool_form(tf);
+        set_reply_form(rf);
+        err.clear();
+        const char* req =
+            R"({"kind":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"tools":[{"type":"function","function":{"name":"fact"}}]})";
+        auto r = grammar_from_request(req, err);
+        CHECK(r.grammar && err.empty() && r.triggers.words.size() == 1 && r.triggers.words[0] == " to=user<|message|>" &&
+              r.triggers.patterns.size() == 1 && r.triggers.patterns[0] == tf.trigger_pattern && r.triggers.once);
+        if (r.grammar) {
+            GrammarState draft(r.grammar, r.triggers);
+            CHECK(draft.accept(" to=self<|message|>plan <atem:function_calls>\n<atem:invoke name=\"bogus\">\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant") &&
+                  !draft.active());
+            CHECK(draft.accept(" to=user<|message|>") && draft.active());
+            CHECK(draft.accept(R"({"ok":true})") && draft.accepting());
+            GrammarState real(r.grammar, r.triggers);
+            CHECK(real.accept(" to=fact<|message|>\n") && !real.active());
+            CHECK(real.accept("<atem:function_calls>\n") && real.active());
+            CHECK(!real.allows("<atem:invoke name=\"bogus\">\n"));
+            CHECK(real.accept("<atem:invoke name=\"fact\">\n</atem:invoke>\n</atem:function_calls>") && real.accepting());
+        }
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
     }
 }
 }  // namespace grammar_schema_test

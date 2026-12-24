@@ -31,7 +31,13 @@ class PageContract(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "Hi.")
-        self.engine.conversation = {"parked": 2, "bytes": 5, "evictions": 1, "refused": 3, "restored": 9, "restored_ms": 1.5}
+        self.engine.conversation = {"parked": 2, "bytes": 5, "retained": 1, "evictions": 1, "dropped": 0, "refused": 3,
+                                    "restored": 9, "restored_ms": 1.5,
+                                    "cache_mib": 6144, "cache_slots": 4, "disk_mib": 131072,
+                                    "disk_files": 0, "disk_bytes": 0, "disk_counted": 0, "disk_budget": 0, "disk_read_bytes": 0,
+                                    "disk_written_bytes": 0, "disk_streamed_bytes": 0, "disk_evicted": 0,
+                                    "disk_dropped": 0, "disk_refused_budget": 0, "disk_refused_queue": 0,
+                                    "disk_refused_volume": 0}
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
         self.m = self.svc.metrics()
 
@@ -116,6 +122,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
     gpu: gpuDetail(input.gpu),
+    cache: input.conv ? cacheList(input.conv, { state: "generation" }) : "",
     split: splitCells([["VRAM", "", 0.9, "t0"], ["CPU", "", 0.1, "t2"]], 10),
     empty: splitCells([["VRAM", "", null, "t0"], ["CPU", "", null, "t2"]], 4),
     down: slotsDown(2),
@@ -144,11 +151,12 @@ class MissingFieldsHide(unittest.TestCase):
         self.slot = {**self.svc.slot_table()[0][0], "is_processing": True, "state": "generation", "generated": 10}
         self.gpu = {k: None for k in GPU_KEYS} | {"index": 0, "mem_used": 1, "mem_total": 2, "pcie_gen": 5, "pcie_width": 16}
 
-    def draw(self, slot, gpu):
+    def draw(self, slot, gpu, conv=None):
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(HARNESS)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], input=json.dumps({"slot": slot, "gpu": gpu, "reqs": []}),
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")],
+                           input=json.dumps({"slot": slot, "gpu": gpu, "reqs": [], "conv": conv}),
                            capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
@@ -177,6 +185,73 @@ class MissingFieldsHide(unittest.TestCase):
             self.assertLessEqual(sec.count("<dt>"), 4)
         for shown in ("SM clock", "Experts held", "Throttling"):
             self.assertIn(shown, out["gpu"])
+
+    def test_the_disk_row_shows_the_figure_the_budget_governs(self):
+        """The tier's cap is enforced against `disk_counted`; `disk_bytes` carries queued writes too, so printing it
+        reads as a tier near its cap while one park is still in the writer's queue."""
+        conv = {"cache_mib": 6144, "cache_slots": 4, "disk_mib": 131072, "parked": 2, "bytes": 5,
+                "disk_files": 12, "disk_bytes": 136639386976, "disk_counted": 135250067456, "disk_budget": 137438953472}
+        row = self.draw(self.slot, self.gpu, conv)["cache"]
+        self.assertIn("126.0 GiB / 128.0 GiB", row)          # what the trim compares against the cap
+        self.assertNotIn("127.3 GiB", row)                   # not the figure with a queued park inside it
+        old = {k: v for k, v in conv.items() if k != "disk_counted"}
+        self.assertIn("127.3 GiB / 128.0 GiB", self.draw(self.slot, self.gpu, old)["cache"])   # an older engine
+
+    def test_the_ram_tier_says_what_its_occupied_gib_is(self):
+        """`bytes` is what the tier's budget is charged, and the retained K/V of a live session is part of it without
+        being a parked conversation: an emptied tier must not read as 0 chats holding 0.3 GiB."""
+        conv = {"cache_mib": 12288, "cache_slots": 4, "disk_mib": 0, "parked": 0,
+                "bytes": 322122547, "retained": 322122547, "evictions": 8, "dropped": 3, "refused": 0}
+        row = self.draw(self.slot, self.gpu, conv)["cache"]
+        self.assertIn("0 chat · 0.3 GiB / 12.0 GiB", row)                # the tier's occupancy beside its own cap
+        self.assertIn("Retained K/V</dt><dd>0.3 GiB", row)               # the part of it that is not a chat
+        self.assertIn("RAM tier eviction</dt><dd>8 evicted · 3 dropped", row)
+        for renamed in ("Evicted to make room", "Disk losses", "Disk tier eviction"):
+            self.assertNotIn(renamed, row)                               # the RAM row is not the disk tier's
+
+    def test_a_quiet_tier_says_nothing_and_a_counters_row_belongs_to_its_own_tier(self):
+        """The panel stays out of the way: every activity row is its tier's own, and a cache that has done nothing
+        shows no activity row at all. Only a configured-off tier is said (`off`), never a quiet one."""
+        quiet = {"parked": 0, "bytes": 0, "retained": 0, "evictions": 0, "dropped": 0, "refused": 0,
+                 "restored": 0, "restored_ms": 0,
+                 "disk_files": 0, "disk_bytes": 0, "disk_counted": 0, "disk_budget": 137438953472,
+                 "disk_read_bytes": 0, "disk_written_bytes": 0, "disk_streamed_bytes": 0,
+                 "disk_evicted": 0, "disk_dropped": 0, "disk_refused_budget": 0, "disk_refused_queue": 0,
+                 "disk_refused_volume": 0}
+        rows = ("<dt>Retained K/V</dt>", "<dt>RAM tier eviction</dt>", "<dt>RAM tier declines</dt>",
+                "<dt>Disk I/O</dt>", "<dt>Disk tier eviction</dt>", "<dt>Disk tier declines</dt>")
+        both_on = {"cache_mib": 12288, "cache_slots": 4, "disk_mib": 131072, **quiet}
+        self.assertEqual(self.draw(self.slot, self.gpu, both_on)["cache"], "")     # both tiers up, nothing happened
+        ram_off = self.draw(self.slot, self.gpu, {**both_on, "cache_mib": 0, "retained": 322122547})["cache"]
+        self.assertIn('<dt>RAM tier</dt>', ram_off)                                # the off tier is said, not hidden
+        self.assertIn('<dd class="off">off</dd>', ram_off)
+        self.assertIn("<dt>Disk tier</dt>", ram_off)
+        for gone in rows + ("<dt>Last restore</dt>",):                             # every counter here is zero
+            self.assertNotIn(gone, ram_off)                                        # retained follows the RAM tier's state
+        ram_only = self.draw(self.slot, self.gpu, {**both_on, "evictions": 3, "dropped": 1, "refused": 2,
+                                                   "retained": 322122547})["cache"]
+        self.assertIn("<dt>RAM tier eviction</dt>", ram_only)
+        self.assertIn("<dt>RAM tier declines</dt>", ram_only)
+        self.assertIn("<dt>Retained K/V</dt>", ram_only)
+        for gone in ("<dt>Disk I/O</dt>", "<dt>Disk tier eviction</dt>", "<dt>Disk tier declines</dt>"):
+            self.assertNotIn(gone, ram_only)                                       # the RAM tier's counts stay on its rows
+        disk_only = self.draw(self.slot, self.gpu, {**both_on, "disk_read_bytes": 1073741824, "disk_evicted": 2,
+                                                    "disk_refused_volume": 1})["cache"]
+        self.assertIn("<dt>Disk I/O</dt>", disk_only)
+        self.assertIn("<dt>Disk tier eviction</dt>", disk_only)
+        self.assertIn("<dt>Disk tier declines</dt>", disk_only)
+        for gone in ("<dt>Retained K/V</dt>", "<dt>RAM tier eviction</dt>", "<dt>RAM tier declines</dt>"):
+            self.assertNotIn(gone, disk_only)
+        restored = self.draw(self.slot, self.gpu, {**both_on, "restored": 1812, "restored_ms": 41.2})["cache"]
+        self.assertIn("<dt>Last restore</dt>", restored)                 # a tier that only ever restored is still active
+        for gone in rows:
+            self.assertNotIn(gone, restored)
+        # a seeded zero budget is said `off`; a tier the engine never reported is unknown, so it has no row
+        unseeded = self.draw(self.slot, self.gpu, {"cache_mib": 6144, "cache_slots": 4, "parked": 2, "bytes": 5})["cache"]
+        self.assertIn("<dt>RAM tier</dt>", unseeded)
+        self.assertNotIn("<dt>Disk tier</dt>", unseeded)
+        self.assertIn('<dt>Disk tier</dt><dd class="off">',
+                      self.draw(self.slot, self.gpu, {**both_on, "disk_mib": 0})["cache"])
 
     def test_the_expert_map_without_a_per_expert_map_is_the_tier_split(self):
         out = self.draw(self.slot, self.gpu)
@@ -274,6 +349,10 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     control("v1/load", "B"); out.loadPending = state().pending && state().pending.path;
     settle(models("unloaded", "loading")); out.loadCleared = !state().pending;
     out.posts = posts.slice();
+    const failed = id => power([{ id, status: { value: "failed", error: "not enough free VRAM" } }]);
+    out.failedNoState = failed("A");                          // no state frame yet
+    BTBar.update({ live: idle, models: [], startup: { state: "ready", failed: [{ model: "B", error: "no such file" }] } });
+    out.failedLoad = failed("A"); out.refusedAtStart = failed("B");
     return out;
   };`, ctx);
 ctx.run(() => answer, posts).then(o => process.stdout.write(JSON.stringify(o)));
@@ -302,6 +381,9 @@ class LoadControls(unittest.TestCase):
         self.assertEqual(o["loadPending"], "v1/load")
         self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
         self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
+        for k in ("failedNoState", "failedLoad"):                        # a load that failed can be tried again
+            self.assertEqual((o[k]["act"], o[k]["off"], o[k]["title"]), ("rload", False, "Load"), k)
+        self.assertTrue(o["refusedAtStart"]["off"])                      # refused by the start-up checks: stays off
 
     def test_asleep_and_parked_models(self):
         script = r"""

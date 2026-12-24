@@ -1,7 +1,7 @@
 // tests/kernels/fp4_dense_tma_test.cpp - the TMA dense W4A4 product (prefill::fp4_dense) against a double-precision
 // reference over the same quantized codes and scales: the plain product, the Add epilogue and the SwiGLU product; a
-// token's row is the same bits at 1, 1000 and 1100 tokens.  --bench: TFLOP/s at the Qwen3.8-27B MLP shapes against the
-// cp.async path of prefill::fp4::run.  Exit 77 without a GPU.
+// token's row is the same bits at 1, 1000 and 1100 tokens, and the rereading quantizers' at 256 and 2000.  --bench:
+// TFLOP/s at the Qwen3.8-27B MLP shapes against the cp.async path of prefill::fp4::run.  Exit 77 without a GPU.
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -157,6 +157,80 @@ bool amax_strided() {
     return same;
 }
 
+// The quantizers that read a row more than once, at a chunk larger than an integrated GPU's L2 (they may launch it in another
+// shape there): the codes, scales, token scales and normed rows are those of the same rows in 256-row chunks, bit for bit,
+// and the token scales and decoded rows are a double-precision reference's within the FP4 grid.
+bool large_chunk() {
+    constexpr int64_t T = 2000, K = 6656, S = 256;   // the last scale tile is partial
+    constexpr double kTop = 6.0 * 448.0;
+    constexpr float eps = 1e-6f, fixed = 0.004f;
+    std::mt19937 rng(29);
+    std::normal_distribution<float> nd;
+    std::vector<float> x((size_t) T * K), w((size_t) K);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = nd(rng) * (1.0f + (float) (i / K % 7));
+    for (auto& v : w) v = 1.0f + 0.1f * nd(rng);
+    float *dx = dev_copy(x), *dw = dev_copy(w), *df = dev_copy(std::vector<float>(4, fixed));
+    const size_t bytes = fd::act_bytes(T, K), codes = (size_t) T * (K / 2), tile = (size_t) (K / 256) * 4096;
+    auto* act = dev_copy(std::vector<uint8_t>(bytes, 0xaa));
+    auto* part = dev_copy(std::vector<uint8_t>(fd::act_bytes(S, K), 0x55));
+    auto* gs = dev_copy(std::vector<float>((size_t) T, -1.0f));
+    auto* xn = dev_copy(std::vector<float>((size_t) T * K, 0.0f));
+    auto* xp = dev_copy(std::vector<float>((size_t) S * K, 0.0f));
+    bool ok = true;
+    const char* names[] = {"quantize", "rms_norm_quantize", "rms_norm_quantize with normed rows", "rms_norm_quantize_static"};
+    for (int kind = 0; kind < 4; ++kind) {
+        const auto run = [&](const float* in, int64_t n, void* a, float* g, float* normed) {
+            if (kind == 0) fd::quantize(in, n, K, K, a, g, nullptr);
+            else if (kind == 3) fd::rms_norm_quantize_static(in, dw, eps, n, K, df, a, g, nullptr);
+            else fd::rms_norm_quantize(in, dw, eps, n, K, a, g, kind == 2 ? normed : nullptr, nullptr);
+        };
+        run(dx, T, act, gs, xn);
+        ck(cudaDeviceSynchronize(), "sync large chunk");
+        const auto a = host_copy((const uint8_t*) act, bytes);
+        const auto g = host_copy(gs, T);
+        const auto n = kind == 2 ? host_copy(xn, (size_t) T * K) : std::vector<float>();
+        bool same = true;
+        for (int64_t t = 0; t < T; t += S) {
+            const int64_t m = std::min(S, T - t);
+            run(dx + t * K, m, part, gs, xp);
+            ck(cudaDeviceSynchronize(), "sync small chunk");
+            const auto b = host_copy((const uint8_t*) part, fd::act_bytes(m, K));
+            const auto h = host_copy(gs, m);
+            same &= std::memcmp(&a[(size_t) t * (K / 2)], b.data(), (size_t) m * (K / 2)) == 0;
+            same &= std::memcmp(&a[codes + (size_t) (t / S) * tile], &b[(size_t) m * (K / 2)], tile) == 0;
+            same &= std::memcmp(&g[(size_t) t], h.data(), (size_t) m * 4) == 0;
+            if (kind == 2) {
+                const auto q = host_copy(xp, (size_t) m * K);
+                same &= std::memcmp(&n[(size_t) t * K], q.data(), (size_t) m * K * 4) == 0;
+            }
+        }
+        // the double reference: a token scale's relative error, a normed row's, and a decoded value's distance in token maxima
+        const auto d = decode_act(a, T, K);
+        double eg = 0, en = 0, eq = 0;
+        for (int64_t t = 0; t < T; ++t) {
+            const float* r = &x[(size_t) t * K];
+            double ss = 0, amax = 0;
+            for (int64_t k = 0; k < K; ++k) ss += (double) r[k] * r[k];
+            const double inv = kind == 0 ? 1.0 : 1.0 / std::sqrt(ss / K + eps);
+            const auto ref = [&](int64_t k) { return kind == 0 ? (double) r[k] : r[k] * inv * w[(size_t) k]; };
+            for (int64_t k = 0; k < K; ++k) amax = std::max(amax, std::fabs(ref(k)));
+            const double want = kind == 3 ? fixed : amax / kTop;
+            eg = std::max(eg, std::fabs(g[(size_t) t] - want) / want);
+            for (int64_t k = 0; k < K; ++k) {
+                const size_t i = (size_t) t * K + k;
+                eq = std::max(eq, std::fabs(ref(k) - (double) g[(size_t) t] * d[i]) / amax);
+                if (kind == 2) en = std::max(en, std::fabs(n[i] - ref(k)) / amax);
+            }
+        }
+        const bool good = same && eg < 1e-6 && en < 1e-6 && eq < 0.25;   // false for a NaN too
+        std::printf("fp4 dense %s [%lld x %lld]: %s 256-row chunks'; token scale rel err %.3g, normed row %.3g, decoded %.3g of amax%s\n",
+                    names[kind], (long long) T, (long long) K, same ? "bitwise" : "DIFFERS from", eg, en, eq, good ? "" : "  FAIL");
+        ok &= good;
+    }
+    for (void* p : {(void*) dx, (void*) dw, (void*) df, (void*) act, (void*) part, (void*) gs, (void*) xn, (void*) xp}) cudaFree(p);
+    return ok;
+}
+
 int bench();
 
 }  // namespace
@@ -166,7 +240,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
-    if (!amax_strided()) return 1;
+    if (!amax_strided() || !large_chunk()) return 1;
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
     std::mt19937 rng(11);
     const Planes wg = make_planes(R, K, rng), wu = make_planes(R, K, rng);
@@ -333,6 +407,22 @@ int main(int argc, char** argv) {
         q_same = host_copy((const uint8_t*) a5, fd::act_bytes(T, R)) == host_copy((const uint8_t*) a6, fd::act_bytes(T, R)) &&
                  host_copy(gs5, T) == host_copy(gs6, T);
         std::printf("fp4 dense swiglu_quantize_static: %s\n", q_same ? "bitwise quantize_static's of swiglu_f32" : "DIFFER");
+    }
+    // Exercise every number of live 16-token fragments in a warp. Moving a row into a
+    // different fragment or warp must preserve both its plain and its gated product.
+    const auto full_gate = host_copy(yh, (size_t) T * R);
+    for (int n : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 255, 256, 257}) {
+        const int start = 513 - n;
+        fd::quantize(dx + start * K, n, K, K, act, gs, nullptr);
+        fd::product(dwg, dsc, R, K, act, gs, n, y2, R, false, nullptr);
+        fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, n, yh, R, nullptr);
+        const auto plain = host_copy(y2, (size_t) n * R);
+        const auto gate = host_copy(yh, (size_t) n * R);
+        if (std::memcmp(hy.data() + start * R, plain.data(), plain.size() * sizeof(float)) ||
+            std::memcmp(full_gate.data() + start * R, gate.data(), gate.size() * sizeof(uint16_t))) {
+            std::printf("fp4 dense: row differs after moving %d tokens to a new tile\n", n);
+            return 1;
+        }
     }
     const bool same = std::memcmp(hy.data(), hy2.data(), (size_t) T2 * R * 4) == 0;
     const bool same1 = std::memcmp(hy.data(), hy1.data(), (size_t) R * 4) == 0;

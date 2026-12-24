@@ -44,11 +44,15 @@ class PoolLoad(unittest.TestCase):
         self.assertEqual([r.swapped_out for r in bad], [1, 1])   # every entered replica is rolled back
 
     def test_nested_cgroup(self):
+        # the keys are spelled the way Path spells them here, so the fake answers on Windows too
+        table = {str(pool_load.Path(p)): v for p, v in {
+            "/proc/self/cgroup": "0::/parent/leaf",
+            "/sys/fs/cgroup/parent/leaf/memory.max": "max",
+            "/sys/fs/cgroup/parent/memory.max": str(8 << 30),
+            "/sys/fs/cgroup/parent/memory.current": str(3 << 30)}.items()}
+
         def read(path, **kwargs):
-            return {"/proc/self/cgroup": "0::/parent/leaf",
-                    "/sys/fs/cgroup/parent/leaf/memory.max": "max",
-                    "/sys/fs/cgroup/parent/memory.max": str(8 << 30),
-                    "/sys/fs/cgroup/parent/memory.current": str(3 << 30)}[str(path)]
+            return table[str(path)]
 
         with mock.patch.object(pool_load.Path, "read_text", read), \
                 mock.patch.object(pool_load.Path, "exists", return_value=False):

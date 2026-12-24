@@ -172,6 +172,25 @@ struct TreeCompact {
     int len = 0;
 };
 void tree_compact(const TreeCompact& t, void* stream);
+/// Stages contiguous global KV cells from host NUMA VMM into device VRAM staging buffers before `attn_decode` or
+/// `attn_prompt`, reading `[first, last]` on-device from `pos` (or `tree[0] + rows - 1`) when `pos` / `tree` are set,
+/// or `[0..max_cells-1]` when both are null.
+enum class StageHostMode : int { Full = 0, Prefix = 1, Tail = 2 };
+struct StageHostKv {
+    const void* k_src = nullptr;
+    const void* v_src = nullptr;
+    void* k_dst = nullptr;
+    void* v_dst = nullptr;
+    int64_t cell_bytes = 0;   ///< multiple of 16
+    const int32_t* pos = nullptr;
+    int rows = 0;
+    const int32_t* tree = nullptr;
+    int64_t max_cells = 0;
+    StageHostMode mode = StageHostMode::Full;
+    int sm_blocks = 0;        ///< 0 = default grid width
+    int64_t from_cell = -1;   ///< Tail: explicit starting cell when >= 0
+};
+void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
@@ -192,6 +211,9 @@ struct AttnPrompt {
     void* stage_k = nullptr;
     void* stage_v = nullptr;
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
+    void* stage_state = nullptr;        ///< global KV across stages, four (max, sum) float pairs per row and head
+    size_t stage_state_bytes = 0;
+    bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
@@ -202,6 +224,10 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 /// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm = true);
+/// embed_rows over an MXFP8 table [n_rows][width] (132 bytes per 128 values, width a multiple of 128): the E4M3 code
+/// times the UE8M0 scale of its 32 values.
+void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                    bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed

@@ -555,6 +555,8 @@ class EngineControl:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    if self.progress is not None:
+                        self._end_read()
                     clock.token()
                     on_token(logprob_token(int(line[2:]), lp))
                     lp = None
@@ -590,15 +592,18 @@ class EngineControl:
                     if len(f) > 1 and f[1].isdigit():
                         clock.resume(f[1])
                 elif line.startswith("DONE"):
+                    self._end_read()
                     self._parse_done(line)
                     self._last_done = line
                 elif line.startswith("BWAIT "):             # no KV room for the admission now: nothing ran
+                    self._end_read()
                     self._ctl_result = ("wait",)
                     return
                 elif line.startswith("BADM "):
                     f = line.split()
                     # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
                     # first window makes it); 0: done
+                    self._end_read()
                     self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"))
                     return
                 elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
