@@ -32,7 +32,7 @@ namespace {
 std::vector<uint64_t> tp_cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     std::vector<uint64_t> per;
     for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
+    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv == KvFmt::Nvfp4 ? KvFmt::Nvfp4 : KvFmt::Bf16), (uint64_t) kIdxRowBytes});
     return per;
 }
 
@@ -131,7 +131,7 @@ bool Session::init_tp2(std::string& err) {
         cells = (uint8_t*) *std::min_element(at.begin(), at.end());
         caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
         for (size_t i = 0; i < caches.size(); ++i) caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
-        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
+        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], m_.kv_fmt() == KvFmt::Nvfp4 ? KvFmt::Nvfp4 : KvFmt::Bf16, cs};
         uint8_t* fixed = (uint8_t*) pk.add_fixed(fixed_b, er);
         if (!fixed) return false;
         TpBump b{fixed, 0};
