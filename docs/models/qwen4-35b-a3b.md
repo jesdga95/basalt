@@ -40,7 +40,7 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis 
 
 Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM.
 
-EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start; see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples):
+EXL3/STQ packs run on one GPU or with `--gpu-mode peer`: a peer holds experts and computes their rows in every decode window (uniform-rate layers on the device-planned tail through the peer's persistent kernel; mixed-rate layers and windows wider than that tail's table run their share through the host-planned path, then the CPU pool); during prompts the peer's experts are computed on the main card from their blobs (no peer prompt share yet). `split` is refused at start (see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples). On one GPU:
 
 ```sh
 bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic

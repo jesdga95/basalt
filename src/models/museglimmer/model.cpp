@@ -353,12 +353,12 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
-                      int rows, bool kv_host_vmm, int kv_stage_slots) {
+                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split) + 256 * kMiB;
 }
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
@@ -369,7 +369,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
-    const int64_t stage_cells = (kv_host_vmm || kv != KvType::F16) ? want : 0;
+    const int64_t stage_cells = kv_host_vmm ? want : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
     const uint64_t packed_w = packed_card_weight_bytes(pack, req, want) + adapter_bytes;
@@ -490,6 +490,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     model::GpuCards split_cards = req.gpus;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
+        split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
     }
@@ -594,7 +595,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
-        const int64_t stage_cells = (kv_host_vmm_ || (!cut_.split() && kv_ != KvType::F16)) ? want : 0;
+        const int64_t stage_cells = kv_host_vmm_ ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
@@ -682,6 +683,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!place_layers(layer_reads)) return fail(err);
             SplitFitMiss miss;
             model::Result fit = split_fit(want, vision_extra, vision_modules, &miss);
+            if (!fit.ok() && split_rows_ > kRows) {
+                // The measured free memory or the requested pool floor can leave less room than the cut predicted.
+                split_rows_ = kRows;
+                fit = split_fit(want, vision_extra, vision_modules, &miss);
+            }
             if (fit.ok()) {
                 reads.append(layer_reads);
                 return fit;
