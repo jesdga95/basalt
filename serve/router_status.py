@@ -12,6 +12,11 @@ LIVE_ORDER = ("generating", "reading", "loading", "idle", "asleep", "unloaded") 
 class RouterStatus:
     """Router's reports: slot rows, metrics and the Prometheus snapshot; Router supplies the queue, pools and services."""
 
+    @property
+    def one_name(self) -> bool:
+        """One model and no adapter entry on it: a request need not name it."""
+        return not (self.multi or self.adapted or self.registry and any(s.adapted for s in self.registry.slots))
+
     def _slot_offsets(self, svc):
         offsets = {}
         start = 0
@@ -118,7 +123,7 @@ class RouterStatus:
         snaps = [snap, *(r.prom_snapshot() for r in self.pools[svc][1:])]
         lookups = [s["expert_lookups"] for s in snaps if isinstance(s.get("expert_lookups"), dict)]
         if lookups:
-            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "ram", "ssd")}
+            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "bus", "ram", "ssd")}
         acc = [s["accept_pos"] for s in snaps if s.get("accept_pos")]
         if acc:
             n = max(len(x) for x in acc)

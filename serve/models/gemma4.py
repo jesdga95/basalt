@@ -72,6 +72,34 @@ def _json_str(s: str, i: int):
         raise ValueError(f"invalid JSON string: {e.msg}") from e
 
 
+def _key(s: str, i: int):
+    """(key, colon) of the object key at `s[i:]` (with `s[colon] == ':'`), or None while it may still arrive;
+    ValueError when malformed or not followed by `:`."""
+    if s.startswith(QUOTE, i):
+        j = s.find(QUOTE, i + len(QUOTE))
+        if j < 0:
+            return None
+        key, pos = s[i + len(QUOTE):j], j + len(QUOTE)
+    elif len(s) - i < len(QUOTE) and QUOTE.startswith(s[i:]):
+        return None
+    elif s[i] == '"':
+        r = _json_str(s, i)
+        if r is None:
+            return None
+        key, pos = r
+    else:
+        j = _colon(s, i)
+        if j is None:
+            return None
+        key, pos = s[i:j].strip(), j
+    pos = _skip_ws(s, pos)
+    if pos >= len(s):
+        return None
+    if s[pos] != ":":
+        raise ValueError("an object key is not followed by :")
+    return key, pos
+
+
 def _value(s: str, i: int):
     """(value, end) of the value written at `s[i:]`, or None while the text may still grow into one. A bare value ends
     before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
@@ -110,26 +138,10 @@ def _value(s: str, i: int):
                 return None
             if s[pos] == "}":
                 return obj, pos + 1
-            if s.startswith(QUOTE, pos):
-                j = s.find(QUOTE, pos + len(QUOTE))
-                if j < 0:
-                    return None
-                key, pos = s[pos + len(QUOTE):j], j + len(QUOTE)
-            elif s[pos] == '"':
-                r = _json_str(s, pos)
-                if r is None:
-                    return None
-                key, pos = r
-            else:
-                j = _colon(s, pos)
-                if j is None:
-                    return None
-                key, pos = s[pos:j].strip(), j
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
+            r = _key(s, pos)
+            if r is None:
                 return None
-            if s[pos] != ":":
-                raise ValueError("an object key is not followed by :")
+            key, pos = r
             r = _value(s, pos + 1)
             if r is None:
                 return None
@@ -313,33 +325,27 @@ class Gemma4Parser:
                 self._end(out)
             return True
         if sub == "key":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith("}"):
                 self.buf = self.buf[1:]
                 self._end(out)
                 return True
-            if self.buf.startswith(QUOTE):
-                j = self.buf.find(QUOTE, len(QUOTE))
-                colon = j + len(QUOTE)
-                if j < 0 or colon >= len(self.buf):
-                    return False
-                key = self.buf[len(QUOTE):j]
-            elif QUOTE.startswith(self.buf):
-                return False
-            else:
-                try:
-                    colon = _colon(self.buf, 0)
-                except ValueError:
-                    self._close(out)
-                    return True
-                if colon is None:
-                    return False
-                key = self.buf[:colon]
-            if self.buf[colon] != ":":
+            try:
+                r = _key(self.buf, 0)
+            except ValueError:
                 self._close(out)
                 return True
+            if r is None:
+                return False
+            key, colon = r
             self.key, self.buf, self.sub = key, self.buf[colon + 1:], "value"
             return True
         if sub == "value":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith(QUOTE):
                 self._args(out, ("" if self.first else ",") + _encode_json_str(self.key) + ':"')
                 self.first = False
@@ -378,6 +384,7 @@ class Gemma4Parser:
             self.buf, self.sub = self.buf[end + len(QUOTE):], "after"
             return True
         if sub == "after":
+            self.buf = self.buf.lstrip()
             if not self.buf:
                 return False
             if self.buf[0] == ",":

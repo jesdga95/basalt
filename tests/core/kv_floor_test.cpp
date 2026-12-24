@@ -1,9 +1,10 @@
 // The --kv-pool floor's sizing and refusal (core/kv_floor.hpp, CPU only): the room a floor may take beside what the start
 // places after it (the expert tier's least), the refusal's numbers, and the count it names: that count fits every card's room
 // (so a run with it starts) and one more does not; a floor is never cut to fewer slots; a first slot that maps differently
-// is sized by its own pages.
+// is sized by its own pages. And Gemma 4's context refusal (models/gemma4/context_refusal.hpp).
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/models/gemma4/context_refusal.hpp"
 
 #include <cstdio>
 #include <string>
@@ -130,6 +131,15 @@ int main() {
         check(p.fit(first(1) - 1) == 0 && p.fit(p.bytes(kKvFloorFull)) == 4 * 32768, "the ends: nothing fits, everything fits");
         check(kv_pool_context_refusal("m", p, first(32768)).empty() && !kv_pool_context_refusal("m", p, first(32768) - 1).empty(),
               "a start's one conversation is the first slot's");
+    }
+    {   // Gemma 4's context refusal: the reserve inside the need is named, fp8 is suggested only to a run without it
+        using namespace basalt::models::gemma4;
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F8) ==
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context",
+              "fp8: the reserve is named and fp8 is not suggested");
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F16) ==
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available; lower --max-context or use --kv fp8",
+              "fp16: the reserve is named and fp8 is suggested");
     }
     if (fails == 0) std::printf("kv_floor_test: ok\n");
     return fails == 0 ? 0 : 1;

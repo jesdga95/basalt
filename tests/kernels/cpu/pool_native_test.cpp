@@ -229,8 +229,26 @@ int main(int argc, char** argv) {
                 }
                 serial_expert(fm, j.blob, 2, o);
             }
-            pool.run_split_multi_native(fm.f, jobs.data(), n);
+            // and `after` sees each job's rows once, with the input its down product read
+            int seen = 0, same = 0;
+            const bool keeps = !cpu::exl3_supported(fm.f.gu_type) && !cpu::stq_pair_supported(fm.f.gu_type);
+            const cpu::ExpertPool::AfterDown after = [&](const cpu::ExpertJobMulti& j, int t, const float* h) {
+                ++seen;
+                if (!keeps || fm.f.sparse_down || cpu::q2_native_kernels(fm.f.d_type)) { ++same; return; }
+                std::vector<uint8_t> hq((size_t) cpu::kNativeActBytes);
+                std::vector<float> y(H);
+                cpu::native_quant_h(fm.f, h, hq.data());
+                const void* hp = hq.data();
+                float* yp = y.data();
+                cpu::native_down_rows(fm.f, j.blob, &hp, 1, &yp, 0, (int) H);
+                same += std::memcmp(y.data(), j.out[t], H * sizeof(float)) == 0;
+            };
+            pool.run_split_multi_native(fm.f, jobs.data(), n, false, &after);
             ++checked;
+            if (seen != 2 * n || same != seen) {
+                std::printf("MISMATCH gu %d down %d: `after` saw %d rows, %d with their input\n", fm.gu, fm.d, seen, same);
+                ++bad;
+            }
             for (int e = 0; e < n; ++e)
                 for (int t = 0; t < 2; ++t)
                     if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {

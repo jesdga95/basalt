@@ -15,18 +15,27 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
 std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
+    const int64_t n = (int64_t) prompt.size();
+    const int64_t first_media = media ? first_media_pad(prompt.data(), n, o.image_pad_id, o.video_pad_id) : -1;
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
         out[b].held = (int64_t) h->size();
-        const int64_t n = (int64_t) prompt.size();
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
                                    !media && text_tokenizer_note.empty(), bytes);
+        const bool solo0 = b == 0 && slot0_solo() && live_ok && !live.empty();
+        const auto& himgs = solo0 ? live_imgs : bs[b].imgs;
+        if (media && first_media >= 0 && himgs.empty() && text_tokenizer_note.empty() && match < n - 1) {
+            const HeldMeet m = meet_held(prompt.data(), n, h->data(), (int64_t) h->size(), true, bytes);
+            if (respell_before_media(m, first_media) &&
+                !respell_introduces_pad(h->data(), shared, m, o.image_pad_id, o.video_pad_id))
+                match = std::max(match, std::min(m.held, n - 1));
+        }
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
         // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
         // inside what the slot's ids share, so a system prompt both conversations start with names neither.
-        const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
+        const auto& cks = solo0 ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
             // a prompt that parts from the conversation inside a message is another version of it: where its start can be

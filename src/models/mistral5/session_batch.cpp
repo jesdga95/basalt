@@ -65,11 +65,14 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
-    int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
+    int32_t* io = b.io_h + (size_t) slot * 3 * b.w.R;
     std::fill(io, io + 2 * b.w.R, 0);
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
-    cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
+    adapted_ = adapter_ >= 0;   // (a batch's rows are all the base model's or all adapters')
+    for (const Seg& sg : segs_)
+        if (adapted_) std::fill_n(io + 2 * b.w.R + sg.row0, sg.rows, sg.s->adapter_);
+    cudaMemcpyAsync(b.w.io, io, (size_t) (adapted_ ? 3 : 2) * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
     stage_row_kv(slot, false);
     cudaEventRecord(b.stage_ev[slot], stream_);
     return check(err);

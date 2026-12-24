@@ -8,6 +8,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - **Linux and Windows, x64 and Arm64, are all supported.** CI compiles and CPU-tests every one (see "What CI builds" under Commits and pull requests). Windows-only issues get a `windows` label, Arm64 ones (the NEON kernels, an integrated GPU's memory) are tested on the machine: a DGX Spark (GB10) or an RTX Spark laptop (N1X).
 - **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; a missing seam is added there with a Linux and a Windows body. See [platforms](docs/platforms.md).
 - **Engine log lines carry their level.** A line to stderr goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn` or `error`), which writes `basalt <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else. Lines are terse facts (what was decided, its value, at most the flag to change it), and the text of lines the server parses does not change.
+- **Kernel stack frames are ratcheted.** `tools/check_spills.py` fails CI when a kernel's stack frame (`cuobjdump --dump-resource-usage` STACK) grows past `tools/spill_baseline.txt`. A change that grows a frame regenerates the baseline in the same commit (`python tools/check_spills.py build --update`; entries for kernels the build did not inspect are preserved, and a build covering only some of the baseline's recorded architectures only raises allowances, never lowers them), so the growth is visible in review; `STACK` includes deliberate local arrays, so this bounds growth, not presence.
 - **No run scripts are shipped.** Running, serving, benchmarking and converting go through Basalt's own executables, never a shell, `.bat` or PowerShell wrapper. Repository checks under `tools/` may be scripts.
 - **One fast path.** No per-user tuning flags or alternative kernels selected at run time. A change that wins replaces the old path; a change that doesn't win isn't merged. A/B and diagnostic flags are off by default and are not documented as settings. User-facing settings are limited to model, context, multi-GPU and serving options.
 - **No shims and no dead code.** A removed or renamed flag, option, field or code path is simply gone: no alias, no fallback, no "was retired" message. The normal unknown-flag error covers it. Code nothing uses is deleted in its own commit.
@@ -72,9 +73,8 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
   3. Commit the new or changed file.
   4. Open a pull request; the `community` workflow runs the same check.
   5. Once merged, the row appears on the [runs page](https://basaltllm.com/community/).
-- Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
-- A few hours of remote access to a machine speeds up development.
-- Or sponsor the project through GitHub Sponsors (the repository's Sponsor button): it pays for tokens for agentic development and for time on different hardware to test on.
+- Any Blackwell (sm_120) machine with spare hours helps, also with a few hours of remote access. Bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
+- If you like Basalt, you can also leave a tip on [GitHub Sponsors](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga) or [PayPal](https://paypal.me/jesdga). It helps with tokens and hardware to test on.
 
 ## License
 

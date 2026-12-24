@@ -167,6 +167,10 @@ void Session::kv_trim(int64_t positions) {
         kv_trim_tp2(positions);
         return;
     }
+    if (m_.vram_loan()) {
+        if (positions <= 0) stale_ = false;
+        return;   // keep the backing promised to this slot for the duration of the loan
+    }
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);

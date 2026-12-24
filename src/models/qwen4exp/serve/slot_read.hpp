@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -7,6 +8,22 @@ namespace basalt::models::qwen4exp::serve {
 
 constexpr int prompt_store(bool batch_spec, int slot, int main_store) {
     return batch_spec ? slot : main_store;
+}
+
+// The positions a slot backs before a part of its prompt is read: the whole of what is left of the prompt, not this
+// part's end. A later part finds the cells in place, while the cache slots an earlier one borrowed are still out.
+constexpr int64_t read_positions(int64_t pos, int64_t n_tokens, int64_t total_tokens) {
+    return pos + std::max(n_tokens, total_tokens);
+}
+
+// A part is read only into cells its slot backs. Admission backs them, but what comes between it and the read may give
+// shared pages back (a reset, a restore, a copy or a rewind of the slot). The K/V cannot move while a loan is out: a
+// part that has to back cells gives the loan back first.
+template <class Backed, class GiveBack, class Back>
+bool read_backed(int64_t positions, bool lent, Backed backed, GiveBack give_back, Back back) {
+    if (backed(positions)) return true;
+    if (lent && !give_back()) return false;
+    return back(positions);
 }
 
 // Verify windows stage offset + cell and capture the base table. Only prompt reads

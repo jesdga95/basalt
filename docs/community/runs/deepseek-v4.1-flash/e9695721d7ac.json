@@ -1,0 +1,47 @@
+{
+  "submitter": "goodbadwolf",
+  "date": "2026-12-23",
+  "commit": "f5c69f9bdd",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 25.8,
+      "sm_mhz": 2310,
+      "mem_mhz": 13365
+    },
+    {
+      "name": "RTX 4090",
+      "vram_gib": 24,
+      "power_w": 300,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.7,
+      "sm_mhz": 2730,
+      "mem_mhz": 10751
+    }
+  ],
+  "ram_gib": 188,
+  "cpu": "13th Gen Intel Core i9-13900K, 24 cores",
+  "ram_gbps": 74.8,
+  "os": "Linux",
+  "quant": "IQ3_S",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 2177.6,
+  "prefill_64k_tps": 3664.9,
+  "decode_tps": 150.2,
+  "decode_conv_tps": 78.8,
+  "decode_struct_tps": 208.0,
+  "decode_prose_tps": 81.3,
+  "accept_conv_pct": 75.0,
+  "accept_struct_pct": 96.3,
+  "accept_prose_pct": 65.3,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 5.4,
+  "draft_len_prose": 1.0,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8"
+}

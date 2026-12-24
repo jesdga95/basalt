@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace basalt::platform {
 
@@ -269,6 +270,9 @@ uint64_t available_memory();
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();
+/// Page-locked host memory available right now, or nullopt when the OS gives no reading.
+/// Distinguishes a known zero (e.g. all free RAM in CMA pageblocks) from an unknown reading.
+std::optional<uint64_t> known_pinnable_memory();
 /// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
 /// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
 /// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
@@ -585,6 +589,14 @@ inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read
     return room >= read_bytes;
 }
 
+/// Whether every page of [p, p + bytes) of a mapped file view is in memory now.  Linux asks the page cache, and says yes
+/// for a file this process neither owns nor may write; Windows sees only this process's working set, so there a page the
+/// system still caches can count as absent.
+bool in_memory(const void* p, uint64_t bytes);
+struct ViewRange { const void* p; uint64_t bytes; };
+/// Returns with the pages of these ranges of mapped file views in memory: those that were not are faulted in side by
+/// side, with read-ahead, on threads that end with the call.  A range already in memory costs one query.
+void bring_in(const std::vector<ViewRange>& ranges);
 /// Whether `advise_willneed` asks the OS for anything: it does on both platforms.
 bool read_ahead_enabled();
 /// Asks the OS to start bringing [p, p + bytes) of a mapped file view into memory, without waiting for the access.

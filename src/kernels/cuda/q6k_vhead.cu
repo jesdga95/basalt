@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        last = atomicAdd(&vs->done_score, 1u) == gridDim.x - 1;
+        last = atomicInc(&vs->done_score, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -324,7 +324,6 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
             vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
         for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
     }
-    if (tid == 0) vs->done_score = 0u;
 }
 
 // Flush one disjoint chunk of tiles' column maxima across all 8-column slabs into the histogram and reset vmax_s.
@@ -471,7 +470,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        last = atomicAdd(&vs->done_score, 1u) == gridDim.x - 1;
+        last = atomicInc(&vs->done_score, gridDim.x - 1) == gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
@@ -505,7 +504,6 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
             vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
         for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
     }
-    if (tid == 0) vs->done_score = 0u;
 }
 
 // The rows at or above their column's threshold, rescored exactly (native_mmvq's bits).  Each block scans its slots of

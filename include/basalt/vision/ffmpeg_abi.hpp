@@ -130,6 +130,7 @@ constexpr size_t kFrameLinesize = 64;        // AVFrame.linesize[8]
 constexpr size_t kFrameWidth = 104;          // AVFrame.width
 constexpr size_t kFrameHeight = 108;         // AVFrame.height
 constexpr size_t kFrameFormat = 116;         // AVFrame.format
+constexpr size_t kFramePts = 136;            // AVFrame.pts (int64_t, in the stream's time base)
 constexpr size_t kPacketPts = 8;              // AVPacket.pts, after its buffer reference
 constexpr size_t kPacketStreamIndex = 36;    // AVPacket.stream_index
 constexpr size_t kBufferData = 8;            // AVBufferRef.data

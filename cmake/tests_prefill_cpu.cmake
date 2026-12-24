@@ -54,11 +54,18 @@ if(BUILD_TESTING)
   set_tests_properties(prefill_route_count_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the prompt path's buffer layout against its sizing (no device memory), once per expert layout
   add_executable(prefill_layout_test tests/models/qwen4exp/prefill/prefill_layout_test.cpp)
+  target_include_directories(prefill_layout_test PRIVATE src)
   target_link_libraries(prefill_layout_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
-  foreach(_mode nvfp4 mixed kquant q2)
+  foreach(_mode nvfp4 mixed kquant fused q2)
     basalt_gpu_test(NAME prefill_layout_${_mode} COMMAND prefill_layout_test ${_mode})
     set_tests_properties(prefill_layout_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
+  # an adapter's places in a Qwen4-Exp model, and what a start without one takes
+  add_executable(qwen4exp_adapters_test tests/models/qwen4exp/adapters_test.cpp)
+  target_include_directories(qwen4exp_adapters_test PRIVATE src)
+  target_link_libraries(qwen4exp_adapters_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_embed_manifest(qwen4exp_adapters_test)
+  basalt_cpu_test(NAME qwen4exp_adapters_test COMMAND qwen4exp_adapters_test)
   # a stale residency entry in each fused path: the refusal, in the streamed walk's words
   add_executable(prefill_fused_refusal_test tests/models/qwen4exp/prefill/prefill_fused_refusal_test.cpp)
   target_include_directories(prefill_fused_refusal_test PRIVATE src)
@@ -290,6 +297,11 @@ if(BUILD_TESTING)
   target_link_libraries(ple_bf16_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
+  add_executable(ple_f8_parity tests/kernels/ple_f8_parity.cpp)
+  target_include_directories(ple_f8_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_f8_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  basalt_embed_manifest(ple_f8_parity)
+  basalt_cpu_test(NAME ple_f8_parity COMMAND ple_f8_parity)
   # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
   # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
   # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with

@@ -349,6 +349,10 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     control("v1/load", "B"); out.loadPending = state().pending && state().pending.path;
     settle(models("unloaded", "loading")); out.loadCleared = !state().pending;
     out.posts = posts.slice();
+    const failed = id => power([{ id, status: { value: "failed", error: "not enough free VRAM" } }]);
+    out.failedNoState = failed("A");                          // no state frame yet
+    BTBar.update({ live: idle, models: [], startup: { state: "ready", failed: [{ model: "B", error: "no such file" }] } });
+    out.failedLoad = failed("A"); out.refusedAtStart = failed("B");
     return out;
   };`, ctx);
 ctx.run(() => answer, posts).then(o => process.stdout.write(JSON.stringify(o)));
@@ -377,6 +381,9 @@ class LoadControls(unittest.TestCase):
         self.assertEqual(o["loadPending"], "v1/load")
         self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
         self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
+        for k in ("failedNoState", "failedLoad"):                        # a load that failed can be tried again
+            self.assertEqual((o[k]["act"], o[k]["off"], o[k]["title"]), ("rload", False, "Load"), k)
+        self.assertTrue(o["refusedAtStart"]["off"])                      # refused by the start-up checks: stays off
 
     def test_asleep_and_parked_models(self):
         script = r"""

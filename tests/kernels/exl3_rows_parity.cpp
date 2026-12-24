@@ -1,6 +1,6 @@
 // tests/kernels/exl3_rows_parity.cpp - bit-exact parity for single-band PAIR1 rows kernels:
 // exl3_pair_rows_v8_kernel (small-grid multi-rate fallback), exl3_pair_rows_v8_dev_kernel (device-planned),
-// and exl3_rows_kernel<0, N, NWARP> (single-rate multi-chunk / strided groups). Covers all 21 PAIR1 rates,
+// and exl3_rows_kernel<0, N, NWARP> (single-rate multi-chunk / strided groups). Covers all 25 PAIR1 rates,
 // NWARP = 4/5/8, nb < NWARP (empty warps), NARROW (nc <= 4), WIDE (nc = 5..8), multi-chunk (nc > 8),
 // empty groups, negative expert ids, extreme activation scales, double-precision CPU reference, and
 // width/position invariance.
@@ -34,7 +34,10 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-int pair_type(int n) { return cpu::kStqPairTypeBase + (n - cpu::kStqPairMinN) / 2; }
+int pair_type(int n, int window = 16) {
+    return window == cpu::kStqPairW18Window ? cpu::kStqPairW18TypeBase + (n - cpu::kStqPairW18MinN) / 2
+                                             : cpu::stq_pair_type_from_n(n);
+}
 
 void put_f16(uint8_t* p, float x) {
     uint32_t u;
@@ -71,6 +74,7 @@ struct CaseSpec {
     int grid_groups_dev;   // 0 = full grid, >0 = stride over groups
     bool extreme_scales;
     bool inject_neg_eid;
+    bool mixed_w18;    // rates <= 46 use W16, rates >= 48 use W18
 };
 
 int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
@@ -91,8 +95,10 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
     for (int g = 0; g < ng; ++g) {
         const int gn = cs.gu_rates[(size_t) g % cs.gu_rates.size()];
         const int dn = cs.d_rates[(size_t) g % cs.d_rates.size()];
-        gu_t[(size_t) g] = pair_type(gn);
-        d_t[(size_t) g] = pair_type(dn);
+        const int gw = cs.mixed_w18 ? (gn >= 48 ? 18 : 16) : 16;
+        const int dw = cs.mixed_w18 ? (dn >= 48 ? 18 : 16) : 16;
+        gu_t[(size_t) g] = pair_type(gn, gw);
+        d_t[(size_t) g] = pair_type(dn, dw);
         lays[(size_t) g] = k::exl3_expert_layout(gu_t[(size_t) g], d_t[(size_t) g], cs.h, cs.ff);
 
         std::vector<uint8_t> hb(lays[(size_t) g].bytes);
@@ -264,12 +270,13 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
 // Verifies exl3_rows_kernel, exl3_pair_rows_v8_kernel (small grid < 512 blks), and exl3_pair_rows_v8_dev_kernel
 // against a double-precision CPU reference and checks bit-exact invariance across widths {1, 2, 4, 5, 6, 8, 11}
 // and varied token positions.
-int check_double_and_invariance(const char* name, int h, int ff, int gu_n, int dn_n, uint32_t seed, cudaStream_t s) {
+int check_double_and_invariance(const char* name, int h, int ff, int gu_n, int dn_n, uint32_t seed, cudaStream_t s,
+                                int gu_w = 16, int dn_w = 16) {
     constexpr int kMaxT = 11;
     constexpr int kGroups = 7;
     constexpr float kLim = 0.5f;
     std::mt19937 rng(seed);
-    const int gt = pair_type(gu_n), dt = pair_type(dn_n);
+    const int gt = pair_type(gu_n, gu_w), dt = pair_type(dn_n, dn_w);
     const k::NativeExpertLayout lay = k::exl3_expert_layout(gt, dt, h, ff);
     const size_t vec_b = cpu::exl3_vec_bytes(h, ff);
     const size_t tr = lay.bytes - vec_b;
@@ -440,25 +447,36 @@ int main() {
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
 
-    std::vector<int> all_21, all_21_rot;
-    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) all_21.push_back(n);
-    for (size_t i = 0; i < all_21.size(); ++i) all_21_rot.push_back(all_21[(i + 9) % all_21.size()]);
+    std::vector<int> all_25, all_25_rot;
+    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) all_25.push_back(n);
+    for (size_t i = 0; i < all_25.size(); ++i) all_25_rot.push_back(all_25[(i + 9) % all_25.size()]);
 
     const std::vector<CaseSpec> cases = {
         // DS41 geometry small-grid rows (ng <= 3 -> < 512 band-pair blocks on both GU and Down, NWARP=4/8)
-        {"ds41 small-grid low g=3", 5120, 2304, {28, 36, 40}, {34, 38, 42}, {1, 6, 11}, 0, false, false},
-        {"ds41 small-grid high g=3", 5120, 2304, {46, 56, 64}, {48, 54, 62}, {4, 5, 9}, 0, false, false},
-        {"ds41 small-grid empty+extreme", 5120, 2304, {32, 36, 52}, {36, 48, 64}, {0, 7, 13}, 2, true, false},
-        {"ds41 single-expert multi-chunk", 5120, 2304, {36}, {48}, {24}, 0, false, false},
-        // Qwen4 geometry: all 21 rates on v8_dev (NWARP=4/5), empty group, neg expert id, grid striding
-        {"qwen4 all-21 v8_dev", 2560, 640, all_21, all_21_rot,
-         {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 12}, 0, false, false},
+        {"ds41 small-grid low g=3", 5120, 2304, {28, 36, 40}, {34, 38, 42}, {1, 6, 11}, 0, false, false, false},
+        {"ds41 small-grid high g=3", 5120, 2304, {46, 56, 64}, {48, 54, 62}, {4, 5, 9}, 0, false, false, false},
+        {"ds41 small-grid mixed W18", 5120, 2304, {46, 56, 64}, {48, 54, 62}, {4, 5, 9}, 0, false, false, true},
+        {"ds41 small-grid empty+extreme", 5120, 2304, {32, 36, 52}, {36, 48, 64}, {0, 7, 13}, 2, true, false, false},
+        {"ds41 single-expert multi-chunk", 5120, 2304, {36}, {48}, {24}, 0, false, false, false},
+        // Qwen4 geometry: all 25 rates on v8_dev (NWARP=4/5), empty group, neg expert id, grid striding
+        {"qwen4 all-25 v8_dev", 2560, 640, all_25, all_25_rot,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 12, 2, 5, 7, 9, 0}, 0, false, false, false},
+        {"qwen4 all-25 mixed W18 v8_dev", 2560, 640, all_25, all_25_rot,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 12, 2, 5, 7, 9, 0}, 0, false, false, true},
         {"qwen4 strided+neg-eid+extreme", 2560, 640, {24, 34, 42, 44, 56, 64}, {64, 56, 44, 42, 34, 24},
-         {2, 0, 5, 8, 1, 9}, 3, true, true},
+         {2, 0, 5, 8, 1, 9}, 3, true, true, false},
+        {"qwen4 strided mixed W18", 2560, 640, {24, 34, 42, 44, 56, 64}, {64, 56, 44, 42, 34, 24},
+         {2, 0, 5, 8, 1, 9}, 3, true, true, true},
         // Minimal geometry (nb = 1 < NWARP): exercises b0 == b1 empty-warp paths on both NARROW and WIDE
-        {"nb<NWARP empty-warps 128x128", 128, 128, {24, 36, 44, 64}, {64, 44, 36, 24}, {1, 4, 5, 9}, 0, true, false},
+        {"nb<NWARP empty-warps 128x128", 128, 128, {24, 36, 44, 64}, {64, 44, 36, 24}, {1, 4, 5, 9}, 0, true, false,
+         false},
+        {"nb<NWARP empty-warps mixed W18", 128, 128, {24, 36, 44, 64}, {64, 44, 36, 24}, {1, 4, 5, 9}, 0, true, false,
+         true},
         // Odd nb (NWARP = 4 GU, NWARP = 8 Down) small-grid
-        {"small-grid 1024x384 NWARP=4/8", 1024, 384, {26, 38, 50, 62}, {62, 50, 38, 26}, {0, 3, 6, 10}, 2, false, false},
+        {"small-grid 1024x384 NWARP=4/8", 1024, 384, {26, 38, 50, 62}, {62, 50, 38, 26}, {0, 3, 6, 10}, 2, false, false,
+         false},
+        {"small-grid 1024x384 mixed W18", 1024, 384, {26, 38, 50, 62}, {62, 50, 38, 26}, {0, 3, 6, 10}, 2, false, false,
+         true},
     };
 
     int failures = 0;
@@ -467,6 +485,10 @@ int main() {
     failures += check_double_and_invariance("ds41 KIND=2 n48/n56", 5120, 2304, 48, 56, 401u, s);
     failures += check_double_and_invariance("qwen4 KIND=1 n34/n36", 2560, 640, 34, 36, 402u, s);
     failures += check_double_and_invariance("qwen4 KIND=2 n48/n64", 2560, 640, 48, 64, 403u, s);
+    failures += check_double_and_invariance("ds41 W18 n48/n56", 5120, 2304, 48, 56, 404u, s, 18, 18);
+    failures += check_double_and_invariance("ds41 mixed n46/n56", 5120, 2304, 46, 56, 405u, s, 16, 18);
+    failures += check_double_and_invariance("qwen4 W18 n48/n64", 2560, 640, 48, 64, 406u, s, 18, 18);
+    failures += check_double_and_invariance("qwen4 mixed n46/n48", 2560, 640, 46, 48, 407u, s, 16, 18);
 
     CK(cudaStreamDestroy(s));
     std::printf("%s\n", failures ? "FAILED" : "PASS");

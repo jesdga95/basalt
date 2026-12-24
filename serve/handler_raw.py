@@ -306,6 +306,7 @@ class RawRoutes:
         tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
+        kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
         prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
         self._json(200, {"prompt": prompt})
 
@@ -315,6 +316,7 @@ class RawRoutes:
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
         stop_strings(req)                                 # same 400 as the request itself
         kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted
+        kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
         if media := media_of(messages):
             self._take_turn()
             count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)

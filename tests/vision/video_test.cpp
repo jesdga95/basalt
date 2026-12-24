@@ -202,6 +202,32 @@ void fixture(const std::string& clip) {
         const bool refused = !read_video(rec, two, bad, err);
         check(refused && err.find("the limit is 2 s") != std::string::npos, std::string(name) + " is refused past the length limit: " + err);
     }
+    // A 4 s clip whose frames are not evenly spaced, as a recorder that writes a frame only when its picture changes
+    // makes them: a still picture for 3 s (frames at 0, 1 and 2 s), then ten frames in the last second. Frame f is one
+    // flat grey, 20 + 18 f in luma. Each sample is the frame that was on screen at the sample's time, and no sample
+    // lies past the clip's end.
+    const std::string uneven = clip.substr(0, clip.find_last_of("/\\") + 1) + "uneven.mp4";
+    const double shown[13] = {0, 1, 2, 3, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9};
+    err.clear();
+    const bool decoded = read_video(uneven, VideoOptions{}, v, err);
+    check(decoded && v.total == 13 && v.fps > 0 && v.indices.size() >= 4, "uneven.mp4 decodes" + (err.empty() ? "" : ": " + err));
+    if (decoded && v.fps > 0 && !v.indices.empty()) {
+        const size_t px = (size_t) v.canvas.w * v.canvas.h * 3;
+        const double half = 0.5 / v.fps;
+        bool on_screen = true;
+        std::string got;
+        for (size_t k = 0; k < v.indices.size(); ++k) {
+            double sum = 0;
+            for (size_t j = 0; j < px; ++j) sum += v.frames[k * px + j];
+            // limited-range luma 20 + 18 f decodes to grey (4 + 18 f) * 255 / 219
+            const int f = (int) std::lround((sum / (double) px * 219.0 / 255.0 - 4.0) / 18.0);
+            const double at = (double) v.indices[k] / v.fps;
+            on_screen &= f >= 0 && f < 13 && shown[f] <= at + half && (f == 12 || shown[f + 1] > at);
+            got += (k ? "," : "") + std::to_string(f);
+        }
+        check(on_screen, "uneven.mp4: every sample is the frame on screen at its time (frames " + got + ")");
+        check((double) v.indices.back() / v.fps <= 4.0 + half, "uneven.mp4: no sample is past the clip's end");
+    }
 }
 
 // Parity with a reference dump: sampling and canvas exact, pixels within one uint8 step after normalisation.

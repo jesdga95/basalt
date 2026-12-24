@@ -284,6 +284,51 @@ class Parse(unittest.TestCase):
                     (body, chunk),
                 )
 
+    def test_top_level_whitespace_and_json_quoted_keys(self):
+        for body, args in (
+            ('city:<|"|>Paris<|"|>, n:3', {"city": "Paris", "n": 3}),
+            (' tool_names : ["alert"] , opts : {} ', {"tool_names": ["alert"], "opts": {}}),
+            ("   ", {}),
+            (' <|"|>a b<|"|> : <|"|>x<|"|> , <|"|>c<|"|> : 2 ', {"a b": "x", "c": 2}),
+            ('"tool_names": ["alert"], "count": 2', {"tool_names": ["alert"], "count": 2}),
+            (r'"caf\u00e9" : "r\u00e9sum\u00e9" , "a:b,c" : 1', {"café": "résumé", "a:b,c": 1}),
+            (r'"\uD83D\ude00": true', {"\U0001f600": True}),
+            ('a: 1, ', {"a": 1}),
+        ):
+            for chunk in splits(body):
+                events = parse(call("enable_tools", body), chunk)
+                streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), args, (body, chunk))
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                    [("enable_tools", args)],
+                    (body, chunk),
+                )
+        # Whitespace before a canonical string value still streams incrementally.
+        events = parse(call("f", 'a: <|"|>one two<|"|>'), 1)
+        pieces = [e.text for e in events if e.kind == "tool_args"]
+        self.assertGreater(len(pieces), 5)
+        self.assertEqual(json.loads("".join(pieces)), {"a": "one two"})
+        # Non-streaming tool collection produces the same arguments.
+        non_stream = parse(call("enable_tools", ' "tool_names" : ["alert"] , opts : {} '), 3, stream_tools=False)
+        self.assertEqual([(e.kind, e.call.name, e.call.arguments) for e in non_stream],
+                         [("tool_call", "enable_tools", {"tool_names": ["alert"], "opts": {}})])
+
+    def test_malformed_and_truncated_top_level_quoted_keys(self):
+        for body, args in ((r'"\u12zz":1', {}), ('"a" 1', {}), ('<|"|>a<|"|> 1', {}), ('a:1, "b" 2', {"a": 1})):
+            reply = "Before." + call("f", body) + "After."
+            for chunk in splits(reply):
+                events = parse(reply, chunk)
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args, (body, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], body)
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
+        head = CALL + "call:f{"
+        for cut, want in (('a:1, "b', {"a": 1}), ('a:1, "b" ', {"a": 1}), ('a:1, <|"|>b<|"|> ', {"a": 1}), ('a: ', {})):
+            for chunk in splits(cut):
+                events = parse(head + cut, chunk)
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), want, (cut, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
+
     def test_a_string_is_streamed_as_it_arrives(self):
         reply = call("f", 'a:<|"|>one two<|"|>')
         events = parse(reply, 1)

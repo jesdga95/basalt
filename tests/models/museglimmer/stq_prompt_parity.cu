@@ -144,6 +144,7 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
         {"attn_o    6656x4096 n=48", 6656, 4096, 48},
         {"ffn_gate  19968x6656 n=40", 19968, 6656, 40},
         {"ffn_down  6656x19968 n=48", 6656, 19968, 48},
+        {"half tile 2176x4096 n=48", 2176, 4096, 48},   // its last 128 rows fill half a weight tile
     };
     const int Ms[] = {1, 16, 17, 64, 128, 129, 513};
 
@@ -213,7 +214,7 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
                      double tol) {
     mg::stq_set_prompt_mode(mode);
     // Use F > kStripRows (4608 = 2048 + 2048 + 512) so multi-strip + partial tail strip are both exercised!
-    constexpr int E = 512, F = 4608, kFull = 300;
+    constexpr int E = 512, F = 4608, kFull = 1300;
     HostStqMat mgate, mup, mdown;
     mgate.fill_random(F, E, 48, 8001);
     mup.fill_random(F, E, 48, 8002);
@@ -248,7 +249,7 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     check(rel < tol, std::string("[") + tag + "] stq_prompt_mlp multi-strip (F=4608) parity vs f64 (agg_rel=" +
                          std::to_string(rel) + ")");
 
-    // Chunk split invariance: 300 vs (77 + 223).
+    // Chunk split invariance: 1300 vs (77 + 1223).
     std::vector<float> y_split((size_t) kFull * E);
     mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, 77, sc, st);
     need_cuda(cudaStreamSynchronize(st), "sync mlp s0");
@@ -257,7 +258,7 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     need_cuda(cudaStreamSynchronize(st), "sync mlp s1");
     need_cuda(cudaMemcpy(y_split.data() + (size_t) 77 * E, d_y, (size_t) (kFull - 77) * E * 4, cudaMemcpyDeviceToHost), "copy mlp s1");
     check(std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0,
-          std::string("[") + tag + "] stq_prompt_mlp bitwise chunk-split (300 vs 77+223) invariance");
+          std::string("[") + tag + "] stq_prompt_mlp bitwise chunk-split (1300 vs 77+1223) invariance");
 
     // Stage-3 fused RMS norm + MLP parity against separate stq_rms_norm_f32 + stq_prompt_mlp.
     float* d_xn = nullptr;
@@ -364,6 +365,15 @@ int main(int argc, char** argv) {
     test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+    {   // the weight strips in the spare memory, wider than the pool's
+        mg::StqPromptScratch wide = sc;
+        void* spare = nullptr;
+        wide.spare_bytes = (size_t) 2048 * 19968 * 4;
+        need_cuda(cudaMalloc(&spare, wide.spare_bytes), "malloc spare");
+        wide.spare = static_cast<uint8_t*>(spare);
+        test_row_and_chunk_invariance(wide, st, mg::StqPromptMode::Mxfp8All, "mxfp8, spare strips", 0.06);
+        cudaFree(spare);
+    }
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
     if (bench) run_bench(sc, st);

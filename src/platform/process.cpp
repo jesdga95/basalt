@@ -707,8 +707,11 @@ int exec_replacing(const std::vector<std::string>& argv) {
     // No exec here. The child runs in the process's place as far as the caller and its supervisor can see: this
     // process stays until the child ends, then ends with the child's exit code.
     const BOOL installed = SetConsoleCtrlHandler(replacement_interrupt, TRUE);
-    const int code = spawn_and_wait(argv);
-    if (code >= 0) std::exit(code);
+    // Only a missing handle means "not started": every int, -1 included, is an exit code a child can end with.
+    if (const HANDLE h = start(argv)) {
+        Child c{(int64_t) GetProcessId(h), h};
+        std::exit(child_wait(c, -1));
+    }
     if (installed) SetConsoleCtrlHandler(replacement_interrupt, FALSE);
     return -1;
 #else

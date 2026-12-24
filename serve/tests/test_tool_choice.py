@@ -198,6 +198,18 @@ class OpenAI(Base):
                     self.assertNotIn("<tool_call>", self.tok.decode(later[len(first):]))
                 self.assertEqual(self.offered(), extra.get("tool_choice") != "none")
 
+    def test_a_call_written_under_none_is_the_answers_text(self):
+        self.engine.ANSWER = call = self.opening("search") + ARGS
+        for extra in ({}, self.NO_THINKING):
+            for choice, finish, content in (("none", "stop", call), ("auto", "tool_calls", None)):
+                with self.subTest(extra=extra, choice=choice):
+                    code, b = self.chat(tool_choice=choice, **extra)
+                    self.assertEqual(code, 200, b)
+                    reply = b["choices"][0]
+                    self.assertEqual((reply["finish_reason"], reply["message"]["content"]), (finish, content))
+                    streamed = self.call_of(*self.chat(tool_choice=choice, stream=True, **extra), True)
+                    self.assertEqual(streamed[:2], (finish, [("search", {"q": "2+2"})] if choice == "auto" else []))
+
     def test_flat_shape_names_a_function(self):
         finish, calls, _ = self.call_of(*self.chat(tool_choice={"type": "function", "name": "search"}), False)
         self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))
@@ -291,6 +303,27 @@ class Anthropic(Base):
                 self.assertEqual(code, 200, b)
                 self.assertEqual(b["stop_reason"], "end_turn")
                 self.assertEqual(self.offered(), (choice or {}).get("type") != "none")
+
+    def test_disable_parallel_tool_use_reaches_the_engine_grammar(self):
+        self.svc.grammar = True
+        grammars, generate = [], self.engine.generate
+
+        def recorded(ids, max_new, sampling, cancel, **kw):
+            grammars.append(sampling[GRAMMAR_KEY])
+            return generate(ids, max_new, sampling, cancel, **kw)
+
+        self.engine.generate = recorded
+        cases = [({}, None), *(({"tool_choice": choice}, None) for choice in (None, "auto", "required"))]
+        for choice in ({"type": "auto"}, {"type": "any"}, {"type": "tool", "name": "search"}):
+            cases.append(({"tool_choice": choice}, None))
+            for value, want in ((True, False), (False, None), (None, None), ("true", None), (1, None)):
+                cases.append(({"tool_choice": dict(choice, disable_parallel_tool_use=value)}, want))
+        for extra, want in cases:
+            for stream in (False, True):
+                with self.subTest(extra=extra, stream=stream):
+                    grammars.clear()
+                    self.blocks(*self.msg(stream=stream, **extra), stream)
+                    self.assertEqual({g.get("parallel") for g in grammars}, {want})
 
     def test_invalid_choices_are_400s(self):
         for extra in ({"tool_choice": {"type": "tool", "name": "nope"}}, {"tool_choice": {"type": "any"}, "tools": []},

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -77,6 +78,12 @@ struct LoanReturnState {
         return restored;
     }
 };
+
+/// The latched loan-return failure a full wait re-reports: engaged only when the caller waits (`wait`) on a
+/// multi-slot server (`multi_slot`) with a kept copy failure (`failed`), and then carrying the exact terminal
+/// text the turn receives. Every other combination proceeds: a non-waiting caller does not fail on it yet,
+/// and the single-slot partial path warns and continues.
+std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed);
 
 /// One trade before a loan or the KV takes the cache's slots from `first` on: `hot`, an expert there that the decoding
 /// slots routed lately, takes slot `to` below `first` from `cold`, a less-routed expert of its layer with a RAM copy,

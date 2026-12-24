@@ -28,7 +28,8 @@ What the flag does not cover:
 - GLM-5.3-Flash: a prompt chunk stages the experts it needs on the card whatever the tier holds, and a peer's scratch slots
   come from promotions, so a frozen peer computes only the experts it holds and understates a peer
   ([GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards)).
-- Flash-Next and Qwen4-35B-A3B have their own tier and never read the flag, `--diag-tier-vram` or `--diag-tier-ram`.
+- Flash-Next and Qwen4-35B-A3B have their own tier and reject this flag, `--diag-tier-vram` and `--diag-tier-ram`.
+  `--expert-cache` sets a total slot count, not a per-layer limit.
   `--adapt-swaps 0` and `--peer-adapt-swaps 0` stop their adaptive swaps ([adaptive](adaptive.md)).
 
 Output: the card and the CPU pool round differently, so a frozen run's text differs from an unfrozen run's. Existing
