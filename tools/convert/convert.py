@@ -165,6 +165,8 @@ Adding the drafter to a deepseek41 pack that exists
                      section moves or changes. DIR (new) keeps the old header and meta;
   --roll-back --into PACK.basalt --undo-dir DIR
                      puts them back and cuts the file to its old size.
+  --splice BASE.basalt --dspark FILE --out NEW.basalt
+                     writes a new pack with FILE as dspark/gguf. For a pack in parts, pass BASE-01.basalt.
 
 Options
   --name NAME        the model's name, reported by the server
@@ -199,8 +201,9 @@ import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          mtp_lost_note, source_record)
-from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
-                            splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
+from convert_splice import (add_dense_i8, add_dspark, dspark_record, dspark_splice_options, parse_dspark_splice,  # noqa: E402
+                            splice_dense_i8, splice_dspark, splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
+from deepseek41_dspark import check_dspark  # noqa: E402
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
@@ -287,11 +290,8 @@ def convert(a) -> None:
         die(f"{arch.name} packs {'need' if arch.needs_hf_dir else 'take no'} --hf-dir")
     dspark = Path(a.dspark) if getattr(a, "dspark", None) else None
     draft_dir = dspark is not None and dspark.is_dir()
-    if dspark is not None:
-        if not arch.dspark_ok:
-            die(f"{arch.name} packs take no --dspark drafter")
-        if not draft_dir:
-            check_dspark(dspark)
+    if dspark is not None and not arch.dspark_ok:
+        die(f"{arch.name} packs take no --dspark drafter")
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
@@ -325,6 +325,8 @@ def convert(a) -> None:
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         kv, tensors = source_tensors(model, arch.own_sections)
+        if dspark is not None and not draft_dir:
+            check_dspark(dspark, kv)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -591,7 +593,9 @@ def checkpoint_model_type(d: Path) -> str | None:
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    splice_options = dspark_splice_options()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 parents=[splice_options])
     ap.add_argument("--sections-from", metavar="PACK.basalt",
                     help="with --checkpoint or --gguf: the drafter and vision projector come from this .basalt; everything "
                          "else from the checkpoint or the GGUF")
@@ -600,7 +604,6 @@ def main():
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
-    ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
@@ -612,10 +615,6 @@ def main():
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
-    ap.add_argument("--out", help="the .basalt file to write")
-    ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
-                    help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
-                         "is cut at section boundaries into NAME-01.basalt, NAME-02.basalt, ...; one section over it is an error")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
@@ -659,10 +658,6 @@ def main():
                          "converted again from DIR's mtp.* tensors (mtp/dense, mtp/experts and the draft layer's hc_fp8 "
                          "matrices); DIR holds the same tensors at the same shapes, every other section is copied byte "
                          "for byte")
-    ap.add_argument("--splice", metavar="PACK.basalt",
-                    help="with --dense-i8 only, --checkpoint DIR and --out: PACK (built from DIR, without an int8 copy) "
-                         "with the int8 copy in place of the layers' Q6_K/Q8_0 projections; the rest of gguf keeps its "
-                         "tensors' bytes and every other section is copied byte for byte")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"),
@@ -705,7 +700,6 @@ def main():
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
-    ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
@@ -718,8 +712,11 @@ def main():
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
-    _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
+    _PART_CUT = None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.splice and a.dspark:
+        return splice_dspark(parse_dspark_splice(splice_options, ap))
+    _PART_CUT = (a.out, ModelWriter.section_limit) if a.out and not (a.into or a.dry_run or a.verify) else None
     if a.no_checkpoint_mtp:
         if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:
             ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")

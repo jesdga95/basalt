@@ -6,13 +6,28 @@
 - `engram`: the Engram table alone (IQ4_NL rows of 144 bytes, Q5_K rows of 176, Q6_K rows of 210, MXFP4 rows of 136
   in the NVFP4 pack, or MXFP8 rows of 264: type 43, one E8M0 scale then 32 E4M3 codes per 32 values), 2 MiB aligned.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
-- `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
+- `dspark/gguf`: DeepSeek's DSpark drafter. To attach it to a single file that has no drafter, without copying weights, run
 
 ```sh
 python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR
 ```
 
 `--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
+
+To replace a drafter or add one to a multipart pack, write a separate pack. Pass the first part or the single input file.
+
+```sh
+python3 tools/convert/convert.py --splice BASE-01.basalt --dspark DRAFTER.gguf --out NEW.basalt
+```
+
+Allow space for a full copy on the output filesystem. The converter checks the drafter's geometry, projections, expert
+triples and vocabulary against the target before copying. It checks the copied target weights and vision projector against
+their SHA-256 hashes, verifies the drafter bytes and updates the metadata. The input files stay intact.
+The [drafter formats](../models/deepseek41.md#drafting) can differ from the target's quantization.
+
+Use `--max-part-gb` to limit each output part. The converter splits and verifies the copy in a temporary directory
+before publishing the numbered files, with `NEW-01.basalt` last. Use a fresh output name for a new set of parts.
+`--force` permits replacing only the path given to `--out`. Existing sibling parts and split journals block the conversion.
 
 ## DeepSeek native pack
 

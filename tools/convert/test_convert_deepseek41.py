@@ -1,18 +1,26 @@
 """A tiny synthetic deepseek41 GGUF converted end to end: sections, meta, expert layout and the Engram section."""
+import contextlib
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
+import convert_splice  # noqa: E402
+import model_file  # noqa: E402
 import verify_pack  # noqa: E402
+from deepseek41_dspark import check_dspark, check_dspark_tensors  # noqa: E402
+from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
+from model_file import SECTION_ALIGN, ModelFile, resplit  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
 TOKENS = ["a", "b", "c", "d"]
@@ -235,17 +243,49 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(meta["vision"]["mmproj"], "vision/mmproj")
         self.assertEqual(meta["vision"]["mmproj_bytes"], proj.stat().st_size)
 
-    def drafter(self, fc="Q8_0"):
+    def drafter(self, name="dspark.gguf", fill=7, routed=False):
         g = GGUFWriter()
         g.add("general.architecture", "dflash")
         g.add("dflash.block_count", 3, "u32")
-        g.add_raw("fc.weight", [32, 2], fc, b"\7" * (68 if fc == "Q8_0" else 128))
+        g.add_raw("fc.weight", [32, 2], "Q8_0", bytes([fill]) * 68)
+        if routed:
+            for role, index in (("gate", 1), ("up", 2), ("down", 3)):
+                g.add_raw(f"blk.0.ffn_{role}_exps.weight", [256, 1, 1], "IQ2_XXS",
+                          b"\x00\x3c" + bytes([index, 0]) * 32)
         g.add_f32("enc.output_norm.weight", np.arange(64, dtype=np.float32))
-        return g.write(self.t / "dspark.gguf")
+        return g.write(self.t / name)
+
+    @contextlib.contextmanager
+    def _tiny_dspark_preflight(self):
+        # These tests cover section writes, copies and publication with byte-sized fixtures.
+        with patch.object(convert, "check_dspark"), patch.object(convert_splice, "check_dspark"):
+            yield
+
+    def _convert_with_tiny_dspark(self, args):
+        with self._tiny_dspark_preflight():
+            convert.convert(args)
+
+    def _splice_with_tiny_dspark(self, base, draft, out, *flags):
+        argv = [convert.__file__, "--splice", base.path, "--dspark", str(draft), "--out", str(out), *flags]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (self._tiny_dspark_preflight(), patch.object(sys, "argv", argv), patch.object(convert, "_PART_CUT", None),
+              patch.object(convert.ModelWriter, "section_limit", convert.ModelWriter.section_limit),
+              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
+            try:
+                convert.main()
+                convert.cut_into_parts()
+            except SystemExit as exc:
+                code = exc.code
+                if isinstance(code, str):
+                    print(code, file=stderr)
+                    code = 1
+            else:
+                code = 0
+        return subprocess.CompletedProcess(argv, code, stdout.getvalue(), stderr.getvalue())
 
     def test_dspark_becomes_its_own_section(self):
         d = self.drafter()
-        convert.convert(self.args(dspark=str(d)))
+        self._convert_with_tiny_dspark(self.args(dspark=str(d)))
         m = ModelFile(str(self.t / "out.basalt"))
         self.assertIn("dspark/gguf", m.names())
         self.assertTrue(m.verify("dspark/gguf"))
@@ -261,11 +301,9 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark/gguf", m.names())
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
-    def test_foreign_or_bf16_dspark_is_refused(self):
+    def test_foreign_dspark_is_refused(self):
         with self.assertRaises(SystemExit):
             convert.convert(self.args(dspark=str(self.gguf)))
-        with self.assertRaises(SystemExit):
-            convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -274,12 +312,13 @@ class DeepSeek41Test(unittest.TestCase):
 
     def test_adding_to_a_pack_leaves_every_other_section_alone(self):
         d = self.drafter()
-        convert.convert(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
+        self._convert_with_tiny_dspark(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
         convert.convert(self.args())
         pack = self.t / "out.basalt"
         before = pack.read_bytes()
         old = ModelFile(str(pack))
-        convert.add_dspark(self.into_args(dspark=str(d)))
+        with self._tiny_dspark_preflight():
+            convert.add_dspark(self.into_args(dspark=str(d)))
         m = ModelFile(str(pack))
         after = pack.read_bytes()
         for name in old.names():
@@ -303,10 +342,188 @@ class DeepSeek41Test(unittest.TestCase):
 
     def test_adding_refuses_what_does_not_fit(self):
         d = self.drafter()
-        convert.convert(self.args(dspark=str(d)))
-        with self.assertRaises(SystemExit):   # it has one already
+        self._convert_with_tiny_dspark(self.args(dspark=str(d)))
+        with self._tiny_dspark_preflight(), self.assertRaises(SystemExit):   # it has one already
             convert.add_dspark(self.into_args(dspark=str(d)))
         self.assertFalse((self.t / "undo").exists())
+
+    def multipart_dspark_pack(self):
+        old = self.drafter()
+        mmproj = self.t / "vision.gguf"
+        mmproj.write_bytes(b"GGUF" + b"\0" * 16 + b"deepseek41v" + b"\1\2\3" * 100)
+        pack = self.t / "base.basalt"
+        self._convert_with_tiny_dspark(self.args(dspark=str(old), mmproj=str(mmproj), out=str(pack)))
+        parts = self.t / "parts"
+        parts.mkdir()
+        paths = resplit(str(pack), str(parts), 4 * SECTION_ALIGN)
+        self.assertGreater(len(paths), 1)
+        return ModelFile(paths[0])
+
+    def splice_dspark_cli(self, base, draft, out, *flags):
+        return subprocess.run([sys.executable, "-B", convert.__file__, "--splice", base.path,
+                               "--dspark", str(draft), "--out", str(out), *flags],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_splicing_multipart_dspark_preserves_target_sections(self):
+        base = self.multipart_dspark_pack()
+        new = self.drafter(name="replacement.gguf", fill=29, routed=True)
+        originals = {Path(path): Path(path).read_bytes() for path in base.parts}
+        for size in (None, "0.0078125"):
+            with self.subTest(max_part_gb=size):
+                out = self.t / ("new.basalt" if size is None else "split.basalt")
+                flags = () if size is None else ("--max-part-gb", size)
+                result = self._splice_with_tiny_dspark(base, new, out, *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first = out if size is None else out.with_name("split-01.basalt")
+                pack = ModelFile(str(first))
+                self.assertEqual(len(pack.parts) > 1, size is not None)
+                self.assertEqual(set(base.names()), set(pack.names()))
+                for name in pack.names():
+                    self.assertTrue(pack.verify(name), name)
+                    if name not in {"meta", "dspark/gguf"}:
+                        self.assertEqual(pack.read(name), base.read(name), name)
+                self.assertEqual(pack.read("dspark/gguf"), new.read_bytes())
+                old_meta, meta = (json.loads(m.read("meta")) for m in (base, pack))
+                self.assertEqual(meta["dspark"], {"section": "dspark/gguf", "bytes": new.stat().st_size,
+                                                  "architecture": "dflash"})
+                self.assertEqual({k: v for k, v in old_meta.items() if k not in {"sources", "dspark"}},
+                                 {k: v for k, v in meta.items() if k not in {"sources", "dspark"}})
+                self.assertIn(new.name, [record["path"] for record in meta["sources"]])
+                self.assertNotIn("dspark.gguf", [record["path"] for record in meta["sources"]])
+                for path, content in originals.items():
+                    self.assertEqual(path.read_bytes(), content, str(path))
+
+    def test_splicing_dspark_rejects_input_aliases_and_preserves_existing_output(self):
+        base = self.multipart_dspark_pack()
+        new = self.drafter(name="replacement.gguf", fill=29)
+        originals = {Path(path): Path(path).read_bytes() for path in base.parts}
+        originals[new] = new.read_bytes()
+        alias = self.t / "hardlink.basalt"
+        alias.hardlink_to(base.parts[1])
+        for path in (Path(base.path), Path(base.parts[1]), new, alias):
+            with self.subTest(path=path.name):
+                result = self._splice_with_tiny_dspark(base, new, path, "--force")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("input", result.stderr)
+        self.assertTrue(alias.samefile(base.parts[1]))
+        for path, content in originals.items():
+            self.assertEqual(path.read_bytes(), content, str(path))
+
+        out = self.t / "occupied.basalt"
+        out.write_bytes(b"existing output")
+        result = self._splice_with_tiny_dspark(base, new, out)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(out.read_bytes(), b"existing output")
+
+    def test_interrupted_split_keeps_previous_pack_and_can_retry(self):
+        base = self.multipart_dspark_pack()
+        draft = self.drafter(name="replacement.gguf", fill=29)
+        out = self.t / "new-01.basalt"
+        previous = (self.t / "base.basalt").read_bytes()
+        out.write_bytes(previous)
+        args = (base, draft, self.t / "parts" / ".." / out.name, "--max-part-gb", "0.003", "--force")
+        before = set(self.t.iterdir())
+        read_back = model_file._chunk_read_back
+        reads = 0
+
+        def interrupt(*args):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise OSError("second read-back failed")
+            return read_back(*args)
+
+        with patch.object(model_file, "_chunk_read_back", interrupt):
+            failed = self._splice_with_tiny_dspark(*args)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("second read-back failed", failed.stderr)
+        self.assertNotIn("done:", failed.stdout)
+        self.assertEqual(set(self.t.iterdir()), before)
+        self.assertEqual(out.read_bytes(), previous)
+        retry = self._splice_with_tiny_dspark(*args)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        pack = ModelFile(str(out))
+        self.assertGreater(len(pack.parts), 2)
+        self.assertTrue(all(pack.verify(name) for name in pack.names()))
+        self.assertEqual(pack.read("dspark/gguf"), draft.read_bytes())
+
+    def test_late_collision_preserves_other_writer_and_removes_only_new_parts(self):
+        base = self.multipart_dspark_pack()
+        draft = self.drafter(name="replacement.gguf")
+        out = self.t / "new.basalt"
+        out.write_bytes(b"previous output")
+        other = self.t / "new-02.basalt"
+        before = set(self.t.iterdir())
+        split = model_file.split_in_place
+
+        def concurrent_writer(*args):
+            files = split(*args)
+            self.assertGreater(len(files), 2)
+            other.write_bytes(b"another writer")
+            return files
+
+        with patch.object(convert_splice, "split_in_place", concurrent_writer):
+            result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", "0.003", "--force")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(other.read_bytes(), b"another writer")
+        self.assertEqual(out.read_bytes(), b"previous output")
+        self.assertEqual(set(self.t.iterdir()), before | {other})
+
+    def test_drafter_changed_during_copy_does_not_replace_output(self):
+        base = self.multipart_dspark_pack()
+        draft = self.drafter(name="replacement.gguf")
+        other = self.drafter(name="different.gguf", fill=11)
+        self.assertEqual(draft.stat().st_size, other.stat().st_size)
+        out = self.t / "new.basalt"
+        out.write_bytes(b"previous output")
+        copy = convert_splice.Job.file
+
+        def replace_before_copy(job, name, *args, **kwargs):
+            if name == "dspark/gguf":
+                other.replace(draft)
+            return copy(job, name, *args, **kwargs)
+
+        with patch.object(convert_splice.Job, "file", replace_before_copy):
+            result = self._splice_with_tiny_dspark(base, draft, out, "--force")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", result.stderr)
+        self.assertEqual(out.read_bytes(), b"previous output")
+        self.assertFalse(list(self.t.glob(".dspark-splice-*")))
+
+    def test_splice_rejects_directory_or_reserved_paths_before_copy(self):
+        base = self.multipart_dspark_pack()
+        draft = self.drafter(name="replacement.gguf")
+        out = self.t / "new.basalt"
+        with patch.object(convert_splice.Job, "file", side_effect=AssertionError("unexpected copy")):
+            for flags in ((), ("--force",)):
+                result = self._splice_with_tiny_dspark(base, draft, self.t, *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("directory", result.stderr)
+            for suffix in ("-02.basalt", ".split", ".split.tmp"):
+                with self.subTest(suffix=suffix):
+                    occupied = self.t / ("new" + suffix)
+                    occupied.hardlink_to(base.parts[1])
+                    result = self._splice_with_tiny_dspark(base, draft, out, "--max-part-gb", "0.003", "--force")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("input", result.stderr)
+                    self.assertTrue(occupied.samefile(base.parts[1]))
+                    occupied.unlink()
+        self.assertFalse(out.exists())
+        self.assertFalse(list(self.t.glob(".dspark-splice-*")))
+
+    def test_splicing_refuses_an_incomplete_drafter_before_writing_output(self):
+        base = self.multipart_dspark_pack()
+        new = self.drafter(name="incomplete.gguf", fill=37)
+        out = self.t / "occupied.basalt"
+        out.write_bytes(b"existing output")
+        originals = {Path(path): Path(path).read_bytes() for path in base.parts}
+        result = self.splice_dspark_cli(base, new, out, "--force")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("dflash.embedding_length", result.stderr)
+        self.assertFalse(list(self.t.glob(".dspark-splice-*")))
+        self.assertEqual(out.read_bytes(), b"existing output")
+        for path, content in originals.items():
+            self.assertEqual(path.read_bytes(), content, str(path))
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):
@@ -325,10 +542,6 @@ class DeepSeek41Test(unittest.TestCase):
         p = g.write(self.t / "bad-00001-of-00001.gguf")
         with self.assertRaises(SystemExit):
             convert.convert(self.args(gguf=[str(p)]))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FromBaseTest(DeepSeek41Test):
@@ -365,7 +578,7 @@ class FromBaseTest(DeepSeek41Test):
     def test_header_only_table_comes_from_the_base(self):
         full = self.write_gguf(self.t / "full-00001-of-00001.gguf")
         d = self.drafter()
-        convert.convert(self.args(gguf=[str(full)], dspark=str(d), out=str(self.t / "base.basalt")))
+        self._convert_with_tiny_dspark(self.args(gguf=[str(full)], dspark=str(d), out=str(self.t / "base.basalt")))
         short = self.t / "short-00001-of-00001.gguf"
         short.write_bytes(full.read_bytes()[:-len(self.raw["per_layer_token_embd.weight"])])
         convert.convert(self.args(gguf=[str(short)], sections_from=str(self.t / "base.basalt"), out=str(self.t / "new.basalt")))
@@ -456,3 +669,161 @@ class DenseTypeValidationTest(unittest.TestCase):
                 self.arch.check_tensors({name: self._t(tid, tname)})
             self.assertIn(name, str(cm.exception))
             self.assertIn(want, str(cm.exception))
+
+
+class DSparkValidationTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.draft = Path(directory.name) / "draft.gguf"
+
+    def write_header(self, types=("IQ2_XXS",) * 3, changes=None, metadata=None, duplicate=None):
+        g = GGUFWriter()
+        kv = {
+            "general.architecture": ("dflash", "string"),
+            "dflash.block_count": (3, "u32"),
+            "dflash.embedding_length": (5120, "u32"),
+            "dflash.expert_count": (128, "u32"),
+            "dflash.expert_used_count": (3, "u32"),
+            "dflash.block_size": (5, "u32"),
+            "dflash.expert_feed_forward_length": (2304, "u32"),
+            "dflash.hyper_connection.single_pass": (True, "bool"),
+            "dflash.target_layers": ([0, 3], "array:i32"),
+            "tokenizer.ggml.mask_token_id": (2, "u32"),
+        }
+        kv.update(metadata or {})
+        for key, entry in kv.items():
+            if entry is not None:
+                g.add(key, *entry)
+        tensors = {
+            "fc.weight": ([10240, 5120], "Q6_K"),
+            "enc.output_norm.weight": ([5120], "F32"),
+            "output_norm.weight": ([5120], "F32"),
+            "conf_proj.weight": ([5376, 1], "F32"),
+            "markov_w1.weight": ([256, 4], "BF16"),
+            "markov_w2.weight": ([256, 4], "BF16"),
+        }
+        for stage, fmt in enumerate(types):
+            local = {
+                "attn_q_a.weight": ([5120, 1280], "Q8_0"),
+                "attn_q_b.weight": ([1280, 32768], "MXFP8"),
+                "attn_kv.weight": ([5120, 512], "Q8_0"),
+                "attn_output_a.weight": ([4096, 8192], "Q6_K"),
+                "attn_output_b.weight": ([8192, 5120], "Q6_K"),
+                "ffn_gate_shexp.weight": ([5120, 2304], "Q6_K"),
+                "ffn_up_shexp.weight": ([5120, 2304], "Q6_K"),
+                "ffn_down_shexp.weight": ([2304, 5120], "BF16"),
+                "ffn_gate_exps.weight": ([5120, 2304, 128], fmt),
+                "ffn_up_exps.weight": ([5120, 2304, 128], fmt),
+                "ffn_down_exps.weight": ([2304, 5120, 128], fmt),
+                "attn_q_a_norm.weight": ([1280], "F32"),
+                "attn_kv_a_norm.weight": ([512], "F32"),
+                "attn_sinks.weight": ([64], "F32"),
+                "attn_norm.weight": ([5120], "F32"),
+                "ffn_norm.weight": ([5120], "F32"),
+                "hc_attn_fn.weight": ([20480, 24], "F32"),
+                "hc_attn_scale.weight": ([3], "F32"),
+                "hc_attn_base.weight": ([24], "F32"),
+                "hc_ffn_fn.weight": ([20480, 24], "F32"),
+                "hc_ffn_scale.weight": ([3], "F32"),
+                "hc_ffn_base.weight": ([24], "F32"),
+                "ffn_gate_inp.weight": ([5120, 128], "F32"),
+                "exp_probs_b.bias": ([128], "F32"),
+            }
+            tensors.update({f"blk.{stage}.{name}": pair for name, pair in local.items()})
+        tensors.update(changes or {})
+        for name, entry in tensors.items():
+            if entry is not None:
+                g.add_raw(name, *entry, b"")
+        if duplicate:
+            g.add_raw(duplicate, *tensors[duplicate], b"")
+        self.draft.write_bytes(next(g.chunks()))
+        return GGUFFile(self.draft)
+
+    def test_accepts_mxfp4_iq2_and_per_stage_mixed_formats(self):
+        for types in (("MXFP4",) * 3, ("IQ2_XXS",) * 3, ("MXFP4", "IQ2_XXS", "MXFP4")):
+            with self.subTest(types=types):
+                g = self.write_header(types)
+                check_dspark_tensors(g, self.draft, {
+                    "deepseek41.embedding_length": 5120, "deepseek41.block_count": 4,
+                    "deepseek41.dspark.block_size": 5, "deepseek41.dspark.noise_token_id": 2,
+                    "deepseek41.dspark.target_layers": [0, 3], "deepseek41.dspark.markov_rank": 256,
+                    "deepseek41.dspark.expert_count": 128, "deepseek41.dspark.expert_used_count": 3,
+                    "tokenizer.ggml.tokens": TOKENS,
+                })
+
+    def test_rejects_bad_runtime_metadata(self):
+        cases = (
+            ("dflash.block_count", None),
+            ("dflash.expert_count", None),
+            ("dflash.expert_used_count", (3.0, "f32")),
+            ("dflash.block_size", (4, "u32")),
+            ("dflash.hyper_connection.single_pass", (False, "bool")),
+            ("dflash.target_layers", ([0.0, 3.0], "array:f32")),
+            ("dflash.target_layers", ([False, True], "array:bool")),
+            ("dflash.target_layers", ([], "array:i32")),
+            ("dflash.target_layers", ([3, 3], "array:i32")),
+            ("dflash.target_layers", ([-1, 3], "array:i32")),
+            ("tokenizer.ggml.mask_token_id", None),
+            ("tokenizer.ggml.mask_token_id", (2.0, "f32")),
+            ("tokenizer.ggml.mask_token_id", (4, "u32")),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                g = self.write_header(metadata={field: value})
+                with self.assertRaisesRegex(SystemExit, field):
+                    check_dspark_tensors(g, self.draft)
+
+    def test_rejects_target_mismatch(self):
+        g = self.write_header()
+        for field, value, diagnostic in (
+            ("deepseek41.embedding_length", 2048, "embedding_length"),
+            ("deepseek41.block_count", 3, "outside the target block count"),
+            ("deepseek41.dspark.target_layers", [3, 0], "deepseek41.dspark.target_layers"),
+            ("deepseek41.dspark.noise_token_id", 1, "deepseek41.dspark.noise_token_id"),
+            ("deepseek41.dspark.markov_rank", 512, "deepseek41.dspark.markov_rank"),
+            ("deepseek41.dspark.expert_count", 256, "deepseek41.dspark.expert_count"),
+            ("tokenizer.ggml.tokens", TOKENS[:-1], "target vocabulary"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(SystemExit, diagnostic):
+                check_dspark_tensors(g, self.draft, {field: value})
+
+    def test_rejects_missing_or_malformed_runtime_tensors(self):
+        gate, up, down = (f"blk.1.ffn_{role}_exps.weight" for role in ("gate", "up", "down"))
+        cases = (
+            (up, ([5120, 2304, 128], "MXFP4"), "mixed"),
+            (down, None, "missing"),
+            (gate, ([2304, 5120, 128], "IQ2_XXS"), "shape"),
+            (down, ([5120, 2304, 128], "IQ2_XXS"), "shape"),
+            (gate, ([5120, 2304, 64], "IQ2_XXS"), "shape"),
+            (up, ([5120, 2304, 128], "Q8_0"), "Q8_0"),
+            ("blk.0.attn_kv.weight", None, "missing tensor blk.0.attn_kv.weight"),
+            ("blk.0.attn_q_a.weight", ([32, 2], "Q8_0"), "projection .* shape"),
+            ("blk.0.ffn_norm.weight", ([5120], "BF16"), "must be F32"),
+            ("blk.0.ffn_gate_inp.weight", ([5120, 127], "F32"), "must be F32"),
+            ("blk.0.exp_probs_b.bias", ([128], "BF16"), "must be F32"),
+            ("fc.weight", ([10240, 5120], "BF16"), "fc.weight has unsupported type BF16"),
+            ("fc.weight", ([5120, 5120], "Q6_K"), "fc.weight has shape"),
+            ("conf_proj.weight", ([5120], "F32"), "conf_proj.weight must be F32"),
+            ("output_norm.weight", None, "missing tensor output_norm.weight"),
+            ("markov_w2.weight", ([256, 3], "BF16"), "Markov tables"),
+            ("markov_w1.weight", ([256, 4], "F32"), "Markov tables"),
+            ("unexpected.weight", ([128, 2], "IQ2_XXS"), "row width"),
+            ("unexpected.weight", ([0], "F32"), "invalid shape"),
+            ("unexpected.weight", ([8], "F8_E4M3_RAW"), "unsupported storage type"),
+        )
+        for name, value, diagnostic in cases:
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(SystemExit, diagnostic):
+                check_dspark_tensors(self.write_header(changes={name: value}), self.draft)
+
+    def test_rejects_duplicate_tensors_and_truncated_payload(self):
+        g = self.write_header(duplicate="enc.output_norm.weight")
+        with self.assertRaisesRegex(SystemExit, "duplicate tensor enc.output_norm.weight"):
+            check_dspark_tensors(g, self.draft)
+        self.write_header()
+        with self.assertRaisesRegex(SystemExit, "truncated payload"):
+            check_dspark(self.draft)
+
+
+if __name__ == "__main__":
+    unittest.main()

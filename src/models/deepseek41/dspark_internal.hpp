@@ -1,6 +1,5 @@
 // src/models/deepseek41/dspark_internal.hpp - the DSpark drafter (see dspark.hpp): DsparkDrafter::Impl and its geometry. The
-// forward reuses the DeepSeek decode kernels (mHC, router, norms, query path, sparse MQA, grouped output, Q8_0 MMVQ) at the
-// drafter's geometry; the MXFP4 experts, the latent rotation and the Markov and confidence heads are in dspark_kernels.cu.
+// forward reuses the DeepSeek decode kernels and the shared native expert kernels at the drafter's geometry.
 //
 // The stage structure follows llama.cpp's DeepSeek-V4.1 DSpark graph (MIT, Copyright (c) 2023-2026 The ggml authors).
 #pragma once
@@ -15,6 +14,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
@@ -23,6 +23,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/dspark_weights.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 
@@ -45,7 +46,7 @@ constexpr int kFF = 2304;
 constexpr int kMarkovR = 256;
 constexpr int kInjectRows = 8;       // rows of one inject launch, and of a staged verify window
 constexpr float kEps = 1e-20f;
-constexpr int kMxfp4 = 39;
+constexpr float kExpertClamp = 10.f;
 constexpr int kMetaUpload = 4 * kT + kT * kT + 2;   // pos, start, n, lim, sel, the rows the head reads, the anchor
 constexpr int kMetaInts = kMetaUpload + kT;          // and the argmax of each row
 
@@ -54,14 +55,12 @@ struct W {
     int type = 0;
 };
 
-struct Stage {
-    W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps;
+struct Stage : RoutedWeights {
+    W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down;
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
-    float *router = nullptr, *router_bias = nullptr;
     uint16_t* ring = nullptr;   ///< [kWindowSlots][512] fp16
-    int n_exp = kExperts;       ///< routed experts kept, the router's choices
 };
 
 }  // namespace dspark_detail
@@ -104,7 +103,7 @@ struct DsparkDrafter::Impl {
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *conf_hp = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
-    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_gws = nullptr,
+    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_scratch = nullptr, *moe_gws = nullptr,
          *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
@@ -178,6 +177,7 @@ struct DsparkDrafter::Impl {
     void inject_staged(int w, int n);
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev);
     // dspark_run.cpp
+    void run_routed(const Stage& s, int rows, const int32_t* live_rows, int live_stride);
     void run_body();
     void run_head(int n, bool draw_stochastic);
     void run_stage_pre_attn_batch(int S, int l);

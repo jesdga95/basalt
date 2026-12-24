@@ -25,14 +25,17 @@ def die(msg: str):
 
 
 # ------------------------------------------------------------------ helpers
-def fingerprint(path: Path) -> str:
-    """sha256 over the first and last 64 MiB and the size: fast, and enough to tell two files apart."""
-    size = path.stat().st_size
+def fingerprint(path: Path, offset: int = 0, size: int | None = None) -> str:
+    """SHA-256 over the first and last 64 MiB and the size of a file or one section of it."""
+    if size is None:
+        size = path.stat().st_size - offset
+    sample = min(size, FINGERPRINT_BYTES)
     h = hashlib.sha256()
     with path.open("rb") as f:
-        h.update(f.read(FINGERPRINT_BYTES))
-        f.seek(max(0, size - FINGERPRINT_BYTES))
-        h.update(f.read(FINGERPRINT_BYTES))
+        f.seek(offset)
+        h.update(f.read(sample))
+        f.seek(offset + size - sample)
+        h.update(f.read(sample))
     h.update(struct.pack("<Q", size))
     return h.hexdigest()
 

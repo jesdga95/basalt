@@ -79,9 +79,6 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
     return bytes;
 }
 
-// The drafter's MXFP4 tensor type (its block geometry: dspark_kernels.hpp).
-constexpr int kMxfp4 = 39;
-
 }  // namespace
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
@@ -99,10 +96,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         for (const TensorInfo& t : g.tensors()) {
-            uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
+            uint64_t b = tensor_payload_bytes(t);
             if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
                 b = b / t.shape.back() * (uint64_t) keep;
-            bytes += b + (t.type == kMxfp4 ? (uint64_t) kMxfp4Pad : 0);
+            bytes += b + (t.type == GGML_TYPE_MXFP4 ? (uint64_t) kMxfp4Pad : 0);
         }
     } catch (const std::exception& e) {
         err = std::string("the drafter's section: ") + e.what();
