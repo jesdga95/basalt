@@ -172,6 +172,25 @@ struct TreeCompact {
     int len = 0;
 };
 void tree_compact(const TreeCompact& t, void* stream);
+/// Stages contiguous global KV cells from host NUMA VMM into device VRAM staging buffers before `attn_decode` or
+/// `attn_prompt`, reading `[first, last]` on-device from `pos` (or `tree[0] + rows - 1`) when `pos` / `tree` are set,
+/// or `[0..max_cells-1]` when both are null.
+enum class StageHostMode : int { Full = 0, Prefix = 1, Tail = 2 };
+struct StageHostKv {
+    const void* k_src = nullptr;
+    const void* v_src = nullptr;
+    void* k_dst = nullptr;
+    void* v_dst = nullptr;
+    int64_t cell_bytes = 0;   ///< multiple of 16
+    const int32_t* pos = nullptr;
+    int rows = 0;
+    const int32_t* tree = nullptr;
+    int64_t max_cells = 0;
+    StageHostMode mode = StageHostMode::Full;
+    int sm_blocks = 0;        ///< 0 = default grid width
+    int64_t from_cell = -1;   ///< Tail: explicit starting cell when >= 0
+};
+void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
@@ -194,6 +213,7 @@ struct AttnPrompt {
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
     void* stage_state = nullptr;        ///< global INT8 across stages, four (max, sum) float pairs per row and head
     size_t stage_state_bytes = 0;
+    bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 

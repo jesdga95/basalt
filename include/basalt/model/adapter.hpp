@@ -121,6 +121,7 @@ struct LoadRequest {
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
+    bool kv_host_vmm = false;         ///< --kv-resident host: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
@@ -683,6 +684,8 @@ public:
     /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
     /// plan answer and the bench read. Empty for a model that takes no --kv.
     virtual KvFormats kv_formats() const { return {}; }
+    /// Whether this model supports `--kv-resident host` (elastic host NUMA VMM KV backing).
+    virtual bool kv_resident_host() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.

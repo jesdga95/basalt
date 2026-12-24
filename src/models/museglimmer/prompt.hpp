@@ -36,7 +36,8 @@ public:
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                          size_t min_stage_bytes = 0);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -79,6 +80,11 @@ public:
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    void* stage_k() const { return base_ ? tmp_ : nullptr; }
+    void* stage_v() const { return base_ ? mlp_ : nullptr; }
+    size_t stage_bytes() const { return stage_bytes_; }
+    /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
+    void free_kv_prefetch();
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
@@ -86,7 +92,8 @@ private:
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                size_t min_stage_bytes = 0);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -125,6 +132,10 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    cudaStream_t kv_copy_ = nullptr;   // async raw host-VMM prefix prefetch during prefill
+    cudaEvent_t kv_ready_ = nullptr, kv_done_ = nullptr;
+    uint8_t *kv_k_ = nullptr, *kv_v_ = nullptr;
+    size_t kv_cap_ = 0;
 };
 
 }  // namespace basalt::models::museglimmer

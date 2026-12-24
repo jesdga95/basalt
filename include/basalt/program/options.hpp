@@ -63,9 +63,9 @@ struct CommonOptions {
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
     basalt::model::RouteFlags route;
-    /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
-    /// VRAM), for the models that take it
-    int64_t kv_resident = model::flag_default::kv_resident;
+    /// --kv-resident N|host: K/V streaming (N cells in VRAM, rest in page-locked RAM; 0: all in VRAM) or host NUMA VMM
+    /// backing for the models that take it
+    int64_t kv_resident = 0;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
@@ -149,6 +149,7 @@ struct CommonOptions {
     int drafter_gpu = model::flag_default::drafter_gpu;         ///< --drafter-gpu N: the CUDA device of the drafter on another card (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
+    bool kv_host_vmm = false;          ///< --kv-resident host: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
     bool diag_sleep_refuse = false;    ///< --diag-sleep-refuse: a SLEEP is refused after the peer tiers sleep
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
