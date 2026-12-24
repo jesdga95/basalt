@@ -231,7 +231,7 @@ void decode(int rows, int window, int pos0) {
 // The prompt attention against a double reference over the decoded values.
 void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const std::vector<float>& gate,
                       const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label) {
-    double max_err = 0, max_rel = 0, sum_sq = 0, ref_sq = 0;
+    double max_err = 0, max_rel = 0, ref_at_max_rel = 0, sum_sq = 0, ref_sq = 0;
     std::vector<double> s;
     for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
         const int64_t p = pos0 + r;
@@ -255,14 +255,15 @@ void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const
                 o = o / l / (1.0 + std::exp(-(double) gate[at]));
                 const double e = std::fabs(o - out[at]);
                 max_err = std::max(max_err, e);
-                if (o != 0) max_rel = std::max(max_rel, e / std::fabs(o));
+                if (o != 0 && e / std::fabs(o) > max_rel) max_rel = e / std::fabs(o), ref_at_max_rel = o;
                 sum_sq += e * e, ref_sq += o * o;
             }
         }
         if (r == rows - 1) break;
     }
     const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
-    std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, max rel %.3g, relative rms %.3g\n", (long long) pos0, rows, max_err, max_rel, rel);
+    std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, max rel %.3g (ref %.3g), relative rms %.3g\n",
+                (long long) pos0, rows, max_err, max_rel, ref_at_max_rel, rel);
     check(rel < 2e-3 && max_err < 2e-2, label);
 }
 
@@ -318,7 +319,10 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         uint8_t* vp = vc.data() + (size_t) c * stride;
         for (int64_t i = 0; i < cb; ++i) {
             kp[i] = (uint8_t) bd(g), vp[i] = (uint8_t) bd(g);
-            if (kt == mg::KvType::F8) {   // keep the E4M3 inputs finite
+            if (kt == mg::KvType::F8 && stage_cells && cap <= 4096) {
+                // Keep the double reference away from saturated softmax scores.
+                kp[i] &= 0xbf, vp[i] &= 0xbf;
+            } else if (kt == mg::KvType::F8) {   // keep the E4M3 inputs finite
                 if (kp[i] == 0x7f) kp[i] = 0;
                 if (vp[i] == 0x7f) vp[i] = 0;
             }
@@ -398,21 +402,31 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     std::snprintf(what, sizeof what, "prompt bits, staging and fallback (%s, %s)", label, kind);
     const bool finite = std::all_of(os.begin(), os.end(), [](float x) { return std::isfinite(x); });
     check(eq && fallback_ok && state_fallback_ok && planes_ok && finite, what);
-    if (stage_cells && kt == mg::KvType::I8 && cells <= 4096) {
+    if (stage_cells && cells <= 4096) {
         const auto decoded = [&](const std::vector<uint8_t>& cache) {
             std::vector<float> values((size_t) cells * KV * HD);
             for (int64_t c = 0; c < cells; ++c) {
                 const auto* cell = cache.data() + (size_t) c * stride;
+                float* dst = values.data() + (size_t) c * KV * HD;
+                if (kt == mg::KvType::N4) {
+                    dequantize_cell(cell, dst);
+                    continue;
+                }
+                if (kt == mg::KvType::F8) {
+                    for (int i = 0; i < KV * HD; ++i) dst[i] = (float) e4m3(cell[i]);
+                    continue;
+                }
                 const auto* scales = reinterpret_cast<const uint16_t*>(cell + KV * HD);
                 for (int i = 0; i < KV * HD; ++i) {
                     const float scale = __half2float(__ushort_as_half(scales[i / mg::kKvGroup]));
                     const int code = cell[i] < 128 ? cell[i] : cell[i] - 256;
-                    values[(size_t) c * KV * HD + i] = code * scale;
+                    dst[i] = code * scale;
                 }
             }
             return values;
         };
-        prompt_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, "multi-stage INT8 against the double reference");
+        std::snprintf(what, sizeof what, "multi-stage %s against the double reference", label);
+        prompt_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, what);
     }
     if (window == 0) {   // the chunk in two parts
         const int64_t cut = rows * 3 / 8, row_f = H * HD;
@@ -425,6 +439,18 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         const std::vector<float> op = down(dout_s, q.size());
         std::snprintf(what, sizeof what, "prompt in two parts == whole bitwise (%s, %s)", label, kind);
         check(std::memcmp(op.data(), oi.data(), q.size() * sizeof(float)) == 0, what);
+    }
+    if (stage_cells && !a.host_vmm) {
+        const size_t full = (size_t) cells * KV * HD * sizeof(__half);
+        ck(cudaFree(sk));
+        ck(cudaFree(sv));
+        ck(cudaMalloc(&sk, full));
+        ck(cudaMalloc(&sv, full));
+        a.stage_k = sk, a.stage_v = sv, a.stage_bytes = full;
+        mg::attn_prompt(a, (int) rows, nullptr);
+        const auto whole = down(dout_s, q.size());
+        std::snprintf(what, sizeof what, "slabs == full planes bitwise (%s, %s)", label, kind);
+        check(std::memcmp(os.data(), whole.data(), q.size() * sizeof(float)) == 0, what);
     }
     for (void* t : {(void*) dq, (void*) dg, (void*) dout_s, (void*) dout_i, (void*) dk, (void*) dv, sk, sv, state})
         if (t) cudaFree(t);
@@ -466,8 +492,8 @@ void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells =
     ck(cudaEventElapsedTime(&ms, e0, e1));
     const double us = ms * 1000.0 / kIter, flop = 4.0 * rows * H * HD * ((double) keys - rows / 2);   // scores and values
     if (staged)
-        std::printf("  bench %s, %lld keys, %lld staged cells: %.1f us a call, %.1f TFLOP/s\n", label, (long long) keys,
-                    (long long) staged_cells, us, flop / us * 1e-6);
+        std::printf("  bench %s, %lld keys, %s (%lld cells): %.1f us a call, %.1f TFLOP/s\n", label, (long long) keys,
+                    stage_cells ? "bounded" : "full", (long long) staged_cells, us, flop / us * 1e-6);
     else
         std::printf("  bench %s, %lld keys, inline: %.1f us a call, %.1f TFLOP/s\n", label, (long long) keys, us,
                     flop / us * 1e-6);
@@ -502,18 +528,23 @@ int main(int argc, char** argv) {
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 3971, 128, "expanded ring partial tile", Stage::Expanded);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short global", Stage::Inline);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short packed host", Stage::HostRaw);
+        prompt_staged_bitwise(c.kt, c.label, 0, 4096, 3968, 128, "global, small planes", Stage::Expanded, 256);
+        prompt_staged_bitwise(c.kt, c.label, 0, 106496, 106367, 129, "global, exact fit", Stage::Expanded);
+        prompt_staged_bitwise(c.kt, c.label, 0, 106625, 106496, 129, "global, second slab", Stage::Expanded, 106496);
+        prompt_staged_bitwise(c.kt, c.label, 0, 213121, 212992, 129, "global, third slab", Stage::Expanded, 106496);
+        if (argc > 1 && std::string(argv[1]) == "--bench-slabs") {
+            for (const int64_t keys : {106496, 131072, 524288}) {
+                bench(c.kt, c.label, keys, -1);
+                bench(c.kt, c.label, keys);
+                bench(c.kt, c.label, keys, 106496);
+            }
+        }
     }
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "strided host, partial block", Stage::HostStrided, 256);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);
     if (argc > 1 && std::string(argv[1]) == "--bench")
         for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);
-    if (argc > 1 && std::string(argv[1]) == "--bench-slabs") {
-        for (const int64_t keys : {106496, 131072, 524288}) {
-            bench(mg::KvType::I8, "int8", keys, -1);
-            bench(mg::KvType::I8, "int8 staged", keys, 106496);
-        }
-    }
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);
     return fails ? 1 : 0;
 }
