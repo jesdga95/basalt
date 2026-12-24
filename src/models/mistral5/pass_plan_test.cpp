@@ -6,7 +6,13 @@
 #include <cstdio>
 
 namespace {
+using basalt::models::mistral5::kPromptChunkFromOffCard;
+using basalt::models::mistral5::kPromptChunkFromPeer;
+using basalt::models::mistral5::kPromptPeerMinGpuPercent;
+using basalt::models::mistral5::kPromptPeerMinHomesPercent;
 using basalt::models::mistral5::pass_chunks;
+using basalt::models::mistral5::prompt_chunk_from;
+using basalt::models::mistral5::prompt_peer_resident;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::staging_need;
 
@@ -14,6 +20,13 @@ int failures = 0;
 void expect(int got, int want, const char* what) {
     if (got != want) {
         std::printf("FAIL: %s: %d chunks, expected %d\n", what, got, want);
+        ++failures;
+    }
+}
+
+void expect_true(bool got, const char* what) {
+    if (!got) {
+        std::printf("FAIL: %s\n", what);
         ++failures;
     }
 }
@@ -36,6 +49,66 @@ int main_chunks(int rows, int chunk, int cap, int window_rows) {
 }  // namespace
 
 int main() {
+    // a read runs in chunks above 1,024 rows with experts off the card on a peer placement with an unfrozen expert tier and
+    // high card residency (at least 75% of all experts on the cards and at least 25% of a layer's experts homed on the peers),
+    // above 320 rows with experts off the card on one card, in tensor mode, with --diag-tier-frozen, or on a CPU-heavy or
+    // low-residency peer placement (few peer homes), else above two decode windows (all experts on the card)
+    expect(kPromptChunkFromPeer, 1024, "residency-gated peer chunk threshold");
+    expect(kPromptChunkFromOffCard, 320, "default off-card chunk threshold");
+    expect(kPromptPeerMinGpuPercent, 75, "minimum GPU residency percentage");
+    expect(kPromptPeerMinHomesPercent, 25, "minimum peer-homes percentage");
+    // residency gate boundaries (14,336 experts over 28 MoE layers of 512)
+    expect_true(prompt_peer_resident(11648, 14336, 154, 512), "production-like high residency (81.25% GPU, 30.1% homes) is eligible");
+    expect_true(prompt_peer_resident(10752, 14336, 128, 512), "exact threshold (75% GPU, 25% homes) is eligible");
+    expect_true(!prompt_peer_resident(10751, 14336, 128, 512), "one slot below 75% GPU is not eligible");
+    expect_true(!prompt_peer_resident(10752, 14336, 127, 512), "one home below 25% is not eligible");
+    expect_true(prompt_peer_resident(10752, 14336, 128, 512), "threshold homes check uses the layer's expert count");
+    // low/mid residency peer placements are not eligible even with many homes
+    expect_true(!prompt_peer_resident(5124, 14336, 33, 512), "36% GPU residency, 33 homes: not eligible");
+    expect_true(!prompt_peer_resident(7588, 14336, 121, 512), "52.9% GPU residency, 121 homes: not eligible");
+    expect_true(!prompt_peer_resident(8512, 14336, 154, 512), "59.4% GPU residency, 154 homes: not eligible");
+    expect_true(!prompt_peer_resident(8792, 14336, 33, 512), "61.3% GPU residency, 33 homes: not eligible");
+    expect_true(!prompt_peer_resident(14336, 14336, 0, 512), "all experts on cards but zero peer homes: not eligible");
+    expect_true(!prompt_peer_resident(11648, 0, 154, 512), "no experts: not eligible");
+    expect_true(!prompt_peer_resident(11648, 14336, 154, 0), "no layer experts: not eligible");
+    expect_true(!prompt_peer_resident(0, 14336, 154, 512), "zero GPU slots: not eligible");
+    expect(prompt_chunk_from(true, true, W), 1024, "eligible peer placement: short reads stay on decode windows");
+    expect(prompt_chunk_from(true, true, 31), 1024, "eligible peer placement: threshold does not follow the window size");
+    expect(prompt_chunk_from(true, false, W), 320, "ineligible off-card placement: keeps the 320-row cutoff");
+    expect(prompt_chunk_from(true, false, 31), 320, "ineligible off-card placement: threshold does not follow the window size");
+    expect(prompt_chunk_from(false, false, W), 2 * W, "on-card: threshold is two windows");
+    expect(prompt_chunk_from(false, false, 31), 62, "on-card: threshold follows the window size");
+    expect(prompt_chunk_from(false, true, W), 2 * W, "on-card with peer placement: threshold is still two windows");
+    expect(prompt_chunk_from(false, true, 31), 62, "on-card with peer placement: threshold follows the window size");
+    // dispatch boundary: rows <= cutoff stay on decode windows, rows > cutoff run as chunks
+    for (int window : {W, 31}) {
+        const int peer = prompt_chunk_from(true, true, window);
+        expect_true(1024 <= peer, "eligible peer placement: 1,024 rows stay on decode windows");
+        expect_true(1025 > peer, "eligible peer placement: 1,025 rows run as a chunk");
+        expect_true(1026 > peer, "eligible peer placement: 1,026 rows run as a chunk");
+        const int off = prompt_chunk_from(true, false, window);
+        expect_true(320 <= off, "ineligible off-card placement: 320 rows stay on decode windows");
+        expect_true(321 > off, "ineligible off-card placement: 321 rows run as a chunk");
+        expect_true(1024 > off, "ineligible off-card placement: 1,024 rows run as a chunk");
+        expect_true(1025 > off, "ineligible off-card placement: 1,025 rows run as a chunk");
+        expect_true(1026 > off, "ineligible off-card placement: 1,026 rows run as a chunk");
+        for (bool peer_windows : {false, true}) {
+            const int on = prompt_chunk_from(false, peer_windows, window);
+            expect(on, 2 * window, "on-card: cutoff is two windows");
+            expect_true(2 * window <= on, "on-card: a two-window read stays on decode windows");
+            expect_true(2 * window + 1 > on, "on-card: one row over two windows runs as a chunk");
+            expect_true(1024 > on, "on-card: 1,024 rows run as a chunk");
+            expect_true(1025 > on, "on-card: 1,025 rows run as a chunk");
+            expect_true(1026 > on, "on-card: 1,026 rows run as a chunk");
+        }
+    }
+    for (bool peer_windows : {false, true}) {
+        expect_true(32 <= prompt_chunk_from(false, peer_windows, W), "on-card W=16: 32 rows stay on decode windows");
+        expect_true(33 > prompt_chunk_from(false, peer_windows, W), "on-card W=16: 33 rows run as a chunk");
+        expect_true(32 <= prompt_chunk_from(false, peer_windows, 31), "on-card W=31: 32 rows stay on decode windows");
+        expect_true(62 <= prompt_chunk_from(false, peer_windows, 31), "on-card W=31: 62 rows stay on decode windows");
+        expect_true(63 > prompt_chunk_from(false, peer_windows, 31), "on-card W=31: 63 rows run as a chunk");
+    }
     // no stream for a short chunk
     expect(pass_chunks(R, R, 1, 0, W), 1, "one chunk");
     expect(pass_chunks(2 * R + 3000, R, 1, 0, W), 1, "one slot, more rows: the next pass takes the rest");
