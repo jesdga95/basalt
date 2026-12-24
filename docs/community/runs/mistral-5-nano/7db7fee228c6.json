@@ -1,0 +1,47 @@
+{
+  "submitter": "qni-live",
+  "date": "2026-12-23",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.5,
+      "sm_mhz": 2625,
+      "mem_mhz": 14000
+    },
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.7,
+      "sm_mhz": 2812,
+      "mem_mhz": 14000
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen Threadripper 7960X, 24 cores",
+  "ram_gbps": 136.3,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 10024.3,
+  "prefill_64k_tps": 9766.4,
+  "decode_tps": 498.3,
+  "decode_conv_tps": 213.7,
+  "decode_struct_tps": 852.4,
+  "decode_prose_tps": 217.1,
+  "accept_conv_pct": 43.8,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 48.1,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 10.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8"
+}
