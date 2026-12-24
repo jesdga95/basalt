@@ -2,12 +2,14 @@
 `reasoning_content`, the answer in `content`, one or several `[TOOL_CALLS]name[ARGS]{json}` calls as `tool_calls` whole and
 streamed, the tool results of a follow-up turn in the prompt, tool_choice, and the effort mapping."""
 import json
+import threading
 import unittest
 import urllib.error
 import urllib.request
 from unittest import mock
 
 from serve.api import logprobs
+from serve.api.openai import openai_chunks, openai_collect
 from serve.engine.mock import MockEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
@@ -32,16 +34,17 @@ ANSWER = "[THINK]Easy.[/THINK]It is 4."
 
 
 class Base(unittest.TestCase):
-    def serve(self, *scripts):
-        tok = Tok()
+    def service(self, *scripts):
+        self.tok = tok = Tok()
         self.engine = MockEngine(tok, "x", max_context=8192)
         self.engine.scripts = [tok.encode(s + EOS, parse_special=True) for s in scripts]
         self.engine.script = self.engine.scripts[0]
         dialect = Mistral5()
-        svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
-        self.httpd = serve(svc, port=0)
+        return Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
+
+    def serve(self, *scripts):
+        self.httpd = serve(self.service(*scripts), port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.tok = tok
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
 
@@ -109,6 +112,77 @@ class Replies(Base):
                         self.assertNotIn("logprobs", json.dumps(events[i]))
                         self.assertNotIn("get_weather", json.dumps(events[i]))
                         self.assertNotIn("Paris", json.dumps(events[i]))
+
+    def test_pending_tool_call_only_in_live_monitor_detail(self):
+        header = "[TOOL_CALLS]get_weather[ARGS]"
+        start = '{"city":"Paris'
+        prefix = start.ljust(2048, "x") + "["  # A literal bracket crosses the preview limit.
+        raw = prefix + ' and Dublin"}'
+        cut = len(Tok().encode(header + prefix + " and", parse_special=True))
+
+        def check(case, script, cap):
+            svc = self.service(header + script)
+            req = {"messages": self.MSG, "tools": TOOLS, "stream": True, "max_tokens": cap}
+            messages, tools, kw = svc.dialect.openai_to_messages(req)
+            ids, thinking, limit = svc.prepare(messages, tools, kw, cap)
+            monitor = svc.monitor
+            rid = monitor.begin("/v1/chat/completions", req)["id"]
+            chunks, previews = [], []
+            checkpoints = {len(self.tok.encode(header + text, parse_special=True)) for text in (start, prefix)}
+            run = self.engine.generate
+
+            def watched(*args, **kwargs):
+                for i, token in enumerate(run(*args, **kwargs)):
+                    if i in checkpoints:  # The previous token has reached the parser, before the next arrives.
+                        detail = monitor.snapshot(rid)
+                        self.assertEqual(detail["tool_calls"], [])
+                        self.assertNotIn("pending_tool_call", monitor.snapshot()["requests"][0])
+                        self.assertNotIn("tool_calls", json.dumps(chunks))
+                        previews.append(detail.get("pending_tool_call"))
+                    yield token
+
+            self.engine.generate = watched
+            stream = openai_chunks(svc, req, ids, thinking, tools, limit, threading.Event())
+            chunks.extend(monitor.capture(stream, "openai"))
+            self.assertNotIn("pending_tool_call", monitor.snapshot(rid))
+            monitor.finish()
+            final = monitor.snapshot(rid)
+            self.assertNotIn("pending_tool_call", final)
+            self.assertNotIn("pending_tool_call", json.dumps(chunks))
+            choice = openai_collect(chunks)["choices"][0]
+            if case == "valid":
+                self.assertEqual(choice["message"]["tool_calls"][0]["function"], {"name": "get_weather", "arguments": raw})
+                self.assertEqual([c["arguments"] for c in final["tool_calls"]], [raw])
+            else:
+                self.assertNotIn("tool_calls", json.dumps(chunks))
+                self.assertEqual(final["tool_calls"], [])
+                self.assertEqual(final["output"], header + script if case == "malformed" else "")
+            self.assertEqual(previews, [{"name": "get_weather", "arguments": text[-2048:],
+                                         "truncated": len(text) > 2048, "unvalidated": True} for text in (start, prefix)])
+
+        for case, script, cap in (("valid", raw, 4096), ("malformed", prefix, 4096), ("capped", raw, cut)):
+            with self.subTest(case=case):
+                check(case, script, cap)
+
+    @mock.patch("serve.service.KEEPALIVE_S", 0)
+    def test_cancel_hides_the_preview_before_the_generator_closes(self):
+        svc = self.service(ONE)
+        req = {"messages": self.MSG, "tools": TOOLS, "stream": True}
+        messages, tools, kw = svc.dialect.openai_to_messages(req)
+        ids, thinking, limit = svc.prepare(messages, tools, kw, 200)
+        rid = svc.monitor.begin("/v1/chat/completions", req)["id"]
+        cancel = threading.Event()
+        stream = svc.run(ids, thinking, tools, limit, req, cancel)
+        for kind, _ in stream:
+            if kind == "ping" and "pending_tool_call" in svc.monitor.snapshot(rid):
+                break
+        else:
+            self.fail("no live tool preview")
+        cancel.set()
+        self.assertNotIn("pending_tool_call", svc.monitor.snapshot(rid))
+        stream.close()
+        svc.monitor.finish()
+        self.assertEqual(svc.monitor.snapshot(rid)["tool_calls"], [])
 
     def test_malformed_arguments_are_only_text_even_in_a_stream(self):
         # Reject non-finite numbers even inside arrays or shadowed by a duplicate key.

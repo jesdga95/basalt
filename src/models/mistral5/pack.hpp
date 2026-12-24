@@ -19,6 +19,7 @@ enum class Kind : int { Gdp, Sdsa, Mlp };
 /// the sublayer index the pack names its tensors by (blk.<layer>.*).
 struct Block {
     int layer = 0;
+    int mixer = 0;  ///< the number of its mixer, or of the one before an MLP
     Kind kind = Kind::Gdp;
     int moe = -1;   ///< the MoE layer's index among the experts' layers (-1: none)
 };
@@ -46,6 +47,7 @@ struct Geometry {
     int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;
     float v_theta = 10000.f;
     int img_token = 10, img_break = 12, img_end = 13;
+    int adapter_rank = 0;   ///< the highest rank an adapter has at a place; 0: the start has none
 
     int sdsa_layers() const {
         int n = 0;

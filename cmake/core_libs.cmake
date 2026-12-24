@@ -59,6 +59,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_x_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_x_m1.cu
     src/models/qwen4exp/kernels/dec_moe_vram.cu
     src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu
@@ -134,6 +136,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_head.cu
+                        src/kernels/cuda/adapter.cu
+                        src/kernels/cuda/adapter_experts.cu
                         src/ngram/ple_reader.cpp)
 # Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
@@ -204,7 +208,6 @@ if(BASALT_PEER_ARCH_FLAGS)
   set_property(SOURCE
       src/models/qwen4exp/kernels/q5k_head.cu
       src/models/qwen4exp/kernels/q80_vhead.cu
-      src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu
       src/kernels/cuda/native_mmvq_wide_q80.cu   # wide (ncols > 8) MMVQ windows the peer's head split dispatches to
@@ -244,6 +247,11 @@ if(BUILD_TESTING)
   set_tests_properties(victim_quota_test PROPERTIES TIMEOUT 60)
   endif()
 
+  add_executable(peer_adapters_test tests/core/peer_adapters_test.cpp)
+  target_link_libraries(peer_adapters_test PRIVATE tiers)
+  basalt_embed_manifest(peer_adapters_test)
+  basalt_gpu_test(NAME peer_adapters_test COMMAND peer_adapters_test)
+  set_tests_properties(peer_adapters_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(peer_reassign_test tests/core/peer_reassign_test.cpp)
   target_link_libraries(peer_reassign_test PRIVATE tiers)
   basalt_embed_manifest(peer_reassign_test)
@@ -291,6 +299,7 @@ if(BUILD_TESTING)
     tests/core/draft_cum_test.cpp
     tests/core/conversation_cache_test.cpp
     tests/core/conversation_cache_slots_test.cpp
+    tests/core/host_vmm_limit_test.cpp
     tests/core/resident_pack_room_test.cpp)
   target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
@@ -366,6 +375,11 @@ if(BUILD_TESTING)
   target_link_libraries(expert_cache_zero_order_test PRIVATE model_qwen4exp_engine)
   basalt_gpu_test(NAME expert_cache_zero_order_test COMMAND expert_cache_zero_order_test)
   set_tests_properties(expert_cache_zero_order_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  # a refill of many slots from the mapped file, its pages in memory or not
+  add_executable(expert_cache_refill_test tests/core/expert_cache_refill_test.cpp)
+  target_link_libraries(expert_cache_refill_test PRIVATE model_qwen4exp_engine)
+  basalt_gpu_test(NAME expert_cache_refill_test COMMAND expert_cache_refill_test)
+  set_tests_properties(expert_cache_refill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(expert_cache_segmented_test tests/core/expert_cache_segmented_test.cpp)
   target_link_libraries(expert_cache_segmented_test PRIVATE model_qwen4exp_engine)
   basalt_gpu_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)

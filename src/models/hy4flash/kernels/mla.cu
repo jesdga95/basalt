@@ -424,8 +424,8 @@ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __re
     __syncthreads();
     if (tid == 0) {
         int* cnt = counters + (size_t) t * (heads / HB) + g;
-        last = atomicAdd(cnt, 1) == n_ch - 1;
-        if (last) *cnt = 0;
+        const unsigned limit = n_ch - 1;
+        last = atomicInc(reinterpret_cast<unsigned*>(cnt), limit) == limit;
     }
     __syncthreads();
     if (!last) return;

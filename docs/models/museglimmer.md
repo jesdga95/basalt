@@ -121,18 +121,22 @@ for every pooled model, and a start whose `--max-context` or floor does not fit 
 
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
-its share of the window's rows, and the slots' drafter blocks run together in passes of four; from 16 slots a round takes
-one row a slot without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer
-slots run, a slot's drafter reads its context from its first drafted round on.
+its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A round's blocks
+have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot without drafts,
+which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads
+its context from its first drafted round on.
 
 ## Drafter
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
+so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
+single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
+These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
+leaves the choice between a repeated passage and the neural drafts to the usual policy.
+When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
 

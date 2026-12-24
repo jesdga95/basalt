@@ -102,6 +102,12 @@ int main(int argc, char** argv) {
         for (const char* s : {"9223372036854775808", "9007199254740992k", "0.0001K", "infk", "nank", "16x"})
             check(!parse_depth(s, n), "invalid depth", s);
     }
+    {
+        std::vector<std::string> args = {"--kv", "fp16", "--adapter", "a.gguf"};
+        basalt::program::merge_args(args, {"--kv", "int8", "--adapter", "b.gguf,name=b", "--adapter", "c.gguf,name=c"});
+        check(args == std::vector<std::string>{"--kv", "int8", "--adapter", "a.gguf", "--adapter", "b.gguf,name=b", "--adapter", "c.gguf,name=c"},
+              "a flag takes its new value, every adapter is kept");
+    }
     const std::string self = std::filesystem::absolute(argv[0]).string();
     const std::string dir = std::filesystem::temp_directory_path().string();
     {

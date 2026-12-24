@@ -12,6 +12,11 @@ LIVE_ORDER = ("generating", "reading", "loading", "idle", "asleep", "unloaded") 
 class RouterStatus:
     """Router's reports: slot rows, metrics and the Prometheus snapshot; Router supplies the queue, pools and services."""
 
+    @property
+    def one_name(self) -> bool:
+        """One model and no adapter entry on it: a request need not name it."""
+        return not (self.multi or self.adapted or self.registry and any(s.adapted for s in self.registry.slots))
+
     def _slot_offsets(self, svc):
         offsets = {}
         start = 0
