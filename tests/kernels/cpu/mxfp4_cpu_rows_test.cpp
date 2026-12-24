@@ -503,7 +503,7 @@ int check_sparse_down(int H, int FF) {
     int bad_sp = (!moved || !round) ? 1 : 0;
     std::printf("  permute_down_colmajor (%dx%d): %zu bytes, round trip %s\n", H, FF, w_perm.size(),
                 moved && round ? "byte-exact" : "FAIL");
-    if (!cpu::cpu_avx2_ok()) return bad_sp;
+    if (!cpu::cpu_avx2_ok() || FF % 64 != 0) return bad_sp;
     for (bool wide : {false, true}) {
         if (wide && !cpu::cpu_avx512_novbmi_ok()) continue;
         rng.seed(4051 + H);   // the same h on both ISAs
@@ -579,9 +579,10 @@ int check_sparse_down(int H, int FF) {
                 if (nt == 3 && off == 0) {   // 64-row parts: the same bits as the whole rows
                     std::vector<std::vector<float>> sl(3, std::vector<float>(H, -99.f));
                     float* sp[3] = {sl[0].data(), sl[1].data(), sl[2].data()};
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 0, 64);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 64, 320);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 320, H);
+                    const int cut1 = std::min(H, 64), cut2 = std::min(H, 320);
+                    if (cut1 > 0) sparse(w_perm.data(), H, FF, ffp, 3, sp, 0, cut1);
+                    if (cut2 > cut1) sparse(w_perm.data(), H, FF, ffp, 3, sp, cut1, cut2);
+                    if (H > cut2) sparse(w_perm.data(), H, FF, ffp, 3, sp, cut2, H);
                     for (int t = 0; t < 3; ++t)
                         if (std::memcmp(sp[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
                 }
@@ -864,6 +865,8 @@ int main(int argc, char** argv) {
     }
     bad += check_sectors(bench);
     bad += check_dispatch();
+    bad += check_sparse_down(64, 32);      // single chunk, single group
+    bad += check_sparse_down(192, 96);     // odd chunk count (3) and odd group count (3)
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");

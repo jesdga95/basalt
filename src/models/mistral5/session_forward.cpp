@@ -199,8 +199,27 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        void* tc_scr = nullptr;
+        size_t tc_scr_bytes = 0;
+        if (w.prompt_rows(rows) && s.n == 3 && w.xa && w.go == w.xa) {
+            const size_t go_bytes =
+                (size_t) w.R * (size_t) std::max<int64_t>(s.out_cols(), (int64_t) g_.idx_heads * g_.idx_dim) * sizeof(float);
+            const uintptr_t xa0 = reinterpret_cast<uintptr_t>(w.xa);
+            const uintptr_t gap0 = (xa0 + go_bytes + 15u) & ~(uintptr_t) 15u;
+            const uintptr_t xa_end = xa0 + (size_t) w.R * (size_t) E * sizeof(float);
+            const uintptr_t ab0 = reinterpret_cast<uintptr_t>(ab);
+            const uintptr_t gap1 = (ab0 >= xa0 && ab0 < xa_end) ? ab0 : xa_end;
+            if (gap1 > gap0) {
+                tc_scr = reinterpret_cast<void*>(gap0);
+                tc_scr_bytes = (size_t) (gap1 - gap0);
+            }
+        }
+        if (tc_scr) {
+            gdp_scan_tc(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_scr_bytes, false);
+        } else {
+            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        }
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
@@ -220,10 +239,22 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                         bool keys_only, bool xq, int state) {
     const int E = g_.n_embd;
-    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
-    adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
+    const bool mx_slice = keys_only && !w.prompt && rows <= kRows && !s.qkv.paired &&
+                          s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0;
+    const int64_t ld = mx_slice ? kv_rows : s.qkv.rows;
+    const int64_t k_off = mx_slice ? 0 : qd;
+    if (mx_slice) {
+        Mx8 kv = s.qkv;
+        kv.w += static_cast<size_t>(qd) * static_cast<size_t>(kv.K / 128) * 132u;
+        kv.rows = kv_rows;
+        mx8(w, kv, xq ? nullptr : x, rows, w.proj);
+        adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld, x, rows, w.ad_z);
+    } else {
+        mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+        adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
+    }
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -231,7 +262,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
-        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);
+        const float* key = w.proj + (size_t) r0 * ld + k_off;
+        kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
         idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
@@ -384,8 +416,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
-        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr);
+        const auto* x_hi = reinterpret_cast<const uint16_t*>(x);
+        prompt_->route(x_hi, x_hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw,
+                       w.lat, stream_);
+        adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr, adapter::Num::BF16);
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -396,10 +430,13 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
+    if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
-    else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
+        // When moe_merge is elided on all-resident single-card main layers, keep latent_combine plain across the join.
+        if (mw.layer < g_.n_moe && m_.experts()->all_on_card() && !m_.experts()->peer() && bk::pdl_state().on)
+            bk::pdl_state().plain = 1;
+    } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
@@ -451,7 +488,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
-    L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+    L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
@@ -570,7 +607,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
         if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+            StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
+            if (!fork) {
+                // Pack BF16 hi + lo directly into w.xr (two BF16 planes fit the FP32 row), skipping f32_to_bf16 + bf16_lo.
+                routed_rd.out = nullptr;
+                routed_rd.out_bf16 = reinterpret_cast<uint16_t*>(w.xr);
+                routed_rd.out_bf16_lo = routed_rd.out_bf16 + (size_t) rows * E;
+            }
+            step(routed_rd, attn, 2);
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 // When any expert is off the card, the router, the latent projection and what leaves the card go first,

@@ -14,6 +14,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <exception>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -539,38 +540,75 @@ bool Session::settle(int64_t pos, std::string& err) {
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
     const int stride = win_rows_ > kRows ? kSoloRows : kRows;
-    if (n < win_rows_ && stride > kRows) {
-        // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
-        const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-        for (int l = 0; l < g_.gdp_layers(); ++l) {
-            const size_t first = (size_t) l * stride;
-            gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * gs.heads * (1 + gs.n), gs_ + l * sf, 1, n, gs, stream_);
-        }
-    } else if (n < win_rows_) {
-        gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
-    } else if (win_inplace_) {
-        // The one-row window updated gs_ in place; gs_win_ was not written.
-    } else if (graphs_.empty()) {
-        // Batch windows read both addresses from the segment table staged each time.
-        // Once a solo graph captures them the two buffers must stay in their roles.
-        std::swap(gs_, gs_win_);
-    } else {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+    const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
+    // For solo partial-acceptance windows, GDP state/conv commit uses disjoint buffers from mtp_history(w_, ...),
+    // so overlap GDP commit on side_ beside mtp_history on stream_.
+    const bool fork = !win_inplace_ && n < win_rows_ && win_rows_ <= kRows && m_.mtp() && from < to &&
+                      m_.slots() == 1 && m_.batch_rows() == 0 && segs_.empty() &&
+                      !m_.experts()->peer() && side_ && fork_ev_ && join_ev_;
+    const cudaStream_t gst = fork ? side_ : stream_;
+    struct DrainSide {
+        cudaStream_t st;
+        ~DrainSide() { if (st) (void) cudaStreamSynchronize(st); }
+    } drain{nullptr};
+    const auto ok = [&](cudaError_t ce, const char* op) {
+        if (ce == cudaSuccess) return true;
+        err = std::string("settle ") + op + ": " + cudaGetErrorString(ce);
+        stale_ = true;
+        return false;
+    };
+    if (fork) {
+        if (!ok(cudaEventRecord(fork_ev_, stream_), "fork record") ||
+            !ok(cudaStreamWaitEvent(side_, fork_ev_, 0), "fork wait")) return false;
+        drain.st = side_;
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
-    if (m_.mtp()) {
-        // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
-        const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
-        if (from < to) {
-            // State i predicts token i+1. The previous state sits immediately before the window's taps.
-            const size_t first = (size_t) (from + 1 - win_pos_);
-            const float* h = h_last_ + first * g_.n_embd;
-            if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
-                !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err))
+    try {
+        if (n < win_rows_ && stride > kRows) {
+            // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
+            const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+            for (int l = 0; l < g_.gdp_layers(); ++l) {
+                const size_t first = (size_t) l * stride;
+                gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * gs.heads * (1 + gs.n), gs_ + l * sf, 1, n, gs, gst);
+            }
+        } else if (n < win_rows_) {
+            gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, gst);
+        } else if (win_inplace_) {
+            // The one-row window updated gs_ in place; gs_win_ was not written.
+        } else if (graphs_.empty()) {
+            // Batch windows read both addresses from the segment table staged each time.
+            // Once a solo graph captures them the two buffers must stay in their roles.
+            std::swap(gs_, gs_win_);
+        } else {
+            if (!ok(cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, gst), "state copy"))
                 return false;
         }
-        cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-        mtp_next_ = to;
+        gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, gst);
+        if (fork && !ok(cudaEventRecord(join_ev_, side_), "join record")) return false;
+        if (m_.mtp()) {
+            // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
+            if (from < to) {
+                // State i predicts token i+1. The previous state sits immediately before the window's taps.
+                const size_t first = (size_t) (from + 1 - win_pos_);
+                const float* h = h_last_ + first * g_.n_embd;
+                if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
+                    !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) {
+                    stale_ = true;
+                    return false;
+                }
+            }
+            if (!ok(cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4,
+                                    cudaMemcpyDeviceToDevice, stream_), "last state"))
+                return false;
+            if (fork) {
+                if (!ok(cudaStreamWaitEvent(stream_, join_ev_, 0), "join wait")) return false;
+                drain.st = nullptr;
+            }
+            mtp_next_ = to;
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        stale_ = true;
+        return false;
     }
     win_pos_ = pos;
     win_rows_ = 0;
