@@ -376,7 +376,7 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
     check_cuda("stq_dense_rows");
 }
 
-void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
+void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc, bool allow_wide_out = false) {
     if (!m.trellis || !m.suh || !m.svh) throw std::invalid_argument("stq_dense: null matrix pointer");
     if (m.rows <= 0 || m.K <= 0 || m.rows % kHad != 0 || m.K % kHad != 0)
         throw std::invalid_argument("stq_dense: shape not divisible by 128");
@@ -387,7 +387,7 @@ void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
         throw std::invalid_argument("stq_dense: invalid PAIR1 rate_n");
     }
     if (T < 1 || T > 64 || T > sc.max_rows) throw std::invalid_argument("stq_dense: T outside 1..max_rows");
-    if (m.K > sc.max_k || m.rows > sc.max_out) throw std::invalid_argument("stq_dense: scratch too small");
+    if (m.K > sc.max_k || (!allow_wide_out && m.rows > sc.max_out)) throw std::invalid_argument("stq_dense: scratch too small");
 }
 
 DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T, const StqDecodeScratch&,
@@ -453,14 +453,19 @@ void stq_dense_prepare_device() {
 void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
                     const StqDecodeScratch& sc, void* stream) {
     if (T <= 0) return;
-    validate_mat(m, T, sc);
+    // Wide projections (e.g. calibrated EXL3 lm_head with rows > max_out) stage inner_u directly in `y` when
+    // ld_y == rows: stq_dense_out_kernel waits for all row stores via pdl_wait() and transforms each 128-row tile in
+    // shared memory before writing back to the same 128 floats, so zero extra decode scratch VRAM is needed.
+    const bool in_place = m.rows > sc.max_out && ld_y == m.rows;
+    validate_mat(m, T, sc, in_place);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) T), dim3(kHad), 0, st, x, x_bf16,
                    m.suh, m.suh, hi, sc.act_inv, (int) m.K, T);
     check_cuda("stq_dense_in");
-    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) T), dim3(kHad), 0, st, sc.inner_u,
+    float* inner_u = in_place ? y : sc.inner_u;
+    launch_rows(make_rows_args(m, nullptr, T, sc, inner_u, hi, sc.act_inv), st);
+    bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) T), dim3(kHad), 0, st, inner_u,
                    m.svh, y, (int) m.rows, ld_y);
     check_cuda("stq_dense_out");
 }

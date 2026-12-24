@@ -6,16 +6,19 @@
 
 Layout written into the output `.basalt` pack (zero re-quantization):
 
-  stq           every transformer layer's EXL3 mul1 projections, 256-byte aligned:
+  stq           every transformer layer's EXL3 mul1 projections (plus `output.weight` when the checkpoint holds
+                a calibrated EXL3 mul1 `lm_head`), 256-byte aligned:
                   [pair-major trellis uint32 [rows/32][K/16][2][4*k2] | suh fp16[K] | svh fp16[rows]]
                 with type_id = 160 + k2 (k2 in {2,3,4,5,6,7,8,10,12,14,16}, rate_n = 8*k2).
                 Standard ExLlamaV3 checkpoints store q_proj, gate_proj, k_proj, v_proj separately (each with its own
                 suh[K]); they are packed as blk.{l}.attn_{q,gate,k,v}.weight. If a checkpoint provides a fused
                 self_attn.qgkv_proj, it is packed as blk.{l}.attn_qgkv.weight.
   stq.layout    text index with header `# exl3 dense mul1 v1` / `# codebook=mul1 tile_order=pair_major hadamard=128`
-  gguf          non-projection tensors: token_embd.{weight,scale}, output.{weight,scale}, dflash.* and v.* copied
-                byte-for-byte from BASE; norms taken from EXL3_DIR (as BF16) when present, else copied from BASE.
-                Replaced layer NVFP4 projections and MLP input_scales are omitted so the pack is single-copy.
+  gguf          non-projection tensors: token_embd.{weight,scale}, dflash.* and v.* (plus output.{weight,scale}
+                when the EXL3 checkpoint has no EXL3 `lm_head`) copied byte-for-byte from BASE; norms taken from
+                EXL3_DIR (as BF16) when present, else copied from BASE.
+                Replaced layer NVFP4 projections and MLP input_scales (and base output.{weight,scale} when
+                replaced by EXL3 `lm_head`) are omitted so the pack is single-copy.
   tokenizer/*   copied byte-for-byte from BASE (or chat_template.jinja replaced with --chat-template).
   meta          updated metadata with meta.stq (exl3 dense mul1 v1), meta.tensors, and meta.exl3 provenance.
 
@@ -279,10 +282,13 @@ def check_museglimmer_config(ck: MuseGlimmerExl3Checkpoint, kv: dict[str, Any]) 
     return {
         "n_layers": n_layers, "h": h, "ff": ff, "n_head": n_head,
         "n_kv": n_kv, "hd": hd, "qd": n_head * hd, "kd": n_kv * hd,
+        "v": n_vocab, "vr": ((n_vocab + EXL3_HAD - 1) // EXL3_HAD) * EXL3_HAD,
     }
 
 
-def _is_replaced_base_tensor(name: str, n_layers: int) -> bool:
+def _is_replaced_base_tensor(name: str, n_layers: int, replace_head: bool = False) -> bool:
+    if replace_head and name in ("output.weight", "output.scale"):
+        return True
     if not name.startswith("blk."):
         return False
     parts = name.split(".", 2)
@@ -299,10 +305,27 @@ def _is_replaced_base_tensor(name: str, n_layers: int) -> bool:
 
 
 def _plan_exl3_projections(ck: MuseGlimmerExl3Checkpoint, geo: dict[str, int]) -> list[dict[str, Any]]:
-    """Build ordered list of EXL3 projection descriptors for all layers."""
+    """Build ordered list of EXL3 projection descriptors for all layers (plus calibrated lm_head if present)."""
     h, ff, qd, kd = geo["h"], geo["ff"], geo["qd"], geo["kd"]
     plan: list[dict[str, Any]] = []
     offset = 0
+
+    def add_proj(dst_name: str, src_prefix: str, K: int, rows: int) -> None:
+        nonlocal offset
+        k2 = ck.inspect_linear(src_prefix, K, rows)
+        tid = exl3_type_id(k2)
+        rate_n = 8 * k2
+        tb = exl3_trellis_bytes(K, rows, k2)
+        vb = exl3_vec_bytes(K, rows)
+        bb = tb + vb
+        offset = (offset + STQ_ALIGN - 1) // STQ_ALIGN * STQ_ALIGN
+        plan.append({
+            "name": dst_name, "src": src_prefix, "k2": k2, "type_id": tid,
+            "rate_n": rate_n, "K": K, "rows": rows, "trellis_bytes": tb,
+            "vec_bytes": vb, "blob_bytes": bb, "offset": offset,
+        })
+        offset += bb
+
     for l in range(geo["n_layers"]):
         lp = f"{TEXT}layers.{l}."
         bp = f"blk.{l}."
@@ -322,19 +345,11 @@ def _plan_exl3_projections(ck: MuseGlimmerExl3Checkpoint, geo: dict[str, int]) -
             (bp + "ffn_down.weight", lp + "mlp.down_proj", ff, h),
         ]
         for dst_name, src_prefix, K, rows in layer_projs:
-            k2 = ck.inspect_linear(src_prefix, K, rows)
-            tid = exl3_type_id(k2)
-            rate_n = 8 * k2
-            tb = exl3_trellis_bytes(K, rows, k2)
-            vb = exl3_vec_bytes(K, rows)
-            bb = tb + vb
-            offset = (offset + STQ_ALIGN - 1) // STQ_ALIGN * STQ_ALIGN
-            plan.append({
-                "name": dst_name, "src": src_prefix, "k2": k2, "type_id": tid,
-                "rate_n": rate_n, "K": K, "rows": rows, "trellis_bytes": tb,
-                "vec_bytes": vb, "blob_bytes": bb, "offset": offset,
-            })
-            offset += bb
+            add_proj(dst_name, src_prefix, K, rows)
+    for head_prefix in ("lm_head", "model.lm_head", f"{TEXT}lm_head"):
+        if ck.has_exl3_linear(head_prefix):
+            add_proj("output.weight", head_prefix, h, geo["vr"])
+            break
     return plan
 
 
@@ -403,6 +418,9 @@ def from_exl3_museglimmer(a, base: ModelFile | None = None, base_meta: dict[str,
     except S.ConvertError as e:
         die(str(e))
 
+    head_entry = next((e for e in plan if e["name"] == "output.weight"), None)
+    has_exl3_head = head_entry is not None
+
     base_tensors = base_meta.get("tensors", {})
     gguf_off, _ = base.section("gguf")
     norm_map = _norm_key_map(geo["n_layers"])
@@ -412,7 +430,7 @@ def from_exl3_museglimmer(a, base: ModelFile | None = None, base_meta: dict[str,
         for name, info in base_tensors.items()
         if isinstance(info, dict)
         and info.get("section", "gguf") == "gguf"
-        and not _is_replaced_base_tensor(name, geo["n_layers"])
+        and not _is_replaced_base_tensor(name, geo["n_layers"], replace_head=has_exl3_head)
     ]
     kept_gguf.sort(key=lambda item: int(item[1]["offset"]))
 
@@ -442,9 +460,10 @@ def from_exl3_museglimmer(a, base: ModelFile | None = None, base_meta: dict[str,
     total_stq_bytes = plan[-1]["offset"] + plan[-1]["blob_bytes"] if plan else 0
     total_weights = sum(e["K"] * e["rows"] for e in plan)
     avg_bpw = (sum(e["K"] * e["rows"] * (e["k2"] * 0.5) for e in plan) / total_weights) if total_weights else 0.0
+    head_note = f", calibrated output.weight ({head_entry['k2'] * 0.5:g} bpw EXL3)" if head_entry else ""
     print(
         f"museglimmer exl3: {len(plan)} projections ({avg_bpw:.2f} avg bpw, "
-        f"{total_stq_bytes / (1 << 30):.3f} GiB in stq), {norms_from_ck} norms from EXL3 checkpoint",
+        f"{total_stq_bytes / (1 << 30):.3f} GiB in stq), {norms_from_ck} norms from EXL3 checkpoint{head_note}",
         flush=True,
     )
 
@@ -533,6 +552,7 @@ def from_exl3_museglimmer(a, base: ModelFile | None = None, base_meta: dict[str,
                 "repack": "trellis words unchanged, tiles reordered pair-major [rows/32][K/16][2][4*k2]; suh/svh unchanged",
             },
             "norms_from_checkpoint": norms_from_ck,
+            "head_from_checkpoint": has_exl3_head,
             "sections_from": {
                 "path": src.name, "size": src.stat().st_size,
                 "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),

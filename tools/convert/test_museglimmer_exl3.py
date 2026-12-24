@@ -103,7 +103,8 @@ def _make_base_pack(path: pathlib.Path, n_layers: int = 2, h: int = 256, ff: int
 
 def _make_exl3_dir(d: pathlib.Path, n_layers: int = 2, h: int = 256, ff: int = 512,
                    n_head: int = 2, n_kv: int = 1, hd: int = 128, n_vocab: int = 256,
-                   mul1_val: int = X.MUL1_MULT) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+                   mul1_val: int = X.MUL1_MULT,
+                   with_exl3_head: bool = False) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     d.mkdir(parents=True, exist_ok=True)
     qd, kd = n_head * hd, n_kv * hd
     cfg = {
@@ -146,6 +147,9 @@ def _make_exl3_dir(d: pathlib.Path, n_layers: int = 2, h: int = 256, ff: int = 5
         refs[dst_name] = (tr, suh, svh)
 
     st_map["model.language_model.norm.weight"] = ("BF16", [h], b"\x80\x3f" * h)
+    if with_exl3_head:
+        vr = ((n_vocab + 127) // 128) * 128
+        add_exl3("output.weight", "lm_head", h, vr, 12)
     for l in range(n_layers):
         lp = f"model.language_model.layers.{l}."
         bp = f"blk.{l}."
@@ -220,6 +224,56 @@ class MuseGlimmerExl3PackTests(unittest.TestCase):
                     self.assertTrue(np.array_equal(suh_rt, suh_ref), name)
                     self.assertTrue(np.array_equal(svh_rt, svh_ref), name)
                     self.assertTrue(np.array_equal(X.weight(tr_ref, suh_ref, svh_ref), X.weight(tr_rt, suh_rt, svh_rt)), name)
+
+    def test_pack_calibrated_exl3_lm_head(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            base_path = root / "base.basalt"
+            exl3_dir = root / "exl3_kfc"
+            out_path = root / "out_exl3_kfc.basalt"
+
+            _make_base_pack(base_path)
+            refs = _make_exl3_dir(exl3_dir, with_exl3_head=True)
+
+            args = SimpleNamespace(
+                sections_from=str(base_path),
+                exl3=str(exl3_dir),
+                out=str(out_path),
+                name=None,
+                chat_template=None,
+                force=True,
+            )
+            MGX.from_exl3_museglimmer(args)
+
+            rep = MGX.verify_exl3_pack(out_path, exl3_dir)
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["tensors"], 17)
+
+            mf = ModelFile(str(out_path))
+            meta = json.loads(mf.read("meta"))
+            self.assertIn("output.weight", meta["tensors"])
+            self.assertEqual(meta["tensors"]["output.weight"]["section"], "stq")
+            self.assertEqual(meta["tensors"]["output.weight"]["exl3_k2"], 12)
+            self.assertNotIn("output.scale", meta["tensors"])
+            self.assertTrue(meta["exl3"]["head_from_checkpoint"])
+
+            stq_path, stq_off, _ = mf.at("stq")
+            with open(stq_path, "rb") as f:
+                tr_ref, suh_ref, svh_ref = refs["output.weight"]
+                ti = meta["tensors"]["output.weight"]
+                K, rows = ti["shape"]
+                k2 = ti["exl3_k2"]
+                tb = K * rows * k2 // 16
+                f.seek(stq_off + ti["offset"])
+                blob = f.read(ti["bytes"])
+                pm = np.frombuffer(blob[:tb], dtype="<u2").reshape(rows // 32, K // 16, 2, 8 * k2)
+                tr_rt = np.ascontiguousarray(pm.transpose(1, 0, 2, 3)).reshape(K // 16, rows // 16, 8 * k2)
+                suh_rt = np.frombuffer(blob[tb:tb + 2 * K], dtype="<f2")
+                svh_rt = np.frombuffer(blob[tb + 2 * K:], dtype="<f2")
+                self.assertTrue(np.array_equal(tr_rt, tr_ref))
+                self.assertTrue(np.array_equal(suh_rt, suh_ref))
+                self.assertTrue(np.array_equal(svh_rt, svh_ref))
+                self.assertTrue(np.array_equal(X.weight(tr_ref, suh_ref, svh_ref), X.weight(tr_rt, suh_rt, svh_rt)))
 
     def test_rejects_bad_mul1_marker(self):
         with tempfile.TemporaryDirectory() as td:

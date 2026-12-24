@@ -152,7 +152,9 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
-    const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
+    const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (unless stq_head_)
+    const StqMat& stq_head() const { return stq_head_; }      ///< non-null blob when output.weight is STQ_PAIR1 / EXL3_MUL1
+    int64_t head_rows() const { return stq_head_.blob ? stq_head_.rows : head_.rows; }
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
@@ -232,6 +234,7 @@ private:
     uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    StqMat stq_head_;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card

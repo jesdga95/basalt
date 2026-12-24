@@ -535,7 +535,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         } else {
             if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
         }
-        if (!mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+        if (!proj_mat("output", Vr, E, reads, file, head_, stq_head_, err)) return fail(err);
     }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));

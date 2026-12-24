@@ -163,9 +163,12 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    const int64_t hr = m_.head_rows();
+    if (m_.stq_head().blob)
+        stq_dense_gemm(dense_of(m_.stq_head()), x.act, true, x.hraw, hr, head, x.stq, stream_);
+    else
+        product(x, m_.head(), x.hraw, hr, head, x.act, stream_);
+    softcap_rows(x.hraw, hr, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.

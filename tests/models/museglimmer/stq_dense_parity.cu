@@ -833,6 +833,53 @@ void test_exl3_decode(const mg::StqDecodeScratch& sc, cudaStream_t st) {
         cudaFree(d_x16);
         cudaFree(d_ym);
     }
+
+    // Wide-output EXL3 lm_head path: rows > sc.max_out (stages inner_u in-place in y when ld_y == rows),
+    // k2=12 (6.0 bpw), verifying f64 parity, T=1..16 bit-identity, and CUDA graph replay.
+    {
+        constexpr int H_K = 512, H_ROWS = 24576;   // > sc.max_out (19968)
+        HostStqMat mhead;
+        mhead.fill_random_exl3(H_ROWS, H_K, 12, 6701u);
+        mhead.upload();
+        const std::vector<float> x16 = make_inputs(16, H_K, 6702u);
+        std::vector<float> x16_bf;
+        const std::vector<uint16_t> x16_u16 = to_bf16(x16, x16_bf);
+        uint16_t* d_x16 = nullptr;
+        float* d_hy = nullptr;
+        need_cuda(cudaMalloc(&d_x16, x16_u16.size() * 2), "exl3 head x16");
+        need_cuda(cudaMalloc(&d_hy, (size_t) 16 * H_ROWS * 4), "exl3 head y");
+        need_cuda(cudaMemcpy(d_x16, x16_u16.data(), x16_u16.size() * 2, cudaMemcpyHostToDevice), "exl3 head cp x");
+
+        std::vector<float> ref(4 * H_ROWS), y4(4 * H_ROWS), y16(16 * H_ROWS), y16_gr(16 * H_ROWS);
+        exl3_dense_ref_f64(12, mhead.trellis.data(), mhead.suh.data(), mhead.svh.data(), H_K, H_ROWS, x16_bf.data(), H_K, 4,
+                           ref.data(), H_ROWS);
+        mg::stq_dense_gemm(mhead.dev(), d_x16, true, d_hy, H_ROWS, 4, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "exl3 head 4");
+        need_cuda(cudaMemcpy(y4.data(), d_hy, y4.size() * 4, cudaMemcpyDeviceToHost), "exl3 head cp 4");
+        const ErrorStats eh = compare_vecs(y4.data(), ref.data(), ref.size());
+        check(eh.agg_rel < 1.5e-3, "EXL3 wide lm_head 24576x512 k2=12 (in-place): vs f64 agg_rel=" + std::to_string(eh.agg_rel));
+
+        mg::stq_dense_gemm(mhead.dev(), d_x16, true, d_hy, H_ROWS, 16, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "exl3 head 16");
+        need_cuda(cudaMemcpy(y16.data(), d_hy, y16.size() * 4, cudaMemcpyDeviceToHost), "exl3 head cp 16");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        need_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "exl3 head graph beg");
+        mg::stq_dense_gemm(mhead.dev(), d_x16, true, d_hy, H_ROWS, 16, sc, st);
+        need_cuda(cudaStreamEndCapture(st, &graph), "exl3 head graph end");
+        need_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "exl3 head graph inst");
+        need_cuda(cudaMemsetAsync(d_hy, 0, y16.size() * 4, st), "exl3 head graph z");
+        need_cuda(cudaGraphLaunch(exec, st), "exl3 head graph run");
+        need_cuda(cudaStreamSynchronize(st), "exl3 head graph sync");
+        need_cuda(cudaMemcpy(y16_gr.data(), d_hy, y16_gr.size() * 4, cudaMemcpyDeviceToHost), "exl3 head graph cp");
+        check(std::memcmp(y16_gr.data(), y16.data(), y16.size() * 4) == 0 &&
+                  std::memcmp(y4.data(), y16.data(), y4.size() * 4) == 0,
+              "EXL3 wide lm_head: T=4 vs T=16 and CUDA graph replay bit-identical");
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        cudaFree(d_x16);
+        cudaFree(d_hy);
+    }
 }
 
 }  // namespace
