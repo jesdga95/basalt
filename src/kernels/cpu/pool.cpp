@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/lab_read.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
@@ -31,6 +32,9 @@ constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
 }  // namespace
+
+static int lab_env(const char* name, int usual) { const char* v = std::getenv(name); return v != nullptr ? std::atoi(v) : usual; }
+LabRead lab_read{lab_env("LAB_CPU_HINT", 0), lab_env("LAB_CPU_AHEAD", 2048), lab_env("LAB_CPU_TASKS", 0), lab_env("LAB_CPU_MIX", 0)};
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
     return detect_cpu_topology(skip_first, affinity).worker_cores;
@@ -374,7 +378,7 @@ void ExpertPool::drain_groups(int id, uint32_t epoch) {
 void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int n = fused_n_, pg = group_gu_parts_, pd = group_d_parts_, G = n_groups_;
     if (i < n * pg) {
-        const int e = i / pg, part = i % pg;
+        const int e = lab_read.mix ? i % n : i / pg, part = lab_read.mix ? i / n : i % pg;
         int lo = 0, hi = 0;
         group_rows(g, G, (int) nfmt_->n_ff, lo, hi);
         native_gu_range(e, lo + part_row_tail(part, pg, hi - lo, group_tail_),
@@ -386,7 +390,7 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
         }
         return;
     }
-    const int k = i - n * pg, e = k / pd, part = k % pd;
+    const int k = i - n * pg, e = lab_read.mix ? k % n : k / pd, part = lab_read.mix ? k / n : k % pd;
     int lo = 0, hi = 0;
     group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
     const int gran = nfmt_->down_sectors ? fused_d_gran_ : 1;
@@ -446,7 +450,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
-                const int e = (int) i / pg, part = (int) i % pg;
+                const int e = lab_read.mix ? (int) i % n : (int) i / pg, part = lab_read.mix ? (int) i / n : (int) i % pg;
                 // a fused_stq_ batch: part 2k is the gate rows of the k-th cut, part 2k + 1 its up rows
                 const int k = fused_stq_ ? part / 2 : part, cuts = fused_stq_ ? pg / 2 : pg;
                 const int which = fused_stq_ ? part % 2 : -1;
@@ -455,7 +459,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 native_gu_range(e, r0, r1, which);
                 gu_rows_done(e, r0, r1, which);
             } else {
-                const int k = (int) i - n * pg, e = k / pd, part = k % pd;
+                const int k = (int) i - n * pg, e = lab_read.mix ? k % n : k / pd, part = lab_read.mix ? k / n : k % pd;
                 const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
                 const int r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_);
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
@@ -621,7 +625,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
     // chunks and E-core stragglers do not stall the per-layer barrier.
-    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    const int tpt = lab_read.tasks > 0 ? lab_read.tasks : any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.

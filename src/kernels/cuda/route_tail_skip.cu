@@ -14,7 +14,8 @@ namespace {
 // One block, one thread per window entry.
 __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
                                                                            ResidentTabs held, int n, int k, int R,
-                                                                           int n_expert, unsigned long long* counts) {
+                                                                           int n_expert, unsigned long long* counts,
+                                                                           int32_t* __restrict__ wants) {
     __shared__ int32_t s_ids[kRouteTailSkipMax];
     __shared__ uint8_t s_tail[kRouteTailSkipMax];   // the entry's weight rank in its token is R or lower
     const int tid = threadIdx.x;
@@ -22,6 +23,7 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
     if (tid < n) {
         const int32_t e = ids[tid];
         s_ids[tid] = e;
+        if (wants != nullptr) wants[tid] = e >= 0 && e < n_expert && held.where(e) != 0 ? e : -1;
         const bool draft = held.wait_draft > 0.f && tid >= k;
         if (held.wait > 0.f || draft) {
             const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
@@ -59,7 +61,7 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
 
 // One block a token, one thread an expert.
 __global__ void __launch_bounds__(512) route_wants_kernel(const float* __restrict__ logits, const float* __restrict__ bias, ResidentTabs held,
-                                                          int n_expert, int k, int32_t* __restrict__ out) {
+                                                          int n_expert, int k, int32_t* __restrict__ out, bool only_ram) {
     __shared__ float s_b[512];
     const int e = threadIdx.x, t = blockIdx.x;
     float b = -INFINITY;
@@ -73,15 +75,15 @@ __global__ void __launch_bounds__(512) route_wants_kernel(const float* __restric
     if (e >= n_expert) return;
     int rank = 0;
     for (int j = 0; j < n_expert && rank < k; ++j) rank += s_b[j] > b || (s_b[j] == b && j < e);
-    if (rank < k) out[t * k + rank] = held.where(e) == 0 ? -1 : e;
+    if (rank < k) out[t * k + rank] = held.where(e) == 0 || (only_ram && held.where(e) != 1) ? -1 : e;
 }
 
 }  // namespace
 
 void route_wants(const float* logits, const float* bias, const ResidentTabs& held, int n_tokens, int n_expert, int k, int32_t* out,
-                 void* stream) {
+                 void* stream, bool only_ram) {
     if (n_tokens < 1 || n_expert < k || n_expert > 512) return;
-    route_wants_kernel<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, held, n_expert, k, out);
+    route_wants_kernel<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, held, n_expert, k, out, only_ram);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "route_wants: %s", cudaGetErrorString(e));
@@ -90,10 +92,10 @@ void route_wants(const float* logits, const float* bias, const ResidentTabs& hel
 }
 
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
-                     unsigned long long* counts, void* stream) {
+                     unsigned long long* counts, void* stream, int32_t* wants) {
     if (rank < 1 || rank >= k || n_entries < 1 || n_entries > kRouteTailSkipMax || k < 1) return;
     route_tail_skip_kernel<<<1, kRouteTailSkipMax, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
-                                                                               n_expert, counts);
+                                                                               n_expert, counts, wants);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "route_tail_skip: %s", cudaGetErrorString(e));

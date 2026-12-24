@@ -135,7 +135,9 @@ public:
     /// (warming the same ranges between batches) is read from there. A down task whose expert's gate/up rows are not done
     /// runs gate/up tasks of any group meanwhile, so no group waits on another group's unclaimed work. False, with
     /// nothing changed, unless 2..kMaxGroups groups and at least as many workers (and on Windows).
-    bool split_by_groups(const std::vector<std::vector<int>>& groups);
+    /// `cores` (one list a group, optional): the processors the workers of a group stand on, one each, in turn; without it a worker may run on any of
+    /// its group's, two of them on one core and one of them beside the host's thread.
+    bool split_by_groups(const std::vector<std::vector<int>>& groups, const std::vector<std::vector<int>>& cores = {});
     static constexpr int kMaxGroups = 4;
     int groups() const { return n_groups_; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).

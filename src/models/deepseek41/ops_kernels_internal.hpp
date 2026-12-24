@@ -122,6 +122,8 @@ struct CardScratch {
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     int32_t *h_wants = nullptr, *d_wants_host = nullptr;   // lab: route_wants
+    float *h_rw = nullptr, *d_rw_host = nullptr;           // lab: LAB_LATE_RAM: the routed weights beside the ids
+    float *h_late[2] = {}, *d_late[2] = {};                // lab: the late experts' rows, of even and of odd layers
     float *h_logits = nullptr, *d_logits_host = nullptr;   // lab: LAB_TRACE_L, the router's logits of a window
     float *h_early = nullptr, *d_early_host = nullptr;     // lab: [layer][row][expert] the look ahead's logits
     int early_rows = 0;
@@ -220,9 +222,11 @@ public:
     void reset() override;
 
     void begin_token(int64_t, int n_tokens) override {
+        settle();
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
+        settle();
         if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
@@ -287,12 +291,26 @@ public:
         overlap_fn_ = fn;
         overlap_ctx_ = ctx;
     }
+    void set_next_head(bool (*fn)(void*), void* ctx) override {
+        next_fn_ = fn;
+        next_ctx_ = ctx;
+    }
+    void next_head(int tl, bool copies, cudaStream_t st);
     void await_ids(cudaStream_t st, int n_ids);
     int32_t* wants_out() override { return sc_->d_wants_host; }
     float* logits_out() override { return sc_->d_logits_host; }
     float* early_out(int il) override { return sc_->d_early_host ? sc_->d_early_host + (size_t) il * sc_->early_rows * g_.n_expert : nullptr; }
     void ask_early(int il, int T);   // lab
     void set_ghost(const Ghost* g) override { ghost_ = g; }
+    static float late_ram() {
+        static const float x = [] { const char* v = std::getenv("LAB_LATE_RAM"); return v != nullptr ? (float) std::atof(v) : 0.f; }();
+        return x;
+    }
+    void set_late(bool on) override;
+    void stage_routes(int T, const int32_t* ids, const float* w, void* stream) override {
+        if (sc_->d_rw_host == nullptr) return stage_ids(T, ids, stream);
+        deepseek41::stage_routes(ids, w, d_ids_host_, sc_->d_rw_host, T * g_.n_used, stream);
+    }
     bool ghost_go() override;
     bool ghost_layer(int il, int T, bool compute, const float* w, float* out, float* shared_out, void* stream, bool& on, std::string& err) override;
     bool ghost_window(int il, int T, bool compute, const float* w, float* out, float* shared_out, void* stream, bool& on, std::string& err);
@@ -371,8 +389,24 @@ private:
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;
+    bool (*next_fn_)(void*) = nullptr;
+    void* next_ctx_ = nullptr;
+    bool gap_marked_ = false;   // next_head put the copies' mark in front of the next layer already
     // lab: the look ahead
     const Ghost* ghost_ = nullptr;
+    LateRows late_ram_{};       // LAB_LATE_RAM: the last layer's late rows, still being computed
+    int late_ram_n_ = 0;        // how many experts (0: nothing is out)
+    bool late_ram_on_ = false;
+    // lab: a layer's books (the experts that earned a place on the card, the copies there, the wishes of the background loader): done by the host once
+    // the next layer is launched, not before (LAB_BOOKS=0: at once, as it was)
+    struct Books {
+        bool open = false, promote = false;
+        int tl = 0, T = 0, n = 0, pieces = 0;
+        int32_t ids[core::ExpertTier::kMaxK];
+        core::ExpertTier::Lookup lk;
+    } books_;
+    void keep_books(int tl, int T, const core::ExpertTier::Lookup& lk, const int32_t* ids, int n, bool promote, int pieces, cudaStream_t st);
+    void settle();
     float *gh_x2_ = nullptr, *gh_coef_ = nullptr, *gh_w_ = nullptr, *gh_sum_ = nullptr, *gh_zero_ = nullptr;
     bool late_buffers(std::string& err);   // lab: LAB_LATE
     float *late_acc_ = nullptr, *late_w_ = nullptr, *late_zero_ = nullptr;

@@ -179,24 +179,41 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     route_rows(*m_.tensor(il, "ffn_gate_inp.weight"), normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (float* to = ops_->logits_out()) copy_words(rlogits_, to, T * g_.n_expert, st);   // lab: ahead of the ids
-    if (lossy_ && lossy_->learning())   // lab
+    const bool learns = lossy_ && lossy_->learning();   // lab
+    const bool chosen = learns && lossy_->route_tail_skip() > 0 && ra.prior == 0.0f && T * g_.n_used <= kernels::kRouteTailSkipMax;   // the wishes are the router's own ids
+    if (learns && !chosen)
         kernels::route_wants(rlogits_, wf(il, "exp_probs_b.bias"), ra.held, T, g_.n_expert, g_.n_used, ops_->wants_out(), st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                 lossy_->route_counts(), st);
+                                 lossy_->route_counts(), st, chosen ? ops_->wants_out() : nullptr);
     dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
-    ops_->stage_ids(T, ids_, st);
+    ops_->stage_routes(T, ids_, rw_, st);
+    bool named = false;
     if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr) {   // lab: which experts will a later layer ask for?
-        router_logits_bf16(normed_, gate, T, ra, rlogits_, st);
-        copy_words(rlogits_, ops_->early_out(il), T * g_.n_expert, st);
+        if (core::ExpertTier::lab_warm() > 0) {   // LAB_WARM: the next layer's first choices that RAM holds, named beside the shared expert
+            if (fused_ && il + 1 < g_.n_layers && m_.card_of(il + 1) == m_.card_of(il)) {
+                DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+                DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+                router_logits_bf16(normed_, gate, T, ra, rlogits_, row_st_);
+                kernels::route_wants(rlogits_, wf(il + 1, "exp_probs_b.bias"), lossy_ ? lossy_->held_tabs(il + 1 - m_.tier_lo(card_)) : kernels::ResidentTabs{}, T,
+                                     g_.n_expert, LayerOps::kEarlyIds, (int32_t*) ops_->early_out(il), row_st_, lossy_ != nullptr);
+                DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+                named = true;
+            }
+        } else {
+            router_logits_bf16(normed_, gate, T, ra, rlogits_, st);
+            copy_words(rlogits_, ops_->early_out(il), T * g_.n_expert, st);
+        }
     }
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     // it needs no routing: it runs while the host finds the routed experts' places
     if (!fused_) return true;
-    return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+    if (T == 1 ? !ops_->shared_expert(il, normed_, sh_out_, st, err_) : !ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_)) return false;
+    if (named) DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+    return true;
 }
 
 // Shared expert and its sum with the routed result (unless the head and the experts' call already did both), expansion into
@@ -214,10 +231,21 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     return true;
 }
 
-bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
+cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
-    return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
-                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+    return head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
+}
+
+bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
+    return run_graph(head_graph(il, with_prev_tail, T), [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+}
+
+// lab: may layer il's head stand behind the sum of the layer before it, before the host joins the processor's share? Not where something else comes between
+// the two (the cut, an Engram, the drafter's first row), and not the first time, when the graph is still to be made.
+bool Session::head_follows(int il, int T) {
+    static const bool on = [] { const char* v = std::getenv("LAB_NEXT_HEAD"); return v == nullptr || v[0] != '0'; }();
+    if (!on || il >= g_.n_layers || (split_ && il == xcut_) || engram_at(il) || (drafter_ && il == feat_first_on_[(size_t) card_])) return false;
+    return head_graph(il, true, T) != nullptr;
 }
 
 // lab (LAB_GHOST): layer il waits for experts from the file. The cards go on with what they have, only to learn which experts the next
@@ -360,7 +388,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     };
 
     const int32_t token = tokens[0];
-    bool tail_pending = false;
+    bool tail_pending = false, went = false;   // went: the layer's head is out already, behind the last layer's sum
     std::string err;
 
     // A layer's rows are dequantized into mapped memory that its projection reads, so no copy waits behind the
@@ -380,6 +408,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         ops_->set_ghost(ghost || late ? &g : nullptr);
     };
     hand_ghost();
+    for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_late(graphs && T > 1);
     for (int il = 0; il < g_.n_layers; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
@@ -390,6 +419,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!hand_off_rows(T)) return false;
             // the drafter's rows on the head card must not change while one stage still reads them
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
+            op_[0]->end_window();   // lab: the first card is done: its waiting copies go now, not behind the other card's half
             set_card(head_);
             hand_ghost();
             st = stream_;
@@ -433,7 +463,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
-            if (!run_head(il, pos, token, tail_pending, T)) return false;
+            if (!went && !run_head(il, pos, token, tail_pending, T)) return false;
+            went = false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
@@ -502,9 +533,19 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 return true;
             };
             if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
+            struct Next {
+                Session* self;
+                int il, T;
+                int64_t pos;
+                int32_t token;
+                bool* went;
+            } next_layer{this, il + 1, T, pos, token, &went};
+            if (head_follows(il + 1, T))
+                ops_->set_next_head([](void* c) { auto* h = static_cast<Next*>(c); return *h->went = h->self->run_head(h->il, h->pos, h->token, true, h->T); }, &next_layer);
             const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);
+            ops_->set_next_head(nullptr, nullptr);
             if (!routed_ok) return def_eng.failed ? fail(err) : false;
             if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
         }
@@ -531,12 +572,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
         head_vstate_.record(false, T);
     }
+    // lab: ahead of end_window: the promotions it queues are megabytes on the same copy engine
+    if (T > 1 && draw_kernel_ && sampling_.n_drawn > 0)
+        DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     if (lossy_ && look_limit() > 0.0f) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
     if (T > 1) {
         if (draw_kernel_) {
-            if (sampling_.n_drawn > 0)
-                DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
             kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
         } else {
             argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);

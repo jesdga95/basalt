@@ -273,11 +273,8 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         d.bind(w);
         if (stochastic) {
             *d.h_draw_meta = *draw;
-            if (cudaMemcpyAsync(d.d_draw_meta, d.h_draw_meta, sizeof(DsparkDrawMeta), cudaMemcpyHostToDevice, d.st) !=
-                cudaSuccess) {
-                err = "dspark draft: cannot upload draw meta";
-                return false;
-            }
+            static_assert(sizeof(DsparkDrawMeta) % 4 == 0);
+            put_words(d.h_draw_meta, d.d_draw_meta, (int) (sizeof(DsparkDrawMeta) / 4), d.st);   // lab: a kernel's arguments: a copy would wait behind the window's promotions
         }
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;

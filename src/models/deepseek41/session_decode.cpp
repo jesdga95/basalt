@@ -146,6 +146,42 @@ const std::vector<std::pair<float, int>>& Session::wait_start() {
     return list;
 }
 
+// The file holds token ids, for instance of all numbers and signs of arithmetic: a slip there costs a result, not a word. A negative one
+// (a point, a comma) counts only behind another of the list.
+const std::vector<uint8_t>& Session::care_ids() {
+    static const std::vector<uint8_t> on = [] {
+        std::vector<uint8_t> v;
+        const char* const p = std::getenv("LAB_CARE_IDS");
+        std::FILE* const f = p != nullptr && *p != 0 ? std::fopen(p, "r") : nullptr;
+        if (f == nullptr) {
+            if (p != nullptr && *p != 0) basalt::log::warn("basalt deepseek41", "lab: cannot read LAB_CARE_IDS %s", p);
+            return v;
+        }
+        for (long id; std::fscanf(f, "%ld", &id) == 1;)
+            if (const size_t t = (size_t) std::labs(id); t < 1u << 20) {
+                if (t >= v.size()) v.resize(t + 1);
+                v[t] = id < 0 ? 2 : 1;
+            }
+        std::fclose(f);
+        return v;
+    }();
+    return on;
+}
+
+uint32_t Session::careful_tokens(const int32_t* tokens, int n, int64_t pos) const {
+    const auto kind = [&](int32_t t) { return t >= 0 && (size_t) t < care_ids().size() ? care_ids()[(size_t) t] : (uint8_t) 0; };
+    bool before = false;   // what stands before the window
+    for (int64_t q = std::min<int64_t>(pos, (int64_t) hist_.size()) - 1, stop = std::max<int64_t>(q - 4, -1); q > stop; --q)
+        if (const uint8_t k = kind(hist_[(size_t) q]); k != 2) { before = k == 1; break; }
+    uint32_t rows = 0;
+    for (int i = 0; i < n && i < 32; ++i) {
+        const uint8_t k = kind(tokens[i]);
+        before = k == 1 || (k == 2 && before);
+        rows |= (uint32_t) before << i;
+    }
+    return rows;
+}
+
 void Session::set_care(uint32_t rows, int64_t pos) {
     static const float usual = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
     float fast = usual;
@@ -165,7 +201,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
     const float limit = lossy_ ? look_limit() : 0.0f;   // lab
-    const bool cares = lossy_ && (limit > 0.0f || !wait_start().empty());
+    const bool cares = lossy_ && (limit > 0.0f || !wait_start().empty() || !care_ids().empty());
     if (reply_from_ < 0 || r.pos < reply_from_) reply_from_ = r.pos;
     const bool again = careful_pos_ == r.pos;
     careful_pos_ = -1;
@@ -176,6 +212,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     static std::FILE* const log = [] { const char* v = std::getenv("LAB_LOOK_LOG"); return v != nullptr ? std::fopen(v, "w") : nullptr; }();   // a line a pass: position, rows, rows with care, ms, then for each row its best token's chance and the drafter's (-1: none)
     const DsparkDraft& d = last_block_;
     uint32_t care = again ? 1u : 0u;
+    if (cares && !care_ids().empty()) care |= careful_tokens(r.tokens, r.n_tokens, r.pos);
     int known = 0;   // rows whose next token the drafter guessed
     if (limit > 0.0f && d.n > 0 && d.pos == r.pos && d.anchor == r.tokens[0]) {
         float reach = 1.0f;

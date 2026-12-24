@@ -1189,8 +1189,8 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     return slot;
 }
 
-void ExpertTier::mark_gap(cudaStream_t main) {
-    bool left = !queue_.empty();
+void ExpertTier::mark_gap(cudaStream_t main, bool coming) {
+    bool left = coming || !queue_.empty();
     for (const PeerMove& m : peer_moves_) left = left || m.in_off < m.in_bytes;
     gap_marked_ = left && cudaEventRecord(gap_ev_, main) == cudaSuccess;
 }

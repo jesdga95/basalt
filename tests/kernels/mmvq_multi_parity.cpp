@@ -73,6 +73,10 @@ const Case CASES[] = {
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
     {"Q6_K short", 14, 1280, 8187, 256, 210, {208, -1}},   // rows of 5 blocks, enough of them for the staged kernel
+    {"Q4_K short", 12, 1280, 8187, 256, 144, {0, 2}},      // the same for the kernel of native_mmvq_kq.cuh
+    {"Q5_K short", 13, 1280, 8187, 256, 176, {0, 2}},
+    {"Q4_K 9 blocks", 12, 2304, 5117, 256, 144, {0, 2}},
+    {"Q5_K 9 blocks", 13, 2304, 5117, 256, 176, {0, 2}},
     {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };

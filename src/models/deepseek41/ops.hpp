@@ -66,6 +66,16 @@ struct WindowRowPtrs {
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add = nullptr);
 
+/// lab: a window's late rows (LAB_LATE_RAM): x[t][i] += sum_k r.w[t * n_rows + k] * r.p[t * n_rows + k][i] over the entries with a pointer.
+constexpr int kLateRows = 64;
+struct LateRows {
+    const float* p[kLateRows];
+    float w[kLateRows];
+};
+void add_late_rows(const LateRows& rows, int n_tokens, int n_rows, int n, float* x, void* stream);
+/// lab: the weights, then the ids of a window to mapped host memory: whoever sees an id sees its weight.
+void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream);
+
 /// out[r] = index of the first largest of x[r][0..n) for r < n_rows; `ws` is device scratch of argmax_workspace_bytes().
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);
 /// lab: out[r] = the chance of row r's best token (softmax over its n logits); `out` may be mapped host memory.

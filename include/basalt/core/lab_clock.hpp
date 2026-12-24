@@ -13,7 +13,7 @@ struct Clock {
     using C = std::chrono::steady_clock;
     const int every = [] { const char* v = std::getenv("LAB_CLOCK"); return v ? std::atoi(v) : 0; }();
     double ms[kParts] = {}, layer_reads[4] = {};
-    long windows = 0, reads = 0, rows = 0, cpu_layers = 0;
+    long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0, late = 0;   // now_, late: the processor's experts in time and a layer late (LAB_LATE_RAM)
     C::time_point began = C::now();
     static Clock& get() { static Clock c; return c; }
     /// Adds the time since `t` to a part and sets `t` to now.
@@ -30,12 +30,12 @@ struct Clock {
             const double n = (double) windows, all = std::chrono::duration<double, std::milli>(now - began).count();
             double sum = 0;
             for (double x : ms) sum += x;
-            std::fprintf(stderr, "lab clock: %.1f ms a window of %.2f rows: ids %.1f, launch %.1f, processor %.1f, drive %.1f, its experts %.1f, rest %.1f, outside %.1f | %.1f experts read in %.1f+%.1f+%.1f layers (1, 2, more), processor in %.1f\n",
+            std::fprintf(stderr, "lab clock: %.1f ms a window of %.2f rows: ids %.1f, launch %.1f, processor %.1f, drive %.1f, its experts %.1f, rest %.1f, outside %.1f | %.1f experts read in %.1f+%.1f+%.1f layers (1, 2, more), processor in %.1f, its experts %.1f and %.1f late\n",
                          all / n, rows / n, ms[kIds] / n, ms[kLaunch] / n, ms[kCpu] / n, ms[kReadWait] / n, ms[kReadCpu] / n, ms[kRest] / n, (all - sum) / n,
-                         reads / n, layer_reads[1] / n, layer_reads[2] / n, layer_reads[3] / n, cpu_layers / n);
+                         reads / n, layer_reads[1] / n, layer_reads[2] / n, layer_reads[3] / n, cpu_layers / n, now_ / n, late / n);
             for (double& x : ms) x = 0;
             for (double& x : layer_reads) x = 0;
-            windows = reads = rows = cpu_layers = 0;
+            windows = reads = rows = cpu_layers = now_ = late = 0;
             began = now;
         }
         ++windows;

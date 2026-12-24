@@ -49,6 +49,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         return false;
     }
     cudaStream_t st = (cudaStream_t) stream;
+    settle();
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
@@ -63,6 +64,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     auto& lab = lab::Clock::get();
     if (il == 0) lab.window(T);
     auto lap = lab::Clock::C::now();
+    if (late_ram_n_ > 0) {   // lab: the last layer's late experts: this thread helps to end them, and their part joins behind the head
+        tier_->finish_cpu();
+        late_ram_n_ = 0;
+        add_late_rows(late_ram_, T, K, n, shared_out, stream);
+        lab.lap(lab::kCpu, lap);
+    }
     await_ids(st, T * K);
     if (tier_ && tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
@@ -92,6 +99,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             row[j] = r;
         }
     }
+    if (!peer) {   // the next layer's head may write its own from here on
+        for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
+        sc_->ids_read = false;
+    }
     core::ExpertTier::Lookup lk;
     if (ghost_) gh_t0_ = std::chrono::steady_clock::now();
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
@@ -107,14 +118,35 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the experts still being read from the file follow it
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
-        cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
         reading = reading || lk.reading[i];
         on_peer = on_peer || lk.peer[i];
+    }
+    // lab: LAB_LATE_RAM: the processor's experts that are weak in every row that uses them wait until the layer's sum is out
+    bool late[core::ExpertTier::kMaxK] = {};
+    int n_late = 0;
+    if (late_ram_on_ && !reading && !peer && T * K <= kLateRows && il + 1 < g_.n_layers && m_.card_of(il + 1) == card_)
+        for (int i = 0; i < nu; ++i) {
+            if (lk.dev[i] || lk.dropped[i]) continue;
+            bool weak = true;
+            for (int j = start[i]; j < start[i + 1]; ++j) weak = weak && sc_->h_rw[row[j]] < late_ram() * g_.weight_scale;
+            late[i] = weak;
+            n_late += weak;
+        }
+    for (int i = 0; i < nu; ++i) {
+        const bool now = !lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i] && !late[i];
+        cpu = cpu || now;
+        lab::Clock::get().now_ += now;
     }
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
-        tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
+        if (n_late > 0) {
+            core::ExpertTier::Lookup now = lk;
+            for (int i = 0; i < nu; ++i) now.dropped[i] = lk.dropped[i] || late[i];
+            tier_->start_cpu_rows(tl, h_x_, now, start, tok, row, h_rows_);
+        } else {
+            tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
+        }
         join.tier = tier_.get();
     }
 
@@ -346,10 +378,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         WindowRowPtrs rest{};
         for (int r = 0; r < T * K; ++r) rest.p[r] = lk.reading[uidx[r]] ? d_rows_ + (size_t) r * n : gh_zero_;
         weighted_sum_window(rest, gh_w_, T, K, n, out, stream, gh_sum_);
-        tier_->promote(tl, lk);
-        tier_->mark_gap(st);
-        tier_->pump(-1, 2 + T);
-        if (tier_->learning()) learn_wants(tl, T, uniq, nu);
+        keep_books(tl, T, lk, uniq, nu, true, 2 + T, st);
         lab.lap(lab::kRest, lap);
         return true;
     }
@@ -357,7 +386,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // launch and the next layer's are off the path from the last rows to the sum
     WindowRowPtrs rp{};
     for (int r = 0; r < T * K; ++r)
-        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] || late[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -365,6 +394,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    if (!reading && !peer) next_head(tl, cpu || n_late > 0, st);
     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
     bool overlap_ok = true;
     if (overlap_fn_) {
@@ -378,22 +408,71 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the CPU's share ran while the GPU works; its rows land in their rows
     lab.lap(lab::kLaunch, lap);
     if (cpu) join.now();
+    if (sc_->h_early) tier_->warm_start();   // lab
     lab.lap(lab::kCpu, lap);
     if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
     lap = lab::Clock::C::now();   // the reads count their own time
-    if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
-    tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
-    tier_->pump(-1, 2 + T);
-    if (tier_->learning()) learn_wants(tl, T, uniq, nu);
-    for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
-    sc_->ids_read = false;
+    keep_books(tl, T, lk, uniq, nu, cpu || reading || n_late > 0, 2 + T, st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+    if (peer) {
+        for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
+        sc_->ids_read = false;
+    }
+    if (n_late > 0) {   // last of all: until the next layer has joined them nothing may give their places in RAM away
+        for (int r = 0; r < T * K; ++r) {
+            const bool on = late[uidx[r]];
+            late_ram_.p[r] = on ? sc_->d_late[il & 1] + (size_t) r * n : nullptr;
+            late_ram_.w[r] = on ? sc_->h_rw[r] : 0.f;
+        }
+        core::ExpertTier::Lookup then = lk;
+        for (int i = 0; i < nu; ++i) then.dropped[i] = !late[i];
+        tier_->start_cpu_rows(tl, h_x_, then, start, tok, row, sc_->h_late[il & 1]);
+        late_ram_n_ = n_late;
+        lab.late += n_late;
+    }
     lab.lap(lab::kRest, lap);
     return overlap_ok;
+}
+
+void KernelOps::keep_books(int tl, int T, const core::ExpertTier::Lookup& lk, const int32_t* ids, int n, bool promote, int pieces, cudaStream_t st) {
+    static const bool later = [] { const char* v = std::getenv("LAB_BOOKS"); return v == nullptr || v[0] != '0'; }();
+    books_.open = true, books_.promote = promote, books_.tl = tl, books_.T = T, books_.n = n, books_.pieces = pieces;
+    std::copy(ids, ids + n, books_.ids);
+    if (promote) books_.lk = lk;
+    if (!later && promote) tier_->promote(tl, lk), books_.promote = false;
+    if (!gap_marked_) tier_->mark_gap(st, later && promote);
+    gap_marked_ = false;
+    if (!later) settle();
+}
+
+// The next layer's head behind this layer's sum, while the processor still computes. The mark for the copies to the card stands between the two.
+void KernelOps::next_head(int tl, bool copies, cudaStream_t st) {
+    (void) tl;
+    if (next_fn_ == nullptr) return;
+    auto fn = next_fn_;
+    next_fn_ = nullptr;
+    tier_->mark_gap(st, copies);
+    gap_marked_ = true;
+    (void) fn(next_ctx_);   // where it did not go out the session launches it itself, and says why it cannot
+}
+
+void KernelOps::settle() {
+    if (!books_.open) return;
+    books_.open = false;
+    if (books_.promote) tier_->promote(books_.tl, books_.lk);
+    tier_->pump(-1, books_.pieces);
+    if (tier_->learning()) learn_wants(books_.tl, books_.T, books_.ids, books_.n);
+}
+
+void KernelOps::set_late(bool on) {
+    settle();
+    if (late_ram_n_ > 0 && tier_) tier_->finish_cpu();   // a window that failed
+    late_ram_n_ = 0;
+    late_ram_on_ = on && late_ram() > 0.f && sc_ && sc_->h_rw != nullptr && tier_ && !tier_->careful();
 }
 
 // lab: the window's missing experts by the plain routing, the first choices of all rows before the second ones. They were
@@ -432,10 +511,33 @@ void KernelOps::take_wants(int T) {
 void KernelOps::ask_early(int il, int T) {
     static const float border = [] { const char* v = std::getenv("LAB_EARLY_BORDER"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
     static const int most = [] { const char* v = std::getenv("LAB_EARLY_MOST"); return v != nullptr ? std::atoi(v) : 2; }();
-    const int to = il + core::ExpertTier::lab_early(), E = g_.n_expert, K = g_.n_used;
+    const int to = il + core::ExpertTier::lab_early(), E = g_.n_expert, K = g_.n_used, warm = core::ExpertTier::lab_warm();
+    kernels::cpu::ExpertPool* const pool = warm > 0 && tier_->pool() != nullptr && tier_->pool()->groups() > 1 ? tier_->pool() : nullptr;   // both cards' tiers share it
+    if (pool) pool->warm_clear();
     if (m_.early_gate(il) == nullptr || to >= g_.n_layers) return;
     const int card = m_.card_of(to);
     core::ExpertTier* const tier = m_.shared_tier(card).tier.get();
+    if (warm > 0) {   // the cards named them: by rank, all rows' first choices before the second ones
+        if (tier == nullptr) return;
+        volatile int32_t* const names = (volatile int32_t*) (sc_->h_early + (size_t) il * sc_->early_rows * E);
+        const int n = T * kEarlyIds;
+        bool here = false;
+        for (int spin = 0; !here && spin < 1 << 14; ++spin) {   // a few microseconds: later they are of no use
+            here = true;
+            for (int i = 0; i < n; ++i) here = here && names[i] != kIdPending;
+            if (!here) platform::cpu_relax();
+        }
+        int m = 0;
+        for (int r = 0; here && pool != nullptr && r < kEarlyIds && m < warm; ++r)
+            for (int t = 0; t < T && m < warm; ++t) {
+                const int32_t e = names[t * kEarlyIds + r];
+                bool twice = false;
+                for (int i = 0; i < r * T + t && !twice; ++i) twice = names[(i % T) * kEarlyIds + i / T] == e;
+                if (e >= 0 && e < E && !twice) m += tier->warm(to - m_.tier_lo(card), e);
+            }
+        for (int i = 0; i < n; ++i) names[i] = kIdPending;
+        return;
+    }
     if (tier == nullptr) return;
     const int tl = to - m_.tier_lo(card);
     const core::OnDevice there(m_.card_device(card));   // the layer may be the other card's
@@ -449,13 +551,15 @@ void KernelOps::ask_early(int il, int T) {
             platform::cpu_relax();
         }
     std::atomic_thread_fence(std::memory_order_acquire);
-    float s[512], o[512];
+    float s[512], o[512], near[512];   // near: an expert's best distance from a row's border between chosen and left out
+    std::fill(near, near + E, -1e9f);
     for (int t = 0; t < T; ++t) {
         const float* const x = z + (size_t) t * E;
         for (int e = 0; e < E; ++e) s[e] = std::sqrt(x[e] > 20.0f ? x[e] : std::log1p(std::exp(x[e]))) + bias[(size_t) e];
         std::copy(s, s + E, o);
         std::nth_element(o, o + K, o + E, std::greater<float>());
         const float next = o[K], last = *std::min_element(o, o + K), line = 0.5f * (last + next) + border;
+        for (int e = 0; e < E; ++e) near[e] = std::max(near[e], s[e] - 0.5f * (last + next));
         for (int m = 0; m < most; ++m) {
             int b = -1;
             for (int e = 0; e < E; ++e)
@@ -466,6 +570,12 @@ void KernelOps::ask_early(int il, int T) {
         }
     }
     for (int i = 0; i < n; ++i) ((int32_t*) z)[i] = kIdPending;
+    for (int m = 0; pool != nullptr && m < warm;) {   // the surest first; what there is no time for is not read
+        const int e = (int) (std::max_element(near, near + E) - near);
+        if (near[e] < -0.05f) break;
+        near[e] = -1e9f;
+        m += tier->warm(tl, e);
+    }
 }
 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -785,6 +895,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         return false;
     }
     cudaStream_t st = (cudaStream_t) stream;
+    settle();
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
@@ -812,6 +923,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     core::ExpertTier::Lookup lk;
     if (ghost_) gh_t0_ = std::chrono::steady_clock::now();
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+    if (!peer) {   // the next layer's head may write its own from here on (lk has these)
+        for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
+        sc_->ids_read = false;
+    }
     const int n_fetched = tier_->fetch(tl, lk);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
@@ -1020,10 +1135,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         RowPtrs rest{};
         for (int k = 0; k < K; ++k) rest.p[k] = lk.reading[k] ? d_rows_ + (size_t) k * n : gh_zero_;
         weighted_sum_row_ptrs(rest, gh_w_, K, n, out, stream, gh_sum_);
-        tier_->promote(tl, lk);
-        tier_->mark_gap(st);
-        tier_->pump(-1, 3);
-        if (tier_->learning()) learn_wants(tl, 1, lk.experts, K);
+        keep_books(tl, 1, lk, lk.experts, K, true, 3, st);
         lab.lap(lab::kRest, lap);
         return true;
     }
@@ -1058,6 +1170,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+    if (!reading && !peer && lab_late().layers == 0) next_head(tl, cpu, st);
     bool overlap_ok = true;
     if (overlap_fn_) {
         auto fn = overlap_fn_;
@@ -1070,13 +1183,13 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     lab.lap(lab::kLaunch, lap);
     if (cpu) join.now();
+    if (sc_->h_early) tier_->warm_start();   // lab
     lab.lap(lab::kCpu, lap);
     if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
     lap = lab::Clock::C::now();   // the reads count their own time
-    if (cpu || reading) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
     if (n_late) {   // lab
@@ -1088,11 +1201,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         else late_used_[(size_t) late_to] = 1;
         cudaStreamSynchronize(st);
     }
-    tier_->mark_gap(st);
-    tier_->pump(-1, 3);
-    if (tier_->learning()) learn_wants(tl, 1, h_ids_, K);
-    for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
-    sc_->ids_read = false;
+    keep_books(tl, 1, lk, lk.experts, K, cpu || reading, 3, st);
+    if (peer) {
+        for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
+        sc_->ids_read = false;
+    }
     lab.lap(lab::kRest, lap);
     return overlap_ok;
 }

@@ -164,6 +164,10 @@ public:
     /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
     /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
+    /// lab (LAB_NEXT_HEAD): the same, for a layer that waits for no read: called once its sum is queued, before the host joins the processor's
+    /// share, and only when it may put the next layer's head behind that sum. Returns whether it did.
+    virtual void set_next_head(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
+    static constexpr int kEarlyIds = 8;   ///< lab (LAB_WARM): the first choices of a row that are named one layer early
     /// lab (LAB_GHOST): what a look ahead needs of the session. While layer il waits for experts from the file, `run(ctx, il)` computes
     /// the next layers without them (ghost_layer for each), only to learn which experts they will ask for. `x2` and `coef` are the
     /// session's buffers that the true pass still needs afterwards: saved before, put back after.
@@ -176,6 +180,11 @@ public:
         int n_x2 = 0, n_coef = 0;
     };
     virtual void set_ghost(const Ghost* g) { (void) g; }
+    /// lab: LAB_LATE_RAM=x: may this window's weak experts from RAM (all below the part x of their tokens' weight) join one layer late? Called
+    /// before each window; ends what a failed one left behind.
+    virtual void set_late(bool on) { (void) on; }
+    /// lab: stage_ids, and the ids' weights beside them.
+    virtual void stage_routes(int T, const int32_t* ids, const float* w, void* stream) { (void) w; stage_ids(T, ids, stream); }
     /// Whether another layer may be looked at before the reads land.
     virtual bool ghost_go() { return false; }
     /// The routed experts of a layer looked at (its head has run on `rows` rows): the missing ones' reads start; with `compute` and time

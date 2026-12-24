@@ -339,6 +339,7 @@ public:
     /// lab: LAB_LOOK: from which part of its token's weight on a missing expert is waited for (as LAB_WAIT), from now on: `slow` for the
     /// window's rows whose bit is set in `rows`, `fast` for the others.
     void set_care(uint32_t rows, float fast, float slow) { care_rows_ = rows, care_fast_ = fast, care_slow_ = slow; }
+    bool careful() const { return care_fast_ >= 0.0f && care_rows_ != 0; }   ///< does a row of this window wait longer?
     bool learning() const { return !later_.empty() && (!looks_ahead() || learn_beside() > 0); }
     /// lab: LAB_EARLY=D: a layer's router input is also shown to the router of the layer D further on; the experts it names there and
     /// that only the file holds are read in the drive's idle time. `early` starts one such read into a RAM place, never one of `busy`
@@ -363,6 +364,21 @@ public:
     void touch(int layer, const int32_t* ids, int k) {
         for (int i = 0; i < k; ++i)
             if (ids[i] >= 0 && ids[i] < n_expert_) stamp_[(size_t) layer * n_expert_ + ids[i]] = tick_;
+    }
+    /// lab: LAB_WARM=N (with LAB_EARLY=1 and LAB_CPU_GROUPS=1): up to N experts of the next layer that only RAM holds and that its router names one layer early
+    /// are read into the processor's cache between two batches. `warm` puts one on the list, `warm_start` begins once the layer's own batch is done; the
+    /// next batch ends it. A wrong guess costs nothing but the read.
+    static int lab_warm() {
+        static const int n = [] { const char* v = std::getenv("LAB_WARM"); return v != nullptr ? std::atoi(v) : 0; }();
+        return n;
+    }
+    bool warm(int layer, int expert) {
+        if (res_[(size_t) layer * n_expert_ + expert] >= 0 || !pinned(layer, expert)) return false;
+        pool_->warm_expert(fmt_[(size_t) layer], blob_of(layer, expert));
+        return true;
+    }
+    void warm_start() {
+        if (lab_warm() > 0 && pool_ && pool_->groups() > 1) pool_->warm_start();
     }
     bool at_hand(int layer, int expert) const { return res_[(size_t) layer * n_expert_ + expert] >= 0 || pinned(layer, expert); }
     void learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
@@ -413,7 +429,7 @@ public:
     /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
     /// waits for one piece at most. With `layer` >= 0 (called before the layer's lookup) that layer's queued copies first
     /// go out whole and land.
-    void mark_gap(cudaStream_t main);
+    void mark_gap(cudaStream_t main, bool coming = false);   ///< coming: copies may be queued after this call
     void pump(int layer, int pieces);
     /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until

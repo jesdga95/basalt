@@ -78,12 +78,15 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
 /// router weight in its token (0-based, of k) gets id -1 and weight 0; the other weights are kept. n_entries <= 128;
 /// rank outside 1..k-1 leaves the window as it is.
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
+/// lab: wants (mapped host memory, optional): the entries as they were, an expert on a card as -1: what route_wants finds when no prior
+/// changed the choice.
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
-                     unsigned long long* counts, void* stream);
+                     unsigned long long* counts, void* stream, int32_t* wants = nullptr);
 
 /// lab: the experts the plain router would choose (no prior) and that no card holds, by rank: out[t * k + rank] is the expert or -1.
 /// Written straight to mapped host memory, before the ids of the same rows. SqrtSoftplus gate.
+/// `only_ram`: only those that RAM holds (table value 1); the others as -1.
 void route_wants(const float* logits, const float* bias, const ResidentTabs& held, int n_tokens, int n_expert, int k, int32_t* out,
-                 void* stream);
+                 void* stream, bool only_ram = false);
 
 }  // namespace basalt::kernels

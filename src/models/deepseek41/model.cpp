@@ -339,6 +339,24 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         if (!split_pool_)   // the tier specs come in card order; the first one's pool is the shared one
             split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
                 kernels::cpu::start_pool_workers(tiers_.pool_workers, tiers_.pool_affinity_given, aff), aff);
+        // lab: LAB_CPU_GROUPS=1: each chiplet computes its own half of every expert, so that it finds in its cache what it read there (LAB_WARM needs it)
+        if (const char* v = std::getenv("LAB_CPU_GROUPS"); v != nullptr && split_pool_->groups() == 0) {
+            std::vector<std::vector<int>> groups = platform::cpu_l3_groups(/*respect_affinity=*/true), cores;
+            if (v[0] != '2') {   // a worker a physical core, none on the host's (2: anywhere in its group); the group with most cores first, it gets the odd worker
+                const std::vector<int> all = kernels::cpu::physical_cores(/*skip_first=*/true, aff);
+                const auto of = [&](const std::vector<int>& g) {
+                    std::vector<int> c;
+                    for (int k : all)
+                        if (std::find(g.begin(), g.end(), k) != g.end()) c.push_back(k);
+                    return c;
+                };
+                std::stable_sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) { return of(a).size() > of(b).size(); });
+                for (const auto& g : groups) cores.push_back(of(g));
+            }
+            const bool on = split_pool_->split_by_groups(groups, cores);
+            basalt::log::info("basalt deepseek41", "lab: the pool's workers %s %d groups%s", on ? "stand in" : "could not be divided into", (int) groups.size(),
+                              cores.empty() ? "" : ", a physical core each");
+        }
         s.shared_pool = split_pool_;
     }
     s.pool_affinity = tiers_.pool_affinity;

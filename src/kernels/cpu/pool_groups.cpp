@@ -5,9 +5,11 @@
 
 namespace basalt::kernels::cpu {
 
-bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
+bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups, const std::vector<std::vector<int>>& cores) {
     const int G = (int) groups.size();
-    if (G < 2 || G > kMaxGroups || n_ < G) return false;
+    if (G < 2 || G > kMaxGroups || n_ < G || (!cores.empty() && cores.size() != groups.size())) return false;
+    for (const auto& c : cores)
+        if (c.empty()) return false;
     int max_cpu = 0;
     for (const auto& g : groups) {
         if (g.empty()) return false;
@@ -21,7 +23,9 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     std::vector<int> wg((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         wg[(size_t) i] = i % G;
-        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
+        std::vector<int> on = groups[(size_t) (i % G)];
+        if (!cores.empty()) on = {cores[(size_t) (i % G)][(size_t) (i / G) % cores[(size_t) (i % G)].size()]};
+        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], on)) {
             basalt::log::warn("basalt", "expert pool: cannot pin worker %d to its L3 group", i);
             return false;
         }

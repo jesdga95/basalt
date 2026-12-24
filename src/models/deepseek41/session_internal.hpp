@@ -164,6 +164,8 @@ public:
     static float look_limit();
     void set_care(uint32_t rows, int64_t pos);   ///< bit r: the window's row r is computed with care; `pos`: the window's first position
     static const std::vector<std::pair<float, int>>& wait_start();
+    static const std::vector<uint8_t>& care_ids();   ///< [token] LAB_CARE_IDS=file: 1 the rows of this token are computed with care, 2 only behind such a one
+    uint32_t careful_tokens(const int32_t* tokens, int n, int64_t pos) const;
     int64_t reply_from_ = -1;     ///< where the reply began: the first window behind a prompt
     void look_report(bool again);
     int64_t careful_pos_ = -1;    ///< the next window's first row is that second look
@@ -337,6 +339,8 @@ private:
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
+    cudaGraphExec_t& head_graph(int il, bool with_prev_tail, int T);
+    bool head_follows(int il, int T);   // lab
     bool ghost_run(int il);   // lab
     LayerOps::Ghost ghost_[2];
     int64_t ghost_pos_ = 0;

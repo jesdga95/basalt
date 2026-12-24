@@ -499,7 +499,22 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
     const size_t ne = (size_t) n_expert_;
-    for (int l = 0; l < n_layers_;) {
+    static const bool ram_counts = std::getenv("LAB_HELD_RAM") != nullptr;
+    const bool flat = peers_.empty();
+    if (flat) {   // lab: one card's tier: the whole table in one pass and one copy (30 KB)
+        const size_t n = (size_t) n_layers_ * ne;
+        const int32_t *const res = res_.data(), *const ram = ram_idx_.data();
+        int32_t *const pin = held_pin_, *const pub = held_pub_.data();
+        const int32_t in_ram = ram_counts && reads_.is_open() ? 1 : -1;
+        int32_t differs = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = res[i] >= 0 ? 0 : ram[i] >= 0 ? in_ram : -1;
+            differs |= v ^ pub[i];
+            pin[i] = pub[i] = v;
+        }
+        if (differs != 0) cudaMemcpyAsync(held_dev_, held_pin_, n * 4, cudaMemcpyHostToDevice, stream);
+    }
+    for (int l = 0; !flat && l < n_layers_;) {
         // a run of layers that changed goes out in one copy
         const auto changed = [&](int layer) {
             bool c = false;

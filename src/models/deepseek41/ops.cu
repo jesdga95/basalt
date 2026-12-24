@@ -178,6 +178,34 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
     k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
+__global__ void k_add_late(LateRows r, int n_rows, int n, float* x) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    float v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = k < n_rows && r.p[t * n_rows + k] != nullptr ? r.p[t * n_rows + k][i] : 0.f;
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        if (k < n_rows) s += r.w[t * n_rows + k] * v[k];
+    x[(size_t) t * n + i] += s;
+}
+
+void add_late_rows(const LateRows& rows, int n_tokens, int n_rows, int n, float* x, void* stream) {
+    k_add_late<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, n_rows, n, x);
+}
+
+__global__ void k_stage_routes(const int* ids, const float* w, int* to_ids, float* to_w, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) to_w[i] = w[i];
+    __threadfence_system();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) to_ids[i] = ids[i];
+}
+
+void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream) {
+    k_stage_routes<<<1, 64, 0, (cudaStream_t) stream>>>(ids, w, to_ids, to_w, n);
+}
+
 // lab: one block a row; the row's largest value, then the sum of the others' chances against it.
 __global__ void k_row_sure(const float* x, int n, float* out) {
     __shared__ float s[32];
