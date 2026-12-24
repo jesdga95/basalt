@@ -24,7 +24,10 @@ uint64_t Engine::row_hash(int c, int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
-    if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
+    // A multi-slot server completes the return here, before the adaptive round ranks: ranking around the
+    // loan-protected experts would pick different victims than the synchronous refill's restored residency.
+    if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
+        !finish_loan_return(true, e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
@@ -311,7 +314,8 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
             drive.d.row_adapter = row_adapter.data();
         }
     }
-    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
+    // A multi-slot server waits for the whole publication, never routing around a missing expert.
+    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();

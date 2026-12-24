@@ -89,6 +89,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
             stq_.attn_pool_bytes = qp_bytes;
             stq_.mlp_pool_bytes = attn_pool_bytes;
+            stq_.spare = reinterpret_cast<uint8_t*>(mlp_), stq_.spare_bytes = plane * sizeof(float);   // written after the attention
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
             stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
