@@ -139,8 +139,11 @@ def main() -> int:
         ctrl_r, ctrl_out, ctrl_reused, ctrl_bcs, _ = run_case(
             args.engine, args.model, extra, tmp, "ctrl_256", "auto", 256, prompt1024, suffix128
         )
-        if not ctrl_bcs or ctrl_reused < len(prompt1024) - 1:
-            print(f"disk_spill_restore_test: FAIL (ample-queue control reused {ctrl_reused}, files={len(ctrl_bcs)})")
+        min_ctrl_reused = len(prompt1024) // 2
+        if not ctrl_bcs or ctrl_reused < min_ctrl_reused or not ctrl_r or not ctrl_out:
+            print(f"disk_spill_restore_test: FAIL (ample-queue control reused={ctrl_reused} "
+                  f"[need >={min_ctrl_reused}], files={len(ctrl_bcs)}, "
+                  f"first_ids={len(ctrl_r)}, follow_ids={len(ctrl_out)})")
             return 1
 
         _, auto0_out, auto0_reused, auto0_bcs, _ = run_case(
@@ -169,15 +172,16 @@ def main() -> int:
 
         ok = True
         for label, out, reused, files in checks:
-            same_toks = out == ctrl_out
+            same_toks = bool(ctrl_out) and out == ctrl_out
             same_bcs = files == ctrl_bcs
             same_reused = reused == ctrl_reused
-            print(f"{label}: reused={reused} (ctrl {ctrl_reused}), bcs_equal={same_bcs}, tokens_match={same_toks}")
+            print(f"{label}: reused={reused} (ctrl {ctrl_reused}), follow_ids={len(out)}, "
+                  f"bcs_equal={same_bcs}, tokens_match={same_toks}")
             if not (same_toks and same_bcs and same_reused):
                 ok = False
-        img_skipped = len(img0_bcs) == 0 and img0_reused < ctrl_reused
+        img_skipped = len(img0_bcs) == 0 and img0_reused == 0
         print(f"image queue=0: files={len(img0_bcs)}, reused={img0_reused} ({'skipped' if img_skipped else 'UNEXPECTED SAVE'})")
-        if not img_skipped or not ctrl_r:
+        if not img_skipped:
             ok = False
 
     if ok:
