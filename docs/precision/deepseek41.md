@@ -19,7 +19,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 |---|---|---|
 | Routed experts (UD-IQ1_M) | IQ1_S, IQ2_XXS or IQ2_XS gate/up; IQ1_S, IQ2_XXS, IQ2_S or IQ2_XS down | q8_1 activations (GPU), Q8_K (CPU); fp32 scales |
 | Routed experts (UD-Q2_K_XL) | IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS gate/up; IQ2_XXS, IQ3_XXS, IQ3_S or MXFP4 down | q8_1 activations (GPU), Q8_K (CPU; MXFP4: Q8_0); fp32 scales |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw) | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles: W16 types 192..212 (n24..64) and 213..216 (sub-24 n16..22) with a 16-bit codeword window; W18 types 217..227 (n44..64) with an 18-bit window; 1.00 to 4.00 bpw; a pack may mix both windows per expert | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
 | Attention and shared-expert projections | Q6_K, Q5_K or Q8_0 | q8_1 (decode); fp16 block-scaled int8 mma (prompt) |
 | Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
@@ -53,7 +53,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
-- **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding.
+- **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding. W16 type ids `192..212` and `213..216` decode a 16-bit PAIR1 window and W18 type ids `217..227` an 18-bit window (rates 44..64); a mixed `16+18` pack selects the window per expert, with decode bit-exact against the CPU reference for both windows.
 
 ## Prompt path
 
@@ -246,6 +246,6 @@ boosts by about half (its text is easier: base PPL 2.2717 there against 2.7314 o
 Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases)):
 
 ```sh
-basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
-basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 -t conv,struct,prose --seed 1 -- --route-prior 0.1
+basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
+basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer -t conv,struct,prose --seed 1 -- --route-prior 0.1
 ```

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dependencies.hpp"
 
@@ -46,7 +48,7 @@ int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);
 int adapt_swaps_for_gbps(double gbps, int base, int floor);
 int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap);
-double link_gbps(bool reproducible, std::string* how = nullptr);
+double link_gbps(bool reproducible, std::string* how = nullptr, const std::function<void()>& quiet = {});
 
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
 // by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so
