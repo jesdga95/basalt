@@ -179,8 +179,8 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 .lock h1 { margin: 18px 0 14px; font: 600 44px/1.1 var(--font-sans); letter-spacing: -.035em; color: var(--fg); }
 .lock p { max-width: 520px; margin: 0 auto 36px; font-size: 16px; line-height: 1.55; color: var(--fg-2); }
 .lock p code { font: 13px var(--font-mono); color: var(--fg); }
-.lock .field { display: flex; align-items: center; gap: 12px; }
-.lock .inp { flex: 1; display: flex; align-items: center; height: 60px; padding: 0 8px 0 18px; background: #0C0F12; border: 1px solid #1A2026; border-radius: 6px; }
+.lock .field { display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; row-gap: 14px; }
+.lock .inp { flex: 1 1 260px; min-width: 0; display: flex; align-items: center; height: 60px; padding: 0 8px 0 18px; background: #0C0F12; border: 1px solid #1A2026; border-radius: 6px; }
 .lock .inp:focus-within { border-color: var(--accent-line); }
 .lock .inp.bad { border-color: rgba(217, 58, 91, .6); }
 .lock .inp input { flex: 1; min-width: 0; height: 100%; background: none; border: 0; outline: 0; font: 20px var(--font-mono); letter-spacing: .08em; color: var(--fg); }
@@ -188,7 +188,7 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 .lock .inp button { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 4px; color: var(--fg-3); }
 .lock .inp button:hover { color: var(--fg); }
 .lock .inp button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; }
-.lock .btn { height: 60px; padding: 0 28px; border-radius: 8px; font-size: 17px; }
+.lock .btn { flex: 0 0 auto; margin-inline: auto; height: 60px; padding: 0 28px; border-radius: 8px; font-size: 17px; }
 .lock .note { min-height: 18px; margin-top: 16px; font: 14px var(--font-mono); color: var(--garnet); }
 .lock .foot { flex: none; height: var(--foot); display: flex; align-items: center; padding: 0 var(--gut); background: #090B0D; border-top: 1px solid #14191E; font: 12px var(--font-mono); color: var(--fg-3); }
 

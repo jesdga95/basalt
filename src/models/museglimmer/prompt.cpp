@@ -384,7 +384,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     };
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
-            if (m.layer(k).sh.window == 0) return k;
+            if (m.layer_host_vmm(k)) return k;
         return l1;
     };
     int prefetched_l = -1;
@@ -437,7 +437,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        const bool stage_host = m.kv_host_vmm() && s.window == 0;
+        const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
             const int64_t cb = (int64_t) kv_cell_bytes(a.kv_type, s.n_kv, s.hd);
