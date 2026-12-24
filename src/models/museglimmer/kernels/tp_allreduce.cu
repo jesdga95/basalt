@@ -71,46 +71,6 @@ __device__ __forceinline__ uint4 ld_cv_v4(const void* ptr) {
     return v;
 }
 
-
-
-
-// Between the threads of a block, on a __shared__ word.
-__device__ __forceinline__ void st_release_block_u32(uint32_t* ptr, uint32_t v) {
-#if defined(__CUDA_ARCH__)
-    asm volatile("st.release.cta.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
-#else
-    (void) ptr;
-    (void) v;
-#endif
-}
-
-__device__ __forceinline__ uint32_t ld_acquire_block_u32(const uint32_t* ptr) {
-    uint32_t v = 0;
-#if defined(__CUDA_ARCH__)
-    asm volatile("ld.acquire.cta.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-#else
-    (void) ptr;
-#endif
-    return v;
-}
-
-__device__ __forceinline__ float4 u4_to_f4(uint4 u) {
-    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
-}
-
-__device__ __forceinline__ uint4 f4_to_u4(float4 f) {
-    return make_uint4(__float_as_uint(f.x), __float_as_uint(f.y), __float_as_uint(f.z), __float_as_uint(f.w));
-}
-
-__device__ __forceinline__ uint4 pack_bf16x8(float4 a, float4 b) {
-    const __nv_bfloat162 p0 = __floats2bfloat162_rn(a.x, a.y);
-    const __nv_bfloat162 p1 = __floats2bfloat162_rn(a.z, a.w);
-    const __nv_bfloat162 p2 = __floats2bfloat162_rn(b.x, b.y);
-    const __nv_bfloat162 p3 = __floats2bfloat162_rn(b.z, b.w);
-    return make_uint4(*reinterpret_cast<const uint32_t*>(&p0), *reinterpret_cast<const uint32_t*>(&p1),
-                      *reinterpret_cast<const uint32_t*>(&p2), *reinterpret_cast<const uint32_t*>(&p3));
-}
-
 __device__ __forceinline__ float tp_block_sum(float v) {
     __shared__ float part[kTpThreads / 32];
     __shared__ float total;
