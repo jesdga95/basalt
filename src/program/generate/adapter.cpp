@@ -470,6 +470,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
     ask.context = o.max_context;
     ask.host_available = basalt::platform::available_memory();
+    ask.host_pinnable = basalt::platform::known_pinnable_memory();
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
         r.device = c.device;

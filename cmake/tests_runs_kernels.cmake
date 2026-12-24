@@ -529,6 +529,9 @@ target_include_directories(tp_allreduce_parity PRIVATE ${_gpu_include_directorie
 target_link_libraries(tp_allreduce_parity PRIVATE kernels model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME tp_allreduce_parity COMMAND tp_allreduce_parity)
 set_tests_properties(tp_allreduce_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+basalt_gpu_test(NAME tp_decode_parity COMMAND tp_allreduce_parity --decode)
+basalt_gpu_test(NAME tp_decode_graph COMMAND tp_allreduce_parity --bench-decode)
+set_tests_properties(tp_decode_parity tp_decode_graph PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp
     tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})

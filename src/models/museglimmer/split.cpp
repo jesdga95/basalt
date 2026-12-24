@@ -32,16 +32,9 @@ int CardCut::card_of(int l) const {
 
 model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, const model::GpuCards& cards, uint64_t main_fixed,
                                uint64_t card_fixed, uint64_t reserve, bool kv_host_vmm) {
-    constexpr int kTypeBF16 = 30;
     const Geometry& g = pack.geo;
     model::SplitSpec s;
-    s.layer.assign((size_t) g.n_layers, 0);
-    for (const auto& [name, t] : pack.tensors) {
-        if (name.rfind("blk.", 0) != 0) continue;
-        if (name.ends_with(".ffn_up.input_scale")) continue;   // prompt path reads gate's for both
-        const int l = std::atoi(name.c_str() + 4);
-        if (l >= 0 && l < g.n_layers) s.layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
-    }
+    s.layer = packed_layer_weight_bytes(pack);
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
         if (!ring && kv_host_vmm) continue;
