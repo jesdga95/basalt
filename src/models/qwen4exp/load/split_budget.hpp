@@ -2,6 +2,7 @@
 // Host-side VRAM planning helpers for layer-split stages, slot clamping and prompt-path fallback advice.
 
 #include "basalt/core/exact_slots.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "pin_plan.hpp"
 
 #include <algorithm>
@@ -161,6 +162,24 @@ inline std::string prompt_oom_advice(int64_t failed_chunk, bool layer_split, int
         out += tips[i];
     }
     return out;
+}
+
+/// Refusal reason when `--gpu-mode split` cannot run a layer with expert ggml types `gu_type` / `d_type`, or empty
+/// when layer split supports the layer. Mirrors `engine_run.cpp`: EXL3/STQ and MXFP8 (type 46) have no layer-split
+/// execution path yet and require `--gpu-mode peer` instead.
+inline std::string split_expert_format_refusal(int64_t layer, int gu_type, int d_type, const char* gu_name,
+                                               const char* d_name) {
+    if (basalt::kernels::cpu::exl3_supported(gu_type) || basalt::kernels::cpu::stq_pair_supported(gu_type)) {
+        return "layer " + std::to_string(layer) + "'s experts are " +
+               std::string(gu_name ? gu_name : std::to_string(gu_type)) + "/" +
+               std::string(d_name ? d_name : std::to_string(d_type)) +
+               ": EXL3/STQ experts do not run in a layer split (use --gpu-mode peer instead)";
+    }
+    if (gu_type == 46) {
+        return "layer " + std::to_string(layer) +
+               "'s experts are MXFP8: layer split runs on one GPU only (use --gpu-mode peer instead of split)";
+    }
+    return {};
 }
 
 }  // namespace basalt::models::qwen4exp::generate

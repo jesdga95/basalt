@@ -373,6 +373,34 @@ int main() {
               "the explicit --expert-cache cap bounds slots even when smaller blobs fit more in the same bytes");
     }
 
+    // 11. split_expert_format_refusal: mirrors engine_run.cpp so --gpu-plan refuses unsupported split formats
+    {
+        const std::string stq_w16 = split_expert_format_refusal(0, 196, 196, "STQ_P1_N32", "STQ_P1_N32");
+        check(!stq_w16.empty() && stq_w16.find("EXL3/STQ") != std::string::npos &&
+                  stq_w16.find("--gpu-mode peer") != std::string::npos,
+              "split_expert_format_refusal rejects STQ-PAIR1 W16 layers with --gpu-mode peer hint");
+
+        const std::string stq_w18 = split_expert_format_refusal(3, 217, 220, "STQ_P1_W18_N44", "STQ_P1_W18_N50");
+        check(!stq_w18.empty() && stq_w18.find("layer 3") != std::string::npos &&
+                  stq_w18.find("--gpu-mode peer") != std::string::npos,
+              "split_expert_format_refusal rejects STQ-PAIR1 W18 layers with layer index and peer hint");
+
+        const int exl3_k2 = basalt::kernels::cpu::kExl3TypeBase + 4;
+        const std::string exl3 = split_expert_format_refusal(1, exl3_k2, exl3_k2, "EXL3_2", "EXL3_2");
+        check(!exl3.empty() && exl3.find("EXL3/STQ") != std::string::npos,
+              "split_expert_format_refusal rejects EXL3 layers");
+
+        const std::string mxfp8 = split_expert_format_refusal(0, 46, 46, "MXFP8", "MXFP8");
+        check(!mxfp8.empty() && mxfp8.find("MXFP8") != std::string::npos &&
+                  mxfp8.find("--gpu-mode peer") != std::string::npos,
+              "split_expert_format_refusal rejects MXFP8 layers with --gpu-mode peer hint");
+
+        check(split_expert_format_refusal(0, 2, 2, "Q4_0", "Q4_0").empty() &&
+                  split_expert_format_refusal(0, 45, 45, "NVFP4", "NVFP4").empty() &&
+                  split_expert_format_refusal(0, 14, 14, "Q6_K", "Q6_K").empty(),
+              "split_expert_format_refusal accepts supported split formats (Q4_0, NVFP4, Q6_K)");
+    }
+
     std::printf("split_budget_test: %s\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;
 }
