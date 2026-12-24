@@ -9,6 +9,10 @@
 #include <random>
 #include <vector>
 
+namespace basalt::kernels {
+struct NativeExpertLayout;
+}
+
 namespace dspark_parity_detail {
 
 extern int failures;
@@ -20,6 +24,10 @@ bool same_bits(const std::vector<T>& a, const std::vector<T>& b) {
     return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
 }
 
+void dspark_iq2_replay(const basalt::kernels::NativeExpertLayout& layout, const dstest::Dev<uint8_t>& dw,
+                      const dstest::Dev<uint8_t>& dxq, const dstest::Dev<uint8_t>& dgroup, const dstest::Dev<uint8_t>& scratch,
+                      const dstest::Dev<float>& out, dstest::Dev<int32_t>& droutes, const std::vector<int32_t>& ids,
+                      const std::vector<int32_t>& live, const std::vector<float>& got, cudaStream_t stream);
 void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& nd, cudaEvent_t e0, cudaEvent_t e1, cudaStream_t qs, int kV);
 void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd, cudaEvent_t e0, cudaEvent_t e1, const dstest::Dev<uint8_t>& dg, const dstest::Dev<uint8_t>& du, const dstest::Dev<uint8_t>& dd, cudaStream_t qs, int kV, const dstest::Dev<uint16_t>& dw2, const dstest::Dev<float>& dcw);
 

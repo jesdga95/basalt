@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -150,6 +152,101 @@ void parity_dspark_ids() {
     if (!ok) ++failures;
 }
 
+void parity_dspark_validation() {
+    using namespace dspark_detail;
+    constexpr int all = kDsparkExperts;
+    basalt::TensorInfo matrix{"hc_attn_fn.weight", {20480, 24}, 0, 32};
+    std::string err;
+    bool ok = dspark_fp32_matrix(&matrix, 20480, 24, err);
+    for (const auto& shape : {std::vector<uint64_t>{24, 20480}, {20480 * 24}, {20480, 24, 1}}) {
+        matrix.shape = shape;
+        ok = !dspark_fp32_matrix(&matrix, 20480, 24, err) && ok;
+    }
+    matrix.shape = {20480, 24};
+    const uint64_t end = matrix.offset + 20480 * 24 * sizeof(float);
+    ok = dspark_tensor_problem(matrix, end).empty() && ok;
+    ok = dspark_tensor_problem(matrix, end - 1).find("runs past") != std::string::npos && ok;
+    matrix.offset = UINT64_MAX;
+    ok = dspark_tensor_problem(matrix, end).find("runs past") != std::string::npos && ok;
+    matrix.type = GGML_TYPE_IQ2_XXS;
+    ok = !dspark_fp32_matrix(&matrix, 20480, 24, err) && ok;
+    matrix.shape = {20479, 24};
+    ok = dspark_tensor_problem(matrix, end).find("invalid shape") != std::string::npos && ok;
+    matrix.shape = {20480, UINT64_MAX};
+    ok = dspark_tensor_problem(matrix, end).find("invalid shape") != std::string::npos && ok;
+
+    std::map<std::string, basalt::TensorInfo> tensors;
+    const auto add = [&](const std::string& n, std::vector<uint64_t> shape, uint32_t type) {
+        return tensors.emplace(n, basalt::TensorInfo{n, std::move(shape), type, 0}).first;
+    };
+    add("ffn_gate_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
+    auto up = add("ffn_up_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
+    auto down = add("ffn_down_exps.weight", {kFF, kIn, all}, GGML_TYPE_IQ2_XXS);
+    auto router = add("ffn_gate_inp.weight", {kIn, all}, 0);
+    add("exp_probs_b.bias", {all}, 0);
+    const auto rejects = [&](const std::vector<int>& ids, const char* why) {
+        const auto find = [&](const std::string& n) -> const basalt::TensorInfo* { return &tensors.at(n); };
+        bool touched = false;
+        const auto alloc = [&](void**, size_t) { touched = true; return false; };
+        const auto queue = [&](uint64_t, size_t, void*) { touched = true; };
+        RoutedWeights weights;
+        err.clear();
+        return !dspark_place_routed(weights, "", ids, find, alloc, queue, err) && !touched &&
+               err.find(why) != std::string::npos;
+    };
+    up->second.type = GGML_TYPE_MXFP4;
+    ok = rejects({0, 7, 127}, "must be all") && ok;
+    up->second.type = GGML_TYPE_IQ2_XXS;
+    down->second.shape = {kIn, kFF, all};
+    ok = rejects({0, 7, 127}, "unexpected routed expert shape") && ok;
+    down->second.shape = {kFF, kIn, all};
+    router->second.shape = {all, kIn};
+    ok = rejects({0, 7, 127}, "ffn_gate_inp.weight") && ok;
+    router->second.shape = {kIn, all - 1};
+    ok = rejects({0, 7, 127}, "ffn_gate_inp.weight") && ok;
+    router->second.shape = {kIn, all};
+    for (const auto& ids : {std::vector<int>{}, {-1}, {all}, {0, 0}, {2, 1}})
+        ok = rejects(ids, "kept experts") && ok;
+    std::printf("%-22s %s\n", "DSpark load validation", ok ? "ok" : "FAIL");
+    if (!ok) ++failures;
+}
+
+void parity_dspark_profiles() {
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() / ("ds41-dspark-" + std::to_string(std::random_device{}()) + ".prof");
+    const auto resolve = [&](int count = 32) { return dspark_resolve_experts(path.string(), count); };
+    const auto full = [](const auto& profile) {
+        return profile.stages == dspark_kept_experts({}, kDsparkStages, kDsparkExperts, kDsparkExperts);
+    };
+    const auto fallback = [&] {
+        const auto profile = resolve();
+        return full(profile) && !profile.problem.empty();
+    };
+    bool ok = fallback();
+    { std::ofstream out(path, std::ios::binary); }
+    ok = fallback() && ok;
+    const auto write = [&](uint32_t stages, uint32_t experts, bool complete, uint16_t last_id = 64) {
+        const uint32_t header[] = {1, stages, experts, 32, 3};
+        const uint16_t ids[] = {0, 127, 0, 77, 1, last_id};
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        if (complete) out.write(reinterpret_cast<const char*>(ids), sizeof(ids));
+        return out.good();
+    };
+    ok = write(kDsparkStages, kDsparkExperts, false) && fallback() && ok;
+    ok = write(kDsparkStages + 1, kDsparkExperts, true) && fallback() && ok;
+    ok = write(kDsparkStages, kDsparkExperts + 1, true) && fallback() && ok;
+    ok = write(kDsparkStages, kDsparkExperts, true, kDsparkExperts) && fallback() && ok;
+    ok = write(kDsparkStages, kDsparkExperts, true) && ok;
+    const auto profile = resolve();
+    const auto expected = dspark_kept_experts({{0, 127}, {0, 77}, {1, 64}}, kDsparkStages, kDsparkExperts, 32);
+    ok = profile.stages == expected && profile.problem.empty() && full(resolve(0)) &&
+         full(resolve(kDsparkExperts)) && full(resolve(kDsparkExperts + 1)) && ok;
+    fs::remove(path);
+    std::printf("%-22s %s\n", "DSpark ranking fallback", ok ? "ok" : "FAIL");
+    if (!ok) ++failures;
+}
+
 // Use real tensor shapes and sparse fixture ranges so the test only stores the experts it keeps.
 struct RoutedLoadFixture {
     struct Row {
@@ -253,7 +350,7 @@ void parity_iq2_load(cudaStream_t stream, const std::vector<uint8_t>& experts, c
     const std::array<const void*, 3> mx_loaded{mixed_mx.mx_gate, mixed_mx.mx_up, mixed_mx.mx_down};
     bool placed = mixed_mx.n_exp == kept && mixed_iq.n_exp == kept && !mixed_mx.native_experts && !mixed_iq.mx_gate;
     for (int m = 0; m < 3; ++m) placed = placed && matches(mx_loaded[m], mx[m]->data(), (size_t) kept * mx_row);
-    const bool loaded = placed && matches(mixed_iq.native_experts, experts.data(), experts.size()) &&
+    const bool loaded = placed && matches(mixed_iq.native_experts, experts.data(), (size_t) kept * layout.bytes) &&
                 matches(mixed_iq.router, router_rows.data(), router_rows.size() * sizeof(float)) &&
                 matches(mixed_iq.router_bias, bias.data(), bias.size() * sizeof(float)) &&
                 matches(mixed_mx.router, router_rows.data(), router_rows.size() * sizeof(float)) &&
@@ -307,7 +404,7 @@ void parity_iq2_load(cudaStream_t stream, const std::vector<uint8_t>& experts, c
 void parity_iq2_experts(cudaStream_t stream, const std::array<const std::vector<uint8_t>*, 3>& mx) {
     using namespace basalt::kernels;
 
-    constexpr int kSlots = 4, kTokens = kSlots * kT, kPairs = kTokens * kK, kExperts = 4;
+    constexpr int kSlots = kDsparkMaxBatchSlots, kTokens = kSlots * kT, kPairs = kTokens * kK, kExperts = 8;
     constexpr int kIq2 = GGML_TYPE_IQ2_XXS, kBlockBytes = 66;
     constexpr float kClamp = 10.f;
     const auto layout = native_expert_layout(kIq2, kIq2, kIn, kFF, kClamp, kIq2);
@@ -322,9 +419,9 @@ void parity_iq2_experts(cudaStream_t stream, const std::array<const std::vector<
     }
 
     const auto x = dstest::randn((size_t) kTokens * kIn, 59);
-    const std::vector<int32_t> live = {1, 0, kT, 2};
+    const std::vector<int32_t> live = {1, 0, kT, 2, 3, 1, 4, kT};
     std::vector<int32_t> ids(kPairs);
-    for (int p = 0; p < kPairs; ++p) ids[p] = (p % kK + (p / kK) % 2) % kExperts;
+    for (int p = 0; p < kPairs; ++p) ids[p] = (p % kK + (p / kK)) % kExperts;
     Dev<uint8_t> dw(experts), dxq(native_q8_1_bytes(kIn, kTokens)), dgroup(dspark_moe_group_workspace_bytes()),
         scratch(native_expert_scratch_bytes(layout, kPairs));
     Dev<float> dx(x), out((size_t) kPairs * kOut);
@@ -369,7 +466,7 @@ void parity_iq2_experts(cudaStream_t stream, const std::array<const std::vector<
     const auto error = dstest::compare(got, expected, 1e-2);
     std::printf("IQ2 CPU reference      rms_rel %.2e max_abs %.2e max_rel %.2e\n",
                 error.rms_rel, error.max_abs, error.max_rel);
-    verdict("IQ2 rounded hidden", error, 3e-2);
+    verdict("IQ2 Q8_1 hidden vs unrounded CPU", error, 3e-2);
 
     // Independent routing metadata for the existing native expert kernel.
     std::vector<unsigned long long> pointers;
@@ -405,41 +502,7 @@ void parity_iq2_experts(cudaStream_t stream, const std::array<const std::vector<
     expect_bits("IQ2 width and position", std::memcmp(solo.data(), got.data() + (size_t) kRow * kK * kOut,
                                                        (size_t) kK * kOut * sizeof(float)) == 0);
 
-    const auto check_replay = [&](int tokens, int live_stride, const int32_t* routes, const uint8_t* input,
-                                  const std::vector<int32_t>& partial, const float* expected, const char* label) {
-        const int pairs = tokens * kK;
-        const size_t count = (size_t) pairs * kOut;
-        const std::vector<float> zeros(count);
-        Dev<int32_t> mask(partial);
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t replay = nullptr;
-        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "IQ2 capture begin");
-        dspark_moe_group(routes, tokens, kK, mask.p, live_stride, dgroup.p, stream);
-        dspark_moe_native_grouped(layout, dw.p, input, dgroup.p, pairs, true, scratch.p, out.p, stream);
-        check(cudaStreamEndCapture(stream, &graph), "IQ2 capture end");
-        check(cudaGraphInstantiate(&replay, graph, 0), "IQ2 graph instantiate");
-
-        const auto launch = [&] {
-            check(cudaMemsetAsync(out.p, 0x55, count * sizeof(float), stream), "IQ2 masked output poison");
-            check(cudaGraphLaunch(replay, stream), "IQ2 replay");
-            check(cudaStreamSynchronize(stream), "IQ2 graph sync");
-            return out.down();
-        };
-        const auto mixed = launch();
-        mask.up(std::vector<int32_t>(partial.size(), 0));
-        const auto inactive = launch();
-        mask.up(partial);
-        const auto restored = launch();
-        expect_bits(label, std::memcmp(mixed.data(), expected, count * sizeof(float)) == 0 &&
-                           std::memcmp(inactive.data(), zeros.data(), count * sizeof(float)) == 0 &&
-                           std::memcmp(restored.data(), expected, count * sizeof(float)) == 0);
-        check(cudaGraphExecDestroy(replay), "IQ2 graph execution destroy");
-        check(cudaGraphDestroy(graph), "IQ2 graph destroy");
-    };
-    check_replay(kTokens, kT, droutes.p, dxq.p, live, got.data(), "IQ2 block mask replay");
-    constexpr int kSlot = 3;
-    check_replay(kT, 0, droutes.p + kSlot * kT * kK, dxq.p + (size_t) kSlot * native_q8_1_bytes(kIn, kT),
-                 {live[kSlot]}, got.data() + (size_t) kSlot * kT * kK * kOut, "IQ2 warp mask replay");
+    dspark_iq2_replay(layout, dw, dxq, dgroup, scratch, out, droutes, ids, live, got, stream);
 
     const double usec = dstest::bench_stream_us(dispatch, 100);
     dstest::bench_line("DSpark IQ2 grouped experts", usec, (double) pointers.size() * layout.bytes);
@@ -606,6 +669,8 @@ int main() {
     }
 
     parity_dspark_ids();
+    parity_dspark_validation();
+    parity_dspark_profiles();
     parity_iq2_experts(qs, {&gate, &up, &down});
 
     // ---- combine
