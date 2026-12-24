@@ -246,7 +246,9 @@ the DeltaProduct heads and half the sparse attention's query heads on each (the 
 MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
 draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
-computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
+computes the ones neither card holds. A prompt borrows the drafter layer's copies first (its experts do not run in a
+prompt); they come back 32 a card behind each of the first decode windows, and the drafter skips the ones still on their
+way. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`). It runs
 Nano and Flash; Flash's drafter routes after its attention, which takes three of the cards' sums a draft step instead of two.
