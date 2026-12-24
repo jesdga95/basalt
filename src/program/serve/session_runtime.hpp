@@ -8,6 +8,7 @@
 #include "media_cache.hpp"
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
+#include "sfx_sync_task.hpp"
 #include "decode_loop.hpp"
 #include "basalt_version.h"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -400,6 +401,8 @@ private:
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
+    void prompt_sfx_begin() override;
+    void prompt_sfx_end() override;
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
@@ -430,6 +433,7 @@ private:
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
+    SfxSyncTask sfx_sync_{};
 };
 
 }  // namespace basalt::program::serve

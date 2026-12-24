@@ -230,6 +230,8 @@ protected:
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
+    virtual void prompt_sfx_begin() {}
+    virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
