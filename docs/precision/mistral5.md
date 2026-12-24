@@ -41,9 +41,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows; with experts off the card, reads of up to 1,024 rows do too on a peer placement (experts on a
-  second card) while the expert tier is not frozen (it fetches and promotes the experts the window path amortizes), while one
-  card, tensor mode and `--diag-tier-frozen` keep the existing 320-row cutoff and the existing row path (reads of 321 to 1,024
-  rows run as prompt chunks there). A prompt chunk's DeltaProduct
+  second card) while the expert tier is not frozen and the cards hold at least 75% of all experts with the peers homing at
+  least 25% of a layer's experts (it fetches and promotes the experts the window path amortizes), while one card, tensor mode,
+  `--diag-tier-frozen` and low-residency or few-home peer placements keep the existing 320-row cutoff and the existing row path
+  (reads of 321 to 1,024 rows run as prompt chunks there). A prompt chunk's DeltaProduct
   scan sums a row's dot products of the state in a different order from a window's scan (all of a row's dots together, the
   steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last FP32 bits; both are
   within 1e-6 of an FP64 reference.
@@ -93,12 +94,13 @@ scales) is the format the model was trained in.
 on the card in the same way as the main card's.
 
 The prompt row path's 1,024-row cutoff was scored paired on the full suite against the build with the 320-row cutoff, both on
-peer placement with `--kv fp8` and the same reference, with an unfrozen expert tier (promotions on, so it exercises the
-changed-output path): mean KLD 0.005995 ± 0.000160 against 0.006046 ± 0.000157 (paired A-B
+unfrozen high-residency peer placement (the eligible window path; promotions active) with `--kv fp8` and the same reference:
+mean KLD 0.005995 ± 0.000160 against 0.006046 ± 0.000157 (paired A-B
 +0.000051 ± 0.000019), top-1 agreement 97.3030 ± 0.0609% against 97.3034 ± 0.0601% (paired difference +0.0004 ± 0.0097
 percentage points), PPL ratio 1.00534 ± 0.000208 against 1.00543 ± 0.000202. KLD is lower and top-1 is the same within the
-paired error bar. This scoring covers the changed-output path on peer placement with the tier unfrozen; one card, tensor mode
-and `--diag-tier-frozen` keep the 320-row cutoff and the existing row path, so their output does not change.
+paired error bar. This scoring covers the changed-output path on unfrozen high-residency peer placement; single card, tensor
+mode, `--diag-tier-frozen` and low-residency peer placements keep the 320-row cutoff and the existing row path, so their
+output does not change.
 
 ## Tensor mode
 

@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -179,7 +180,11 @@ bool Mistral5Model::experts_off() const {
     return tp2_ ? (tp_experts_ && tp_experts_->off_card()) : (experts_ && experts_->off_card());
 }
 
-bool Mistral5Model::peer_experts() const { return !tp2_ && tier_ && !tier_->peers().empty(); }
+bool Mistral5Model::prompt_peer_windows() const {
+    return !tp2_ && tier_ && !tier_->peers().empty() && !flags_.diag_tier_frozen &&
+           prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe, tier_->peer_homes(),
+                                pack_.geo.n_expert);
+}
 
 std::string& draft_vocab_file() {
     static std::string path;

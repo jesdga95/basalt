@@ -143,7 +143,7 @@ bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(e
 
 // The rows from which a read runs as a chunk rather than windows.
 int Session::chunk_from() const {
-    return prompt_chunk_from(m_.experts_off(), m_.peer_experts(), m_.flags().diag_tier_frozen, kRows);
+    return prompt_chunk_from(m_.experts_off(), m_.prompt_peer_windows(), kRows);
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

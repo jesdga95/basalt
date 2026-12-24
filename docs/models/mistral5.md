@@ -63,18 +63,21 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 1,024 rows with off-card experts on a peer placement (experts on a second card) while the
-  expert tier is not frozen, 320 rows with off-card experts on one card, in tensor mode or with `--diag-tier-frozen` (the
-  frozen tier does not fetch or promote the experts the window path amortizes, so it stays on chunks), or 32 rows with all
-  experts on the card runs in chunks
+- **Prompt:** a read longer than 1,024 rows with off-card experts on a peer placement (experts on a second card) only when
+  the expert tier is not frozen and the cards hold most of the experts (at least 75% of all experts on the cards and at least
+  25% of a layer's experts homed on the peers; the placement where the window path wins), 320 rows with off-card experts on
+  one card, in tensor mode, with `--diag-tier-frozen` (the frozen tier does not fetch or promote the experts the window path
+  amortizes, so it stays on chunks), or on a CPU-heavy or low-residency peer placement with few peer homes, or 32 rows with
+  all experts on the card runs in chunks
   of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to 1,024 rows with off-card experts on a peer placement while the expert tier is not frozen, 320 rows
-  with off-card experts on one card, in tensor mode or with `--diag-tier-frozen`, or 32 rows with all experts on the card stays
-  on the decode windows.
+  A final tail of up to 1,024 rows with off-card experts on a peer placement while the expert tier is not frozen and the
+  cards hold at least 75% of all experts and the peers home at least 25% of a layer's experts, 320 rows with off-card
+  experts on one card, in tensor mode, with `--diag-tier-frozen`, or on a low-residency peer placement, or 32 rows with all
+  experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the

@@ -9,14 +9,27 @@ namespace basalt::models::mistral5 {
 /// The read length above which a prompt read runs as a chunk rather than windows: a chunk copies in every expert the card lacks,
 /// while a decode window streams its rows through the tier; a short read in a batch slot folds into the decode rounds beside
 /// other requests. A read longer than this is a chunk: above kPromptChunkFromPeer rows with experts off the card on a peer
-/// placement (experts on a second card) while the expert tier is not frozen (the tier may fetch and promote the experts the
-/// window path relies on), above kPromptChunkFromOffCard rows with experts off the card on one card, in tensor mode or with
-/// --diag-tier-frozen (the frozen tier does not fetch or promote them), else above two windows (all experts on the card).
+/// placement with an unfrozen expert tier and high card residency (at least kPromptPeerMinGpuPercent of all experts on the cards
+/// and at least kPromptPeerMinHomesPercent of a layer's experts homed on the peers -- the peer placement where the window path
+/// wins), above kPromptChunkFromOffCard rows with experts off the card on one card, in tensor mode, with --diag-tier-frozen
+/// (the frozen tier does not fetch or promote the experts the window path relies on), or on a peer placement that is
+/// CPU-heavy, low-residency or has few peer homes, else above two windows (all experts on the card).
 inline constexpr int kPromptChunkFromOffCard = 320;
 inline constexpr int kPromptChunkFromPeer = 1024;
-inline int prompt_chunk_from(bool experts_off, bool peer_experts, bool tier_frozen, int window_rows) {
+inline constexpr int kPromptPeerMinGpuPercent = 75;
+inline constexpr int kPromptPeerMinHomesPercent = 25;
+
+/// Whether a peer placement has the card residency the 1,024-row window path wins on: at least kPromptPeerMinGpuPercent of
+/// all experts on the cards and at least kPromptPeerMinHomesPercent of a layer's experts homed on the peers.
+inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_homes, int layer_experts) {
+    return experts > 0 && layer_experts > 0 &&
+           gpu_slots * 100 >= experts * kPromptPeerMinGpuPercent &&
+           (int64_t) peer_homes * 100 >= (int64_t) layer_experts * kPromptPeerMinHomesPercent;
+}
+
+inline int prompt_chunk_from(bool experts_off, bool peer_windows, int window_rows) {
     if (!experts_off) return 2 * window_rows;
-    return peer_experts && !tier_frozen ? kPromptChunkFromPeer : kPromptChunkFromOffCard;
+    return peer_windows ? kPromptChunkFromPeer : kPromptChunkFromOffCard;
 }
 
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
