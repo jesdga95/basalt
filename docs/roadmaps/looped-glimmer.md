@@ -251,6 +251,11 @@ exam-style run). More thorough testing only if looping + adapter training works 
       agent/tool structural validator), `teacher.py` (deepseek-v4.1-flash JSON verdicts, concurrency ≤4, retry/backoff),
       `sampler.py` (on-policy Glummer :8011, k 4–8, temp 0.8, top_p 0.95), `dedup.py` (BenchmarkDedup),
       `build.py` (CLI + provenance) and `test_sft.py` (stubbed HTTP, no network) (task-d338a986).
+      - [x] Pilot fixes: `sampler.py` falls back to k sequential n=1 requests on the :8011 400
+            "n: only 1 choice per request" and builds the teacher trace `<think>reasoning</think>\nanswer`
+            from `reasoning_content`; `verifiers.py` normalises formatting (`**bold**`, code fences,
+            `\\boxed{}`, trailing punctuation, `\\frac`/`\\sqrt`) before exact match; `build.py` records
+            raw-sample verifier pass counts in `run_summary.json` (`verifier_stats`) (task-d2751da6).
 - [ ] Train v1 adapter on the **5090** (Rob 2026-12-23 16:37: use the 5090 for training, not the Spark pair); evaluate looped vs baseline on the benchmark suite. Training needs the 5090 to itself: :8011 (Glimmer) is stopped for the training window and restarted after.
 - [ ] Iterate: pass count, block size, targets, gate shape, LoopCD ω.
 
@@ -344,3 +349,8 @@ Strata's schema.
   `teacher.py`, `sampler.py`, `dedup.py`, `build.py`) + `test_sft.py`; `unittest discover -s training/loop_glimmer`
   146 tests OK (61 in `test_sft.py`), dry-run CLI writes `dedup_report.json`; report
   `research/loop-glimmer/sft-pipeline.md`. No generation run, no downloads.
+- 2026-12-24 (task-d2751da6): SFT pilot fixes — `sampler.py` n=1 sequential fallback when :8011 400s on n>1 and
+  `<think>`-wrapped teacher trace from `reasoning_content`; `verifiers.py` `normalize_answer` before exact
+  match; `build.py` `verifier_stats` (raw-sample pass counts) in `run_summary.json`; +12 tests in
+  `test_sft.py`; `unittest discover -s training/loop_glimmer` 158 tests OK (73 in `test_sft.py`); report
+  `research/loop-glimmer/sft-fixes.md`. No generation run, no :8011/:8000 calls.

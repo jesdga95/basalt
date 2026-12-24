@@ -2,7 +2,12 @@
 
 The sampler is the assistant being trained: round 0 runs the zero-init loop adapter, which is the unlooped
 tune (T=2 with zero gates/LoRA B == T=1).  Each call requests k samples (k = 4-8, temperature 0.8,
-top_p 0.95) from `POST {base_url}/chat/completions`.
+top_p 0.95) from `POST {base_url}/chat/completions`; when the server rejects n>1 (:8011 HTTP 400
+"n: only 1 choice per request") the client falls back to k sequential n=1 requests.
+
+`TraceSample.text` is the teacher-facing trace: when the server splits the think block into
+`reasoning_content`, text is `"<think>{reasoning}</think>\n{answer}"` so the teacher sees the whole trace;
+`reasoning` and `answer` stay separate for the stored item.
 
 Identity recorded for provenance: base_url, model, sampling params, loop passes, and the adapter identity
 (sha256 of the adapter file, or zero_init when no adapter path is given).
@@ -33,6 +38,17 @@ Transport = Callable[[str, Dict[str, Any], float], Tuple[int, Dict[str, Any]]]
 
 class SamplerError(RuntimeError):
     pass
+
+
+def is_single_choice_400(status: int, resp: Any) -> bool:
+    """The :8011 HTTP 400 for n>1: "n: only 1 choice per request, not 4"."""
+    if status != 400:
+        return False
+    try:
+        text = json.dumps(resp).lower()
+    except (TypeError, ValueError):
+        text = str(resp).lower()
+    return "only 1 choice" in text
 
 
 @dataclass
@@ -100,7 +116,15 @@ class SamplerClient:
         self.seed = seed
         self.think = think
         self._transport = transport or self._http_transport
-        self.stats: Dict[str, Any] = {"requests": 0, "samples": 0, "errors": 0}
+        self._single_choice_only = False
+        self.stats: Dict[str, Any] = {
+            "requests": 0,
+            "samples": 0,
+            "errors": 0,
+            "fallback_n1": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
 
     def _http_transport(self, url: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
         data = json.dumps(payload).encode("utf-8")
@@ -148,44 +172,100 @@ class SamplerClient:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         return payload
 
-    def sample(self, prompt: str, k: Optional[int] = None, seed: Optional[int] = None) -> List[TraceSample]:
-        """k samples for one prompt (system-less user message, the tune's chat template on the server side)."""
-        k = self.k if k is None else int(k)
-        messages = [{"role": "user", "content": prompt}]
-        payload = self._payload(messages, k, self.seed if seed is None else seed)
-        url = f"{self.base_url}/chat/completions"
+    def _request(self, url: str, payload: Dict[str, Any]) -> Tuple[int, Any]:
+        """One POST; counts the request and transport errors (HTTP-level errors are the caller's)."""
         try:
             status, resp = self._transport(url, payload, self.timeout)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             self.stats["errors"] += 1
             raise SamplerError(f"sampler transport error: {exc}") from exc
         self.stats["requests"] += 1
-        if status != 200 or not isinstance(resp, dict):
-            self.stats["errors"] += 1
-            raise SamplerError(f"sampler HTTP {status}: {str(resp)[:300]}")
-        choices = resp.get("choices")
-        if not isinstance(choices, list) or not choices:
-            self.stats["errors"] += 1
-            raise SamplerError("sampler response has no choices")
+        return status, resp
+
+    def _add_usage(self, usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        for key in ("prompt_tokens", "completion_tokens"):
+            v = usage.get(key)
+            if isinstance(v, int):
+                self.stats[key] += v
+
+    @staticmethod
+    def _trace_sample(ch: Any, index: int, usage: Any) -> TraceSample:
+        msg = (ch or {}).get("message") or {}
+        content = msg.get("content") or ""
+        reasoning = (msg.get("reasoning_content") or "").strip()
+        if reasoning:
+            # :8011 returns the think block in reasoning_content and only the answer in content; the
+            # teacher trace is the whole thing, while the stored item keeps reasoning and answer apart.
+            answer = content.strip()
+            text = f"<think>{reasoning}</think>\n{answer}"
+        else:
+            reasoning, answer = split_trace(content)
+            text = content
+        tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        return TraceSample(
+            text=text,
+            reasoning=reasoning.strip(),
+            answer=answer.strip(),
+            finish_reason=str((ch or {}).get("finish_reason") or "stop"),
+            tokens=tokens,
+            index=index,
+        )
+
+    def _sample_sequential(
+        self, url: str, messages: List[Dict[str, str]], k: int, seed: Optional[int]
+    ) -> List[TraceSample]:
+        """k sequential n=1 requests, for servers that reject n>1 (the :8011 400 "only 1 choice")."""
         out: List[TraceSample] = []
-        for i, ch in enumerate(choices):
-            msg = (ch or {}).get("message") or {}
-            text = msg.get("content") or ""
-            reasoning = msg.get("reasoning_content") or ""
-            ans = text
-            if not reasoning:
-                reasoning, ans = split_trace(text)
+        for i in range(k):
+            # seed + i keeps the k draws distinct on a server that honours `seed`
+            payload = self._payload(messages, 1, None if seed is None else seed + i)
+            status, resp = self._request(url, payload)
+            if status != 200 or not isinstance(resp, dict):
+                self.stats["errors"] += 1
+                raise SamplerError(f"sampler HTTP {status} on n=1 sample {i + 1}/{k}: {str(resp)[:300]}")
+            choices = resp.get("choices")
+            if not isinstance(choices, list) or not choices:
+                self.stats["errors"] += 1
+                raise SamplerError(f"sampler response has no choices on n=1 sample {i + 1}/{k}")
             usage = resp.get("usage") or {}
-            tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
-            out.append(
-                TraceSample(
-                    text=text,
-                    reasoning=reasoning.strip(),
-                    answer=ans.strip(),
-                    finish_reason=str((ch or {}).get("finish_reason") or "stop"),
-                    tokens=tokens,
-                    index=i,
-                )
-            )
+            self._add_usage(usage)
+            out.append(self._trace_sample(choices[0], i, usage))
+        return out
+
+    def sample(self, prompt: str, k: Optional[int] = None, seed: Optional[int] = None) -> List[TraceSample]:
+        """k samples for one prompt (system-less user message, the tune's chat template on the server side).
+
+        Tries one `n=k` request first.  A server that rejects n>1 (HTTP 400 "n: only 1 choice per request")
+        is remembered, and the k samples are then fetched as k sequential n=1 requests: each choice is
+        re-indexed 0..k-1, each keeps its own request's usage, and `stats["samples"]` still counts the k
+        logical samples once.  `stats["requests"]` counts every HTTP request actually sent (the rejected
+        n=k attempt included); a rejected n=k attempt that the fallback recovers is not an error.
+        """
+        k = self.k if k is None else int(k)
+        messages = [{"role": "user", "content": prompt}]
+        seed = self.seed if seed is None else seed
+        url = f"{self.base_url}/chat/completions"
+        if self._single_choice_only:
+            out = self._sample_sequential(url, messages, k, seed)
+        else:
+            payload = self._payload(messages, k, seed)
+            status, resp = self._request(url, payload)
+            if k > 1 and is_single_choice_400(status, resp):
+                self._single_choice_only = True
+                self.stats["fallback_n1"] += 1
+                out = self._sample_sequential(url, messages, k, seed)
+            else:
+                if status != 200 or not isinstance(resp, dict):
+                    self.stats["errors"] += 1
+                    raise SamplerError(f"sampler HTTP {status}: {str(resp)[:300]}")
+                choices = resp.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    self.stats["errors"] += 1
+                    raise SamplerError("sampler response has no choices")
+                usage = resp.get("usage") or {}
+                self._add_usage(usage)
+                out = [self._trace_sample(ch, i, usage) for i, ch in enumerate(choices)]
         self.stats["samples"] += len(out)
         return out

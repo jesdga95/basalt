@@ -105,18 +105,119 @@ def run_py_subprocess(script: str, timeout_s: float = SUB_TIMEOUT_S) -> Tuple[bo
 
 # ---- math ------------------------------------------------------------------
 
+_WHOLE_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_+-]*\s*\n?(.*?)\n?```$", re.DOTALL)
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_UNDERSCORE_BOLD_RE = re.compile(r"__(.+?)__", re.DOTALL)
+_FRAC_RE = re.compile(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}")
+_SQRT_RE = re.compile(r"\\sqrt\s*\{([^{}]*)\}")
+_TRAILING_PUNCT_RE = re.compile(r"[.;,]+$")
+_LATEX_WRAP_CMDS = ("boxed", "fbox", "text", "mathrm", "mathbf", "mathit")
+
+
+def _matching_brace(text: str, open_idx: int) -> Optional[int]:
+    """Index of the `}` closing the `{` at open_idx (brace-balanced), or None."""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def extract_boxed(text: str) -> Optional[str]:
+    """Payload of the last \\boxed{...} (brace-balanced, so \\boxed{\\frac{1}{2}} survives)."""
+    found: Optional[str] = None
+    for m in re.finditer(r"\\(?:boxed|fbox)\s*\{", text):
+        start = m.end() - 1
+        end = _matching_brace(text, start)
+        if end is not None:
+            found = text[start + 1 : end]
+    return found
+
+
+def _unwrap_latex_commands(text: str) -> str:
+    """\\boxed{..} / \\text{..} / \\mathbf{..} … wrapping the whole string -> the inner text."""
+    t = text.strip()
+    changed = True
+    while changed:
+        changed = False
+        for cmd in _LATEX_WRAP_CMDS:
+            prefix = "\\" + cmd
+            if not t.startswith(prefix):
+                continue
+            rest = t[len(prefix) :].lstrip()
+            if rest.startswith("{"):
+                end = _matching_brace(rest, 0)
+                if end == len(rest) - 1:
+                    t = rest[1:end].strip()
+                    changed = True
+                    break
+    return t
+
+
+def _strip_math_delims(text: str) -> str:
+    t = text.strip()
+    for left, right in (("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)"), ("$", "$")):
+        if t.startswith(left) and t.endswith(right) and len(t) >= len(left) + len(right) + 1:
+            return t[len(left) : len(t) - len(right)].strip()
+    return t
+
+
+def normalize_answer(text: str) -> str:
+    """Strip presentation-only wrapping before exact matching (markdown, fences, LaTeX, punctuation).
+
+    Removes: a code fence around the whole answer, inline backticks, `**bold**` / `__bold__` emphasis,
+    a wrapping `\\boxed{..}` / `\\text{..}` / `\\mathbf{..}` and `$..$` / `\\(..\\)` delimiters, LaTeX
+    spacing commands (`\\,`, `\\;`, `\\!`, `\\quad`, `\\left`/`\\right`), `\\frac{a}{b}` -> `((a)/(b))`,
+    `\\sqrt{a}` -> `sqrt(a)`,
+    and trailing `.` `;` `,` plus surrounding whitespace.  Only formatting goes; the value is untouched,
+    so a wrong answer stays wrong.
+    """
+    t = (text or "").strip()
+    m = _WHOLE_FENCE_RE.match(t)
+    if m:
+        t = m.group(1).strip()
+    t = t.replace("`", "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for pat in (_BOLD_RE, _UNDERSCORE_BOLD_RE):
+            new = pat.sub(lambda mm: mm.group(1), t)
+            if new != t:
+                t, changed = new, True
+        t = t.strip()
+        new = _unwrap_latex_commands(t)
+        if new != t:
+            t, changed = new, True
+        new = _strip_math_delims(t)
+        if new != t:
+            t, changed = new, True
+        new = _TRAILING_PUNCT_RE.sub("", t).strip()
+        if new != t:
+            t, changed = new, True
+    t = re.sub(r"\\(?:left|right)\b", "", t)
+    t = re.sub(r"\\(?:,|;|!|:|qquad|quad|\s)", "", t)
+    prev = None
+    while prev != t:  # nested \frac{a}{b} inside \frac
+        prev, t = t, _FRAC_RE.sub(lambda mm: f"(({mm.group(1)})/({mm.group(2)}))", t)
+    t = _SQRT_RE.sub(lambda mm: f"sqrt({mm.group(1)})", t)
+    t = re.sub(r"(?<=[0-9])\s+(?=sqrt\()", "*", t)  # 5\sqrt{2} -> 5*sqrt(2) for sympy
+    return t.strip().rstrip(".;, ").strip()
+
 
 def extract_math_answer(answer: str) -> str:
-    answer = (answer or "").strip()
-    boxed = re.findall(r"\\boxed\{([^{}]*)\}", answer)
-    if boxed:
-        cand = boxed[-1]
+    answer = normalize_answer(answer)
+    boxed = extract_boxed(answer)
+    if boxed is not None:
+        cand = boxed
     else:
         lines = [l.strip() for l in answer.splitlines() if l.strip()]
         cand = lines[-1] if lines else ""
         cand = re.sub(r"^(the\s+)?(final\s+)?answer\s*(is|:|=)?\s*", "", cand, flags=re.IGNORECASE)
-    cand = cand.strip().strip("$").strip().rstrip(".").strip()
-    return cand
+    return normalize_answer(cand)
 
 
 def _sympy_parse(text: str) -> Optional[sympy.Expr]:
@@ -133,8 +234,8 @@ def _sympy_parse(text: str) -> Optional[sympy.Expr]:
 
 
 def answers_equal(candidate: str, expected: str) -> bool:
-    c = candidate.strip()
-    e = expected.strip()
+    c = normalize_answer(candidate)
+    e = normalize_answer(expected)
     if c == e:
         return True
     ce = _sympy_parse(c)

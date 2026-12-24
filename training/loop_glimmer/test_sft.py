@@ -184,6 +184,52 @@ class MathVerifierTests(unittest.TestCase):
         self.assertIn("unknown verifier", r.detail)
 
 
+class MathNormalizerTests(unittest.TestCase):
+    def test_formatting_only_variants_pass(self):
+        spec = {"kind": "math_exact", "answer": "42"}
+        variants = [
+            "The answer is 42.",
+            "**The answer is 42**",
+            "**42**",
+            "`42`",
+            "```\n42\n```",
+            "```text\n42\n```",
+            "\\boxed{42}",
+            "$\\boxed{42}$",
+            "$$\n42\n$$",
+            "\\(\\boxed{42}\\)",
+            "**\\boxed{42}.**",
+            "\\boxed{\\text{42}}",
+            "The answer is \\boxed{42},",
+        ]
+        for text in variants:
+            self.assertTrue(V.verify(spec, text).ok, text)
+
+    def test_latex_frac_and_spacing(self):
+        spec = {"kind": "math_exact", "answer": "3/7"}
+        self.assertTrue(V.verify(spec, "So \\boxed{\\frac{6}{14}}").ok)
+        self.assertTrue(V.verify(spec, "The answer is **\\frac{3}{7}**.").ok)
+        self.assertTrue(V.verify({"kind": "math_exact", "answer": "5*sqrt(2)"}, "\\boxed{5 \\, \\sqrt{2}}").ok)
+
+    def test_formatting_only_normaliser_does_not_match_wrong_values(self):
+        spec = {"kind": "math_exact", "answer": "42"}
+        for text in [
+            "**41**",
+            "\\boxed{41}",
+            "```\n43\n```",
+            "**42** is wrong, it is 41",
+            "The answer is forty-two.",
+            "The answer is 4.2.",
+        ]:
+            self.assertFalse(V.verify(spec, text).ok, text)
+
+    def test_normalize_answer_keeps_math_syntax(self):
+        self.assertEqual(V.normalize_answer("2**3"), "2**3")  # python power, not markdown
+        self.assertEqual(V.normalize_answer("**\\boxed{6/14}**."), "6/14")
+        self.assertEqual(V.normalize_answer("  \\boxed{\\frac{1}{2}}  "), "((1)/(2))")
+        self.assertEqual(V.normalize_answer(""), "")
+
+
 class LogicVerifierTests(unittest.TestCase):
     def test_zebra_unique_solver(self):
         puzzle = {
@@ -575,6 +621,116 @@ class SamplerTests(unittest.TestCase):
         self.assertEqual(c.stats["errors"], 1)
 
 
+    def _n1_only_transport(self):
+        """Stub for a server that 400s n>1 like :8011; n=1 requests answer one sample each."""
+        calls = []
+
+        def transport(url, payload, timeout):
+            calls.append(payload)
+            if payload.get("n", 1) != 1:
+                return 400, {"error": {"message": "n: only 1 choice per request, not 4"}}
+            i = sum(1 for p in calls if p.get("n") == 1)
+            return 200, {
+                "choices": [{"message": {"content": f"<think>r{i}</think>\nans{i}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 10 + i},
+            }
+
+        return transport, calls
+
+    def test_n_gt1_400_falls_back_to_n1_sequential(self):
+        transport, calls = self._n1_only_transport()
+        c = S.SamplerClient(k=4, transport=transport, seed=100)
+        samples = c.sample("What is 6*7?")
+        self.assertEqual([s.index for s in samples], [0, 1, 2, 3])
+        self.assertEqual([s.answer for s in samples], ["ans1", "ans2", "ans3", "ans4"])
+        self.assertEqual([s.reasoning for s in samples], ["r1", "r2", "r3", "r4"])
+        self.assertEqual([s.tokens for s in samples], [11, 12, 13, 14])  # per-request usage
+        self.assertEqual([p["n"] for p in calls], [4, 1, 1, 1, 1])
+        self.assertEqual([p.get("seed") for p in calls], [100, 100, 101, 102, 103])
+        self.assertEqual(c.stats["requests"], 5)  # the rejected n=4 attempt + the 4 n=1 requests
+        self.assertEqual(c.stats["samples"], 4)  # one count per logical sample
+        self.assertEqual(c.stats["errors"], 0)  # recovered 400 is not an error
+        self.assertEqual(c.stats["fallback_n1"], 1)
+        self.assertEqual(c.stats["completion_tokens"], 11 + 12 + 13 + 14)
+
+    def test_sequential_fallback_remembered(self):
+        transport, calls = self._n1_only_transport()
+        c = S.SamplerClient(k=4, transport=transport)
+        c.sample("first prompt")
+        self.assertEqual([p["n"] for p in calls], [4, 1, 1, 1, 1])
+        samples = c.sample("second prompt")
+        self.assertEqual([p["n"] for p in calls[5:]], [1, 1, 1, 1])  # no second n=4 probe
+        self.assertEqual(len(samples), 4)
+        self.assertEqual(samples[0].answer, "ans5")
+        self.assertEqual(c.stats["requests"], 9)
+        self.assertEqual(c.stats["samples"], 8)
+        self.assertEqual(c.stats["fallback_n1"], 1)  # counted once per switch, not per request
+
+    def test_fallback_midway_error_raises(self):
+        calls = []
+
+        def transport(url, payload, timeout):
+            calls.append(payload)
+            if payload.get("n", 1) != 1:
+                return 400, {"error": {"message": "n: only 1 choice per request, not 4"}}
+            if sum(1 for p in calls if p.get("n") == 1) == 3:
+                return 500, {"error": "boom"}
+            return 200, {"choices": [{"message": {"content": "ok"}}]}
+
+        c = S.SamplerClient(k=4, transport=transport)
+        with self.assertRaises(S.SamplerError):
+            c.sample("hi")
+        self.assertEqual(c.stats["requests"], 4)
+        self.assertEqual(c.stats["samples"], 0)
+        self.assertEqual(c.stats["errors"], 1)
+
+    def test_other_400_still_raises(self):
+        c = S.SamplerClient(k=4, transport=lambda u, p, t: (400, {"error": "bad request"}))
+        with self.assertRaises(S.SamplerError):
+            c.sample("hi")
+        self.assertEqual(c.stats["errors"], 1)
+        self.assertEqual(c.stats["samples"], 0)
+        self.assertEqual(c.stats["fallback_n1"], 0)
+
+    def test_reasoning_content_builds_full_teacher_trace(self):
+        def transport(url, payload, timeout):
+            return 200, {
+                "choices": [
+                    {"message": {"content": "42", "reasoning_content": "6*7 = 42"}, "finish_reason": "stop"}
+                ],
+                "usage": {"completion_tokens": 9},
+            }
+
+        c = S.SamplerClient(k=4, transport=transport)
+        s = c.sample("What is 6*7?")[0]
+        self.assertEqual(s.text, "<think>6*7 = 42</think>\n42")
+        self.assertEqual(s.reasoning, "6*7 = 42")
+        self.assertEqual(s.answer, "42")
+        self.assertEqual(s.tokens, 9)
+
+    def test_fallback_wraps_reasoning_content(self):
+        seen = []
+
+        def transport(url, payload, timeout):
+            if payload.get("n", 1) != 1:
+                return 400, {"error": {"message": "n: only 1 choice per request, not 4"}}
+            seen.append(payload)
+            i = len(seen)
+            return 200, {
+                "choices": [
+                    {"message": {"content": f"ans{i}", "reasoning_content": f"why {i}"}, "finish_reason": "stop"}
+                ]
+            }
+
+        c = S.SamplerClient(k=4, transport=transport)
+        samples = c.sample("q")
+        self.assertEqual(len(samples), 4)
+        for i, s in enumerate(samples):
+            self.assertEqual(s.reasoning, f"why {i + 1}")
+            self.assertEqual(s.answer, f"ans{i + 1}")
+            self.assertEqual(s.text, f"<think>why {i + 1}</think>\nans{i + 1}")
+
+
 # ---- build -----------------------------------------------------------------
 
 
@@ -740,6 +896,56 @@ class BuildTests(unittest.TestCase):
             self.assertIsNotNone(summary["aborted"])
             self.assertEqual(summary["items_written"], 0)
             self.assertTrue((out / "run_summary.json").exists())
+
+    def test_verifier_stats_count_raw_samples(self):
+        tasks = P.sample_tasks(4, seed=0)
+        math_task = next(t for t in tasks if t.verify["kind"] == "math_exact")
+        answers = {t.prompt: correct_answer_for(t) for t in tasks}
+        answers[math_task.prompt] = "The answer is 999999."
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stats"
+            sampler, _ = make_sampler(answers, k=4)
+            teacher, _ = make_teacher([{"verdict": "accept", "issues": []}])
+            summary = B.run_build(self._cfg(out, n=4), sampler=sampler, teacher=teacher)
+            vs = summary["verifier_stats"]
+            self.assertEqual(vs["raw_samples"], 16)  # 4 tasks x k=4 raw samples, one count per verify() call
+            self.assertEqual(vs["raw_passed"], 12)
+            self.assertEqual(vs["raw_failed"], 4)
+            self.assertAlmostEqual(vs["raw_pass_rate"], 0.75)
+            self.assertEqual(vs["by_verifier"]["math_exact"], {"n": 4, "passed": 0})
+            self.assertEqual(sum(v["n"] for v in vs["by_verifier"].values()), 16)
+            self.assertEqual(sum(v["passed"] for v in vs["by_verifier"].values()), 12)
+            on_disk = json.loads((out / "run_summary.json").read_text())
+            self.assertEqual(on_disk["verifier_stats"], vs)
+            self.assertEqual(on_disk["sampler_stats"]["samples"], 16)
+
+    def test_verifier_stats_exclude_teacher_fix_reverify(self):
+        tasks = P.sample_tasks(4, seed=0)
+        math_task = next(t for t in tasks if t.verify["kind"] == "math_exact")
+        right = math_task.verify["answer"]
+        answers = {t.prompt: correct_answer_for(t) for t in tasks}
+        answers[math_task.prompt] = "The answer is 999999."
+
+        def judge(payload):
+            if "999999" in payload["messages"][1]["content"]:
+                return {
+                    "verdict": "fix",
+                    "issues": ["wrong arithmetic"],
+                    "corrected_reasoning": "redo the sum",
+                    "corrected_answer": f"The answer is {right}.",
+                }
+            return {"verdict": "accept", "issues": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "fixstats"
+            sampler, _ = make_sampler(answers, k=4)
+            teacher, _ = make_teacher([judge])
+            summary = B.run_build(self._cfg(out, n=4), sampler=sampler, teacher=teacher)
+            vs = summary["verifier_stats"]
+            self.assertEqual(vs["raw_samples"], 16)
+            self.assertEqual(vs["raw_passed"], 12)
+            self.assertEqual(vs["raw_failed"], 4)
+            self.assertEqual(summary["origins"][B.ORIGIN_CORRECTED], 4)
 
     def test_cli_dry_run(self):
         import contextlib

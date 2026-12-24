@@ -140,6 +140,8 @@ def process_task(
         "items": [],
         "dropped": [],
         "teacher_calls": 0,
+        # raw-sample verifier outcome, counted once per sample verify() call (teacher-fix re-verifies excluded)
+        "raw_verifier": {"n": 0, "passed": 0, "by_verifier": {}},
     }
     if dedup.is_contaminated(task.prompt):
         out["dropped"].append({"stage": "prompt_dedup", "reason": "task prompt contaminated"})
@@ -152,6 +154,13 @@ def process_task(
     for sample in samples:
         vr = verify(task.verify, sample.answer, sample.reasoning)
         vr_dict = vr.as_dict()
+        raw = out["raw_verifier"]
+        by_kind = raw["by_verifier"].setdefault(vr.verifier, {"n": 0, "passed": 0})
+        raw["n"] += 1
+        by_kind["n"] += 1
+        if vr.ok:
+            raw["passed"] += 1
+            by_kind["passed"] += 1
         try:
             tv = teacher.verdict(
                 task=task.task,
@@ -272,6 +281,13 @@ def run_build(
         "dropped": 0,
         "teacher_calls": 0,
         "origins": {ORIGIN_GLUMMER: 0, ORIGIN_CORRECTED: 0},
+        "verifier_stats": {
+            "raw_samples": 0,
+            "raw_passed": 0,
+            "raw_failed": 0,
+            "raw_pass_rate": None,
+            "by_verifier": {},
+        },
         "aborted": None,
     }
 
@@ -348,10 +364,20 @@ def run_build(
     all_items: List[Dict[str, Any]] = []
     n_dropped = 0
     n_teacher_calls = 0
+    raw_n = 0
+    raw_passed = 0
+    raw_by: Dict[str, Dict[str, int]] = {}
     for r in results:
         all_items.extend(r["items"])
         n_dropped += len(r["dropped"])
         n_teacher_calls += r["teacher_calls"]
+        raw = r["raw_verifier"]
+        raw_n += raw["n"]
+        raw_passed += raw["passed"]
+        for kind, c in raw["by_verifier"].items():
+            agg = raw_by.setdefault(kind, {"n": 0, "passed": 0})
+            agg["n"] += c["n"]
+            agg["passed"] += c["passed"]
     if results:
         rejected = sum(1 for r in results if any(d["stage"] == "prompt_dedup" for d in r["dropped"]))
         dedup_report["pre_gate"]["n_rejected"] = rejected
@@ -374,6 +400,14 @@ def run_build(
             "errors": errors,
             "teacher": teacher.meta(),
             "sampler": sampler_identity,
+            "sampler_stats": dict(sampler.stats),
+            "verifier_stats": {
+                "raw_samples": raw_n,
+                "raw_passed": raw_passed,
+                "raw_failed": raw_n - raw_passed,
+                "raw_pass_rate": round(raw_passed / raw_n, 4) if raw_n else None,
+                "by_verifier": {k: raw_by[k] for k in sorted(raw_by)},
+            },
             "dedup_posthoc": dedup_report["posthoc"],
         }
     )
