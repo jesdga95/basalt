@@ -24,12 +24,25 @@ namespace peer_share_detail {
 // The main card quantizes a layer's activations this many rows at a time into its own memory and its copy engine moves
 // them to the peer or host: a kernel writing to mapped host memory would hold the main card's SMs for the whole transfer.
 constexpr int64_t kQuantRows = 2048;
-// Free device memory left untouched on the second card when allocating an on-demand FP32 reduction accumulator.
+// Free device memory left untouched on the second card above peer_reserve_bytes when allocating d_acc.
 constexpr uint64_t kReduceHeadroom = 32ull << 20;
-// Free device memory left untouched on the second card when expanding on-demand staging buffers for smaller chunks.
+// Free device memory left untouched on the second card above peer_reserve_bytes when expanding optional staging
+// (covers lazy MMQ stream-k fixup pool allocations and CUDA allocator slab rounding).
 constexpr uint64_t kExtraStageHeadroom = 48ull << 20;
 // Cap on total RAM experts pre-staged across dynamic staging buffers (enough to hide pre-route attention).
 constexpr int kMaxDynamicStageExperts = 36;
+
+inline size_t reduce_keep_bytes(const PeerShare::Dims& d) {
+    return d.peer_reserve_bytes + (size_t) kReduceHeadroom;
+}
+
+inline size_t extra_stage_keep_bytes(const PeerShare::Dims& d) {
+    return d.peer_reserve_bytes + (size_t) kExtraStageHeadroom;
+}
+
+inline size_t malloc_bytes_or_zero(size_t b) {
+    return b > 0 ? (size_t) core::cuda_malloc_bytes(b) : 0;
+}
 
 inline int64_t max_launches(const PeerShare::Dims& d) {
     // a launch closes at its rows, at its experts, or splits an expert: at most one launch more per expert
@@ -38,8 +51,11 @@ inline int64_t max_launches(const PeerShare::Dims& d) {
 }
 
 inline size_t launch_scratch_bytes(const PeerShare::Dims& d, int64_t rows) {
-    return mmq::q8_bytes(rows, d.n_embd) + (size_t) rows * (size_t) d.n_embd * 4 +
-           (size_t) rows * (size_t) d.n_ff * 2 * 4 + mmq::q8_bytes(rows, d.n_ff);
+    if (rows <= 0) return 0;
+    return (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_embd)) +
+           (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_embd * 4) +
+           (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_ff * 2 * 4) +
+           (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_ff));
 }
 
 inline int64_t target_launch_rows(const PeerShare::Dims& d, int n_tokens) {
@@ -187,7 +203,8 @@ struct PeerShare::Impl {
     int active_stage_bufs() const { return stage_count; }
     size_t extra_stage_bytes() const {
         const size_t extra = stage_count > d.stage_bufs ? (size_t) (stage_count - d.stage_bufs) : 0;
-        return extra * (d.group_bytes + (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*));
+        const size_t wp_b = (size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*);
+        return extra * ((size_t) core::cuda_malloc_bytes(d.group_bytes) + (size_t) core::cuda_malloc_bytes(wp_b));
     }
 
     // peer_share.cpp
