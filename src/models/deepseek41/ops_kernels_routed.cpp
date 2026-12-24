@@ -1,7 +1,27 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
 namespace basalt::models::deepseek41 {
+
+// lab: LAB_TRACE names a file; every layer of every decode window appends {layer, rows, k, width or 0} int32, the ids int32 and, with LAB_TRACE_X set,
+// the experts' input rows as fp16
+static void lab_trace(int il, int rows, int k, int width, const int32_t* ids, const float* x) {
+    static std::FILE* f = [] { const char* p = std::getenv("LAB_TRACE"); std::FILE* o = p != nullptr ? std::fopen(p, "wb") : nullptr; if (o != nullptr) std::setvbuf(o, nullptr, _IOFBF, 1 << 24); return o; }();
+    static const bool with_x = std::getenv("LAB_TRACE_X") != nullptr;
+    if (f == nullptr) return;
+    const int32_t head[4] = {il, rows, k, with_x ? width : 0};
+    std::fwrite(head, sizeof head, 1, f);
+    std::fwrite(ids, 4, (size_t) rows * k, f);
+    if (!with_x) return;
+    static std::vector<_Float16> h;
+    h.resize((size_t) rows * width);
+    for (size_t i = 0; i < h.size(); ++i) h[i] = (_Float16) x[i];
+    std::fwrite(h.data(), 2, h.size(), f);
+}
 
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
@@ -36,6 +56,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         armed.peer = peer;
     }
     await_ids(st, T * K);
+    lab_trace(il, T, K, n, h_ids_, h_x_);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -375,6 +396,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
+    lab_trace(il, 1, K, g_.n_embd, h_ids_, h_x_);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
