@@ -132,7 +132,7 @@ its first token in 70 to 120 ms (the region's copy, the encoder and the prompt).
 
 - **Video:** sampled to at most 32 frames (uniform floor-spaced indices) and encoded with the vision tower at up to 70 cells
   per frame (`max_soft_tokens=70`), interleaved with `mm:ss` timestamps (`<|video|>` placeholders wrapped in `<|image>...<image|>`).
-- **Audio (E4B):** accepts OpenAI `input_audio` parts (WAV, FLAC, MP3, OGG and container streams via FFmpeg), splits clips at
+- **Audio (E4B):** accepts OpenAI `input_audio` parts (WAV directly; FLAC, MP3, OGG and container streams via FFmpeg), splits clips at
   30 s boundaries into `<|audio>` + `<|audio|>` runs + `<audio|>` (up to 750 tokens per chunk; 600 s a clip at most; needs
   `--vision`), and streams its 12 Conformer
   layers from page-locked RAM through a borrowed device region (~204 MiB) so it keeps no VRAM at rest.

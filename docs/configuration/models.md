@@ -118,7 +118,7 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   its `model`): the Console's Requests table shows one Running row per generating model and a Model column.
 - `POST /sleep` and `POST /wake` with `{}` take and return every loaded model's cards at once. With `{"model": NAME}` they
   sleep or wake that model alone, as `idle-sleep` does: its next request wakes it and the others keep serving (see
-  [running](../running.md#one-model-post-sleep-and-post-wake-with-model-name)). `POST /v1/vram` applies the reserve to every
+  [running](../running/sleep.md#one-model-post-sleep-and-post-wake-with-model-name)). `POST /v1/vram` applies the reserve to every
   loaded model; its answer is the model used last's, with each loaded model's in `models`.
 - `idle-sleep` and `idle-unload` apply to each model on its own. `POST /v1/unload` ends the model it names and keeps the others.
 
