@@ -192,6 +192,9 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> et = slurp(dir + "/exp_tok.npy"), ec = slurp(dir + "/exp_conf.npy");
     if (et.size() < 136 || et.size() > 128 + (size_t) d.max_drafts() * 8 || ec.size() != et.size()) return 1;
     const int n = (int) (et.size() - 128) / 8;
+    std::vector<int64_t> expected(n);
+    std::memcpy(expected.data(), et.data() + 128, n * sizeof(int64_t));
+    for (auto id : expected) if (id < 0 || id >= d.vocab) return 1;
     std::vector<float> ez((size_t) d.query_rows(n) * E);
     {
         const std::vector<uint8_t> b = slurp(dir + "/exp_z.f32");
@@ -217,7 +220,12 @@ int main(int argc, char** argv) {
     }
     DflyRunner::Env env;
     env.w = &w;
+    int reference_slot = -1;
     env.embed = [&](int32_t t, float* o) {
+        if (reference_slot >= 0) {
+            if (reference_slot >= n - 1) return false;
+            t = (int32_t) expected[reference_slot++];
+        }
         if (t < 0 || t >= d.vocab) return false;
         const std::vector<uint8_t> raw = read_at(embed.path, ew.offset + (uint64_t) t * E * 2, (uint64_t) E * 2);
         if (raw.empty()) return false;
@@ -238,6 +246,7 @@ int main(int argc, char** argv) {
         float conf[8];
         int made = 0;
         if (!run->finish(tok, conf, made, st, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        if (made != n) return 1;
         const auto t2 = std::chrono::steady_clock::now();
         if (rep < 2) continue;
         std::printf("block %.2f ms (enqueue), heads %.2f ms\n", std::chrono::duration<double, std::milli>(t1 - t0).count(),
@@ -259,13 +268,31 @@ int main(int argc, char** argv) {
                 std::printf("z row %d: relative rms error %.3e, max abs %.3e\n", r, std::sqrt(num / den), mx);
         }
         for (int j = 0; j < n; ++j) {
-            const int64_t want = ((const int64_t*) (et.data() + 128))[j];
+            const int64_t want = expected[j];
             const double wc = ((const double*) (ec.data() + 128))[j];
             if (!std::isfinite(conf[j]) || !std::isfinite(wc)) return 1;
             std::printf("draft %d: token %d (reference %lld) confidence %.4f (reference %.4f)%s\n", j, tok[j], (long long) want, conf[j], wc,
                         tok[j] == want ? "" : "  DIFFERS");
             bad += tok[j] != want;
         }
+    }
+    // One wrong pick changes the next correction's embedding. Replay with the reference history to
+    // separate local disagreements from cascades, keeping the original greedy failure.
+    if (bad && d.lc_rank && n > 1) {
+        int32_t tok[kDflyMaxDrafts];
+        float conf[kDflyMaxDrafts];
+        int made = 0;
+        if (!run->begin(anchor, T, n, *tap, 0, caches.data(), st, err)) return 1;
+        reference_slot = 0;  // begin supplied the anchor. finish reads one previous embedding per later slot.
+        if (!run->finish(tok, conf, made, st, err) || made != n || reference_slot != n - 1) return 1;
+        int mismatches = 0;
+        for (int j = 0; j < n; ++j) {
+            if (tok[j] != expected[j]) {
+                std::printf("reference history slot %d: token %d (reference %lld)\n", j, tok[j], (long long) expected[j]);
+                ++mismatches;
+            }
+        }
+        std::printf("mismatches in %d slots: greedy %d, reference history %d\n", n, bad, mismatches);
     }
     return bad ? 1 : 0;
 }
