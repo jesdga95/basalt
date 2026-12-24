@@ -48,6 +48,9 @@ void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 
 struct LoadItem {
+    // Host file reads sharing a completion run it once on the worker landing their last piece.
+    // Distinct groups can finish concurrently. The callback must not throw.
+    using Completion = std::shared_ptr<const std::function<void()>>;
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes
 
     int file = 0;                    ///< LoadPlan::file()
@@ -61,7 +64,8 @@ struct LoadItem {
     Conv conv = Conv::Copy;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
-                                     ///< the plan), instead of its destination's: `n-gram table`
+                                      ///< the plan), instead of its destination's: `n-gram table`
+    Completion ready{};
 };
 
 /// An ordered list of items over a set of files.
@@ -155,8 +159,8 @@ inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
 bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
                      uint64_t available_bytes, uint64_t cgroup_limit_bytes);
 
-/// Live host-memory check using `platform::host_available_memory()`. Optionally writes `hm.available` to
-/// `available_bytes_out`.
+/// Live host-memory check using `platform::host_available_memory()`: the file pages against the free RAM alone, since
+/// they take no commit charge. Optionally writes that free RAM to `available_bytes_out`.
 bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes = 0,
                             uint64_t* available_bytes_out = nullptr);
 

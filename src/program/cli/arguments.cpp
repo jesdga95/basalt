@@ -54,6 +54,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;
+    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;
     case Flag::diag_logits: o.diag_logits = text; break;
@@ -138,6 +139,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                           : text == "ban-latin" ? CommonOptions::ScriptFilter::ban_latin
                                                 : CommonOptions::ScriptFilter::off;
         break;
+    case Flag::adapter: {
+        std::string why;
+        if (!basalt::adapter::parse(text, o.adapters, why)) { basalt::log::error("basalt", "--adapter %s: %s", text.c_str(), why.c_str()); return 2; }
+        break;
+    }
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {
         const std::string value = args.next(row.name);
@@ -209,9 +215,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
+    case Flag::prompt_cache_every: o.prompt_cache_every = v.number; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
+    case Flag::conversation_cache_page_lock: o.conversation_cache_page_lock = text == "on"; break;
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
@@ -282,7 +290,25 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     }
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
-    case Flag::kv_resident: o.kv_resident = v.number; break;
+    case Flag::kv_resident: {
+        const std::string val = args.next(row.name);
+        if (val == "host") {
+            o.kv_resident = 0;
+            o.kv_host_vmm = true;
+            break;
+        }
+        int64_t n = -1;
+        const char* const b = val.data();
+        const char* const e = b + val.size();
+        const auto [ptr, ec] = std::from_chars(b, e, n);
+        if (val.empty() || ec != std::errc{} || ptr != e || n < 0) {
+            basalt::log::error("basalt", "--kv-resident needs a nonnegative integer or 'host' (got '%s')", val.c_str());
+            return 2;
+        }
+        o.kv_resident = n;
+        o.kv_host_vmm = false;
+        break;
+    }
     case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
@@ -354,6 +380,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)
         o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
+    if (adapter != nullptr && o.kv_host_vmm && !adapter->kv_resident_host()) {
+        basalt::log::error("basalt", "%s", basalt::core::refuse_settings(
+            std::string("--kv-resident host is not supported by ") + adapter->arch()).c_str());
+        return 2;
+    }
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {

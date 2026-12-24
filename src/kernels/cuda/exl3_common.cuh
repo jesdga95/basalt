@@ -26,7 +26,7 @@ constexpr int kHad = cpu::kExl3Had;
 
 // The two fp16 weights of a PAIR1 codeword, low half first, scaled by 4096.0h (0x6c00) into normal fp16 range so
 // HMMA never hits FP16 subnormal inputs (e == 0 happens on ~25% of halves before scaling).
-// All 21 PAIR1 rates have rot in {3, 19}; pre-swapping mask1's 16-bit halves for rot == 19 collapses all rates to
+// All 25 PAIR1 rates have rot in {3, 19}; pre-swapping mask1's 16-bit halves for rot == 19 collapses all rates to
 // an immediate rot = 3 because __hadd2(lo, hi) is commutative in the two halves.
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
@@ -45,11 +45,16 @@ __device__ __forceinline__ uint32_t pair_bits(uint32_t cw, uint32_t mult, uint32
     return pair_bits_rot3(cw, mult, mask0, m1);
 }
 
-// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64).
+// PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64), with
+// n = 16, 18, 20, 22 prepended reusing the n24/n26 row.
 struct PairRow {
     uint32_t mult, rot, mask0, mask1;
 };
-constexpr PairRow kPairRows[21] = {
+constexpr PairRow kPairRows[25] = {
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n16
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n18
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n20
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n22
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n24
     {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},   // n26
     {0x7AA2BE15u, 3, 0x8ED78C13u, 0x8ECE8C03u},   // n28
@@ -72,7 +77,7 @@ constexpr PairRow kPairRows[21] = {
     {0xE2C7FC0Du, 19, 0x8F408FA0, 0x8F118FC9u},   // n62
     {0xE2C7FC0Du, 19, 0x8F408FA0, 0x8F118FC9u},   // n64
 };
-__host__ __device__ constexpr PairRow pair_row(int n) { return kPairRows[(n - 24) / 2]; }
+__host__ __device__ constexpr PairRow pair_row(int n) { return kPairRows[(n - cpu::kStqPairMinN) / 2]; }
 __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
     return p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
 }
@@ -119,103 +124,234 @@ __device__ __forceinline__ uint32_t window32(const uint32_t* __restrict__ tile, 
 }
 
 // The states of steps 8 lane .. 8 lane + 7.  Step 8 lane is even, so the steps' ends relative to the first are the
-// same for every lane.  Eight states span 16 bits more than seven steps: one 32-bit window up to 2 bits per weight,
-// two up to 5, two 64-bit windows above.
-template<int K2, int N = 0>
+// same for every lane.  W is the codeword window width (16 for W16 / EXL3, 18 for PAIR1 W18); eight states span
+// 16 bits more than seven steps: one 32-bit window up to 2 bits per weight for W16 (and none for W18 at rates >= 44,
+// where the odd-step pairs fit in two 32-bit windows), two 64-bit windows otherwise.
+template<int K2, int N = 0, int W = 16>
 __device__ __forceinline__ void states8(const uint32_t* __restrict__ tile, int lane, uint32_t (&st)[8]) {
+    constexpr uint32_t kMask = (1u << W) - 1u;
     const int e0 = step_end_of<K2, N>(8 * lane - 1);   // the bit before step 8 lane
     constexpr int kEnd[8] = {step_end_of<K2, N>(0), step_end_of<K2, N>(1), step_end_of<K2, N>(2), step_end_of<K2, N>(3),
                              step_end_of<K2, N>(4), step_end_of<K2, N>(5), step_end_of<K2, N>(6), step_end_of<K2, N>(7)};
     if constexpr (N > 0) {
-        // PAIR1 uses only the four odd steps 1, 3, 5, 7: one 32-bit window covers up to N = 40 (vs 34 for all 8).
-        if constexpr (kEnd[7] - kEnd[1] + 16 <= 32) {
+        // PAIR1 uses only the four odd steps 1, 3, 5, 7: one 32-bit window covers rates whose odd-step span plus the
+        // window fits; otherwise one 32-bit window per pair of odd steps.
+        if constexpr (kEnd[7] - kEnd[1] + W <= 32) {
             const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
 #pragma unroll
-            for (int i = 1; i < 8; i += 2) st[i] = (v >> (kEnd[7] - kEnd[i])) & 0xffffu;
-        } else {
+            for (int i = 1; i < 8; i += 2) st[i] = (v >> (kEnd[7] - kEnd[i])) & kMask;
+        } else if constexpr (N == 48 && W == 18) {
+            // Sushi OPT1: n48's two windows always fit in the same pair of adjacent words {hiB-1, hiB}: no third
+            // word load and no 64-bit double shift. Window A is a shift of the low word on lanes hiA == hiB - 1.
+            constexpr int TW = tile_words<K2, N>();
+            const int ea = e0 + kEnd[3], eb = e0 + kEnd[7];
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            const int m1 = hi1 == 0 ? TW - 1 : hi1 - 1;
+            const int s0 = ((hi0 + 1) << 5) - ea, s1 = ((hi1 + 1) << 5) - eb;
+            const uint32_t w_hi = __ldg(tile + hi1), w_lo = __ldg(tile + m1);
+            const uint32_t v0 = hi1 == hi0 ? __funnelshift_r(w_hi, w_lo, s0) : (w_lo >> s0);
+            const uint32_t v1 = __funnelshift_r(w_hi, w_lo, s1);
+            st[1] = (v0 >> (kEnd[3] - kEnd[1])) & kMask;
+            st[3] = v0 & kMask;
+            st[5] = (v1 >> (kEnd[7] - kEnd[5])) & kMask;
+            st[7] = v1 & kMask;
+        } else if constexpr (N > 0 && W == 18 && kEnd[3] - kEnd[1] + W <= 32 && kEnd[7] - kEnd[5] + W <= 32) {
+            // PAIR1 KIND=2: both windows are pure 32-bit funnels; the second window starts in the same or the next
+            // word, so read two words and only a third when hi1 == hi0 + 1.
+            constexpr int TW = tile_words<K2, N>();
+            const int ea = e0 + kEnd[3], eb = e0 + kEnd[7];
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            const int m0 = hi0 == 0 ? TW - 1 : hi0 - 1;
+            const int s0 = ((hi0 + 1) << 5) - ea, s1 = ((hi1 + 1) << 5) - eb;
+            const uint32_t w0 = __ldg(tile + hi0), w1 = __ldg(tile + m0);
+            const uint32_t v0 = __funnelshift_r(w0, w1, s0);
+            uint32_t v1;
+            if (hi1 == hi0) {
+                v1 = __funnelshift_r(w0, w1, s1);
+            } else {
+                const uint32_t w2 = __ldg(tile + hi1);
+                v1 = __funnelshift_r(w2, w0, s1);
+            }
+            st[1] = (v0 >> (kEnd[3] - kEnd[1])) & kMask;
+            st[3] = v0 & kMask;
+            st[5] = (v1 >> (kEnd[7] - kEnd[5])) & kMask;
+            st[7] = v1 & kMask;
+        } else if constexpr (kEnd[3] - kEnd[1] + W <= 32 && kEnd[7] - kEnd[5] + W <= 32) {
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
                 const uint32_t v = window32<K2, N>(tile, e0 + kEnd[4 * g + 3]);
-                st[4 * g + 1] = (v >> (kEnd[4 * g + 3] - kEnd[4 * g + 1])) & 0xffffu;
-                st[4 * g + 3] = v & 0xffffu;
+                st[4 * g + 1] = (v >> (kEnd[4 * g + 3] - kEnd[4 * g + 1])) & kMask;
+                st[4 * g + 3] = v & kMask;
+            }
+        } else {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint64_t v = window<K2, N>(tile, e0 + kEnd[4 * g + 3]);
+                st[4 * g + 1] = (uint32_t) (v >> (kEnd[4 * g + 3] - kEnd[4 * g + 1])) & kMask;
+                st[4 * g + 3] = (uint32_t) v & kMask;
             }
         }
-    } else if constexpr (kEnd[7] - kEnd[0] + 16 <= 32) {
+    } else if constexpr (kEnd[7] - kEnd[0] + W <= 32) {
         const uint32_t v = window32<K2, N>(tile, e0 + kEnd[7]);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) st[i] = (v >> (kEnd[7] - kEnd[i])) & 0xffffu;
-    } else if constexpr (kEnd[3] - kEnd[0] + 16 <= 32 && kEnd[7] - kEnd[4] + 16 <= 32) {
+        for (int i = 0; i < 8; ++i) st[i] = (v >> (kEnd[7] - kEnd[i])) & kMask;
+    } else if constexpr (kEnd[3] - kEnd[0] + W <= 32 && kEnd[7] - kEnd[4] + W <= 32) {
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
             const uint32_t v = window32<K2, N>(tile, e0 + kEnd[4 * g + 3]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) st[4 * g + i] = (v >> (kEnd[4 * g + 3] - kEnd[4 * g + i])) & 0xffffu;
+            for (int i = 0; i < 4; ++i) st[4 * g + i] = (v >> (kEnd[4 * g + 3] - kEnd[4 * g + i])) & kMask;
         }
     } else {
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
             const uint64_t v = window<K2, N>(tile, e0 + kEnd[4 * g + 3]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) st[4 * g + i] = (uint32_t) (v >> (kEnd[4 * g + 3] - kEnd[4 * g + i])) & 0xffffu;
+            for (int i = 0; i < 4; ++i) st[4 * g + i] = (uint32_t) (v >> (kEnd[4 * g + 3] - kEnd[4 * g + i])) & kMask;
         }
     }
 }
 
 // states8's reads, split in two so a tile's words can be loaded ahead of the arithmetic: the tile words that
 // hold lane `lane`'s eight states, and the shifts that take them out (the same windows as states8).
-template<int K2, int N = 0>
+template<int K2, int N = 0, int W = 16>
 struct LaneWin {
-    static constexpr int W = tile_words<K2, N>();
+    static constexpr int TW = tile_words<K2, N>();
+    static constexpr uint32_t kMask = (1u << W) - 1u;
     static constexpr int first_step = N > 0 ? 1 : 0;
-    static constexpr int kind = step_end_of<K2, N>(7) - step_end_of<K2, N>(first_step) + 16 <= 32 ? 1
-                              : (step_end_of<K2, N>(3) - step_end_of<K2, N>(first_step) + 16 <= 32 &&
-                                 step_end_of<K2, N>(7) - step_end_of<K2, N>(4 + first_step) + 16 <= 32) ? 2 : 3;
-    static constexpr int NW = kind == 1 ? 2 : kind == 2 ? 4 : 6;   // words a lane reads per tile
+    static constexpr int kind = step_end_of<K2, N>(7) - step_end_of<K2, N>(first_step) + W <= 32 ? 1
+                              : (step_end_of<K2, N>(3) - step_end_of<K2, N>(first_step) + W <= 32 &&
+                                 step_end_of<K2, N>(7) - step_end_of<K2, N>(4 + first_step) + W <= 32) ? 2 : 3;
+    // PAIR1 KIND=2 windows always start in the same or the next 32-bit word (hi1 - hi0 in {0, 1}), so a lane reads
+    // at most three distinct words (two when both windows share the same hi word). N=48 and N=64 W18 are the
+    // two-word cases (Sushi OPT1/OPT2 adapted to the CUDA lane layout).
+    static constexpr bool kPairDedup = N > 0 && kind == 2 && W == 18;
+    static constexpr bool kPair64 = kPairDedup && N == 64 && W == 18;
+    static constexpr bool kPair48 = kPairDedup && N == 48 && W == 18;
+    static constexpr int NW = kind == 1 ? 2 : (kPair64 || kPair48) ? 2 : kPairDedup ? 3 : (kind == 2 ? 4 : 6);
     int idx[NW];
     int sh[2];
+    bool same = false;
     __device__ __forceinline__ explicit LaneWin(int lane) {
-        const int e0 = step_end_of<K2, N>(8 * lane - 1);
+        if constexpr (kPair64) {
+            idx[0] = lane;
+            idx[1] = (lane + 31) & 31;
+            sh[0] = 16;
+            sh[1] = 0;
+            same = true;
+        } else if constexpr (kPair48) {
+            const int e0 = step_end_of<K2, N>(8 * lane - 1);
+            const int ea = e0 + step_end_of<K2, N>(3), eb = e0 + step_end_of<K2, N>(7);
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            idx[0] = hi1;
+            idx[1] = hi1 == 0 ? TW - 1 : hi1 - 1;
+            sh[0] = ((hi0 + 1) << 5) - ea;
+            sh[1] = ((hi1 + 1) << 5) - eb;
+            same = hi1 == hi0;
+        } else if constexpr (kPairDedup) {
+            const int e0 = step_end_of<K2, N>(8 * lane - 1);
+            const int ea = e0 + step_end_of<K2, N>(3), eb = e0 + step_end_of<K2, N>(7);
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            idx[0] = hi0;
+            idx[1] = hi0 == 0 ? TW - 1 : hi0 - 1;
+            idx[2] = hi1;
+            sh[0] = ((hi0 + 1) << 5) - ea;
+            sh[1] = ((hi1 + 1) << 5) - eb;
+            same = hi1 == hi0;
+        } else {
+            const int e0 = step_end_of<K2, N>(8 * lane - 1);
 #pragma unroll
-        for (int g = 0; g < (kind == 1 ? 1 : 2); ++g) {
-            const int e = e0 + (kind == 1 ? step_end_of<K2, N>(7) : step_end_of<K2, N>(4 * g + 3));
-            const int hi = (e - 1) >> 5, m1 = hi == 0 ? W - 1 : hi - 1;
-            sh[g] = ((hi + 1) << 5) - e;
-            if constexpr (kind == 3) {
-                idx[3 * g] = hi;
-                idx[3 * g + 1] = m1;
-                idx[3 * g + 2] = m1 == 0 ? W - 1 : m1 - 1;
-            } else {
-                idx[2 * g] = hi;
-                idx[2 * g + 1] = m1;
+            for (int g = 0; g < (kind == 1 ? 1 : 2); ++g) {
+                const int e = e0 + (kind == 1 ? step_end_of<K2, N>(7) : step_end_of<K2, N>(4 * g + 3));
+                const int hi = (e - 1) >> 5, m1 = hi == 0 ? TW - 1 : hi - 1;
+                sh[g] = ((hi + 1) << 5) - e;
+                if constexpr (kind == 3) {
+                    idx[3 * g] = hi;
+                    idx[3 * g + 1] = m1;
+                    idx[3 * g + 2] = m1 == 0 ? TW - 1 : m1 - 1;
+                } else {
+                    idx[2 * g] = hi;
+                    idx[2 * g + 1] = m1;
+                }
             }
         }
     }
-    // the 16 bits at offset o of v, zero-extended: a byte permute after a shift by o % 8 (states that share the
-    // residue share the shift)
-    static __device__ __forceinline__ uint32_t field16(uint32_t v, int o) {
-        return __byte_perm(v >> (o & 7), 0u, (o >> 3) == 0 ? 0x4410 : (o >> 3) == 1 ? 0x4421 : 0x4432);
+    __device__ __forceinline__ void load(const uint32_t* tile, uint32_t (&w)[NW]) const {
+        if constexpr (kPair48) {
+            w[0] = tile[idx[0]];
+            w[1] = tile[idx[1]];
+        } else if constexpr (kPair64) {
+            w[0] = tile[idx[0]];
+            w[1] = __shfl_sync(0xffffffffu, w[0], idx[1]);
+        } else if constexpr (kPairDedup) {
+            w[0] = tile[idx[0]];
+            w[1] = tile[idx[1]];
+            w[2] = tile[idx[2]];
+        } else {
+#pragma unroll
+            for (int j = 0; j < NW; ++j) w[j] = tile[idx[j]];
+        }
     }
+    __device__ __forceinline__ void load_global(const uint32_t* tile, uint32_t (&w)[NW]) const {
+        if constexpr (kPair48) {
+            w[0] = __ldg(tile + idx[0]);
+            w[1] = __ldg(tile + idx[1]);
+        } else if constexpr (kPair64) {
+            w[0] = __ldg(tile + idx[0]);
+            w[1] = __shfl_sync(0xffffffffu, w[0], idx[1]);
+        } else if constexpr (kPairDedup) {
+            w[0] = __ldg(tile + idx[0]);
+            w[1] = __ldg(tile + idx[1]);
+            w[2] = __ldg(tile + idx[2]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < NW; ++j) w[j] = __ldg(tile + idx[j]);
+        }
+    }
+    // the W bits at offset o of v, zero-extended
+    static __device__ __forceinline__ uint32_t field(uint32_t v, int o) { return (v >> o) & kMask; }
     __device__ __forceinline__ void states(const uint32_t (&w)[NW], uint32_t (&st)[8]) const {
         if constexpr (kind == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
             if constexpr (N > 0) {
 #pragma unroll
-                for (int i = 1; i < 8; i += 2) st[i] = field16(v, step_end_of<K2, N>(7) - step_end_of<K2, N>(i));
+                for (int i = 1; i < 8; i += 2) st[i] = field(v, step_end_of<K2, N>(7) - step_end_of<K2, N>(i));
             } else {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) st[i] = field16(v, step_end_of<K2, N>(7) - step_end_of<K2, N>(i));
+                for (int i = 0; i < 8; ++i) st[i] = field(v, step_end_of<K2, N>(7) - step_end_of<K2, N>(i));
             }
+        } else if constexpr (kPair48) {
+            const uint32_t w_hi = w[0], w_lo = w[1];
+            const uint32_t v0 = same ? __funnelshift_r(w_hi, w_lo, sh[0]) : (w_lo >> sh[0]);
+            const uint32_t v1 = __funnelshift_r(w_hi, w_lo, sh[1]);
+            st[1] = field(v0, step_end_of<K2, N>(3) - step_end_of<K2, N>(1));
+            st[3] = field(v0, 0);
+            st[5] = field(v1, step_end_of<K2, N>(7) - step_end_of<K2, N>(5));
+            st[7] = field(v1, 0);
+        } else if constexpr (kPair64) {
+            const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
+            st[1] = field(v0, step_end_of<K2, N>(3) - step_end_of<K2, N>(1));
+            st[3] = field(v0, 0);
+            st[5] = field(w[0], step_end_of<K2, N>(7) - step_end_of<K2, N>(5));
+            st[7] = field(w[0], 0);
+        } else if constexpr (kPairDedup) {
+            const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
+            const uint32_t v1 = __funnelshift_r(w[2], same ? w[1] : w[0], sh[1]);
+            st[1] = field(v0, step_end_of<K2, N>(3) - step_end_of<K2, N>(1));
+            st[3] = field(v0, 0);
+            st[5] = field(v1, step_end_of<K2, N>(7) - step_end_of<K2, N>(5));
+            st[7] = field(v1, 0);
         } else if constexpr (kind == 2) {
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
                 const uint32_t v = __funnelshift_r(w[2 * g], w[2 * g + 1], sh[g]);
                 if constexpr (N > 0) {
-                    st[4 * g + 1] = field16(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + 1));
-                    st[4 * g + 3] = field16(v, 0);
+                    st[4 * g + 1] = field(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + 1));
+                    st[4 * g + 3] = field(v, 0);
                 } else {
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
-                        st[4 * g + i] = field16(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + i));
+                        st[4 * g + i] = field(v, step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + i));
                 }
             }
         } else {
@@ -226,7 +362,7 @@ struct LaneWin {
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
                     st[4 * g + i] = (uint32_t) (v >> (step_end_of<K2, N>(4 * g + 3) - step_end_of<K2, N>(4 * g + i))) &
-                                    0xffffu;
+                                    kMask;
             }
         }
     }

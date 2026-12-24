@@ -62,6 +62,14 @@ layer (top-8) plus one shared expert. Partial rotary (a quarter of each head) wi
 The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's own
 encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template: tool
 schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
+The serve frontend already accepts the client effort spellings `none` and `disabled` (off), `medium` (high), and `max`,
+`maximum` and `extreme` (xhigh), and lets `enable_thinking: false` win over an effort; Qwen4 maps those onto the
+encoder's `off`, `low`, `high` and `xhigh` levels (`minimal` is thinking off, the model has no such level).
+The encoder can append the [Qwen Sharp](https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates) terse block
+to the last leading client system message (trimmed content, two newlines, the block), or as its own system turn after
+the effort/tools turn when none leads: `chat_template_kwargs.terse: true` asks for it, off by default; the server's
+`--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. The Sharp card reports
+answers about 37 % shorter and thinking 21 % shorter with the block, and lists MMLU-Pro 86.3 -> 81.7 with it on.
 If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
 that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
 With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
@@ -82,8 +90,17 @@ For a separate reasoning channel, try `"low"` and validate the answer before par
 
 ## Images and video
 
-Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
-VRAM between images. If too few expert-cache slots are available, the encoder can first reclaim spare KV backing while preserving resident tokens and active decode windows. The encode still needs enough spare memory to fit. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
+Images need `--vision dynamic` (`basalt serve` starts with vision off). Each image takes 64 to 16,384 merged tokens
+(the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
+
+- In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
+  free VRAM on the second card for each image. If the largest image would not fit at startup, larger images are scaled
+  down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
+  `--max-context` to read them at full size. The limit is set once per start and does not apply to video.
+- Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
+  resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
+  picture's rows go across both cards.
+
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
@@ -115,7 +132,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
-  With `--kv int8`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead. Set `--kv-resident N` explicitly
+  With `--kv int8` or unquantized `--kv fp16`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead
+  (FP16 blocks are 8192 B, twice the INT8 block). Set `--kv-resident N` explicitly
   (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
   conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
@@ -207,8 +225,12 @@ Decode windows run the experts on the card with 16-bit activations on the tensor
 and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
 a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
 suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
-FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
-wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
+FP4 products.
+
+Even for one greedy request, changing which experts fit in VRAM can change the text. The CPU and GPU round differently,
+so moving a selected expert can change which token wins. For [quality comparisons](../precision/quality.md), keep the
+same expert profile and `--expert-cache` size and use `--adapt-swaps 0` on a single card. With experts spilled, a wide
+batch can also run an expert on the card that would run on the CPU alone ([continuous batching](../architecture/continuous.md)).
 
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:

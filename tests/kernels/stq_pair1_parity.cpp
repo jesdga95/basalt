@@ -38,6 +38,17 @@ constexpr Rate kPairRates[] = {
     {60, 0xb01f97d6u}, {62, 0xb81ff31fu}, {64, 0xb80e8521u},
 };
 
+// the same three fixture tiles per rate decoded with the 18-bit W18 window (rates 44 .. 64), checksummed the same way
+constexpr Rate kPairW18Rates[] = {
+    {44, 0xafce0808u}, {46, 0xabdec2d6u}, {48, 0xb459fac7u}, {50, 0xb6fb91a8u}, {52, 0xb6446104u}, {54, 0xb5a4201du},
+    {56, 0xbd796f65u}, {58, 0xb013d75eu}, {60, 0xaeccb880u}, {62, 0xb7cd87aeu}, {64, 0xb7f58fe4u},
+};
+
+inline int pair_type_of(int n, int window) {
+    return window == cpu::kStqPairW18Window ? cpu::kStqPairW18TypeBase + (n - cpu::kStqPairW18MinN) / 2
+                                             : cpu::stq_pair_type_from_n(n);
+}
+
 // the three tiles of each rate, back to back (3 n uint16 each)
 constexpr uint16_t kPairTiles[] = {
     // n = 24
@@ -342,6 +353,106 @@ void cpu_expert(const cpu::NativeFmt& f, cpu::Exl3Isa isa, const uint8_t* blob, 
     for (int p = 0; p <= parts; ++p) cpu::stq_down_rows(isa, f, blob, hp, nt, op, H * p / (parts + 1), H * (p + 1) / (parts + 1));
 }
 
+// the fixture tiles at rates 44 .. 64 decoded with the 18-bit window, checksummed
+int fixture_w18_checks() {
+    int failures = 0;
+    size_t at = 0;
+    for (const Rate& r : kPairRates) {
+        if (r.n < 44) {
+            at += (size_t) 3 * r.n;
+            continue;
+        }
+        uint32_t sum = 0;
+        for (int t = 0; t < 3; ++t) {
+            std::vector<uint8_t> tile((size_t) 2 * r.n);
+            for (int i = 0; i < r.n; ++i) {
+                const uint16_t w = kPairTiles[at + (size_t) t * r.n + i];
+                std::memcpy(tile.data() + 2 * i, &w, 2);
+            }
+            float wv[256];
+            const cpu::StqPair& p = cpu::stq_pair_row(r.n);
+            uint32_t cw[128];
+            cpu::stq_tile_codewords(tile.data(), r.n, cpu::kStqPairW18Window, cw);
+            for (int j = 0; j < 128; ++j) {
+                uint16_t w0, w1;
+                cpu::stq_decode_pair(cw[j], p, w0, w1);
+                const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
+                wv[16 * in + out] = k::f32_from_f16(w0);
+                wv[16 * (in + 1) + out] = k::f32_from_f16(w1);
+            }
+            for (int i = 0; i < 256; ++i) sum += (uint32_t) (i + 1) * k::f16_from_f32(wv[i]);
+        }
+        uint32_t want = 0;
+        for (const Rate& w : kPairW18Rates)
+            if (w.n == r.n) want = w.sum;
+        if (sum != want) {
+            std::printf("  fixture W18 n %d: checksum %08x, expected %08x\n", r.n, sum, want);
+            ++failures;
+        }
+        at += (size_t) 3 * r.n;
+    }
+    std::printf("fixture tiles at rates 44..64 with the W18 window: %s\n", failures ? "DIFFER" : "equal");
+    return failures;
+}
+
+// the PAIR1 type/window helpers and the W16/W18 id tables
+int type_window_checks() {
+    int failures = 0;
+    auto expect = [&](bool cond, const char* what) {
+        if (!cond) {
+            std::printf("  type/window: %s\n", what);
+            ++failures;
+        }
+    };
+    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) {
+        const int t = pair_type_of(n, 16);
+        expect(cpu::stq_pair_supported(t), "W16 id not supported");
+        expect(cpu::stq_pair_n(t) == n, "W16 n mismatch");
+        expect(cpu::stq_pair_window(t) == 16, "W16 window mismatch");
+        expect(!cpu::stq_pair_is_w18(t), "W16 flagged as W18");
+    }
+    expect(cpu::stq_pair_n(213) == 16 && cpu::stq_pair_n(214) == 18 && cpu::stq_pair_n(215) == 20 &&
+               cpu::stq_pair_n(216) == 22 && cpu::stq_pair_type_from_n(16) == 213 &&
+               cpu::stq_pair_type_from_n(22) == 216 && cpu::stq_pair_type_from_n(24) == 192 &&
+               cpu::stq_pair_type_from_n(64) == 212 && cpu::stq_pair_type_from_n(17) == 0 &&
+               cpu::stq_pair_type_from_n(66) == 0 && cpu::stq_pair_supported(213) &&
+               cpu::stq_pair_supported(214) && cpu::stq_pair_supported(215) && cpu::stq_pair_supported(216),
+           "sub-24 type/n mapping");
+    for (int n = 44; n <= 64; n += 2) {
+        const int t = pair_type_of(n, 18);
+        expect(cpu::stq_pair_supported(t), "W18 id not supported");
+        expect(cpu::stq_pair_n(t) == n, "W18 n mismatch");
+        expect(cpu::stq_pair_window(t) == 18, "W18 window mismatch");
+        expect(cpu::stq_pair_is_w18(t), "W18 not flagged as W18");
+        expect(cpu::stq_pair_matrix_bytes(t, H, FF) == cpu::stq_pair_matrix_bytes(pair_type_of(n, 16), H, FF),
+               "W18 and W16 trellis bytes differ");
+    }
+    expect(!cpu::stq_pair_supported(191) && !cpu::stq_pair_supported(228) && !cpu::stq_pair_supported(0),
+           "out-of-range ids accepted");
+    expect(cpu::stq_pair_n(191) == 0 && cpu::stq_pair_n(228) == 0 && cpu::stq_pair_window(191) == 0 &&
+               cpu::stq_pair_window(228) == 0 && !cpu::stq_pair_is_w18(191) && !cpu::stq_pair_is_w18(228),
+           "out-of-range id helpers not zero");
+    int rates = 0;
+    for (int t = 0; t < 256; ++t)
+        if (cpu::exl3_supported(t) || cpu::stq_pair_supported(t)) ++rates;
+    expect(rates == cpu::kExl3MaxRateBuckets, "v8 bucket count must cover every supported type");
+    // W16 ids are 192..216, W18 ids are 217..227, no overlap
+    expect(cpu::stq_pair_window(212) == 16 && cpu::stq_pair_window(213) == 16 &&
+               cpu::stq_pair_window(216) == 16 && cpu::stq_pair_window(217) == 18,
+           "type id boundary 212/213/216/217");
+    // a mixed W16 gate/up with a W18 down (and the reverse) is a valid native_fmt layer
+    cpu::NativeFmt f;
+    std::string err;
+    const int gu16 = pair_type_of(46, 16), d18 = pair_type_of(48, 18);
+    expect(cpu::native_fmt(gu16, d18, H, FF, f, err) && f.gu_type == gu16 && f.d_type == d18,
+           "native_fmt refused W16 gate/up + W18 down");
+    expect(cpu::native_fmt(pair_type_of(48, 18), pair_type_of(44, 16), H, FF, f, err),
+           "native_fmt refused W18 gate/up + W16 down");
+    std::printf("PAIR1 type/window helpers (W16 192..216, W18 217..227, mixed native_fmt): %s\n",
+                failures ? "FAIL" : "ok");
+    return failures;
+}
+
 // the fixture tiles decoded, checksummed
 int fixture_checks() {
     int failures = 0;
@@ -389,7 +500,7 @@ int dequant_checks() {
             std::memcpy(w.data() + 2 * i, &v, 2);
         }
         std::vector<float> inner((size_t) 16 * 16);
-        cpu::stq_dequant_inner(cpu::kStqPairTypeBase + (r.n - 24) / 2, w.data(), 16, 16, inner.data());
+        cpu::stq_dequant_inner(cpu::stq_pair_type_from_n(r.n), w.data(), 16, 16, inner.data());
         // the reference: each pair's two fp16 weights at (in, out) and (in + 1, out), out-major
         uint16_t cw[128];
         cpu::stq_tile_codewords(w.data(), r.n, cw);
@@ -407,6 +518,75 @@ int dequant_checks() {
         at += (size_t) 3 * r.n;
     }
     std::printf("stq_dequant_inner at 21 even rates: %s\n", failures ? "DIFFER" : "equal");
+    return failures;
+}
+
+// the W18 dequantizer against the 18-bit reference decode of the fixture tiles (rates 44..64)
+int dequant_w18_checks() {
+    int failures = 0;
+    size_t at = 0;
+    for (const Rate& r : kPairRates) {
+        if (r.n < 44) {
+            at += (size_t) 3 * r.n;
+            continue;
+        }
+        std::vector<uint8_t> w((size_t) 2 * r.n);
+        for (int i = 0; i < r.n; ++i) {
+            const uint16_t v = kPairTiles[at + i];
+            std::memcpy(w.data() + 2 * i, &v, 2);
+        }
+        const int type = pair_type_of(r.n, 18);
+        std::vector<float> inner((size_t) 16 * 16);
+        cpu::stq_dequant_inner(type, w.data(), 16, 16, inner.data());
+        uint32_t cw[128];
+        cpu::stq_tile_codewords(w.data(), r.n, cpu::kStqPairW18Window, cw);
+        const cpu::StqPair& p = cpu::stq_pair_row(r.n);
+        for (int j = 0; j < 128; ++j) {
+            uint16_t w0, w1;
+            cpu::stq_decode_pair(cw[j], p, w0, w1);
+            const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
+            if (k::f16_from_f32(inner[(size_t) out * 16 + in]) != w0 ||
+                k::f16_from_f32(inner[(size_t) out * 16 + in + 1]) != w1) {
+                std::printf("  dequant W18 n %d pair %d: DIFFER\n", r.n, j);
+                ++failures;
+            }
+        }
+        at += (size_t) 3 * r.n;
+    }
+    std::printf("stq_dequant_inner W18 at rates 44..64: %s\n", failures ? "DIFFER" : "equal");
+    return failures;
+}
+
+// Sub-24 rates have no shipped fixture tiles: a deterministic synthetic tile through the type id (213..216) must
+// decode exactly as the manual pair decode of stq_pair_row(n).
+int sub24_dequant_checks() {
+    int failures = 0;
+    for (const int n : {16, 18, 20, 22}) {
+        std::vector<uint8_t> w((size_t) 2 * n);
+        uint32_t s = 0x9e3779b9u ^ (uint32_t) n;
+        for (uint8_t& b : w) { s = s * 1664525u + 1013904223u; b = (uint8_t) (s >> 24); }
+        std::vector<float> inner((size_t) 16 * 16);
+        cpu::stq_dequant_inner(cpu::stq_pair_type_from_n(n), w.data(), 16, 16, inner.data());
+        uint16_t cw[128];
+        cpu::stq_tile_codewords(w.data(), n, cw);
+        const cpu::StqPair& p = cpu::stq_pair_row(n);
+        for (int j = 0; j < 128; ++j) {
+            uint16_t w0, w1;
+            cpu::stq_decode_pair(cw[j], p, w0, w1);
+            const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
+            if (k::f16_from_f32(inner[(size_t) out * 16 + in]) != w0 ||
+                k::f16_from_f32(inner[(size_t) out * 16 + in + 1]) != w1) {
+                std::printf("  sub24 dequant n %d pair %d: DIFFER\n", n, j);
+                ++failures;
+            }
+        }
+        if (cpu::stq_pair_row(n).mult != 0x58F41BF3u || cpu::stq_pair_row(n).rot != 3u ||
+            cpu::stq_pair_row(n).mask0 != 0x8ED78C13u || cpu::stq_pair_row(n).mask1 != 0x8EEE8C03u) {
+            std::printf("  sub24 n %d: codebook row does not reuse the n24/n26 row\n", n);
+            ++failures;
+        }
+    }
+    std::printf("stq_dequant_inner at sub-24 rates 16,18,20,22 (types 213..216): %s\n", failures ? "DIFFER" : "equal");
     return failures;
 }
 
@@ -432,7 +612,23 @@ int fmt_checks() {
     refuses("a zero n_ff", !cpu::native_fmt(t, t, H, 0, f, err));
     refuses("a negative n_embd", !cpu::native_fmt(t, t, -128, FF, f, err));
     refuses("an odd rate type", !cpu::stq_pair_supported(cpu::kStqPairTypeBase - 1) &&
-                                    !cpu::stq_pair_supported(cpu::kStqPairTypeBase + 21) && cpu::stq_pair_supported(t));
+                                    !cpu::stq_pair_supported(cpu::kStqPairW18TypeBase + 11) &&
+                                    cpu::stq_pair_supported(cpu::kStqPairExtTypeBase) && cpu::stq_pair_supported(t));
+    // 192..212 keep their n >= 24 meaning; 213..216 are appended for n = 16, 18, 20, 22.
+    const bool map_ok = cpu::stq_pair_n(192) == 24 && cpu::stq_pair_n(212) == 64 && cpu::stq_pair_n(213) == 16 &&
+                        cpu::stq_pair_n(214) == 18 && cpu::stq_pair_n(215) == 20 && cpu::stq_pair_n(216) == 22 &&
+                        cpu::stq_pair_type_from_n(16) == 213 && cpu::stq_pair_type_from_n(22) == 216 &&
+                        cpu::stq_pair_type_from_n(24) == 192 && cpu::stq_pair_type_from_n(64) == 212 &&
+                        cpu::stq_pair_type_from_n(17) == 0 && cpu::stq_pair_type_from_n(66) == 0 &&
+                        cpu::stq_pair_supported(213) && cpu::stq_pair_supported(214) && cpu::stq_pair_supported(215) &&
+                        cpu::stq_pair_supported(216);
+    if (!map_ok) { std::printf("  PAIR1 type<->n mapping for 192..212 / 213..216: FAIL\n"); ++failures; }
+    // Hand-computed: 5120 * 2304 * n / 128 (n16: *1/8, n18: *9/64, n20: *5/32, n22: *11/64).
+    const bool bytes_ok = cpu::stq_pair_matrix_bytes(213, 5120, 2304) == (size_t) 1474560 &&
+                          cpu::stq_pair_matrix_bytes(214, 5120, 2304) == (size_t) 1658880 &&
+                          cpu::stq_pair_matrix_bytes(215, 5120, 2304) == (size_t) 1843200 &&
+                          cpu::stq_pair_matrix_bytes(216, 5120, 2304) == (size_t) 2027520;
+    if (!bytes_ok) { std::printf("  PAIR1 sub-24 matrix_bytes literals at 5120x2304: FAIL\n"); ++failures; }
     const bool ok = cpu::native_fmt(t, t, H, FF, f, err) && f.gu_act == cpu::kNativeActF32 && f.d_act == cpu::kNativeActF32 &&
                     f.act_bytes == 4 * (size_t) H && f.h_bytes == 4 * (size_t) FF &&
                     f.gu_row == cpu::stq_pair_matrix_bytes(t, H, 1) && f.d_row == cpu::stq_pair_matrix_bytes(t, FF, 1) &&
@@ -444,16 +640,16 @@ int fmt_checks() {
 }
 
 // the whole expert: every ISA bit for bit the scalar one, against a double reference, and every token position
-int parity(int n) {
-    const int type = cpu::kStqPairTypeBase + (n - 24) / 2;
+int parity(int n, int window = 16) {
+    const int type = pair_type_of(n, window);
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(type, type, H, FF, f, err)) {
-        std::printf("n %d: %s\n", n, err.c_str());
+        std::printf("n %d w%d: %s\n", n, window, err.c_str());
         return 1;
     }
     int failures = 0;
-    std::mt19937 rng(200 + (unsigned) n);
+    std::mt19937 rng(200 + (unsigned) n + (window == 18 ? 1000u : 0u));
     std::vector<uint8_t> blob(f.bytes);
     random_blob(f, blob.data(), rng);
     std::vector<float> x;
@@ -488,12 +684,12 @@ int parity(int n) {
     std::memcpy(pool.data(), x.data(), (size_t) H * sizeof(float));
     for (const cpu::Exl3Isa isa : kIsas) {
         const std::string name = cpu::exl3_isa_name(isa);
-        if (!cpu::exl3_isa_ok(isa)) { std::printf("n %d %-6s not on this CPU\n", n, name.c_str()); continue; }
+        if (!cpu::exl3_isa_ok(isa)) { std::printf("n %d w%d %-6s not on this CPU\n", n, window, name.c_str()); continue; }
         cpu_expert(f, isa, blob.data(), x.data(), NT, 1, got);
         const Err e = err_of(got, want);
         const bool ok = e.rel < kRelTol && e.row < kRowTol;
-        std::printf("n %-2d %-6s vs double reference: max abs %.3e rel %.3e worst row %.3e %s\n", n, name.c_str(), e.max_abs,
-                    e.rel, e.row, ok ? "ok" : "FAIL");
+        std::printf("n %-2d w%d %-6s vs double reference: max abs %.3e rel %.3e worst row %.3e %s\n", n, window,
+                    name.c_str(), e.max_abs, e.rel, e.row, ok ? "ok" : "FAIL");
         failures += !ok;
         // Scalar, AVX2, AVX2-VNNI, and AVX-512 all use the same q15 stq_prep and 4-quarter integer accumulation,
         // so every ISA must be bit-exact with scalar.
@@ -534,159 +730,79 @@ int parity(int n) {
     return failures;
 }
 
-// Clamped SwiGLU on PAIR1 (DeepSeek-V4.1 uses limit = 10.0f; test tight limit = 0.5f so clamping actually triggers)
-int clamp_checks() {
-    const int t40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
-    const int t26 = cpu::kStqPairTypeBase + (26 - 24) / 2;
-    constexpr float kLim = 0.5f;
-    cpu::NativeFmt f_clamp, f_plain;
+// One expert of arbitrary PAIR1 (gu_type, d_type) — including mixed W16/W18 windows: scalar against the double
+// reference, every CPU ISA bit-exact with scalar, and gate/up/down row ranges bit-exact with the whole pass.
+int type_pair_parity(int gu_type, int d_type, unsigned seed, const std::string& label) {
+    cpu::NativeFmt f;
     std::string err;
-    if (!cpu::native_fmt(t40, t26, H, FF, f_clamp, err, kLim) || !cpu::native_fmt(t40, t26, H, FF, f_plain, err, 0.f)) {
-        std::printf("clamp_checks: native_fmt failed: %s\n", err.c_str());
+    if (!cpu::native_fmt(gu_type, d_type, H, FF, f, err)) {
+        std::printf("%s: %s\n", label.c_str(), err.c_str());
         return 1;
     }
     int failures = 0;
-    std::mt19937 rng(999);
-    std::vector<uint8_t> blob(f_clamp.bytes);
-    random_blob(f_clamp, blob.data(), rng);
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> blob(f.bytes);
+    random_blob(f, blob.data(), rng);
     std::vector<float> x;
-    inputs(x, 2, rng);
-    for (float& v : x) v *= 4.0f;   // push gate/up values well past +-0.5 so clamping must trigger
+    inputs(x, NT, rng);
 
     std::vector<float> g((size_t) H * FF), u((size_t) H * FF), d((size_t) H * FF);
-    cpu::stq_dequant_inner(f_clamp.gu_type, blob.data(), H, FF, g.data());
-    cpu::stq_dequant_inner(f_clamp.gu_type, blob.data() + f_clamp.up_off, H, FF, u.data());
-    cpu::stq_dequant_inner(f_clamp.d_type, blob.data() + f_clamp.down_off, FF, H, d.data());
-    const uint8_t* v = blob.data() + f_clamp.bytes - f_clamp.tail;
-    std::vector<double> want((size_t) 2 * H);
-    for (int t = 0; t < 2; ++t) {
+    cpu::stq_dequant_inner(f.gu_type, blob.data(), H, FF, g.data());
+    cpu::stq_dequant_inner(f.gu_type, blob.data() + f.up_off, H, FF, u.data());
+    cpu::stq_dequant_inner(f.d_type, blob.data() + f.down_off, FF, H, d.data());
+    const uint8_t* v = blob.data() + f.bytes - f.tail;
+    std::vector<double> want((size_t) NT * H);
+    for (int t = 0; t < NT; ++t) {
         std::vector<double> xd(x.begin() + (size_t) t * H, x.begin() + (size_t) (t + 1) * H), gg((size_t) FF),
             uu((size_t) FF), hh((size_t) FF);
         matrix_d(g, v, v + 2 * H, H, FF, xd.data(), gg.data());
         matrix_d(u, v + 2 * (H + FF), v + 2 * (2 * H + FF), H, FF, xd.data(), uu.data());
-        for (int r = 0; r < FF; ++r) {
-            const double gc = std::min(gg[(size_t) r], (double) kLim);
-            const double uc = std::max(std::min(uu[(size_t) r], (double) kLim), -(double) kLim);
-            hh[(size_t) r] = gc / (1.0 + std::exp(-gc)) * uc;
-        }
+        for (int r = 0; r < FF; ++r) hh[(size_t) r] = gg[(size_t) r] / (1.0 + std::exp(-gg[(size_t) r])) * uu[(size_t) r];
         matrix_d(d, v + 4 * (H + FF), v + 4 * (H + FF) + 2 * FF, FF, H, hh.data(), want.data() + (size_t) t * H);
     }
-    std::vector<float> sc, plain, got;
-    cpu_expert(f_clamp, cpu::Exl3Isa::scalar, blob.data(), x.data(), 2, 1, sc);
-    cpu_expert(f_plain, cpu::Exl3Isa::scalar, blob.data(), x.data(), 2, 1, plain);
-    if (std::memcmp(sc.data(), plain.data(), sc.size() * sizeof(float)) == 0) {
-        std::printf("  clamp_checks: clamped output matched unclamped (clamp did not trigger)\n");
+    std::vector<float> sc, got;
+    cpu_expert(f, cpu::Exl3Isa::scalar, blob.data(), x.data(), NT, 1, sc);
+    const Err e = err_of(sc, want);
+    const bool ok = e.rel < kRelTol && e.row < kRowTol;
+    if (!ok) {
+        std::printf("  %s scalar vs double reference: rel %.3e worst %.3e FAIL\n", label.c_str(), e.rel, e.row);
         ++failures;
     }
     for (const cpu::Exl3Isa isa : kIsas) {
         if (!cpu::exl3_isa_ok(isa)) continue;
-        cpu_expert(f_clamp, isa, blob.data(), x.data(), 2, 1, got);
-        const Err e = err_of(got, want);
-        const bool exact = std::memcmp(got.data(), sc.data(), got.size() * sizeof(float)) == 0;
-        const bool ok = e.rel < kRelTol && e.row < kRowTol && exact;
-        std::printf("clamped PAIR1 n40/n26 %-6s (lim=%.1f): rel %.3e worst %.3e vs-scalar %s %s\n",
-                    cpu::exl3_isa_name(isa), kLim, e.rel, e.row, exact ? "BIT-EXACT" : "DIFFER", ok ? "ok" : "FAIL");
-        failures += !ok;
-    }
-    return failures;
-}
-
-int vnni_bit_exact_check() {
-    if (!cpu::cpu_avxvnni_ok()) return 0;
-    std::mt19937 rng(42);
-    std::vector<float> x;
-    inputs(x, 6, rng);
-    std::vector<uint8_t> suh((size_t) 2 * H);
-    for (int i = 0; i < H; ++i) {
-        const uint16_t bits = basalt::kernels::f16_from_f32(i % 2 ? 1.0f : -1.0f);
-        std::memcpy(suh.data() + 2 * i, &bits, 2);
-    }
-    cpu::Exl3Act acts[6];
-    const cpu::Exl3Act* ap[6];
-    for (int t = 0; t < 6; ++t) {
-        cpu::stq_prep(cpu::Exl3Isa::avx2, x.data() + (size_t) t * H, suh.data(), H, acts[t]);
-        ap[t] = &acts[t];
-    }
-    int failures = 0;
-    for (const int n : {26, 40, 48, 60}) {
-        const int type = cpu::kStqPairTypeBase + (n - 24) / 2;
-        std::vector<uint8_t> w(cpu::stq_pair_matrix_bytes(type, H, FF));
-        for (uint8_t& b : w) b = (uint8_t) (rng() & 0xffu);
-        for (const int nt : {1, 6}) {
-            std::vector<float> o_base((size_t) nt * FF), o_vnni((size_t) nt * FF);
-            float* p_base[6];
-            float* p_vnni[6];
-            for (int t = 0; t < nt; ++t) {
-                p_base[t] = o_base.data() + (size_t) t * FF;
-                p_vnni[t] = o_vnni.data() + (size_t) t * FF;
-            }
-            cpu::exl3_detail::stq_rows_avx2(n, w.data(), H, ap, nt, p_base, 0, FF);
-            cpu::exl3_detail::stq_rows_avx2_vnni(n, w.data(), H, ap, nt, p_vnni, 0, FF);
-            if (std::memcmp(o_base.data(), o_vnni.data(), o_base.size() * sizeof(float)) != 0) {
-                std::printf("  vnni_bit_exact_check: MISMATCH at n=%d nt=%d\n", n, nt);
-                ++failures;
-            }
-        }
-    }
-    std::printf("stq_rows_avx2 vs stq_rows_avx2_vnni (n=26,40,48,60; nt=1,6): %s\n", failures ? "FAIL" : "BIT-EXACT ok");
-    return failures;
-}
-
-// Exhaustive codebook bound check across all 21 PAIR1 rates x 65,536 16-bit codewords: verifies the exact int16 weight
-// bound |w * 4096| <= 15464 and that 8 products/lane against |q15| <= 16384 strictly never overflow int32 (`vpdpwssd`).
-int codebook_bound_check() {
-    constexpr int64_t kMaxWeightQ = 15464;
-    constexpr int64_t kMaxActQ15 = 16384;
-    static_assert(8LL * kMaxWeightQ * kMaxActQ15 < (int64_t) INT32_MAX, "PAIR1 quarter accumulator must fit int32");
-    int failures = 0;
-    int64_t worst_q = 0;
-    for (const Rate& r : kPairRates) {
-        const cpu::StqPair& p = cpu::stq_pair_row(r.n);
-        if ((p.mask0 & 0xf000f000u) != 0x80008000u || (p.mask1 & 0xf000f000u) != 0x80008000u ||
-            (p.rot != 3u && p.rot != 19u)) {
-            std::printf("  codebook_bound_check: n=%d violates pure-int mask/rot invariant\n", r.n);
+        cpu_expert(f, isa, blob.data(), x.data(), NT, 1, got);
+        if (std::memcmp(got.data(), sc.data(), got.size() * sizeof(float)) != 0) {
+            std::printf("  %s %s vs scalar: DIFFER\n", label.c_str(), cpu::exl3_isa_name(isa));
             ++failures;
-            continue;
         }
-        auto int_half = [](uint16_t raw, uint16_t mask_abs) -> int64_t {
-            const int64_t x = (int64_t) (raw & mask_abs);
-            const int64_t u = x + (x > 2048 ? x - 2048 : 0);
-            const int64_t mag = u + (u > 4096 ? u - 4096 : 0);
-            return (raw & 0x8000u) ? -mag : mag;
-        };
-        int64_t rate_max = 0;
-        for (uint32_t cw = 0; cw < 65536u; ++cw) {
-            uint16_t w0 = 0, w1 = 0;
-            cpu::stq_decode_pair((uint16_t) cw, p, w0, w1);
-            const double f0 = std::fabs((double) basalt::kernels::f32_from_f16(w0) * 4096.0);
-            const double f1 = std::fabs((double) basalt::kernels::f32_from_f16(w1) * 4096.0);
-            const int64_t q0 = (int64_t) std::llround(f0);
-            const int64_t q1 = (int64_t) std::llround(f1);
-            if (std::fabs(f0 - (double) q0) > 1e-6 || std::fabs(f1 - (double) q1) > 1e-6) {
-                std::printf("  codebook_bound_check: n=%d cw=%u non-exact integer weight\n", r.n, cw);
-                ++failures;
-                break;
-            }
-            const uint32_t prod = cw * p.mult;
-            const uint32_t rot = (prod << p.rot) | (prod >> (32u - p.rot));
-            const int64_t iq0 = std::llabs(int_half((uint16_t) prod, (uint16_t) (p.mask0 & 0x0fffu)) +
-                                           int_half((uint16_t) (prod >> 16), (uint16_t) ((p.mask0 >> 16) & 0x0fffu)));
-            const int64_t iq1 = std::llabs(int_half((uint16_t) rot, (uint16_t) (p.mask1 & 0x0fffu)) +
-                                           int_half((uint16_t) (rot >> 16), (uint16_t) ((p.mask1 >> 16) & 0x0fffu)));
-            rate_max = std::max(rate_max, std::max(std::max(q0, q1), std::max(iq0, iq1)));
-        }
-        worst_q = std::max(worst_q, rate_max);
-        if (rate_max > kMaxWeightQ) {
-            std::printf("  codebook_bound_check: n=%d max |w*4096| = %lld > %lld\n", r.n, (long long) rate_max,
-                        (long long) kMaxWeightQ);
+        std::vector<float> got_ranges;
+        cpu_expert(f, isa, blob.data(), x.data(), NT, 4, got_ranges);
+        if (std::memcmp(got_ranges.data(), got.data(), got.size() * sizeof(float)) != 0) {
+            std::printf("  %s %s row ranges vs whole: DIFFER\n", label.c_str(), cpu::exl3_isa_name(isa));
             ++failures;
         }
     }
-    std::printf("PAIR1 codebook bound check (21 rates x 65536 cw): max |w*4096| = %lld <= %lld (8*max*16384 = %lld < INT32_MAX) %s\n",
-                (long long) worst_q, (long long) kMaxWeightQ, (long long) (8LL * worst_q * kMaxActQ15),
-                failures ? "FAIL" : "ok");
+    std::printf("%-38s scalar vs double: rel %.3e worst %.3e %s, ISAs bit-exact %s\n", label.c_str(), e.rel, e.row,
+                ok ? "ok" : "FAIL", failures ? "FAIL" : "ok");
     return failures;
 }
+
+int parity_w18(int n) {
+    char b[48];
+    std::snprintf(b, sizeof b, "W18 n%d", n);
+    return type_pair_parity(pair_type_of(n, 18), pair_type_of(n, 18), 2000u + (unsigned) n, b);
+}
+
+int mixed_parity() {
+    int failures = 0;
+    failures += type_pair_parity(pair_type_of(46, 16), pair_type_of(48, 18), 5001u, "mixed W16 gu n46 + W18 d n48");
+    failures += type_pair_parity(pair_type_of(48, 18), pair_type_of(46, 16), 5002u, "mixed W18 gu n48 + W16 d n46");
+    failures += type_pair_parity(pair_type_of(50, 18), pair_type_of(44, 16), 5003u, "mixed W18 gu n50 + W16 d n44");
+    failures += type_pair_parity(pair_type_of(44, 18), pair_type_of(64, 18), 5004u, "W18 gu n44 + W18 d n64");
+    return failures;
+}
+
+#include "stq_pair1_cpu_checks.inc"
 
 }  // namespace
 
@@ -759,11 +875,56 @@ static int bench_stq_rows() {
     return 0;
 }
 
+// W16 vs W18 PAIR1 rows throughput on the DeepSeek-V4.1 matrix shape (5120 x 2304, n = 48, 56, 64), NT = 1 and 4:
+// median of 15 runs per (window, ISA), GB/s of trellis bytes.
+static int bench_stq_w16_w18() {
+    constexpr int BH = 5120, BF = 2304, kNT = 4;
+    std::mt19937 rng(19);
+    std::uniform_real_distribution<float> ux(-1.f, 1.f);
+    std::vector<float> x((size_t) kNT * BH);
+    for (float& v : x) v = ux(rng);
+    std::vector<uint8_t> suh((size_t) 2 * BH);
+    for (int i = 0; i < BH; ++i) put_f16(suh.data() + 2 * i, ((i % 5) - 2) * 0.01f);
+    std::vector<cpu::Exl3Act> acts((size_t) kNT);
+    const cpu::Exl3Act* ap[kNT];
+    for (int t = 0; t < kNT; ++t) {
+        cpu::stq_prep(cpu::Exl3Isa::scalar, x.data() + (size_t) t * BH, suh.data(), BH, acts[(size_t) t]);
+        ap[t] = &acts[(size_t) t];
+    }
+    std::printf("bench PAIR1 rows W16 vs W18 (%dx%d, median of 15 runs, GB/s of trellis weights)\n", BH, BF);
+    for (const int n : {48, 56, 64}) {
+        const int t16 = pair_type_of(n, 16), t18 = pair_type_of(n, 18);
+        std::vector<uint8_t> w16(cpu::stq_pair_matrix_bytes(t16, BH, BF));
+        std::vector<uint8_t> w18(cpu::stq_pair_matrix_bytes(t18, BH, BF));
+        for (uint8_t& b : w16) b = (uint8_t) rng();
+        for (uint8_t& b : w18) b = (uint8_t) rng();
+        const double bytes = (double) w16.size();
+        for (const int nt : {1, 4}) {
+            std::vector<float> out((size_t) nt * BF);
+            float* op[cpu::kExl3MaxTokens];
+            for (int t = 0; t < nt; ++t) op[t] = out.data() + (size_t) t * BF;
+            for (const cpu::Exl3Isa isa : kIsas) {
+                if (!cpu::exl3_isa_ok(isa)) continue;
+                const double us16 = median_us([&] { cpu::stq_rows(isa, t16, w16.data(), BH, ap, nt, op, 0, BF); });
+                const double us18 = median_us([&] { cpu::stq_rows(isa, t18, w18.data(), BH, ap, nt, op, 0, BF); });
+                std::printf("  n=%d nt=%d %-6s: W16 %6.1f us (%5.2f GB/s)  W18 %6.1f us (%5.2f GB/s)  W18/W16 %.2fx\n",
+                            n, nt, cpu::exl3_isa_name(isa), us16, bytes / (us16 * 1e3), us18,
+                            bytes / (us18 * 1e3), us18 / us16);
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") return bench_stq_rows();
-    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + vnni_bit_exact_check() +
-                   codebook_bound_check();
-    for (const Rate& r : kPairRates) failures += parity(r.n);
+    if (argc > 1 && std::string(argv[1]) == "--bench-w18") return bench_stq_w16_w18();
+    int failures = fixture_checks() + fixture_w18_checks() + type_window_checks() + dequant_checks() +
+                   sub24_dequant_checks() + dequant_w18_checks() + fmt_checks() + clamp_checks() +
+                   vnni_bit_exact_check() + simd_direct_check() + codebook_bound_check() + codebook_bound_w18_check() +
+                   mixed_parity();
+    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) failures += parity(n);
+    for (int n = cpu::kStqPairW18MinN; n <= cpu::kStqPairW18MaxN; n += 2) failures += parity_w18(n);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

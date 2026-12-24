@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -79,37 +80,30 @@ int resident_load(Context& context) {
             basalt::platform::HostMemory hm;
             const bool have_hm = basalt::platform::host_available_memory(hm);
             const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
-            const uint64_t usable = have_hm ? basalt::platform::ram_usable(hm, ram_res, o.resident_pin) : 0;
             const uint64_t base_extra = resident_headroom > ram_res ? resident_headroom - ram_res : 0;
-            const uint64_t total = basalt::platform::total_physical_memory();
-            const uint64_t phys_host = total > 0 ? total : (have_hm ? hm.host_available : avail);
-            const basalt::platform::HostMemory total_hm = hm.capacity(phys_host);
+            // the file cache takes RAM but no commit charge: the keep bites only as far as the physical RAM is short
             uint64_t cache_keep =
-                basalt::core::file_cache_keep(usable, base_extra, o.resident_pin, complement, *context.file_cache);
+                basalt::core::file_cache_keep(hm, ram_res, o.resident_pin, base_extra, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
             const uint64_t extra = base_extra + cache_keep;
             const uint64_t room_avail = have_hm
                 ? basalt::core::ram_tier_room(hm, ram_res, o.resident_pin, extra)
                 : basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
-            const uint64_t room_total = basalt::core::ram_tier_room(total_hm, ram_res, o.resident_pin, extra);
-            const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
-            const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
-            const uint64_t file_bytes = complement - std::min(copy, room_total);
-            if (o.resident_budget > 0 && requested > room_avail) {
-                constexpr double kGiB = 1073741824.0;
-                basalt::log::warn("basalt generate", "--resident-budget-gib %s exceeds available-room estimate %s (%.1f GiB "
-                                     "available, %.1f GiB reserve/cache/driver overhead); total-room cap %s",
-                             gib_text(o.resident_budget).c_str(), gib_text(room_avail).c_str(), (double) avail / kGiB,
-                             (double) (avail > room_avail ? avail - room_avail : 0) / kGiB,
-                             gib_text(room_total).c_str());
-            }
+            const uint64_t copy = resident_copy_target(complement, o.resident_budget, auto_resident_bytes, room_avail, o.resident_pin);
+            constexpr double kGiB = 1073741824.0;
+            if (have_hm && o.resident_budget > 0 && copy < std::min(o.resident_budget, complement))
+                basalt::log::warn("basalt generate", "--resident-budget-gib %.2f: limiting the RAM copy target to %.1f GiB "
+                                  "to leave the RAM floor free", (double) o.resident_budget / kGiB, (double) copy / kGiB);
             if (avail > 0) {
-                constexpr double kGiB = 1073741824.0;
-                basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
-                                     "experts on SSD, RAM copy target %.1f GiB",
+                // Only the final tier report knows which experts stay on the SSD.
+                // where the commit charge bounds the reading, "free" is the free commit charge, not RAM
+                const bool commit = have_hm && hm.commit_short();
+                basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free%s, "
+                                     "RAM copy target %.1f GiB%s",
                                   (double) (avail - room_avail) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
-                                  (double) file_bytes / kGiB, (double) copy / kGiB);
+                                  commit ? " commit charge" : "", (double) copy / kGiB,
+                                  commit ? (basalt::platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
             }
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
@@ -172,7 +166,7 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget > 0 ? 0 : (1ull << 30));
+        if (o.serve && o.resident_budget == 0) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page

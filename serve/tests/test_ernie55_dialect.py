@@ -230,7 +230,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(calls[0].arguments, {"expr": "x"})
 
     def test_non_call_block_falls_back_to_content(self):
-        r, c, calls, _ = parse(f"{THINK_END}{CALL}not an invoke", thinking=True)
+        r, c, calls, _ = parse(f"{THINK_END}{CALL}not an invoke", thinking=True, tools=self.TOOLS)
         self.assertEqual(r, "")
         self.assertEqual(c, f"{CALL}not an invoke")
         self.assertEqual(calls, [])
@@ -398,7 +398,7 @@ class ParserTests(unittest.TestCase):
         # Uncalled block preserves literal text across all splits
         uncalled = f"{THINK_END}{CALL}not a call"
         for cuts in ([], list(range(1, len(uncalled)))):
-            _, c, calls, _ = parse(uncalled, thinking=True, cuts=cuts)
+            _, c, calls, _ = parse(uncalled, thinking=True, cuts=cuts, tools=self.TOOLS)
             self.assertEqual((c, calls), (f"{CALL}not a call", []))
 
         # Prose opener before a real call block preserves the prose and parses the real call

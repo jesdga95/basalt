@@ -3,6 +3,7 @@
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_sync.cuh"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
@@ -24,7 +25,7 @@ using namespace tp_detail;
 // Single-block PUSH FP32 All-Reduce (keeps up to 8 float4 per thread in registers for small decode payloads).
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restrict__ out,
+tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
                              float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
                              int n_elems, int stride, int rank,
                              uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
@@ -61,12 +62,13 @@ tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restri
     // Single resident CTA: trigger PDL before spinning on the peer so downstream kernels (e.g., HC FP8 mix) can
     // stage constant weights during the PCIe wait; they still block at pdl_wait() before reading `out`.
     pdl_launch_dependents();
+    bool ok = true;
     if (tid == 0) {
         __threadfence_system();
         st_release_sys_u64(peer_sig, ep);
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
     }
-    __syncthreads();
+    if (__syncthreads_or(!ok)) return;
 
     r_idx = 0;
     for (int i = tid; i < n_vec; i += kThreads) {
@@ -107,11 +109,13 @@ tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, 
     }
     __syncwarp();
     pdl_launch_dependents();
+    bool ok = true;
     if (tid == 0) {
         __threadfence_system();
         st_release_sys_u64(peer_sig, ep);
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
     }
+    if (!__all_sync(0xffffffffu, ok)) return;
     __syncwarp();
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -125,7 +129,7 @@ tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, 
 // Multi-block PUSH FP32 All-Reduce for larger payloads (and PDL-enabled small payloads with register caching).
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restrict__ out,
+tp_allreduce_f32_multi_kernel(const float* in_local, float* out,
                               float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
                               int n_elems, int stride, int rank,
                               uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
@@ -158,24 +162,23 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
     }
 
     __syncthreads();
+    bool ok = true;
     if (tid == 0) {
-        __threadfence_system();
-        const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
-        if (arrived == (uint32_t) gridDim.x) {
-            *arrive_cnt = 0u;
+        if (last_arrival(arrive_cnt, gridDim.x)) {
             *my_epoch = ep;
             st_release_sys_u64(peer_sig, ep);
-            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-            st_release_gpu_u64(local_ready, ep);
+            ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+            if (ok) st_release_gpu_u64(local_ready, ep);
         } else {
-            spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
-            // every block acquires the peer's flag at system scope itself before it reads the inbox (a gpu-scope
-            // relay through local_ready does not order this block's reads of a host-memory inbox)
-            (void) ld_acquire_sys_u64(my_sig);
+            // Only a successful wait releases local_ready. Keep the system
+            // acquire for the mapped inbox without testing the epoch twice.
+            ok = spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
+            if (ok) (void) ld_acquire_sys_u64(my_sig);
         }
     }
-    __syncthreads();
+    const bool failed = __syncthreads_or(!ok);
     pdl_launch_dependents();
+    if (failed) return;
 
     r_idx = 0;
     for (int i = gtid; i < n_vec; i += gstride) {
@@ -342,17 +345,17 @@ bool sliced_begin_f32_impl(const float* in_local, float* out, float* my_recv_ag,
 }  // namespace
 
 bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, std::string& err) {
-    int c01 = 0, c10 = 0;
-    if (cudaDeviceCanAccessPeer(&c01, dev0, dev1) != cudaSuccess) c01 = 0;
-    if (cudaDeviceCanAccessPeer(&c10, dev1, dev0) != cudaSuccess) c10 = 0;
-    (void) cudaGetLastError();
-    const bool p2p = c01 && c10;
     if (force == "host") {
         link = TpLink::Host;
-    } else if (force == "p2p") {
+        return true;
+    }
+    const bool c01 = basalt::core::can_access_peer(dev0, dev1);
+    const bool c10 = basalt::core::can_access_peer(dev1, dev0);
+    const bool p2p = c01 && c10;
+    if (force == "p2p") {
         if (!p2p) {
-            err = "--diag-tensor-link p2p: CUDA reports no peer access both ways between GPU " + std::to_string(dev0) +
-                  " and GPU " + std::to_string(dev1) + " (" + std::to_string(c01) + "/" + std::to_string(c10) + ")";
+            err = "--diag-tensor-link p2p: no verified peer access both ways between GPU " + std::to_string(dev0) +
+                  " and GPU " + std::to_string(dev1) + " (" + std::to_string((int) c01) + "/" + std::to_string((int) c10) + ")";
             return false;
         }
         link = TpLink::P2P;
@@ -373,6 +376,10 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
                    std::string& err, bool sliced_f32) {
     pair[0] = TpSync{};
     pair[1] = TpSync{};
+    if (max_f32_elems < 0 || (max_f32_elems & 3) != 0) {
+        err = "tp_sync_alloc: FP32 inbox capacity must be a nonnegative multiple of four";
+        return false;
+    }
     if (dev0 < 0 || dev1 < 0) {
         err = "tp_sync_alloc: requires two CUDA devices";
         return false;
@@ -415,13 +422,12 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     for (int r = 0; r < 2 && ok; ++r) {
         const basalt::core::OnDevice on(devs[r]);
         if (!host && dev0 != dev1) {
-            const cudaError_t pe = cudaDeviceEnablePeerAccess(devs[1 - r], 0);
-            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                err = std::string("tp_sync_alloc: cudaDeviceEnablePeerAccess failed: ") + cudaGetErrorString(pe);
+            if (!basalt::core::enable_peer_access_pair(devs[r], devs[1 - r])) {
+                err = "tp_sync_alloc: verified peer access unavailable between GPU " + std::to_string(devs[r]) +
+                      " and GPU " + std::to_string(devs[1 - r]);
                 ok = false;
                 break;
             }
-            (void) cudaGetLastError();
         }
         auto dp = [&](void* hp) -> void* {
             void* d = nullptr;

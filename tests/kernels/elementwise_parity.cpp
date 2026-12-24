@@ -698,6 +698,130 @@ int main(int argc, char** argv) {
         if (wrong) ++bad;
     }
 
+    // ---- scatter_rows_f32 + signal_word_if_nonzero + wait_word ----
+    {
+        int wrong = 0;
+        cudaStream_t s_sig = nullptr;
+        check(cudaStreamCreateWithFlags(&s_sig, cudaStreamNonBlocking), "cudaStreamCreate (scatter_signal)");
+        const int64_t widths[] = {256, 2304, 5120};
+        constexpr int64_t kCap = 16;
+        constexpr int64_t kDstRows = 24;
+        uint32_t* d_flag = nullptr;
+        uint32_t* d_sigval = nullptr;
+        int32_t* d_rows = nullptr;
+        int32_t* d_cnt = nullptr;
+        check(cudaMalloc(&d_flag, sizeof(uint32_t)), "malloc flag");
+        check(cudaMalloc(&d_sigval, sizeof(uint32_t)), "malloc sigval");
+        check(cudaMalloc(&d_rows, (size_t) kCap * sizeof(int32_t)), "malloc rows");
+        check(cudaMalloc(&d_cnt, sizeof(int32_t)), "malloc cnt");
+        check(cudaMemset(d_flag, 0, sizeof(uint32_t)), "memset flag");
+
+        uint32_t expected_flag = 0;
+        for (int64_t W : widths) {
+            float* d_src = nullptr;
+            float* d_dst = nullptr;
+            check(cudaMalloc(&d_src, (size_t) kCap * (size_t) W * sizeof(float)), "malloc scatter src");
+            check(cudaMalloc(&d_dst, (size_t) kDstRows * (size_t) W * sizeof(float)), "malloc scatter dst");
+            std::vector<float> h_src((size_t) kCap * (size_t) W);
+            std::vector<float> h_dst((size_t) kDstRows * (size_t) W);
+            std::vector<float> h_got((size_t) kDstRows * (size_t) W);
+            std::vector<int32_t> h_idx((size_t) kCap);
+            for (int64_t r = 0; r < kCap; ++r) h_idx[(size_t) r] = (int32_t) ((r * 5 + 3) % kDstRows);
+            check(cudaMemcpy(d_rows, h_idx.data(), (size_t) kCap * sizeof(int32_t), cudaMemcpyHostToDevice), "cpy rows");
+
+            struct Case { int32_t active; uint32_t sig; };
+            const Case cases[] = {{0, 0}, {0, 7}, {1, 9}, {5, 0}, {5, 11}, {16, 23}};
+            for (const Case& c : cases) {
+                std::fill(h_dst.begin(), h_dst.end(), -3.5f);
+                for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = (float) ((int) c.sig * 17 + (int) (i % 97)) * 0.25f;
+                check(cudaMemcpyAsync(d_src, h_src.data(), h_src.size() * sizeof(float), cudaMemcpyHostToDevice, s_sig), "cpy src");
+                check(cudaMemcpyAsync(d_dst, h_dst.data(), h_dst.size() * sizeof(float), cudaMemcpyHostToDevice, s_sig), "cpy dst");
+                check(cudaMemcpyAsync(d_cnt, &c.active, sizeof(int32_t), cudaMemcpyHostToDevice, s_sig), "cpy cnt");
+                check(cudaMemcpyAsync(d_sigval, &c.sig, sizeof(uint32_t), cudaMemcpyHostToDevice, s_sig), "cpy sig");
+
+                basalt::kernels::scatter_rows_f32(d_src, d_dst, d_rows, kCap, W, (void*) s_sig, d_cnt);
+                basalt::kernels::signal_word_if_nonzero(d_flag, d_sigval, (void*) s_sig);
+                if (c.sig != 0u) {
+                    expected_flag = c.sig;
+                    basalt::kernels::wait_word(d_flag, c.sig, (void*) s_sig);
+                }
+                check(cudaMemcpyAsync(h_got.data(), d_dst, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost, s_sig), "cpy got");
+                uint32_t h_flag = 0;
+                check(cudaMemcpyAsync(&h_flag, d_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, s_sig), "cpy flag");
+                check(cudaStreamSynchronize(s_sig), "sync scatter_signal");
+
+                if (h_flag != expected_flag) ++wrong;
+                for (int32_t r = 0; r < c.active; ++r) {
+                    const int32_t dr = h_idx[(size_t) r];
+                    std::memcpy(h_dst.data() + (size_t) dr * (size_t) W, h_src.data() + (size_t) r * (size_t) W,
+                                (size_t) W * sizeof(float));
+                }
+                if (std::memcmp(h_got.data(), h_dst.data(), h_dst.size() * sizeof(float)) != 0) ++wrong;
+            }
+            check(cudaFree(d_src), "free scatter src");
+            check(cudaFree(d_dst), "free scatter dst");
+        }
+        // Microbench: scatter_rows_f32 + signal_word_if_nonzero at W=5120 (rows=4, 16, 36) to mapped host vs device memory
+        {
+            constexpr int64_t kW = 5120, kMaxR = 64;
+            float *d_bsrc = nullptr, *d_bdst = nullptr, *h_mdst = nullptr, *d_mdst = nullptr;
+            int32_t* d_bidx = nullptr;
+            check(cudaMalloc(&d_bsrc, (size_t) kMaxR * (size_t) kW * sizeof(float)), "mb src");
+            check(cudaMalloc(&d_bdst, (size_t) kMaxR * (size_t) kW * sizeof(float)), "mb dst");
+            check(cudaHostAlloc((void**) &h_mdst, (size_t) kMaxR * (size_t) kW * sizeof(float),
+                                cudaHostAllocMapped | cudaHostAllocPortable), "mb host");
+            check(cudaHostGetDevicePointer((void**) &d_mdst, h_mdst, 0), "mb map");
+            check(cudaMalloc(&d_bidx, (size_t) kMaxR * sizeof(int32_t)), "mb idx");
+            std::vector<int32_t> h_bidx((size_t) kMaxR);
+            for (int64_t r = 0; r < kMaxR; ++r) h_bidx[(size_t) r] = (int32_t) ((r * 7) % kMaxR);
+            check(cudaMemcpy(d_bidx, h_bidx.data(), (size_t) kMaxR * sizeof(int32_t), cudaMemcpyHostToDevice), "mb cpy idx");
+            check(cudaMemsetAsync(d_bsrc, 1, (size_t) kMaxR * (size_t) kW * sizeof(float), s_sig), "mb memset");
+            const uint32_t sv = 1u;
+            check(cudaMemcpyAsync(d_sigval, &sv, sizeof(uint32_t), cudaMemcpyHostToDevice, s_sig), "mb sig");
+            cudaEvent_t e0, e1;
+            check(cudaEventCreate(&e0), "mb e0");
+            check(cudaEventCreate(&e1), "mb e1");
+            const int reps = 200;
+            for (int32_t nr : {4, 16, 36}) {
+                check(cudaMemcpyAsync(d_cnt, &nr, sizeof(int32_t), cudaMemcpyHostToDevice, s_sig), "mb cnt");
+                const double bytes = 2.0 * (double) nr * (double) kW * sizeof(float);
+                for (int kind = 0; kind < 2; ++kind) {
+                    float* dst_p = kind == 0 ? d_mdst : d_bdst;
+                    for (int w = 0; w < 20; ++w) {
+                        basalt::kernels::scatter_rows_f32(d_bsrc, dst_p, d_bidx, nr, kW, (void*) s_sig, d_cnt);
+                        basalt::kernels::signal_word_if_nonzero(d_flag, d_sigval, (void*) s_sig);
+                    }
+                    check(cudaEventRecord(e0, s_sig), "mb rec0");
+                    for (int r = 0; r < reps; ++r) {
+                        basalt::kernels::scatter_rows_f32(d_bsrc, dst_p, d_bidx, nr, kW, (void*) s_sig, d_cnt);
+                        basalt::kernels::signal_word_if_nonzero(d_flag, d_sigval, (void*) s_sig);
+                    }
+                    check(cudaEventRecord(e1, s_sig), "mb rec1");
+                    check(cudaEventSynchronize(e1), "mb sync");
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, e0, e1), "mb elapsed");
+                    const double us = 1e3 * ms / reps;
+                    std::printf("  scatter+signal %dx%lld (%s): %.2f us/call (%.1f GB/s)\n",
+                                nr, (long long) kW, kind == 0 ? "mapped" : "device", us, bytes / (us * 1e3));
+                }
+            }
+            check(cudaEventDestroy(e0), "mb e0 d");
+            check(cudaEventDestroy(e1), "mb e1 d");
+            check(cudaFree(d_bidx), "mb free idx");
+            check(cudaFreeHost(h_mdst), "mb free host");
+            check(cudaFree(d_bdst), "mb free dst");
+            check(cudaFree(d_bsrc), "mb free src");
+        }
+        check(cudaFree(d_flag), "free flag");
+        check(cudaFree(d_sigval), "free sigval");
+        check(cudaFree(d_rows), "free rows");
+        check(cudaFree(d_cnt), "free cnt");
+        check(cudaStreamDestroy(s_sig), "destroy scatter_signal stream");
+        std::printf("  %-44s %s (%d wrong)\n", "scatter_rows_f32 + signal_word_if_nonzero",
+                    wrong ? "*** FAIL ***" : "bitwise + signal", wrong);
+        if (wrong) ++bad;
+    }
+
     std::printf("\nelementwise: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("elementwise_parity OK\n");

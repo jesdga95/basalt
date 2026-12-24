@@ -248,6 +248,20 @@ void test_gdp() {
     expect(host(d_o1, oref.size()) == out, "gdp_scan four-row windows and tail match the full scan");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan four-row windows and tail preserve state");
 
+    float* d_initial = dev(S0);
+    const auto clear_results = [&] {
+        cudaMemset(d_S1, 0xff, S.size() * sizeof(float));
+        cudaMemset(d_o1, 0xff, oref.size() * sizeof(float));
+    };
+    const auto check_inplace = [&](const float* state, const float* output, const char* name) {
+        const auto a = host(state, S.size()), b = host(d_S1, S.size());
+        const auto x = host(output, oref.size()), y = host(d_o1, oref.size());
+        expect(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0 &&
+                   std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0, name);
+    };
+    clear_results();
+    gdp_scan(d_conv, d_ab, ABW, d_initial, d_S1, R, s, d_o1, nullptr);
+    check_inplace(d_S, d_out, "gdp_scan in-place state and output match separate buffers");
     {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
         const int LW = ABW + H * s.rec_n();
         float* d_abw = zeros<float>((size_t) R * LW);
@@ -256,6 +270,10 @@ void test_gdp() {
         float* d_S2 = dev(S0);
         float* d_o2 = zeros<float>(oref.size());
         gdp_scan_prompt(d_conv, C, d_abw, LW, d_S2, d_S2, R, s, d_o2, nullptr);
+        clear_results();
+        gdp_scan_prompt(d_conv, C, d_abw, LW, d_initial, d_S1, R, s, d_o1, nullptr);
+        check_inplace(d_S2, d_o2, "gdp_scan_prompt in-place state and output match separate buffers");
+        cudaFree(d_initial);
         report_error("prompt scan output", host(d_o2, oref.size()), oref);
         report_error("prompt scan state", host(d_S2, S.size()), S);
         expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");

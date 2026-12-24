@@ -92,6 +92,7 @@ bool SessionRuntime::swap_in(int b) {
     if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
     if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
+    if (r.ok()) s.set_adapter(sl.active_adapter());
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
         return false;
@@ -260,7 +261,8 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
-// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
+// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
+// <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
@@ -395,8 +397,9 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
                 handle = media_cache.put(std::move(block));
             }
+            const std::string fit = grid.w > 0 && grid.h > 0 ? " fit=" + std::to_string(grid.w) + "x" + std::to_string(grid.h) : "";
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)) + (handle.empty() ? "" : " media=" + handle));
+                              std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
         }
     }
     session().images_done();

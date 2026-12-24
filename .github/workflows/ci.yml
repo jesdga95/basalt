@@ -6,7 +6,7 @@ name: ci
 # engine on those two, and on the two Arm64 runners too when it is a CPU kernel, platform code or CMake; ci.yml, the
 # toolchain action, the planner, cmake/models.cmake and the `full-ci` label build everything, as does every push to main,
 # the nightly run and workflow_dispatch (run it on a release commit before tagging). Everything is the four full builds and
-# each model alone on ubuntu-24.04. A draft builds nothing, and ci-ok fails on it while builds were held back, so a draft
+# each non-deprecated model alone on ubuntu-24.04. A draft builds nothing, and ci-ok fails on it while builds were held back, so a draft
 # that needs builds can't be merged on a green check: they run once it is marked ready. A draft whose change needs no build
 # stays green. The label is read from GitHub on each run, so it applies to every push while it is set; add it to an open pull
 # request and re-run its latest ci run. There is no `labeled` trigger: a label event would start a run that cancels the
@@ -127,6 +127,7 @@ jobs:
         run: |
           node serve/tests/test_web_logs.cjs
           node serve/tests/test_web_monitor.cjs
+          node serve/tests/test_web_config.cjs
 
   # One job for every build of the plan: the whole engine ('all') or one model alone (-DBASALT_MODELS). Every build
   # configures, builds and tests alike, and restores the full build's compiler cache; only a full build on main saves one.
@@ -202,6 +203,12 @@ jobs:
       - name: AVX-512 stays inside the dispatched kernels
         if: runner.arch == 'X64'
         run: python tools/check_isa_isolation.py build
+
+      # Linux only for now: the baseline is keyed by demangled names, whose
+      # stability across the MSVC build is unverified (see check_spills.py).
+      - name: Kernel stack frames within baseline
+        if: runner.os == 'Linux'
+        run: python tools/check_spills.py build
 
       - name: CPU tests
         run: |

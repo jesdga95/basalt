@@ -20,7 +20,7 @@ _STOP_REASON = {"stop": "end_turn", "length": "max_tokens"}
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None,
-                     live=None, pin_session: bool = False):
+                     live=None, pin_session: bool = False, on_taken=None):
     mid = live.id if live else "msg_" + uuid.uuid4().hex[:24]
 
     def start():
@@ -52,7 +52,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
-                           pin_session=pin_session,
+                           pin_session=pin_session, on_taken=on_taken,
                            stream_tools=bool(req.get("stream"))):
         if not started and (kind != "ping" or tokens_known(ids)):
             started = True
@@ -133,6 +133,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             last = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
                     "usage": {"input_tokens": len(ids) - reused, "cache_read_input_tokens": reused,
                               "output_tokens": x["completion_tokens"]}}
+            if x.get("reasoning_wrap_up"):              # the server closed the thinking: the budget or a loop
+                last["usage"]["reasoning_wrap_up"] = x["reasoning_wrap_up"]
             if x.get("timings"):
                 last["timings"] = x["timings"]         # llama.cpp's field: the speed its clients show
             if want_lp:                             # entries no delta took (a call's closing markup)

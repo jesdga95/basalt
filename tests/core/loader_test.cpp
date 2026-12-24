@@ -19,15 +19,20 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <thread>
 #include <string>
 #include <vector>
+
 
 using namespace basalt::core;
 
@@ -42,17 +47,25 @@ void host_ranges(const TestFile& f, int threads) {
     const int file = plan.file(f.path);
     std::vector<std::vector<uint8_t>> out;
     for (const R& r : ranges) out.emplace_back(r.len + 8, (uint8_t) 0xEE);
+    std::atomic<int> completions{0};
+    auto ready = std::make_shared<std::function<void()>>([&] {
+        for (size_t i = 0; i < out.size(); ++i)
+            if (std::memcmp(out[i].data(), f.bytes.data() + ranges[i].off, ranges[i].len) != 0) return;
+        ++completions;
+    });
     for (size_t i = 0; i < out.size(); ++i) {
         LoadItem it;
         it.file = file;
         it.off = ranges[i].off;
         it.bytes = ranges[i].len;
         it.host = out[i].data();
+        it.ready = ready;
         plan.add(it);
     }
     Loader loader(threads);
     std::string err;
     check(loader.run(plan, err), "host ranges run");
+    check(completions == 1, "group completes once after every host piece lands");
     for (size_t i = 0; i < out.size(); ++i) {
         check(std::memcmp(out[i].data(), f.bytes.data() + ranges[i].off, ranges[i].len) == 0, "host range bytes");
         check(out[i][ranges[i].len] == 0xEE, "host range wrote past its end");
@@ -81,9 +94,19 @@ void coalescing(const TestFile& f) {
     gap.count = 0;
     plan.add(gap);
     check(plan.items().size() == 2 && plan.counted() == 8000, "a gap starts an item; a count of 0 adds nothing");
+    int completed = 0;
+    gap.ready = std::make_shared<std::function<void()>>([&] { ++completed; });
+    for (int i = 0; i < 2; ++i) {
+        gap.off += gap.bytes;
+        gap.host += gap.bytes;
+        plan.add(gap);
+    }
+    check(plan.items().size() == 3 && plan.items().back().bytes == 20, "coalescing respects completion groups");
     Loader loader;
     std::string err;
     check(loader.run(plan, err), "coalesced run");
+    check(completed == 1, "a coalesced group completes once");
+    check(loader.run(plan, err) && completed == 2, "each run counts its own pieces");
     check(std::memcmp(dst.data(), f.bytes.data() + 4096, 8000) == 0, "coalesced bytes");
 }
 
@@ -201,13 +224,16 @@ void ram_table_shared(const TestFile& f) {
     std::string attach_err;
     bool attach_ok = false;
     std::thread t([&] {
-        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err);
+        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err,
+                                         /*defer_attach=*/true);
     });
 
     Loader loader;
     check(loader.run(owner_plan, err), "ram table shared: owner load run");
     t.join();
     check(attach_ok, "ram table shared: attacher open");
+    check(!attacher.attached(), "ram table shared: attacher is pending until awaited");
+    check(attacher.await_ready(attach_err), "ram table shared: attacher await");
     check(attacher.attached() && attach_plan.empty() && attach_plan.counted() == 0,
           "ram table shared: attacher queues no duplicate read");
     check(attacher.data() != nullptr && attacher.bytes() == bytes &&
@@ -216,6 +242,7 @@ void ram_table_shared(const TestFile& f) {
     attacher.close();
     owner.close();
 }
+
 
 void conversions(const TestFile& f) {
     const uint64_t n = 4096 * 5 + 8;   // elements: whole, at an odd file offset
@@ -372,10 +399,13 @@ void errors(const TestFile& f) {
         it.off = f.bytes.size() - 10;
         it.bytes = 100;
         it.host = dst.data();
+        bool finished = false;
+        it.ready = std::make_shared<std::function<void()>>([&] { finished = true; });
         plan.add(it);
         Loader loader;
         std::string err;
         check(!loader.run(plan, err) && !err.empty(), "a read past the end fails with a reason");
+        check(!finished, "a failed read does not publish its group");
     }
     {   // a file that is not there
         LoadPlan plan;

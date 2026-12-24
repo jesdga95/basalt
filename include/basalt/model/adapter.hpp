@@ -5,6 +5,7 @@
 // never includes a model's headers, and models never include each other (tools/check_model_layering.sh).
 #pragma once
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
@@ -119,14 +120,19 @@ struct LoadRequest {
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
+    std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name (none: nothing of them is allocated, launched or logged)
+    bool kv_host_vmm = false;         ///< --kv-resident host: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
+    int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
 };
 
 struct DecodeRequest {
@@ -149,9 +155,11 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
+/// are the encoder's canvas in pixels (0: not reported). A grid cell's pixel size depends on the encoder.
 struct ImageGrid {
     int nx = 0, ny = 0;
+    int w = 0, h = 0;
 };
 
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
@@ -213,6 +221,9 @@ public:
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
+    /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
+    /// streams its weights per chunk returns 0: none.
+    virtual int64_t prompt_checkpoint_rows() const { return 0; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
@@ -310,9 +321,16 @@ public:
     virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
-    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
-    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
-    virtual void set_control_vector(bool on) { (void) on; }
+    /// The id of the adapter a request names (`name` empty: names none), 0 the base model; `known` false: there is no such one.
+    virtual uint64_t adapter_id(const std::string& name, bool& known) const { known = name.empty(); return 0; }
+    /// Whether adapter `id` applies only during decode (prompts run neutrally on the base model and caches key to base).
+    virtual bool adapter_decode_only(uint64_t id) const { (void) id; return false; }
+    /// The session's tokens from here run with this adapter.
+    virtual void set_adapter(uint64_t id) { (void) id; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. how the running state
+    /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
+    /// Returns false when a configured external input cannot be identified and disk caching must stay off.
+    virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
@@ -352,6 +370,8 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
+    virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
     /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
     /// is cut where its solo read is.
@@ -483,8 +503,8 @@ public:
     virtual int64_t disk_row_cells() const { return 1; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
-    /// read from the file.
-    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
+    /// read from the file, `peer` the part of `offloaded` a second card held (the rest crossed a bus).
+    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0, peer = 0; };
     virtual ExpertCounts expert_counts() const { return {}; }
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -665,6 +685,8 @@ public:
     /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
     /// plan answer and the bench read. Empty for a model that takes no --kv.
     virtual KvFormats kv_formats() const { return {}; }
+    /// Whether this model supports `--kv-resident host` (elastic host NUMA VMM KV backing).
+    virtual bool kv_resident_host() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.

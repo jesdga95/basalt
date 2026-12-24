@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
+#include <future>
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -316,10 +317,29 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
+    // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
+    if (const char* reason = cli::spec_window_error(o)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    // streamed KV (resident minimum, --kv-disk staging) sizes on the windows the verifier will run, so set the
+    // width before the flags that quote its minimum are validated.  The width is this engine pass's configuration:
+    // the guard hands it back to the default for whatever starts next in the process, as memory_plan's does.
+    basalt::core::qsa_set_kv_window_rows(cli::kv_stream_window_rows(o));
+    struct KvWindowGuard {
+        ~KvWindowGuard() { basalt::core::qsa_set_kv_window_rows(0); }
+    } kv_window_guard;
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    // a streamed context under the widened minimum still runs: the plan keeps the minimum, and the run says so once
+    if (o.kv_resident > 0 && o.kv_resident < basalt::core::qsa_kv_resident_min())
+        basalt::log::info("basalt generate", "--kv-resident %lld cells is under the %d-row window's %lld: the "
+                                             "streamed layers keep %lld resident", (long long) o.kv_resident,
+                          basalt::core::qsa_kv_window_rows(), (long long) basalt::core::qsa_kv_resident_min(),
+                          (long long) basalt::core::qsa_kv_resident_min());
     basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
     struct KvDiskDirGuard {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
@@ -493,9 +513,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
     if (o.pcie_frac < 0.0) {
+        // The probe needs an idle H2D link. Read the block drafter into ordinary host
+        // memory beside it, before any device uploads or free-VRAM measurements.
+        std::future<bool> read;
+        if (!o.dmtp.empty() && o.spec >= 2 && !o.reproducible) {
+            read = std::async([&] {
+                auto data = std::make_shared<std::vector<uint8_t>>();
+                if (!basalt::core::read_range(srcs.dmtp, *data, err)) return false;
+                srcs.dmtp.held = std::move(data);
+                return true;
+            });
+        }
         const double base = 0.55;
         std::string how;
-        const double bw = link_gbps(o.reproducible, &how);
+        // Host reads also consume memory bandwidth. Keep the final sample uncontended.
+        const double bw = read.valid() ? link_gbps(false, &how, [&] { read.wait(); }) : link_gbps(o.reproducible, &how);
+        if (read.valid() && !read.get()) return fatal_start_error(err);
         main_link_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
@@ -523,9 +556,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               (long long) sam, main_link_gbps);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+        basalt::log::warn("basalt generate", "full AVX-512 expert support is unavailable (requires VNNI and VBMI among "
+                          "other extensions). CPU experts default to %s. Some kernels may still use AVX-512",
+                          basalt::kernels::cpu::cpu_avx2_ok() ? "AVX2" : "ggml-cpu vec_dot (no AVX2)");
 
     context.o = &o;
     context.ppl_base = &ppl_base;

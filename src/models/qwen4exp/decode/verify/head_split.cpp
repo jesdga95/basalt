@@ -6,7 +6,6 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/models/qwen4exp/decode/head_split.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
@@ -112,7 +111,6 @@ void Verifier::hs_init() {
         hs_rows_ = rows;
         hs_dev_ = dm_->pdev;
         hs_two_ = true;
-        hs_seq_ = 0;
         hs_k_ = (int*) ((uint8_t*) hs_xq_ + (xk - 16));
         {   // one pass of the peer's part at load (window 0, list length 0, met at once by the zeroed link): its first
             // launches on the persistent window's stream are not paid by a request
@@ -189,9 +187,7 @@ void Verifier::hs_free() {
 
 bool Verifier::hs_launch(int T, std::string& err) {
     if (!hs_two_ || !head_screened_ || dm_ == nullptr || dm_->ps == nullptr) return true;
-    if (++hs_seq_ == 0) hs_seq_ = 1;   // never 0: the link starts zeroed
-    *(volatile uint32_t*) hs_link_ = hs_seq_;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    basalt::kernels::q80p_vhead_begin(hs_link_);
     const OnDevice on(dm_->pdev);
     const int N = (int) g_->n_embd, r1 = (int) n_vocab_ - hs_rows_;
     try {

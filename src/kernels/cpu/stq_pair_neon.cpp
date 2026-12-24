@@ -71,35 +71,42 @@ struct OddChunk {
 struct OddTables {
     OddChunk c[16];
     int share;   // 2: one 16-byte load serves both chunks of a group (n <= 40); 1: one load per chunk
+    uint32_t mask;   // codeword mask: 0xffff (W16) or 0x3ffff (W18)
 };
 
 // Reorder each chunk's 8 pairs so half 0 holds output g (inputs {0,1,2,3,8,9,10,11} for ch0, {4,5,6,7,12,13,14,15}
 // for ch1) and half 1 holds output g + 8 with the identical input order.
 constexpr int kLanePair[8] = {0, 4, 1, 5, 2, 6, 3, 7};
 
-inline OddTables make_odd_tables(int n) {
+inline OddTables make_odd_tables(int n, int window) {
     OddTables t{};
+    t.mask = window == kStqPairW18Window ? 0x3ffffu : 0xffffu;
     const int bytes = 2 * n;
+    const int nbytes = window == kStqPairW18Window ? 4 : 3;
+    const int shift_base = window == kStqPairW18Window ? 14 : 8;
     const auto step_end = [&](int s) { return ((s + 1) * n) >> 4; };
-    int pos[16][8][3], lo[16], hi[16];
+    int pos[16][8][4], lo[16], hi[16];
     for (int u = 0; u < 16; ++u) {
         lo[u] = 1 << 30;
         hi[u] = -1;
         for (int m = 0; m < 8; ++m) {
             const int r = kLanePair[m];
             const int s = 16 * u + 2 * r + 1;
-            const int e = step_end(s), s0 = e - 16;
+            const int e = step_end(s), s0 = e - window;
             const int sb = s0 >= 0 ? s0 / 8 : -((-s0 + 7) / 8), off = s0 - 8 * sb;
-            for (int j = 0; j < 3; ++j) {
-                const int sj = sb + 2 - j, fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
-                const int p = (j == 0 && off == 0) ? -1 : 4 * (fl + 1) + 3 - (sj - 4 * fl);
+            for (int j = 0; j < 4; ++j) pos[u][m][j] = -1;
+            for (int j = 0; j < nbytes; ++j) {
+                const int sj = sb + (nbytes - 1) - j;
+                const bool need = j > 0 || (window == kStqPairW18Window ? off == 7 : off != 0);
+                const int fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
+                const int p = need ? 4 * (fl + 1) + 3 - (sj - 4 * fl) : -1;
                 pos[u][m][j] = p;
                 if (p >= 0) {
                     lo[u] = p < lo[u] ? p : lo[u];
                     hi[u] = p > hi[u] ? p : hi[u];
                 }
             }
-            t.c[u].bshr[m / 4][m % 4] = -(8 - off);
+            t.c[u].bshr[m / 4][m % 4] = -(shift_base - off);
         }
     }
     const auto place = [&](int u0, int cnt, bool set) {
@@ -115,7 +122,8 @@ inline OddTables make_odd_tables(int n) {
             ch.boff = boff;
             for (int m = 0; m < 8; ++m)
                 for (int j = 0; j < 4; ++j)
-                    ch.bctl[m / 4][4 * (m % 4) + j] = (uint8_t) (j < 3 && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
+                    ch.bctl[m / 4][4 * (m % 4) + j] =
+                        (uint8_t) (j < nbytes && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
         }
         return true;
     };
@@ -125,7 +133,7 @@ inline OddTables make_odd_tables(int n) {
         for (int u = 0; u < 16; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {
-            basalt::log::error("basalt", "stq pair neon tables: no window fits rate n=%d", n);
+            basalt::log::error("basalt", "stq pair neon tables: no window fits rate n=%d window=%d", n, window);
             std::abort();
         }
     }
@@ -133,15 +141,17 @@ inline OddTables make_odd_tables(int n) {
     return t;
 }
 
-inline const OddTables& odd_tables(int n) {
+inline const OddTables& odd_tables(int n, int window = kStqPairWindow) {
     struct All {
-        OddTables t[65];
+        OddTables t16[65];
+        OddTables t18[65];
         All() {
-            for (int r = kStqPairMinN; r <= kStqPairMaxN; r += 2) t[r] = make_odd_tables(r);
+            for (int r = kStqPairMinN; r <= kStqPairMaxN; r += 2) t16[r] = make_odd_tables(r, kStqPairWindow);
+            for (int r = kStqPairW18MinN; r <= kStqPairW18MaxN; r += 2) t18[r] = make_odd_tables(r, kStqPairW18Window);
         }
     };
     static const All all;
-    return all.t[n];
+    return window == kStqPairW18Window ? all.t18[n] : all.t16[n];
 }
 
 constexpr float kInvBlockScale = 1.0f / 4096.0f;
@@ -207,7 +217,7 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
     const uint32x4_t v_mult = vdupq_n_u32(p.mult);
     const uint16x8_t v_m0 = vreinterpretq_u16_u32(vdupq_n_u32(p.mask0 & 0x0fff0fffu));
     const uint16x8_t v_m1 = vreinterpretq_u16_u32(vdupq_n_u32(m1_raw & 0x0fff0fffu));
-    const uint32x4_t mask16 = vdupq_n_u32(0xffffu);
+    const uint32x4_t mask16 = vdupq_n_u32(tb.mask);
     const uint16x8_t c2048 = vdupq_n_u16(2048);
     const uint16x8_t c4096 = vdupq_n_u16(4096);
     float32x4_t blk[NT][16];
@@ -312,8 +322,8 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
 
 template<int NT, int SH>
 BASALT_NOINLINE void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0,
-                                 int r1) {
-    const OddTables& tb = odd_tables(n);
+                                 int r1, int window) {
+    const OddTables& tb = odd_tables(n, window);
     const StqPair& p = stq_pair_row(n);
     const int it = n_in / 16;
     const size_t tile = (size_t) 2 * n;
@@ -346,23 +356,24 @@ BASALT_NOINLINE void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Ac
 }
 
 template<int SH>
-void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
+void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1,
+                 int window) {
     switch (nt) {
-        case 1: stq_rows_nt<1, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 2: stq_rows_nt<2, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 3: stq_rows_nt<3, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 4: stq_rows_nt<4, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 5: stq_rows_nt<5, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 6: stq_rows_nt<6, SH>(n, w, n_in, a, out, r0, r1); break;
-        case 7: stq_rows_nt<7, SH>(n, w, n_in, a, out, r0, r1); break;
-        default: stq_rows_nt<8, SH>(n, w, n_in, a, out, r0, r1); break;
+        case 1: stq_rows_nt<1, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 2: stq_rows_nt<2, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 3: stq_rows_nt<3, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 4: stq_rows_nt<4, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 5: stq_rows_nt<5, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 6: stq_rows_nt<6, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        case 7: stq_rows_nt<7, SH>(n, w, n_in, a, out, r0, r1, window); break;
+        default: stq_rows_nt<8, SH>(n, w, n_in, a, out, r0, r1, window); break;
     }
 }
 
 }  // namespace
 
-void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
-    for (int b = 0; b < n / kExl3Had; ++b) {
+void prep_stq_neon(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
+    for (int b = b0; b < b1; ++b) {
         float32x4_t r[32];
         for (int i = 0; i < 32; ++i)
             r[i] = vmulq_f32(vld1q_f32(x + b * kExl3Had + 4 * i), f16x4(suh_f16 + 2 * (b * kExl3Had + 4 * i)));
@@ -462,10 +473,11 @@ void finish_neon(float* v, const uint8_t* svh_f16, int r0, int r1) {
     }
 }
 
-void stq_rows_neon(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
-    const int sh = odd_tables(n).share;
-    if (sh == 2) stq_rows_sh<2>(n, w, n_in, a, nt, out, r0, r1);
-    else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1);
+void stq_rows_neon(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                   int r1, int window) {
+    const int sh = odd_tables(n, window).share;
+    if (sh == 2) stq_rows_sh<2>(n, w, n_in, a, nt, out, r0, r1, window);
+    else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1, window);
 }
 
 }  // namespace basalt::kernels::cpu::exl3_detail
