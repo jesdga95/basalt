@@ -83,6 +83,111 @@ inline bool test_conv_prompt() {
         }
         for (float* d : {w, al, dt, proj, state, hist, ref, ar, at, sr, st, yr, yt}) cudaFree(d);
     }
+    // H=24, N=3, strided ld=18432 FP32-conv direct-ab tensor-core WY scan with 62.3 MiB (128-chunk) strip scratch.
+    {
+        GdpShape s;
+        s.heads = 24, s.n = 3, s.conv = 4;
+        const int64_t ld = 18432, lab = s.heads * (1 + s.n + s.rec_n());
+        const int c = s.conv_cols(), oc = s.out_cols();
+        const size_t sn = (size_t) oc * kGdpK;
+        const size_t scr_b = gdp_scan_tc_prompt_strip_bytes(s, 128);
+        ok &= scr_b == (size_t) 128 * 24 * 21264;
+        void* scr = zeros<uint8_t>(scr_b);
+        auto check_metrics = [](const std::vector<float>& ref, const std::vector<float>& got, double& cos, double& rel,
+                                double& max_abs, int& bad) {
+            double dot = 0, rr = 0, gg = 0, ee = 0;
+            max_abs = 0, bad = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!std::isfinite(got[i])) ++bad;
+                const double a = ref[i], b = got[i], d = a - b;
+                dot += a * b;
+                rr += a * a;
+                gg += b * b;
+                ee += d * d;
+                if (std::fabs(d) > max_abs) max_abs = std::fabs(d);
+            }
+            cos = (rr > 0 && gg > 0) ? dot / std::sqrt(rr * gg) : 0.0;
+            rel = (rr > 0) ? std::sqrt(ee / rr) : std::sqrt(ee);
+        };
+        const int row_cases[] = {64, 2049, 2111, 16384};
+        for (int r : row_cases) {
+            std::vector<float> proj_h((size_t) r * ld, 0.f);
+            const auto vals = seeded_uniform((size_t) r * c, -0.5f, 0.5f, 131 + r);
+            const int qk = s.q_cols() + s.k_cols();
+            for (int i = 0; i < r; ++i) {
+                float* dst = proj_h.data() + (size_t) i * ld;
+                std::memcpy(dst, vals.data() + (size_t) i * c, (size_t) c * sizeof(float));
+                for (int j = 0; j < qk; j += kGdpK) {
+                    float* v = dst + j;
+                    float ss = 1e-6f;
+                    for (int t = 0; t < kGdpK; ++t) ss += v[t] * v[t];
+                    const float inv = 1.0f / std::sqrt(ss);
+                    for (int t = 0; t < kGdpK; ++t) v[t] *= inv;
+                }
+            }
+            auto ab_h = seeded_uniform((size_t) r * lab, 0.05f, 0.95f, 231 + r);
+            auto ab_poison = ab_h;
+            for (int i = 0; i < r; ++i) {
+                for (int h = 0; h < s.heads; ++h) {
+                    const size_t base = (size_t) i * lab;
+                    ab_h[base + h] = 0.75f + 0.2f * ab_h[base + h];
+                    ab_poison[base + h] = ab_h[base + h];
+                    for (int j = 0; j < s.n; ++j)
+                        ab_poison[base + s.heads + h * s.n + j] = ab_h[base + s.heads + h * s.n + j];
+                }
+                for (int k = s.heads * (1 + s.n); k < lab; ++k)
+                    ab_poison[(size_t) i * lab + k] = std::numeric_limits<float>::quiet_NaN();
+            }
+            const auto st0_h = seeded_uniform(sn, -0.2f, 0.2f, 331 + r);
+            float* d_proj = dev(proj_h);
+            float* d_ab = dev(ab_h);
+            float* d_abp = dev(ab_poison);
+            float *d_sr = dev(st0_h), *d_st = dev(st0_h);
+            const size_t rn = (size_t) r * oc;
+            float *d_yr = zeros<float>(rn), *d_yt = zeros<float>(rn);
+            if (r == 64) {
+                GdpShape bad_n = s;
+                bad_n.n = 2;
+                ok &= !gdp_scan_tc_prompt_usable(d_proj, ld, d_abp, lab, d_st, d_st, 63, s, d_yt, scr, scr_b);
+                ok &= !gdp_scan_tc_prompt_usable(d_proj, ld, d_abp, lab, d_st, d_st, r, s, d_yt, scr,
+                                                 gdp_scan_tc_prompt_strip_bytes(s, 7));
+                ok &= !gdp_scan_tc_prompt_usable(d_proj, ld, d_abp, lab, d_st, d_st, r, s, (const float*) scr, scr, scr_b);
+                ok &= !gdp_scan_tc_prompt_usable(d_proj + 1, ld, d_abp, lab, d_st, d_st, r, s, d_yt, scr, scr_b);
+                ok &= !gdp_scan_tc_prompt_usable(d_proj, ld + 2, d_abp, lab, d_st, d_st, r, s, d_yt, scr, scr_b);
+                ok &= !gdp_scan_tc_prompt_usable(d_proj, c - 4, d_abp, lab, d_st, d_st, r, s, d_yt, scr, scr_b);
+                ok &= !gdp_scan_tc_prompt_usable(d_proj, ld, d_abp, lab, d_st, d_st, r, s, d_proj, scr, scr_b);
+                ok &= !gdp_scan_tc_prompt_usable(d_proj, ld, d_abp, lab, d_st, d_st, r, bad_n, d_yt, scr, scr_b);
+            }
+            gdp_gram(d_proj, ld, d_ab, lab, r, s, nullptr);
+            gdp_scan_prompt(d_proj, ld, d_ab, lab, d_sr, d_sr, r, s, d_yr, nullptr);
+            const bool ran = gdp_scan_tc_prompt(d_proj, ld, d_abp, lab, d_st, d_st, r, s, d_yt, nullptr, scr, scr_b);
+            ok &= ran;
+            if (ran) {
+                const auto yr = host(d_yr, rn), yt = host(d_yt, rn), sr = host(d_sr, sn), st = host(d_st, sn);
+                double ocos = 0, orel = 0, omax = 0, scos = 0, srel = 0, smax = 0;
+                int obad = 0, sbad = 0;
+                check_metrics(yr, yt, ocos, orel, omax, obad);
+                check_metrics(sr, st, scos, srel, smax, sbad);
+                std::printf("gdp_scan_tc_prompt H=24 ld=18432 R=%d (out cos=%.6f rel=%.2e max=%.2e bad=%d; st cos=%.6f rel=%.2e max=%.2e bad=%d)\n",
+                            r, ocos, orel, omax, obad, scos, srel, smax, sbad);
+                ok &= obad == 0 && sbad == 0 && ocos >= 0.9999 && orel <= 5e-3 && scos >= 0.9999 && srel <= 5e-3;
+                if (r == 16384) {
+                    const double ref_us = time_us([&] {
+                        gdp_gram(d_proj, ld, d_ab, lab, r, s, nullptr);
+                        gdp_scan_prompt(d_proj, ld, d_ab, lab, d_sr, d_sr, r, s, d_yr, nullptr);
+                    }, 3);
+                    const double tc_us = time_us([&] {
+                        gdp_scan_tc_prompt(d_proj, ld, d_abp, lab, d_st, d_st, r, s, d_yt, nullptr, scr, scr_b);
+                    }, 3);
+                    std::printf("bench gdp_scan_tc_prompt R=16384 H=24 ld=18432 (62.3 MiB strip): gram+scan=%.3f ms tc=%.3f ms (%.2fx, %.1f vs %.1f ms/32L)\n",
+                                ref_us / 1000.0, tc_us / 1000.0, ref_us / tc_us, 32.0 * ref_us / 1000.0,
+                                32.0 * tc_us / 1000.0);
+                }
+            }
+            for (float* d : {d_proj, d_ab, d_abp, d_sr, d_st, d_yr, d_yt}) cudaFree(d);
+        }
+        cudaFree(scr);
+    }
     return ok;
 }
 
