@@ -117,6 +117,7 @@ public:
     /// A prompt's staging of the experts off the card: the experts a layer's buffer holds (0: every expert is on the card)
     /// and the bytes of each.
     int stage_experts() const { return stage_experts_; }
+    int tier_max_rows() const { return tier_max_rows_; }
     uint64_t stage_slot() const { return stage_slot_; }
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
     /// its conversation grows, its rings and logits while it holds one.
@@ -161,8 +162,9 @@ private:
     core::KvFloorShape floor_shape_;   // the floor the start holds (kv_floor_shape)
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
-    float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
+    float* tier_rows_ = nullptr;   ///< mapped [tier_max_rows_ * n_used][n_embd]: the host's expert rows
     int stage_experts_ = 0;
+    int tier_max_rows_ = kRows;
     uint64_t stage_slot_ = 0;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     /// An FP8 matrix, or with `nvfp4` an NVFP4-planes one; its bytes added to `bytes`.
