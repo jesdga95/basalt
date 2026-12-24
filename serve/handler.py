@@ -731,10 +731,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if not shown.totals_path:
                         self._json(400, {"error": {"message": "no totals file configured"}})
                         return
-                    from serve.totals import totals_reset_file
+                    from serve.totals import totals_reset_file, totals_zero
                     with shown.status_lock:
                         prev = totals_reset_file(shown.totals_path)
-                        shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+                        shown.totals = totals_zero()
                         shown.requests_done = 0
                         shown.totals_since = time.time()
                         shown._save_totals()

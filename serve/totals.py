@@ -15,7 +15,13 @@ import tempfile
 import time
 from pathlib import Path
 
-TOTALS_KEYS = ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms", "energy_j")
+TOTALS_START = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0, "energy_j": 0.0}
+TOTALS_KEYS = ("requests", *TOTALS_START)    # "requests" rides beside them as Service.requests_done
+
+
+def totals_zero() -> dict:
+    """A fresh set of the lifetime counters: every key a totals dict carries, at the value a first start has."""
+    return dict(TOTALS_START)
 
 
 def totals_path_of(given: str, config: str | None) -> str | None:
