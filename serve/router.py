@@ -170,10 +170,8 @@ class Router(RouterStatus):
             return list(self.active)
 
     def cards(self, svc) -> frozenset:
-        """The cards a model uses: every replica's engine cards and its numbered vision sidecar's."""
-        return frozenset(i for r in self.replicas_for(svc)
-                         for i in [*(getattr(r, "gpu_indices", None) or [int(getattr(r, "gpu_index", 0) or 0)]),
-                                   *([r.vision_card] if getattr(r, "vision_card", None) is not None else [])])
+        """The cards a model uses: the union of what every one of its replicas draws from."""
+        return frozenset(i for r in self.replicas_for(svc) for i in r.card_indices())
 
     def _victims(self, svc) -> list:
         """The loaded models that end before `svc` loads: every one on a card it needs, then while the count is full

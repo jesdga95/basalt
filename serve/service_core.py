@@ -534,3 +534,9 @@ class ServiceCore:
                   flush=True)
             return room
         return budget
+
+    def card_indices(self) -> frozenset:
+        """The cards this replica's own work draws from: its engine's cards (one per replica in a pool, several for a
+        model spanning cards) and its numbered vision sidecar's, when it has one."""
+        return frozenset([*(getattr(self, "gpu_indices", None) or [int(getattr(self, "gpu_index", 0) or 0)]),
+                          *([self.vision_card] if self.vision_card is not None else [])])
