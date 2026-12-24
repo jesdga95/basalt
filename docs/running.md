@@ -186,7 +186,7 @@ Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|sta
 
 - Requests: the queue (each waiting request's API, prompt tokens and wait) and the recent requests, one row each: time, id,
   the model (several loaded) and slot (several slots), endpoint, duration, prompt tokens, the share from cache, prefill rate,
-  time to first token, output tokens, rate and the GPU energy it drew (`energy_j`, a column once some request has one).
+  time to first token, output tokens, rate and the GPU energy it drew ([`energy_j`](metrics.md#energy), a column once some request has one).
 - Stats: tokens per request, the last request (its energy included), the best since the server started, the conversation cache
   (`conversation`: `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`, `energy_j`
   among them), including when counting began. Saved totals can span previous runs.
@@ -211,9 +211,9 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 - `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the experts every card holds now (fewer while asleep).
 - `/metrics` `hardware`: each card's `sm_clock` and `mem_clock` (MHz), `throttle` (what holds the clocks down, empty for nothing),
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
-  leave it out), `energy_j` (what the card drew since the sampler started, its measured draw integrated, idle included; an
-  integrated GPU's draw NVML will not say leaves it out); `cpu_ccd` (the load of each group of cores that share an L3 cache),
-  `ram_parts` (Linux only) and `disk_hist` (the read rate's last 60 s). In `ram_parts`, `experts` (the expert weights held in RAM) and `other` add up to `ram_used`.
+  leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `energy_j` (what the card drew,
+  idle included - [energy accounting](metrics.md#energy)), `ram_parts` (Linux only) and `disk_hist` (the read rate's
+  last 60 s). In `ram_parts`, `experts` (the expert weights held in RAM) and `other` add up to `ram_used`.
   The separate `page_cache` reading can include memory the OS counts as available.
 - A Flash-Next peer card's `hardware.gpus[].peer_slots` reports allocated, mapped, in-flight and loaned expert slots at the
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
