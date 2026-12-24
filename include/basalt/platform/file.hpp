@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -159,8 +160,18 @@ bool touch_file(const std::string& path);
 /// An exclusive lock several processes take on one path: held from `lock_file` until `unlock_file` (or the end of the
 /// process), by one holder at a time, threads of the same process included. The file is created when missing and
 /// holds no data. A holder that takes it again on the same path waits for itself: callers keep it at one level.
+/// Move-only: a handle copied by value would be unlocked twice. The lock binds to the file's inode, so unlinking
+/// the path while it is held lets a second holder in; nothing deletes lock files.
 struct FileLock {
     intptr_t handle = -1;
+    FileLock() = default;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    FileLock(FileLock&& other) noexcept : handle(other.handle) { other.handle = -1; }
+    FileLock& operator=(FileLock&& other) noexcept {
+        if (this != &other) { handle = other.handle; other.handle = -1; }
+        return *this;
+    }
 };
 /// Takes the lock on `path`, waiting while another holds it. False when the file cannot be opened or locked.
 bool lock_file(const std::string& path, FileLock& out);
@@ -169,11 +180,17 @@ bool lock_file(const std::string& path, FileLock& out);
 bool try_lock_file(const std::string& path, FileLock& out);
 /// Takes the lock on `path`, waiting up to `wait_ms` for another holder to let go and giving up after that:
 /// what a serving thread waits a lock with, so one holder that does not let go costs a dropped write,
-/// never the thread that waited.
-bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out);
+/// never the thread that waited. A failure that is not contention (the file cannot be opened) returns at once
+/// instead of waiting out the bound; contention retries poll with a jittered interval and may overshoot
+/// `wait_ms` by at most one poll. `progress` is called on each poll, so a wait stays visible to a heartbeat.
+bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out,
+                      const std::function<void()>& progress = {});
 /// The errno (Windows: the last error code) of this thread's last failed lock_file, try_lock_file or
 /// lock_file_within; 0 when none failed.
 int lock_errno();
+/// How long this thread's last lock_file_within waited, in milliseconds (0 before any); the actual elapsed time,
+/// overshoot included, so a report names what the wait cost rather than the bound it was given.
+int64_t lock_waited_ms();
 /// Lets go of a lock `lock_file` took; a lock not held is left alone.
 void unlock_file(FileLock& lock);
 
