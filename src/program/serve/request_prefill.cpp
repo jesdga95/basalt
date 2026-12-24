@@ -100,6 +100,10 @@ Flow Request::read_prompt() {
                              runtime_.o.system_role_token);
     };
     root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
+    const auto& held = runtime_.checks;
+    const bool resumed_stride = resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
+        return is_stride(c) && (int64_t) c.ids.size() == resume;
+    });
     const bool documents = document_cache_enabled() && !resumed_partial && !resumed_from0;
     const bool standard = documents && runtime_.o.prompt_cache_root <= 256 && runtime_.o.prompt_cache >= 4 &&
                           runtime_.check_pool >= 4;
@@ -126,7 +130,9 @@ Flow Request::read_prompt() {
         // All checkpoint restores still match the exact prefix in Request::restore.
         const bool mid = edit && read_from >= 32768 && read_from % 16384 == 0 && turn_at - read_from > 256;
         const int64_t start = mid ? 0 : std::max(read_from, root_at);
-        int64_t split = document_question(ids32, turn_at, runtime_.o.turn_token, bytes, start);
+        const bool edited = runtime_.o.late_edit_checkpoint && resumed_stride && read_from == resume;
+        const bool first = !start || (start < turn_at && ids32[(size_t) start] == runtime_.o.turn_token);
+        int64_t split = first || edited ? document_question(ids32, turn_at, runtime_.o.turn_token, bytes, start) : -1;
         if (split < 0) split = document_packet(ids32, turn_at, start, runtime_.o.turn_token, bytes);
         if (split < 0 && mid) split = shared_document_root(runtime_.live, ids32, turn_at, 256, 0, packets);
         if (!read_from && root_at < 0 && split < 0 && turn_at == n - 1 && turn_at < 4096) {
@@ -153,7 +159,11 @@ Flow Request::read_prompt() {
             renew_root = root_at > read_from;
         }
         if (split > read_from) {
-            if (!read_from && root_at < 0) root_at = split;
+            // An optional whole-pass capture needs the document end to stay a separate stop.
+            const bool pass = runtime_.o.late_edit_checkpoint && split >= 32768 + 8192 &&
+                              document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                                                 runtime_.conversations->enabled(), runtime_.disk.enabled());
+            if (!read_from && root_at < 0 && !pass && runtime_.o.prompt_cache >= 6) root_at = split;
             else document_at = split;
         }
         if (edit && !read_from && document_at < 0) {
@@ -218,8 +228,7 @@ Flow Request::read_prompt() {
     }
     // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
     // end, and a stride where a boundary lies now stands for it.
-    const auto& held = runtime_.checks;
-    if (resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) { return is_stride(c) && (int64_t) c.ids.size() == resume; })) {
+    if (resumed_stride) {
         const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
         if (root > resume) root_at = root;
         if (root == resume) runtime_.touch_check(resume, ConvCheckpoint::kRoot);
@@ -245,6 +254,18 @@ Flow Request::read_prompt() {
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
     limit_parts();
+    shared_at = runtime_.shared_prompt_cuts(ids32);
+    // A checkpoint cannot split projected rows. Keep its boundary before that block.
+    for (int64_t& cut : shared_at) {
+        for (const auto& image : runtime_.req_imgs) {
+            int64_t end = image.start;
+            while (end < n && (ids[(size_t) end] == runtime_.o.image_pad_id ||
+                   (runtime_.o.video_pad_id >= 0 && ids[(size_t) end] == runtime_.o.video_pad_id))) ++end;
+            if (cut > image.start && cut < end) cut = image.start;
+        }
+    }
+    std::sort(shared_at.begin(), shared_at.end());
+    shared_at.erase(std::unique(shared_at.begin(), shared_at.end()), shared_at.end());
     at = read_from;
     // A long message also stops inside its text (stride_stops), so the same message with another ending resumes at the
     // stop before the change instead of at the turn boundary before all of it. Only past the last picture, and never in
@@ -258,7 +279,9 @@ Flow Request::read_prompt() {
     }
     std::vector<int64_t> stops{edit_at, pre_root_at, root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
+    stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
+    stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;

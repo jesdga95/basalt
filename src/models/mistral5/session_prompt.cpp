@@ -77,7 +77,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // Decode scratch is idle after settle() during a solo staged prompt. No
     // outstanding window and no subsequent step may share that scratch.
     model::PrefillCheckpoint* cp = request && g_.gdp.heads * (1 + g_.gdp.n) % 4 == 0
-                                       ? request->checkpoint : nullptr;
+                                       ? request->captures : nullptr;
     const PromptCapture view = cp ? prompt_capture(cp->pos, request->pos + request->n_tokens, pos0, rows,
                                                    R, g_.gdp.conv - 1, kRows) : PromptCapture{};
     // The first 16 rows of the idle input record hold both convolution
@@ -280,6 +280,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (m_.tp2()) {
         if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
         return {};
@@ -347,6 +348,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
+        // A full pass has settled the recurrent state and left the last row for the next MTP input.
+        // Windows still owe rows, and the final boundary already has the caller's own checkpoint.
+        if (r.checkpoint && !windows && n > kRows && t0 < r.n_tokens && win_rows_ == 0 &&
+            win_pos_ == r.pos + t0 && (!m_.mtp() || mtp_next_ == win_pos_ - 1)) {
+            core::RunningState st;
+            running_view(st);
+            if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
+        }
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
@@ -354,7 +363,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
-    if (done == r.n_tokens) stale_ = false;
+    if (done == r.n_tokens) {
+        stale_ = false;
+        cells_valid_ = r.pos + done;
+    }
     return {};
 }
 
@@ -437,6 +449,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
     std::string err;
     stale_ = true;
+    cells_valid_ = std::min(cells_valid_, pos);
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
@@ -457,6 +470,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
     stale_ = false;
+    cells_valid_ = pos + n_rows;
     return {};
 }
 

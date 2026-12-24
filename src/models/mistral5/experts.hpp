@@ -97,6 +97,7 @@ public:
     bool prepare_target(cudaStream_t stream, std::string& err);
     void retry_draft();
     void new_request();
+    uint64_t copy_bytes() const;
     bool has_draft_copies() const;
     bool has_saved_draft() const;
     bool plan_refill(PromptRefill& plan, int bank) const;

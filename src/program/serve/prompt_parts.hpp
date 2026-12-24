@@ -42,26 +42,35 @@ int slot_window_reserve_rows(const Slot& sl, const Session& s) {
     return folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, width > 0 ? width : s.max_window());
 }
 
-/// Keep a folded turn prefix on the model's single-window plan. Split only groups that include
-/// such a prefix, in their original order, without shortening any slot's forced window.
-template <class SlotAt>
-void limit_turn_groups(std::vector<std::vector<size_t>>& groups, const std::vector<int>& rows, int cap, SlotAt slot_at) {
+/// Keep folded prompt-reading slots on the model's single-window plan. Split only groups that include
+/// a slot flagged by `limited(i)`, in their original order, without shortening any slot's forced window.
+template <class Limited>
+void limit_folded_groups(std::vector<std::vector<size_t>>& groups, const std::vector<int>& rows, int cap, Limited limited) {
     for (size_t g = 0; g < groups.size(); ++g) {
         auto& group = groups[g];
         int total = 0;
-        bool prefix = false;
+        bool capped = false;
         for (size_t j = 0; j < group.size(); ++j) {
             const size_t i = group[j];
-            const auto& sl = slot_at(i);
-            prefix = prefix || (sl.pend_check > sl.p && sl.pend_check - sl.p < (int64_t) sl.pend.size());
+            capped = capped || limited(i);
             total += rows[i];
-            if (!prefix || total <= cap || j == 0) continue;
+            if (!capped || total <= cap || j == 0) continue;
             std::vector<size_t> tail(group.begin() + j, group.end());
             group.resize(j);
             groups.insert(groups.begin() + g + 1, std::move(tail));
             break;
         }
     }
+}
+
+/// Keep a folded turn prefix on the model's single-window plan. Split only groups that include
+/// such a prefix, in their original order, without shortening any slot's forced window.
+template <class SlotAt>
+void limit_turn_groups(std::vector<std::vector<size_t>>& groups, const std::vector<int>& rows, int cap, SlotAt slot_at) {
+    limit_folded_groups(groups, rows, cap, [&](size_t i) {
+        const auto& sl = slot_at(i);
+        return sl.pend_check > sl.p && sl.pend_check - sl.p < (int64_t) sl.pend.size();
+    });
 }
 
 /// The last complete part of a stopped prompt. The session may have advanced past it, so its running state
@@ -113,33 +122,47 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
-/// A long first user turn ending in a short question on its own line. Split only on
-/// a token boundary. The split saves freshly read state and never authorizes a restore.
-template<class Bytes>
-int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes,
-                          int64_t start = 0, bool creating = true) {
-    if (marker < 0 || start < 0 || turn < start + 388 || turn != (int64_t) ids.size() - 1 ||
-        turn > (creating ? 1048576 : 8192)) return -1;
+/// A parked pass would count against the next conversation's space even if it fits now.
+/// Keep it only in the single-session cache with room beyond the regular checkpoints.
+inline bool document_pass_room(size_t pool, int64_t regular, bool ram_tier, bool disk_tier) {
+    return !ram_tier && !disk_tier && pool > (size_t) regular;
+}
+
+/// Keep one completed pass near the end of a long document. Leave a substantial suffix for a late edit,
+/// and skip early boundaries where most of the document would still need reading.
+inline bool document_pass(int64_t pos, int64_t end) {
+    return pos >= 32768 && end - pos >= 8192 && end - pos <= 49152;
+}
+
+/// A short question or labeled request on the last line of a long first user turn. Only suggest where to save fresh state.
+/// Restore still compares every token of the prefix, including the token that ends the preceding line.
+template <class Bytes>
+int64_t document_question(const std::vector<int32_t>& ids, int64_t turn, int64_t marker, Bytes bytes, int64_t from = 0, bool creating = true) {
+    constexpr int64_t prefix = 384, shortest = 4, longest = 64;
+    if (marker < 0 || from < 0 || (!creating && turn > 8192) || turn < prefix + shortest || turn != (int64_t) ids.size() - 1) return -1;
     bool question = false;
-    for (int64_t i = turn - 1; i >= turn - 65 && i >= start + 383; --i) {
+    for (int64_t i = turn - 1; i >= turn - longest - 1 && i >= prefix - 1; --i) {
         const std::string_view text = bytes(ids[(size_t) i]);
         if (text.empty()) return -1;
         if (text.find('\n') != std::string_view::npos) {
-            if (text.back() != '\n' || turn - i - 1 < 4) return -1;
-            // The longer first-read path only proposes a checkpoint. Keep replacement of
-            // parked conversations separate and let restore check every token as before.
+            const int64_t split = i + 1;
+            if (split <= from || text.back() != '\n' || turn - split < shortest) return -1;
             if (!question && creating) {
+                // A label can span tokens. Include the first byte after its space.
+                constexpr size_t limit = 10;  // "Request: " plus one
                 std::string lead;
-                for (int64_t j = i + 1; j < turn && lead.size() < 9; ++j)
-                    lead.append(std::string_view(bytes(ids[(size_t) j])).substr(0, 9 - lead.size()));
-                question = lead.starts_with("Task: ") || lead.starts_with("Query: ") ||
-                           lead.starts_with("Request: ");
+                for (int64_t j = split; j < turn && lead.size() < limit; ++j)
+                    lead.append(std::string_view(bytes(ids[(size_t) j])).substr(0, limit - lead.size()));
+                for (std::string_view label : {"Task: ", "Query: ", "Request: "})
+                    if (lead.starts_with(label) && lead.find_first_not_of(" \t\r", label.size()) == label.size())
+                        question = true;
             }
             if (!question) return -1;
-            const auto first = std::find(ids.begin(), ids.begin() + turn, marker);
-            if (first > ids.begin() + i - 383 || (start && first != ids.begin() + start)) return -1;
-            if (std::find(first + 1, ids.begin() + turn, marker) != ids.begin() + turn) return -1;
-            return i + 1;
+            const auto end = ids.begin() + turn;
+            const auto user = std::find(ids.begin(), end, marker);
+            if (user == end || (!creating && from && user - ids.begin() != from) || split - (user - ids.begin()) < prefix) return -1;
+            if (std::find(user + 1, end, marker) != end) return -1;
+            return split;
         }
         question |= text.find('?') != std::string_view::npos;
     }
@@ -466,7 +489,42 @@ inline core::ConversationCheckpoint::Source part_checkpoint_source(const std::ve
 
 /// A checkpoint inside a long prompt part, beside the root and the turn ends.
 template <class Checkpoint>
-bool is_stride(const Checkpoint& c) { return c.source == basalt::core::ConversationCheckpoint::kPeriodic; }
+bool is_stride(const Checkpoint& c) {
+    if constexpr (requires { c.source; Checkpoint::kPeriodic; }) return c.source == Checkpoint::kPeriodic;
+    else if constexpr (requires { c.source; }) return c.source == basalt::core::ConversationCheckpoint::kPeriodic;
+    else return false;
+}
+
+/// A declared system boundary remains the root even when an earlier checkpoint exists.
+/// Strides (kPeriodic) are never selected as the root; untagged checkpoints keep the shortest-prefix policy.
+template <class Checkpoint>
+size_t checkpoint_root(const std::vector<Checkpoint>& checks) {
+    size_t root = checks.size();
+    bool declared = false;
+    for (size_t i = 0; i < checks.size(); ++i) {
+        if (is_stride(checks[i])) continue;
+        bool semantic = false;
+        if constexpr (requires { checks[i].source; Checkpoint::kRoot; })
+            semantic = checks[i].source == Checkpoint::kRoot;
+        else if constexpr (requires { checks[i].source; })
+            semantic = checks[i].source == basalt::core::ConversationCheckpoint::kRoot;
+        if (root == checks.size() || (semantic && !declared) ||
+            (semantic == declared && (semantic ? checks[i].ids.size() > checks[root].ids.size()
+                                              : checks[i].ids.size() < checks[root].ids.size()))) {
+            root = i;
+            declared = semantic;
+        }
+    }
+    return root;
+}
+
+template <class Checkpoint>
+size_t checkpoint_anchor(const std::vector<Checkpoint>& checks) {
+    size_t anchor = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i)
+        if (!is_stride(checks[i]) && (anchor == checks.size() || checks[i].ids.size() < checks[anchor].ids.size())) anchor = i;
+    return anchor;
+}
 
 /// Moves `chain`'s strides to `to`, behind what it holds.
 template <class Checkpoint>
@@ -540,9 +598,7 @@ std::pair<size_t, size_t> pool_stride_victim(const std::vector<std::vector<Check
 /// oldest that is neither the root nor a stride.
 template <class Checkpoint>
 size_t slot_checkpoint_victim(const std::vector<Checkpoint>& checks, int64_t media_a = -1, int64_t media_b = -1) {
-    size_t root = checks.size();
-    for (size_t i = 0; i < checks.size(); ++i)
-        if (!is_stride(checks[i]) && (root == checks.size() || checks[i].ids.size() < checks[root].ids.size())) root = i;
+    const size_t root = checkpoint_root(checks);
     size_t oldest = checks.size(), any = checks.size();
     for (size_t i = 0; i < checks.size(); ++i) {
         if (i == root || is_stride(checks[i])) continue;
@@ -587,8 +643,13 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     const bool anchored = !on.empty() && std::any_of(on.begin() + 1, on.end(), [&](size_t i) { return checks[i].anchor; });
     const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (anchored ? 1 : 0);
     std::vector<size_t> keep;
-    if (!on.empty()) keep.push_back(on.front());
-    for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    if (!on.empty()) {
+        keep.push_back(on.front());
+        const size_t root = checkpoint_root(checks);
+        if (std::find(on.begin(), on.end(), root) != on.end() && root != on.front()) keep.push_back(root);
+        for (auto k = on.rbegin(); k != on.rend() && keep.size() < most; ++k)
+            if (std::find(keep.begin(), keep.end(), *k) == keep.end()) keep.push_back(*k);
+    }
     // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.
     for (const size_t i : on)
         if (((int64_t) checks[i].ids.size() == media_a || (int64_t) checks[i].ids.size() == media_b) &&
@@ -748,11 +809,13 @@ size_t slot_root_checkpoint(const std::vector<Checkpoint>& checks, const Checkpo
                             const std::vector<int32_t>& resumed, const std::vector<ImgKey>& resumed_imgs,
                             ImgsBelow imgs_below, IdsEqual ids_equal) {
     size_t root = checks.size();
+    const size_t declared = checkpoint_root(checks);
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
         if (&c == from || is_stride(c) || c.ids.empty() || c.ids.size() >= resumed.size()) continue;
         if (!ids_equal(c.ids.data(), c.ids.size(), resumed.data())) continue;
         if (c.imgs != imgs_below(resumed_imgs, (int64_t) c.ids.size())) continue;
+        if (i == declared) return i;
         if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
     }
     return root;

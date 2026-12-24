@@ -200,6 +200,9 @@ public:
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
 
     int64_t disk_row_cells() const override { return g_.idx_pool; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -255,6 +258,7 @@ private:
         int head;
     };
     std::vector<Seg> bsegs_;
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     bool pipe_counted_ = false;
     bool wide_bufs_ = false;          // a batch window of more rows than a session's own runs on the cards' wide buffers
     float* bt_logits_ = nullptr;   // the logits the last head wrote (the head card's): a batch's sessions take their rows
@@ -720,6 +724,7 @@ private:
     bool active_state_ = false;            // the slot's drafter is made (its pooled memory backs with its first position)
     std::array<core::PooledKv, 2> pk_;     // each card's caches and slot state, backed from the card's KV pool
     int64_t backed_ = 0;   // positions every card's memory is backed for
+    int64_t cells_valid_ = 0;
     std::vector<int32_t> hist_, picks_;
     core::HeadDraws draws_;                // the request's bias and the requests on the head rows, on the head card
     int* d_hist_ = nullptr;

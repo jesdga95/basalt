@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,14 +23,10 @@ class DecodeCopies {
     static_assert(kOrder[0] == 1 && kOrder[1] == 2);
     static constexpr uint32_t kThree = (1u << 1) | (1u << 2) | (1u << 4);
     static constexpr uint32_t kFirst = kThree | 1u;
-    static constexpr int kExperts = 512;
-    static constexpr int kDelay = 8, kBatch = 48, kQuotaUnit = 8;
+    static constexpr int kExperts = DecodePlan::kExperts;
+    static constexpr int kDelay = DecodePlan::kDelay, kBatch = 48, kQuotaUnit = 8;
     static constexpr uint64_t kGuard = 512ull << 20, kPad = core::ExpertCache::kReadPast;
-    struct Copy {
-        int layer, expert;
-        const uint8_t* src;
-        uint64_t offset;
-    };
+    using Copy = DecodePlan::Copy;
     std::vector<Copy> copies_;
     std::array<std::array<const uint8_t*, kExperts>, 6> table_{};
     std::array<std::array<uint16_t, kExperts>, 6> misses_{};
@@ -277,7 +274,7 @@ public:
         if (count < UINT16_MAX) ++count;
     }
     bool held(int l) const {
-        return l < 32 && ((reserved_ >> l) & 1u) && (!selective(l) || !((ready_ >> l) & 1u));
+        return DecodePlan::has(reserved_, l) && (!selective(l) || !((ready_ >> l) & 1u));
     }
     bool complete() const { return priority_ready() && ready_ == reserved_; }
     bool priority_ready() const { return (ready_ & kFirst) == kFirst; }

@@ -41,7 +41,9 @@ check that both pages still render.
   object, and every line after is one input chunk (`{"prompt": text}` or `{"prompt_tokens": [ids]}`, optionally
   with `"sampling"` overrides or a `"max_tokens"` cap). The body is read as it arrives - chunked or by
   `Content-Length` - and each chunk continues the session's context while the session generates; the body's
-  end ends the input. The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
+  end ends the input. Each chunk inherits the request's token cap unless it sets its own. With no cap,
+  or with `max_tokens` set to 0 or -1, the reply can use the space left after all inputs so far and the
+  previous replies. The answer streams as SSE (`{"chunk": i, "text": ...}` per piece, `{"chunk": i, "done": ...}`
   at each chunk's end, `{"done": ...}` for the session); `"stream": false` answers the whole session as one
   JSON object. A session runs raw, as `/v1/completions` does: no chat template, no tool parsing. A token-id
   session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with

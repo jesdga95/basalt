@@ -214,9 +214,12 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
-    PrefillCheckpoint* checkpoint = nullptr;
+    PrefillCheckpoint* captures = nullptr;
     bool adaptive_copies = false;        ///< a solo text prompt may continue pending decode transfers
     bool resumed_text = false;           ///< a plain solo suffix of a complete cached text prefix
+    /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
+    /// call only. A model may skip it and must keep its normal partition of the read.
+    std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -247,6 +250,9 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// Whether the server may insert mid-prompt checkpoints at boundaries shared by concurrent prompts. Models whose
+    /// partial-residency prompt path changes expert dispatch or kernel precision on short tails return false.
+    virtual bool shares_prompt_prefixes() const { return true; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.

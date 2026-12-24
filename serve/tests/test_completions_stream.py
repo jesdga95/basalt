@@ -11,6 +11,7 @@ from serve import service_stream
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.prompt import CTX_SLACK, PromptText
 from serve.service import Service
 from serve.util.text import IM_END, ByteTokenizer
 
@@ -145,6 +146,39 @@ class StreamSession(unittest.TestCase):
         self.assertEqual([c["chunk"] for c in out["chunks"]], [0, 1])
         self.assertEqual(out["usage"], {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11})
         self.assertEqual(self.engine.requests[1][0], self.tok.encode("AoneB"))
+
+    def test_rest_of_context_is_counted_again_for_each_chunk(self):
+        caps = []
+        generate = self.engine.generate
+
+        def counted(ids, max_new, *args, **kwargs):
+            if isinstance(ids, PromptText):
+                ids, max_new = ids.resolve(max_new, self.engine.max_context)
+            caps.append(max_new)
+            yield from generate(ids, max_new, *args, **kwargs)
+
+        self.engine.generate = counted
+        room = self.engine.max_context - CTX_SLACK
+        for chunk in ({"prompt": "A"}, {"prompt_tokens": [65]}):
+            for req, override in (({}, {}), (REQUEST, {"max_tokens": 0}), (REQUEST, {"max_tokens": -1})):
+                with self.subTest(chunk=chunk, override=override):
+                    caps.clear()
+                    status, _, _ = self.post(ndjson(req, chunk, {**chunk, **override}, chunk))
+                    self.assertEqual(status, 200)
+                    # Each turn adds one input token and three reply tokens.
+                    self.assertEqual(caps, [req.get("max_tokens", room - 1), room - 5,
+                                            req.get("max_tokens", room - 9)])
+
+    def test_an_explicit_id_cap_is_strict_unless_fitting_is_enabled(self):
+        self.engine.max_context = CTX_SLACK + 3
+        body = ndjson(REQUEST, {"prompt_tokens": [65]})
+        self.assertEqual(self.post(body)[0], 400)
+        self.svc.fit_max_tokens = True
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        events, _, _ = self.events(rest)
+        self.assertEqual("".join(e.get("text", "") for e in events), "on")
+        self.assertEqual(self.post(ndjson({}, {"prompt_tokens": [65, 66, 67]}))[0], 400)
 
     def test_a_bad_request_line_is_a_400(self):
         self.assertEqual(self.post(b"not json\n")[0], 400)

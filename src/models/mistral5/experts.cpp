@@ -713,11 +713,16 @@ bool TierExperts::advance_prompt(std::string& err) {
 
 int64_t TierExperts::routed_hits() const { return impl_->routed_hits; }
 
+uint64_t TierExperts::copy_bytes() const {
+    const auto& p = *impl_;
+    return p.routed.allocated() + copy_bank_bytes(p.extra ? p.extra : p.saved, p.draft_copy, p.draft_bytes,
+                                                  core::ExpertCache::kReadPast);
+}
+
 void TierExperts::report_copies(int64_t& slots, uint64_t& bytes, const PromptLayers* retained) const {
     const auto& p = *impl_;
     constexpr uint64_t pad = core::ExpertCache::kReadPast;
-    uint64_t allocated = p.routed.allocated() +
-                         copy_bank_bytes(p.extra ? p.extra : p.saved, p.draft_copy, p.draft_bytes, pad);
+    uint64_t allocated = copy_bytes();
     if (retained)
         for (const auto& bank : retained->bank)
             allocated += copy_bank_bytes(bank.data, bank.table, p.draft_bytes, pad);

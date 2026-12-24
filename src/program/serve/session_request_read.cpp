@@ -3,6 +3,8 @@
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
+#include <optional>
+
 namespace basalt::program::serve {
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
@@ -466,7 +468,30 @@ Flow SessionRequest::read_to(int64_t to) {
                                                      !separate && near > at ? &close : nullptr, mid > at ? &halfway : nullptr};
             if (prefix_at > at && prefix_at < end && (at == 0 || final_part || appended) && (end == turn_at || separate) &&
                 !beside && !batch_running && !gridded && !pr.yield)
-                pr.checkpoint = &capture;
+                pr.captures = &capture;
+            // No extra stop or KV copy. Hold the running state locally until the read succeeds.
+            std::optional<ConvCheckpoint> pass;
+            if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
+                root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
+                document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                                   runtime_.conversations->enabled(), runtime_.disk.enabled())) {
+                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
+                    if (pass || !document_pass(pos, end)) return true;
+                    const size_t bytes = st.bytes();
+                    if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
+                    runtime_.ckd_finish();
+                    try {
+                        pass.emplace().ids.assign(ids32.begin(), ids32.begin() + pos);
+                        pass->state_a.resize(bytes);
+                    } catch (const std::bad_alloc&) {
+                        pass.reset();
+                        return true;   // the extra checkpoint is optional
+                    }
+                    pass->source = ConvCheckpoint::kPeriodic;
+                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
+                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+                };
+            }
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -475,7 +500,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
-            if (r.ok() && pr.checkpoint && !prefix.regions.empty() && !runtime_.halted()) {
+            if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
+            if (r.ok() && pr.captures && !prefix.regions.empty() && !runtime_.halted()) {
                 // Keep the chain ordered. All snapshots borrow window scratch and
                 // must be copied before any following window can use it.
                 if (mid > at && !interior.regions.empty() &&

@@ -26,6 +26,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
+  This also applies when automatic placement moves work to temporary GPU copies during a reply.
+  Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
   Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
   scored exactly, with the whole head's bits; the other rows keep their approximate logits. The margin is measured, not

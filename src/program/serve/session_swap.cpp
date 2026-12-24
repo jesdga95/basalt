@@ -141,6 +141,7 @@ constexpr auto kSwappedRoomGrace = std::chrono::milliseconds(2000);
 }
 
 bool SessionRuntime::next_batch_window() {
+    drain_partial_releases();
     struct InWindow {
         bool& on;
         const bool was;

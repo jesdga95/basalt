@@ -126,6 +126,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   VBMI can compute small groups using the device's quantized inputs.
   The host takes up to eight rows per active worker, capped at 128 rows per layer. Unsupported groups and
   interrupted batches run on the GPU. Peer devices and file spill retain the ordinary staging path.
+  Direct peer transfers use dedicated `cudaMalloc` staging outside the borrowed tier.
   The engine can shrink the chunk size or fall back to decode windows when staging space runs out.
   When the GPU holds permanent expert weights, the engine tries to keep room for prompt staging.
   As the KV cache grows, it releases temporary expert copies first. If needed it can then use the
@@ -136,11 +137,19 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
   (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
-  server saves the prefix through the newline before a final line of 4 to 64 tokens containing `?`. The prefix must
+  server saves the prefix through the newline before a final line of 4 to 64 tokens that contains `?` or starts
+  with `Task:`, `Query:` or `Request:` followed by one space and text, as in `Task: Return the invoice total.` The prefix must
   span at least 384 tokens from the user marker and the newline must end a token. After restoring a system prompt of
   at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
   1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
+- **Edits near the end of a document** can reuse an earlier pass with `--late-edit-checkpoint` (off by default).
+  This requires the repeated-document settings above, a spare checkpoint block, no separate system checkpoint
+  and no RAM or disk conversation tier. On a first read from the start, the server can save one completed pass
+  covering at least 32,768 tokens with 8,192 to 49,152 tokens left before the question. This adds a synchronous
+  copy of the running state to host memory even if the document is never edited. The server also keeps the
+  prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
+  reused for another question. With the option off, ordinary document checkpoints work as before.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.

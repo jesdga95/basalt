@@ -47,6 +47,7 @@ model::Result Session::decode_window(const model::DecodeRequest& original) {
     window_cold_ = false;
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     // Only the just-completed solo draft may supply scores. Validate its entire requested prefix first.
@@ -227,6 +228,7 @@ model::Result Session::decode_window(const model::DecodeRequest& original) {
     // Settle will still commit the target state and write every other row.
     if (cached) mtp_next_ = r.pos;
     stale_ = false;
+    cells_valid_ = r.pos + r.n_tokens;
     return {};
 }
 
