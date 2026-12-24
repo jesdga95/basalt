@@ -146,6 +146,8 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
+    // The split path below can reduce the byte budget in units of the largest blob. Keep the original count cap.
+    const int64_t max_profile_slots = auto_cache ? INT64_MAX : o.expert_cache;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
@@ -177,7 +179,7 @@ int cache_size(Context& context) {
                  ? (int64_t) basalt::core::Dflash2Drafter::bind_bytes(context.dflash2->config(), context.srcs->mtp_draft_vocab,
                                                                       g.n_embd, std::max(o.batch, 1), draft_form, n_vocab) : 0) +
             ((o.serve && *context.dm_on && native_head.loaded())
-                 ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(context.dmtp->config(), context.srcs->mtp_draft_vocab, g.n_embd,
+                 ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(*context.dmtp_config, context.srcs->mtp_draft_vocab, g.n_embd,
                                                                    head_form, n_vocab) : 0);
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
@@ -318,6 +320,19 @@ int cache_size(Context& context) {
         int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b;
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
+        if (context.prepare_dmtp) {
+            // Never trade resident experts for the drafter's conservative peak estimate.
+            // On a tight card allocate it now and size from the actual remaining VRAM.
+            if ((int64_t) free_b - reserve - blob * g.n_layers * g.n_expert >= (int64_t) context.dmtp_bytes) {
+                free_b -= context.dmtp_bytes;
+            } else {
+                if (!context.prepare_dmtp(err)) return fatal_start_error(err);
+                context.prepare_dmtp = {};
+                if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
+                    return fatal_start_error("cannot read free VRAM after loading DMTP");
+                free_b = avail_b + (size_t) reserve_b;
+            }
+        }
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         // chain B needs every expert of the card's layers to have a slot; without them it goes off and its reserve goes back
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
@@ -473,10 +488,11 @@ int cache_size(Context& context) {
         std::vector<int64_t> blobs;
         blobs.reserve(profile.size());
         for (const auto& pr : profile) blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));
-        const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
         // An exact count is never trimmed to the room: it is honoured, or the start stops. (A count above the
         // profile's size is clamped to it.)
         const int64_t asked = std::min<int64_t>(o.expert_cache, (int64_t) profile.size());
+        const int64_t n_sized = basalt::core::blobs_within(
+            blobs, std::min<uint64_t>(budget, (uint64_t) free_room), max_profile_slots);
         if (!auto_cache && n_sized < asked) {
             return fatal_start_error(basalt::core::exact_slots_refusal(
                 o.expert_cache, basalt::core::blobs_within(blobs, (uint64_t) free_room), "", free_b, o.vram_reserve_mib));

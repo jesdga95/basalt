@@ -377,11 +377,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
             }
             gstart[(size_t) ng] = row_cur;
-            kernels::Exl3RateBucket gu_b[32], d_b[32];
+            constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
+            kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[(size_t) g0]) {
-                    if (n_gu >= 32) {
+                    if (n_gu >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ gate/up rates in prefill batch";
                         return false;
                     }
@@ -395,7 +396,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
                 }
                 if (!ddone[(size_t) g0]) {
-                    if (n_d >= 32) {
+                    if (n_d >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ down rates in prefill batch";
                         return false;
                     }

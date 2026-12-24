@@ -132,9 +132,11 @@ bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
 }
 
 // SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
-// driver.
-model::Result Session::set_low_memory(bool, int64_t&) {
+// driver, and the off-card doorbell thread parks while asleep.
+model::Result Session::set_low_memory(bool low, int64_t&) {
+    if (TierExperts* ex = m_.experts(); ex && !low) ex->set_parked(false);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
+    if (TierExperts* ex = m_.experts(); ex && low) ex->set_parked(true);
     return {};
 }
 

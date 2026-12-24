@@ -8,6 +8,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -186,6 +187,9 @@ int main() {
         CHECK(lk.host[0] && lk.host[0] == lk.host[1] && std::memcmp(lk.host[0], data.data() + offset + good * blob, blob) == 0);
     }
 
+    // The tiny tiers below reserve all but their target base from device_memory(). On a shared
+    // pool the default RAM floor would be charged on top, leaving no room even for one slot.
+    platform::set_ram_reserve(0);
     auto open_with_ext = [&](core::ExpertTier& tier, int dev, bool keep_homes) -> bool {
         CHECK(cudaSetDevice(dev) == cudaSuccess);
         uint64_t free_b = 0, total_b = 0;
@@ -215,7 +219,7 @@ int main() {
     // 2. Single-card homes + ext (> 128 ext slots): shrink -> grow_start -> grow_finish restores exact bytes.
     {
         auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/true, "grow-homes")); auto& tier = *tier_p;
-        CHECK(open_with_ext(tier, 0, /*keep_homes=*/true));
+        if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
         // Set a small claim_cap_ via begin_token(1) before shrink/grow to verify bulk restore does not hit claim_cap_.
@@ -269,7 +273,7 @@ int main() {
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {
         auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/false, "grow-copies")); auto& tier = *tier_p;
-        CHECK(open_with_ext(tier, 0, /*keep_homes=*/false));
+        if (!open_with_ext(tier, 0, /*keep_homes=*/false)) return 1;
         const int64_t full_slots = tier.slots();
         CHECK(full_slots == kLayers * kTotalTarget);
         tier.shrink();

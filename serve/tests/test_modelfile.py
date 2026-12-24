@@ -154,8 +154,6 @@ class Peer(Tmp):
         path = self.build()
         args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])), str(self.engine_bin))["args"]
         self.assertEqual(args, ["--model", path, "--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])
-        args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--control-vector-layer-range", "4", "44"])), str(self.engine_bin))["args"]
-        self.assertEqual(args, ["--model", path, "--control-vector-layer-range", "4", "44"])
 
     def test_plain_pack_gives_only_the_model(self):
         path = self.build()

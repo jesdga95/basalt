@@ -212,12 +212,9 @@ int weights(Context& context) {
         basalt::kernels::wgemm::plan_device(0);
         if (tp.link == basalt::kernels::TpLink::P2P) {
             for (const auto& [a, b] : {std::pair<int, int>{0, tp.dev}, std::pair<int, int>{tp.dev, 0}}) {
-                const basalt::core::OnDevice on(a);
-                const cudaError_t pe = cudaDeviceEnablePeerAccess(b, 0);
-                (void) cudaGetLastError();
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                    basalt::log::error("basalt generate", "gpu-mode tensor: CUDA%d could not open CUDA%d's memory: %s", a, b,
-                                       cudaGetErrorString(pe));
+                if (!basalt::core::enable_peer_access_pair(a, b)) {
+                    basalt::log::error("basalt generate",
+                                       "gpu-mode tensor: CUDA%d could not open verified peer access to CUDA%d", a, b);
                     return 1;
                 }
             }
@@ -330,20 +327,15 @@ int weights(Context& context) {
             basalt::kernels::mrope_table_set(context.tp->mrope);
         }
     }
-    // before session_init: every graph captured from here on has the vector's kernels where it applies
-    std::string cvec_summary = "0";
-    if (!o.cvec_files.empty()) {
-        std::string ce;
-        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
-            basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
-            return 2;
+    if (context.adapters != nullptr) {   // a layer split's cards take their layers' experts once the cut is known (sessions)
+        bool ok = *context.multi_gpu ? context.adapters->upload(err) : context.adapters->upload_experts(0, g.n_layers, err) && context.adapters->upload(err);
+        for (const int d : o.peer_devices) {
+            const basalt::core::OnDevice on(d);
+            ok = ok && context.adapters->upload_experts(0, g.n_layers, err);
         }
-        if (tp_on) {
-            const basalt::core::OnDevice on1(context.tp->dev);
-            if (!basalt::kernels::cvec_replicate(ce)) {
-                basalt::log::error("basalt generate", "TP=2 rank 1 control vector: %s", ce.c_str());
-                return 1;
-            }
+        if (!ok) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
@@ -387,7 +379,6 @@ int weights(Context& context) {
     context.wt = &wt;
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
-    context.cvec_summary = &cvec_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;

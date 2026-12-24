@@ -8,6 +8,7 @@
 #include "sdsa_sampled.cuh"
 #include "sdsa_topk.cuh"
 
+#include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -437,8 +438,6 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
-#include "sdsa_panels.cuh"
-
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_reg8k_kernel(const float* __restrict__ scores, int64_t ld,
@@ -560,8 +559,6 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32
 // to kTopMergeFan consecutive chunks' candidates, then one block per row takes the top_k of those lists. A candidate list
 // is in ascending position order and a tie goes to the lower candidate, so both levels keep the lower position: the
 // selection is the one a single merge makes.
-constexpr int kTopMergeFan = 8;
-
 __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                     int chunks, int groups,
                                                                     const uint64_t* __restrict__ cand,
@@ -796,6 +793,8 @@ static int score_sm_count() {
     return n;
 }
 
+#include "sdsa_panels.cuh"
+
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream) {
     if (count <= 0 || rows < 32) return;
     if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panels: rows must be a multiple of 32");
@@ -816,7 +815,7 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
     const dim3 grid((unsigned) ((live + kKeyPanel - 1) / kKeyPanel), (unsigned) (rows / 32));
     const bool cs = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, grid, dim3(256), 0,
-                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld);
+                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{});
     check("idx_panel_scores");
 }
 
@@ -850,7 +849,7 @@ size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     const int sms = multiprocessors(nullptr);
     // fewer rows, or a shorter row, may be split under this sizing: the most blocks a shared cutoff runs
     const int64_t cut_blocks = std::min<int64_t>(2 * (int64_t) sms, (int64_t) rows * std::min<int64_t>((max_keys + kTopChunkKeys - 1) / kTopChunkKeys, kTopMaxChunks));
-    const size_t cut = top_k <= kTopChunkKeys ? cut_scratch_bytes(1, top_k, (int) cut_blocks) : 0;
+    const size_t cut = top_k <= kTopChunkKeys ? cut_scratch_bytes((int) cut_blocks, top_k) : 0;
     const int64_t min_chunk = std::max<int64_t>(kTopChunkKeys, top_k);
     const int64_t by_keys = std::min<int64_t>((max_keys + min_chunk - 1) / min_chunk, kTopMaxChunks);
     if (by_keys < 2) return cut;   // any row count: a batch's segments, fewer rows each, split under its sizing

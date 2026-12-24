@@ -18,6 +18,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -123,6 +124,7 @@ public:
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
 private:
+    friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
                     cudaStream_t st, std::string& err);

@@ -96,6 +96,21 @@ class Parser(unittest.TestCase):
                 self.assertEqual([c.arguments for c in calls], [{"message": want}])
                 self.assertEqual(json.loads(streamed), {"message": want})
 
+    def test_the_outer_newlines_of_a_string_argument_are_its_own(self):
+        # the template writes a value with nothing around it, so every newline between the markers belongs to it
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {
+            "content": {"type": "string"}, "note": {"type": ["string", "null"]}, "count": {"type": "integer"},
+            "meta": {"type": "object"}}}}]
+        raw = {"content": "\n\n    a = 1\n\n    b = 2\n", "note": "\n", "undeclared": "\nx\n", "count": "\n5\n",
+               "meta": '\n{"k": "v"}\n'}
+        want = {**raw, "count": 5, "meta": {"k": "v"}}
+        text = call("write", **raw) + call("write", content="    x\n", note="\nnull\n")
+        for step in (len(text), 1, 2, 3, 7, 16):
+            with self.subTest(step=step):
+                _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=range(step, len(text), step))
+                self.assertEqual([c.arguments for c in calls], [want, {"content": "    x\n", "note": None}])
+                self.assertEqual(streamed, "".join(json.dumps(c.arguments) for c in calls))
+
     def test_nullable_string_and_string_enum_parameters_stay_text(self):
         tools = [{"name": "lookup", "parameters": {"type": "object", "properties": {
             "ticket_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},

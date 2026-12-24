@@ -57,6 +57,8 @@ def _make_synthetic_pack_inputs(
     include_engram: bool = True,
     engram_bytes: bytes = b"\xab" * 512,
     seed: int = 123,
+    window: str = "16",
+    groups_cfg: list[list[tuple[int, int, int]]] | None = None,
 ) -> dict:
     rng = np.random.default_rng(seed)
     n_layers, n_expert, n_embd, n_ff = 2, 4, 256, 256
@@ -118,12 +120,13 @@ def _make_synthetic_pack_inputs(
     # Permutations for STQ packs (non-identity!)
     perms_lo = [np.array([2, 0, 3, 1]), np.array([3, 2, 1, 0])]
     # L0: 2 groups (g0: 2 @ n40, g1: 2 @ n24); L1: 2 groups (g0: 1 @ n32/d26 mixed!, g1: 3 @ n24)
-    groups_cfg = [
-        [(2, 40, 40), (2, 24, 24)],
-        [(1, 32, 26), (3, 24, 24)],
-    ]
+    if groups_cfg is None:
+        groups_cfg = [
+            [(2, 40, 40), (2, 24, 24)],
+            [(1, 32, 26), (3, 24, 24)],
+        ]
     expected_blobs: dict[tuple[int, int], bytes] = {}
-    sf_meta = {"format": "stq", "codebook": "pair1", "window": "16", "tile_order": "pair_major"}
+    sf_meta = {"format": "stq", "codebook": "pair1", "window": window, "tile_order": "pair_major"}
     for l in range(n_layers):
         inv = np.argsort(perms_lo[l])
         write_safetensors(
@@ -180,6 +183,7 @@ def _make_synthetic_pack_inputs(
         "expected_blobs": expected_blobs,
         "n_layers": n_layers,
         "n_expert": n_expert,
+        "perms_lo": perms_lo,
     }
 
 
@@ -203,6 +207,130 @@ def _write_engram_pack(
 
 
 class TestStqPack(unittest.TestCase):
+    def test_pair1_type_ids_and_windows(self) -> None:
+        self.assertEqual(sp.pair1_type_id(24), 192)
+        self.assertEqual(sp.pair1_type_id(46), 203)
+        self.assertEqual(sp.pair1_type_id(64), 212)
+        self.assertEqual(sp.pair1_type_id(44, 18), 217)
+        self.assertEqual(sp.pair1_type_id(46, 18), 218)
+        self.assertEqual(sp.pair1_type_id(48, 18), 219)
+        self.assertEqual(sp.pair1_type_id(64, 18), 227)
+        for bad in (24, 42, 66):
+            with self.assertRaises(ValueError):
+                sp.pair1_type_id(bad, 18)
+        with self.assertRaises(ValueError):
+            sp.pair1_type_id(48, 17)
+        for n in range(24, 65, 2):
+            self.assertEqual(sp.pair1_rate_window(n, "16"), 16)
+            expected = 18 if n >= 48 else 16
+            self.assertEqual(sp.pair1_rate_window(n, "16+18"), expected)
+        for n in range(44, 65, 2):
+            self.assertEqual(sp.pair1_rate_window(n, "18"), 18)
+        with self.assertRaises(ValueError):
+            sp.pair1_rate_window(48, "20")
+
+    def _write_parse_layer(self, path: Path, window: str, groups: list[tuple[int, int, int]]) -> None:
+        n_embd = n_ff = 256
+        tensors: dict[str, np.ndarray] = {}
+        prefix = "model.layers.0.mlp.switch_mlp"
+        for gi, (cnt, ng, nd) in enumerate(groups):
+            tensors[f"{prefix}.gate_proj.g{gi}.trellis_pm"] = np.zeros(
+                (cnt, n_ff // 32, n_embd // 16, 2, ng), dtype=np.uint16
+            )
+            tensors[f"{prefix}.gate_proj.g{gi}.suh"] = np.zeros((cnt, n_embd), dtype=np.float16)
+            tensors[f"{prefix}.gate_proj.g{gi}.svh"] = np.zeros((cnt, n_ff), dtype=np.float16)
+            tensors[f"{prefix}.up_proj.g{gi}.trellis_pm"] = np.zeros(
+                (cnt, n_ff // 32, n_embd // 16, 2, ng), dtype=np.uint16
+            )
+            tensors[f"{prefix}.up_proj.g{gi}.suh"] = np.zeros((cnt, n_embd), dtype=np.float16)
+            tensors[f"{prefix}.up_proj.g{gi}.svh"] = np.zeros((cnt, n_ff), dtype=np.float16)
+            tensors[f"{prefix}.down_proj.g{gi}.trellis_pm"] = np.zeros(
+                (cnt, n_embd // 32, n_ff // 16, 2, nd), dtype=np.uint16
+            )
+            tensors[f"{prefix}.down_proj.g{gi}.suh"] = np.zeros((cnt, n_ff), dtype=np.float16)
+            tensors[f"{prefix}.down_proj.g{gi}.svh"] = np.zeros((cnt, n_embd), dtype=np.float16)
+        meta = {"format": "stq", "codebook": "pair1", "window": window, "tile_order": "pair_major"}
+        write_safetensors(path, tensors, meta)
+
+    def test_parse_stq_layer_window_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            n_expert, n_embd, n_ff = 6, 256, 256
+
+            p16 = root / "layer16.safetensors"
+            self._write_parse_layer(p16, "16", [(2, 48, 50), (4, 40, 44)])
+            gs = sp.parse_stq_layer(p16, 0, n_expert, n_embd, n_ff)
+            self.assertEqual([(g.gu_window, g.d_window) for g in gs], [(16, 16), (16, 16)])
+
+            p18 = root / "layer18.safetensors"
+            self._write_parse_layer(p18, "18", [(2, 44, 48), (4, 64, 46)])
+            gs = sp.parse_stq_layer(p18, 0, n_expert, n_embd, n_ff)
+            self.assertEqual([(g.gu_window, g.d_window) for g in gs], [(18, 18), (18, 18)])
+
+            pm = root / "layermixed.safetensors"
+            # gate/up and down are chosen separately: n<=46 W16, n>=48 W18
+            self._write_parse_layer(pm, "16+18", [(2, 46, 48), (1, 48, 46), (3, 40, 44)])
+            gs = sp.parse_stq_layer(pm, 0, n_expert, n_embd, n_ff)
+            self.assertEqual([(g.gu_window, g.d_window) for g in gs], [(16, 18), (18, 16), (16, 16)])
+
+            pbad = root / "layerbad.safetensors"
+            self._write_parse_layer(pbad, "17", [(4, 48, 48)])
+            with self.assertRaisesRegex(ValueError, "window"):
+                sp.parse_stq_layer(pbad, 0, n_expert, n_embd, n_ff)
+            self._write_parse_layer(pbad, "18", [(4, 42, 48)])
+            with self.assertRaisesRegex(ValueError, "W18 rate"):
+                sp.parse_stq_layer(pbad, 0, n_expert, n_embd, n_ff)
+
+    def test_stq_pack_mixed_window_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # L0: gu 46 (W16) / down 48 (W18), and 24/24 W16
+            # L1: gu 48 (W18) / down 46 (W16), and 50 (W18) / down 44 (W16, mixed window uses W16 <= 46)
+            groups_cfg = [
+                [(2, 46, 48), (2, 24, 24)],
+                [(1, 48, 46), (3, 50, 44)],
+            ]
+            fx = _make_synthetic_pack_inputs(root, window="16+18", groups_cfg=groups_cfg)
+            out_path = root / "out.basalt"
+            stats = sp.build_pack(fx["base_path"], fx["stq_lo"], out_path, hybrid="none", verify=True)
+            self.assertEqual(stats["window"], "16+18")
+            omf = ModelFile(str(out_path))
+            meta = json.loads(omf.read("meta"))
+            self.assertEqual(meta["stq"]["window"], "16+18")
+            self.assertEqual(meta["stq"]["codebook"], "pair1-w16+w18-v1")
+            lay = omf.read("experts.layout").decode("utf-8").splitlines()
+            all_lines = [ln for ln in lay if ln.startswith("e ")]
+            self.assertTrue(all_lines)
+            # Type ids: W16 = 192 + (n-24)/2 (or 213..216 below 24), W18 = 217 + (n-44)/2; packed order is base router order,
+            # which is the inverse of the STQ permutation
+            def expected_types(l: int, e: int) -> tuple[int, int]:
+                stq_e = int(fx["perms_lo"][l][e])
+                base = 0
+                for cnt, ng, nd in groups_cfg[l]:
+                    if base <= stq_e < base + cnt:
+                        gw = 18 if ng >= 48 else 16
+                        dw = 18 if nd >= 48 else 16
+                        return sp.pair1_type_id(ng, gw), sp.pair1_type_id(nd, dw)
+                    base += cnt
+                raise AssertionError(stq_e)
+
+            lines_by_le = {}
+            for ln in all_lines:
+                parts = ln.split()
+                lines_by_le[(int(parts[1]), int(parts[2]))] = (int(parts[3]), int(parts[4]))
+            self.assertEqual(len(lines_by_le), fx["n_layers"] * fx["n_expert"])
+            for l in range(fx["n_layers"]):
+                for e in range(fx["n_expert"]):
+                    self.assertEqual(lines_by_le[(l, e)], expected_types(l, e))
+            # experts byte stream still matches the source trellis blobs
+            exp_bytes = omf.read("experts")
+            cursor = 0
+            for l in range(fx["n_layers"]):
+                for e in range(fx["n_expert"]):
+                    want = fx["expected_blobs"][(l, e)]
+                    self.assertEqual(exp_bytes[cursor : cursor + len(want)], want)
+                    cursor += len(want)
+
     def test_stq_weight_uses_f16_view(self) -> None:
         rng = np.random.default_rng(42)
         it, ot, n = 128 // 16, 128 // 16, 32
@@ -214,6 +342,28 @@ class TestStqPack(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(w)))
         # Without .view('<f2'), raw uint16 bits would blow norm up by ~10^4
         self.assertLess(float(np.max(np.abs(w))), 20.0)
+
+    def test_stq_w18_codewords_and_weight(self) -> None:
+        rng = np.random.default_rng(43)
+        n = 48
+        tile = rng.integers(0, 65536, size=(1, n), dtype=np.uint16)
+        cw16 = stq.tile_codewords(tile, n, 16)
+        cw18 = stq.tile_codewords(tile, n, 18)
+        self.assertEqual(cw16.dtype, np.uint16)
+        self.assertEqual(cw18.dtype, np.uint32)
+        self.assertLessEqual(int(cw18.max()), 0x3FFFF)
+        # W18 adds exactly the two older stream bits above the 16-bit window
+        np.testing.assert_array_equal((cw18 & 0xFFFF).astype(np.uint16), cw16)
+        w16 = stq.tile_weights(tile, n, 16)
+        w18 = stq.tile_weights(tile, n, 18)
+        self.assertEqual(w16.shape, (1, 256))
+        self.assertEqual(w18.shape, (1, 256))
+        self.assertTrue(np.all(np.isfinite(w18.view("<f2"))))
+        self.assertFalse(np.array_equal(w16, w18))
+        with self.assertRaises(stq.StqError):
+            stq.tile_codewords(tile, n, 17)
+        with self.assertRaises(stq.StqError):
+            stq.tile_codewords(np.zeros((1, 42), dtype=np.uint16), 42, 18)
 
     def test_stq_pack_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -457,6 +607,34 @@ class TestStqPack(unittest.TestCase):
             omf = ModelFile(str(out_path))
             self.assertEqual(json.loads(omf.read("meta"))["name"], "overwritten-stq")
             self.assertTrue(omf.verify("experts"))
+
+    def test_sub24_type_ids_and_decode(self) -> None:
+        # Pinned legacy table digest must remain unchanged.
+        self.assertEqual(stq.digest_of("pair1", stq.PAIR_N_LO, stq.PAIR_ROWS), "c089b4eb")
+        # 192..212 unchanged; 213..216 appended for n = 16, 18, 20, 22.
+        self.assertEqual(sp.pair1_type_id(16), 213)
+        self.assertEqual(sp.pair1_type_id(18), 214)
+        self.assertEqual(sp.pair1_type_id(20), 215)
+        self.assertEqual(sp.pair1_type_id(22), 216)
+        self.assertEqual(sp.pair1_type_id(24), 192)
+        self.assertEqual(sp.pair1_type_id(64), 212)
+        # Hand-computed matrix byte literals at 5120 x 2304.
+        self.assertEqual(sp.pair1_matrix_bytes(5120, 2304, 16), 1474560)
+        self.assertEqual(sp.pair1_matrix_bytes(5120, 2304, 18), 1658880)
+        self.assertEqual(sp.pair1_matrix_bytes(5120, 2304, 22), 2027520)
+        for bad in (14, 15, 17, 23, 66):
+            with self.assertRaises(ValueError):
+                sp.pair1_type_id(bad)
+
+        rng = np.random.default_rng(99)
+        suh = rng.normal(0, 0.1, size=(128,)).astype(np.float16)
+        svh = rng.normal(0, 0.1, size=(128,)).astype(np.float16)
+        for n in (16, 18, 20, 22):
+            trellis = rng.integers(0, 65536, size=(8, 8, n), dtype=np.uint16)
+            w = stq.weight(trellis, suh, svh, n)
+            self.assertEqual(w.shape, (128, 128))
+            self.assertTrue(np.all(np.isfinite(w)))
+            self.assertLess(float(np.max(np.abs(w))), 20.0)
 
 
 if __name__ == "__main__":

@@ -318,7 +318,7 @@ inline ConversationSource source(const SavedConversation& s, int* budget = nullp
     r.geometry = s.geometry;
     r.layer_lo = s.layer_lo;
     r.layer_hi = s.layer_hi;
-    r.cvec = s.cvec;
+    r.adapter = s.adapter;
     r.ids = &s.live.ids;
     r.imgs = &s.live.imgs;
     for (const auto& c : s.checkpoints) r.checkpoints.push_back(&c);
@@ -377,6 +377,7 @@ void write_within_a_write(const std::string& dir, uint64_t id);
 void ram_tier_to_store(const std::string& dir, uint64_t id);
 void put_room_names_the_check(const std::string& dir, uint64_t id);
 void kv_left_in_files(const std::string& dir, uint64_t id);
+void kept_apart_by_adapter(const std::string& dir, uint64_t id);
 void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);

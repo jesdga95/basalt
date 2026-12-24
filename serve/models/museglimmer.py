@@ -45,10 +45,9 @@ FRAMING = (START, MESSAGE, EOM, EOT)    # the reply's framing tokens, which its 
 MARK = {tag: chr(MARK0 + OWN_TOKENS.index(tag)) for tag in FRAMING}   # each as the Detokenizer writes it
 M_START, M_MESSAGE, M_EOM, M_EOT = (MARK[tag] for tag in FRAMING)
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
-_INVOKE = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
-_PARAM = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:parameter>', re.S)
-_INVOKE_HEAD = re.compile(r'^<atem:invoke\b[^>]*?\bname="([^"]+)">')
-_PARAM_HEAD = re.compile(r'^<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>')
+_INVOKE_HEAD = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
+_PARAM_HEAD = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>')
+_CALL_TAG = re.compile(_INVOKE_HEAD.pattern + "|" + _PARAM_HEAD.pattern + "|" + INVOKE_END)
 _INVOKE_START = "<atem:invoke"
 _PARAM_START = "<atem:parameter"
 _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
@@ -129,17 +128,29 @@ def _unattr(s: str) -> str:
 def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
     """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke."""
     calls = []
-    for m in _INVOKE.finditer(body):
-        end = body.find(INVOKE_END, m.end())
-        if end < 0:
-            break
-        name = _unattr(m.group(1))
-        props = frontend._tool_properties(tools.get(name))
-        args = {}
-        for p in _PARAM.finditer(body[m.end():end]):
-            key = _unattr(p.group(1))
-            args[key] = frontend._decode_param(p.group(2), props.get(key))
-        calls.append((name, args))
+    name, args = None, {}
+    at = 0
+    while tag := _CALL_TAG.search(body, at):
+        at = tag.end()
+        invoke, param = tag.groups()
+        if invoke is not None:
+            # A fresh invoke can replace an unfinished header until the first argument starts.
+            if not args:
+                name = _unattr(invoke)
+                props = frontend._tool_properties(tools.get(name))
+        elif name is None:
+            continue
+        elif param is None:
+            calls.append((name, args))
+            name, args = None, {}
+        else:
+            # Only the parameter close ends a value. Invoke tags in it are text.
+            end = body.find(PARAM_END, at)
+            if end < 0:
+                break
+            key = _unattr(param)
+            args[key] = frontend._decode_param(body[at:end], props.get(key))
+            at = end + len(PARAM_END)
     return calls or None
 
 
@@ -532,6 +543,9 @@ class MuseGlimmer(Dialect):
     # message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
+
+    def session_date(self):
+        return ("current_date", datetime.now().strftime("%Y-%m-%d"))
 
     def effort_level(self, level):
         """The frontend's level as the template takes it: low, medium and high are its own, max is its xhigh; a number
