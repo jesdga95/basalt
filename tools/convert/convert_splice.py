@@ -51,14 +51,12 @@ def add_dense_i8(a) -> None:
             die(f"the int8 copy is {sec.stat().st_size} bytes, its plan {di8.total}")
         meta["dense_i8"] = di8.record(False)
         try:
-            append_section(str(pack), di8.SECTION, str(sec),
-                           json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
-        except (ValueError, FileExistsError) as e:
+            new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            committed = append_section(str(pack), di8.SECTION, str(sec), new_meta, a.undo_dir,
+                                       expected_meta=m.sections["meta"][2])
+        except (ValueError, OSError) as e:
             die(str(e))
-    m = ModelFile(str(pack))
-    if not m.verify(di8.SECTION) or not m.verify("meta"):
-        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
-    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
+    print(f"done: {pack} is {committed.total_bytes} bytes, {len(committed.names())} sections")
 
 
 def splice_dense_i8(a) -> None:
@@ -624,10 +622,10 @@ def add_dspark(a) -> None:
         die(f"missing input: {pack}")
     if a.roll_back:
         try:
-            undo_append(str(pack), a.undo_dir)
+            restored_bytes = undo_append(str(pack), a.undo_dir)
         except (ValueError, OSError) as e:
             die(str(e))
-        print(f"done: {pack} is back to {pack.stat().st_size} bytes")
+        print(f"done: {pack} is back to {restored_bytes} bytes")
         return
     dspark = Path(a.dspark)
     try:
@@ -648,14 +646,8 @@ def add_dspark(a) -> None:
             sources.append(draft)
         meta["dspark"] = dspark_record(draft["size"])
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
-                       expected_source=(draft["size"], digest), expected_meta=m.sections["meta"][2])
+        committed = append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
+                                   expected_source=(draft["size"], digest), expected_meta=m.sections["meta"][2])
     except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
-    try:
-        m = ModelFile(str(pack))
-        if not m.verify("dspark/gguf") or not m.verify("meta"):
-            raise ValueError("the new sections do not read back as written")
-    except (ValueError, KeyError, OSError, struct.error) as e:
-        die(f"{pack}: {e}; --roll-back puts the file back")
-    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
+    print(f"done: {pack} is {committed.total_bytes} bytes, {len(committed.names())} sections")

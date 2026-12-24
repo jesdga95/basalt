@@ -3,6 +3,7 @@ import json
 import math
 import random
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
 import dfly_attach  # noqa: E402
-from model_file import ModelFile, ModelWriter  # noqa: E402
+from model_file import ModelFile, ModelWriter, _pack_writer  # noqa: E402
 
 CONFIG = {"text_config": {"dfly_num_hidden_layers": 2, "dfly_mask_token_id": 7, "dfly_target_kv_layers": [3, 5],
                           "dfly_target_index_layer": [3, 5], "dfly_target_index_topk": 2048,
@@ -163,6 +164,24 @@ class DflyAttachTest(unittest.TestCase):
             dfly_attach.dfly_record(self.st, cfg)
         with self.assertRaisesRegex(SystemExit, "confidence_head"):
             dfly_attach.dfly_record(self.st, fallback)
+
+    def test_cli_reports_busy_pack_without_traceback(self):
+        write_safetensors(self.st, self.names)
+        undo = self.t / "undo"
+        cmd = [sys.executable, "-B", convert.__file__, "--dfly", str(self.st),
+               "--into", str(self.pack), "--undo-dir", str(undo)]
+        original = self.pack.read_bytes()
+        with _pack_writer(str(self.pack)):
+            busy = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertEqual(busy.returncode, 1)
+        self.assertIn("pack is being modified by another writer", busy.stderr)
+        self.assertNotIn("Traceback", busy.stderr)
+        self.assertEqual(self.pack.read_bytes(), original)
+        self.assertFalse(undo.exists())
+
+        fresh = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertTrue(ModelFile(str(self.pack)).verify("dfly"))
 
     def test_a_missing_tensor_a_wrong_dtype_and_a_second_drafter_are_refused(self):
         write_safetensors(self.st, self.names[:-1])

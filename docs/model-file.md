@@ -10,6 +10,19 @@ not in it.
   [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
   [file format changes](basalt-file-changelog.md).
 
+## Updating a pack
+
+Attachment, rollback and in-place splitting take an exclusive lock on the single-file pack. If the pack is busy,
+let the current command finish and check the pack before retrying. If a split was interrupted, run the same
+[`resplit.py --in-place` command](#packs-in-parts) again to finish it.
+
+Use a fresh `--undo-dir` for each attachment and keep its files together. The writer checks that the original
+metadata still matches, then verifies the new section and metadata before releasing the lock.
+To undo several attachments, run `--roll-back` in reverse order. Each undo directory identifies the exact
+header written by that attachment. If an older directory lacks `appended-header.bin`, it can recover an
+interrupted write while the original header is intact. For a changed header, use the matching undo directory
+or restore a backup.
+
 ## Packs in parts
 
 Hugging Face takes files of up to 500 GB, so a larger pack comes in parts: `NAME-01.basalt`, `NAME-02.basalt`, and so on. A pack
