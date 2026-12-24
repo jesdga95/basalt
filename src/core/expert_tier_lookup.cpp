@@ -108,6 +108,12 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
+    for (const auto& p : peers_) {
+        if (p) {
+            std::string pe;
+            (void) p->finish(nullptr, pe);
+        }
+    }
     drain_direct_pending();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
