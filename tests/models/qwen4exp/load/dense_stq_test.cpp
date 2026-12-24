@@ -201,6 +201,12 @@ int main() {
          "c089b4eb"},
         {R"({"section": "dense_stq", "codebook": "pair2-w16-v1", "tensors": {"blk.0.attn_qkv.weight": {"offset": 0, "in": 256, "out": 384, "type_id": 192}}})",
          "pair1-w16-v1"},
+        {R"({"section": "dense_stq", "codebook": "pair1-w18-v1", "tensors": {"blk.0.attn_qkv.weight": {"offset": 0, "in": 256, "out": 384, "type_id": 192}}})",
+         "does not match the tensor windows"},
+        {R"({"section": "dense_stq", "codebook": "pair1-w16-v1", "tensors": {"blk.0.attn_qkv.weight": {"offset": 0, "in": 256, "out": 384, "type_id": 217}}})",
+         "does not match the tensor windows"},
+        {R"({"section": "dense_stq", "codebook": "pair1-w16-v1", "tensors": {"blk.0.attn_qkv.weight": {"offset": 0, "in": 256, "out": 384, "type_id": 192}, "blk.0.ssm_out.weight": {"offset": 19712, "in": 128, "out": 128, "type_id": 217}}})",
+         "expected pair1-w16+w18-v1"},
     };
     for (const Bad& b : bads) {
         core::Json bm;

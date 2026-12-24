@@ -98,13 +98,15 @@ public:
                 return false;
             }
         }
-        if (const basalt::core::Json* cb = ds->get("codebook")) {
+        const basalt::core::Json* cb = ds->get("codebook");
+        if (cb != nullptr) {
             if (cb->s != "pair1-w16-v1" && cb->s != "pair1-w18-v1" && cb->s != "pair1-w16+w18-v1") {
                 err = "dense_stq: codebook must be pair1-w16-v1, pair1-w18-v1 or pair1-w16+w18-v1, the record states " +
                       cb->s;
                 return false;
             }
         }
+        bool has_w16 = false, has_w18 = false;
         for (const auto& [name, e] : tensors->members) {
             if (!index_names.count(name)) continue;
             const basalt::core::Json *off = e.get("offset"), *in = e.get("in"), *out = e.get("out"),
@@ -155,7 +157,17 @@ public:
             }
             t.rate_n = rate_n;
             t.window = window;
+            if (window == 18) has_w18 = true;
+            else has_w16 = true;
             t_.push_back(std::move(t));
+        }
+        if (cb != nullptr && !t_.empty()) {
+            const char* want_cb = has_w16 && has_w18 ? "pair1-w16+w18-v1" : has_w16 ? "pair1-w16-v1" : "pair1-w18-v1";
+            if (cb->s != want_cb) {
+                err = "dense_stq: codebook " + cb->s + " does not match the tensor windows, expected " + want_cb;
+                t_.clear();
+                return false;
+            }
         }
         return true;
     }
