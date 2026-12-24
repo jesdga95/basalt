@@ -14,6 +14,7 @@ from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
 
 TOOL_RETRY_MIN_ROOM = 64        # output tokens the retry needs after its note
 _OPENER = re.compile(r"<tool_call>|<function=")
+_DSML = "<\uff5cDSML\uff5c"
 _CLOSE_TAIL = max(len(CALL_END), len(FUNC_END)) - 1
 
 
@@ -34,11 +35,21 @@ def _line_start(text: str, at: int) -> bool:
     return not text[start:at].strip(" \t")
 
 
-def _last_line_start(text: str, needle: str, start: int, end: int) -> int:
-    """Rightmost index in [start, end) where `needle` starts at a line start in `text` (-1: none)."""
+def _inline_backticks(text: str, at: int) -> bool:
+    """True when `at` sits inside an unclosed inline backtick span on its line."""
+    nl = text.rfind("\n", 0, at)
+    return text.count("`", nl + 1, at) % 2 == 1
+
+
+def _last_opener(text: str, needle: str, start: int, end: int) -> int:
+    """Rightmost index in [start, end) where `needle` starts a block: at a line start, or (for `<tool_call>`) mid-line
+    outside inline backticks when DSML markup follows it (-1: none)."""
     pos = text.rfind(needle, start, end)
     while pos >= 0:
         if _line_start(text, pos):
+            return pos
+        if (needle == CALL_START and not _inline_backticks(text, pos)
+                and text[pos + len(CALL_START):end].lstrip().startswith(_DSML)):
             return pos
         pos = text.rfind(needle, start, pos)
     return -1
@@ -60,8 +71,8 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
     while True:
         if reason is not None and not (s.endswith(CALL_END, 0, end) or s.endswith(FUNC_END, 0, end)):
             break
-        iw = _last_line_start(s, CALL_START, 0, end)
-        ib = _last_line_start(s, FUNC_START, iw + 1, end)
+        iw = _last_opener(s, CALL_START, 0, end)
+        ib = _last_opener(s, FUNC_START, iw + 1, end)
         bare = ib >= 0 and (iw < 0 or s.find(CALL_END, iw, ib) >= 0)
         i = ib if bare else iw
         if i < 0:
@@ -114,6 +125,8 @@ class ToolMarkupHold:
         self.sent: list[str] = []
         self.prev = ""                     # the last characters sent (a line start at the reply's start)
         self.fences = 0                    # ``` marks sent so far
+        self._line_ticks = 0               # ` marks sent since the last newline
+        self._probing = False              # mid-line <tool_call> held until we know if DSML follows
         self.calls = False                 # a tool call came out: the reply does not end in dead markup
 
     @property
@@ -141,18 +154,37 @@ class ToolMarkupHold:
             self.sent.append(ev.text)
             self.prev = (self.prev + ev.text)[-16:]
             self.fences += ev.text.count("```")
+            nl = ev.text.rfind("\n")
+            if nl >= 0:
+                self._line_ticks = ev.text.count("`", nl + 1)
+            else:
+                self._line_ticks += ev.text.count("`")
         return ev
 
-    def _opener(self, text: str) -> int:
-        """Where a call opener at the start of a line, outside a fence, begins in `text` (-1: none)."""
+    def _opener(self, text: str) -> tuple[int, bool]:
+        """(at, probing) for a call opener outside a fence in `text`, or (-1, False).  `probing` is True for a mid-line
+        `<tool_call>` outside inline backticks whose following text may still turn out to be DSML."""
         if "<" not in text:
-            return -1
+            return -1, False
         for m in _OPENER.finditer(text):
             at = m.start()
+            if (self.fences + text.count("```", 0, at)) % 2 != 0:
+                continue
             seen = self.prev + text[:at] if at else self.prev
-            if _line_start(seen, len(seen)) and (self.fences + text.count("```", 0, at)) % 2 == 0:
-                return at
-        return -1
+            if _line_start(seen, len(seen)):
+                return at, False
+            if m.group() != CALL_START:
+                continue
+            nl = text.rfind("\n", 0, at)
+            ticks = text.count("`", nl + 1, at) if nl >= 0 else self._line_ticks + text.count("`", 0, at)
+            if ticks % 2 != 0:
+                continue
+            after = text[at + len(CALL_START):].lstrip()
+            if after.startswith(_DSML):
+                return at, False
+            if _DSML.startswith(after):
+                return at, True
+        return -1, False
 
     def push(self, evs: list) -> list:
         out = []
@@ -165,16 +197,26 @@ class ToolMarkupHold:
                 continue
             text = ev.text or ""
             if not self.held:
-                at = self._opener(text) if self.armed and text else -1
+                at, probing = self._opener(text) if self.armed and text else (-1, False)
                 if at < 0:
                     out.append(self._send(ev))
                     continue
                 if at:
                     out.append(self._send(Event("content", text[:at])))
                 ev, text = Event("content", text[at:]), text[at:]
+                self._probing = probing
             self.held.append(ev)
             if text:
                 self._text_parts.append(text)
+            if self._probing:
+                after = self.text[len(CALL_START):].lstrip()
+                if after.startswith(_DSML):
+                    self._probing = False
+                elif not _DSML.startswith(after):
+                    out += self.release()
+                    continue
+                else:
+                    continue
             if not self.closed:                         # until a closer arrives the block is open: held, no scan
                 near = self._close_tail + text
                 self.closed = CALL_END in near or FUNC_END in near
@@ -204,7 +246,7 @@ class ToolMarkupHold:
         return out
 
     def release(self) -> list:
-        evs, self.held, self.closed = self.held, [], False
+        evs, self.held, self.closed, self._probing = self.held, [], False, False
         self._text_parts.clear()
         self._close_tail = ""
         return [self._send(ev) for ev in evs]
@@ -212,7 +254,7 @@ class ToolMarkupHold:
     def drop(self) -> str:
         """The held text, dropped: the reply's end is written again in its place."""
         text = self.text
-        self.held, self.closed = [], False
+        self.held, self.closed, self._probing = [], False, False
         self._text_parts.clear()
         self._close_tail = ""
         return text
