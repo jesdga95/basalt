@@ -97,6 +97,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   temporarily hold the drafter's remaining RAM experts, then those of up to four early routed layers.
   Each layer switches over after its copies finish. Prompt staging, KV pressure and sleep return the space.
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
+- **Experts in the file:** on one card with its own memory, the window that needs such an expert reads it into RAM, in
+  place of the expert of that layer the CPU was asked for longest ago. A layer's reads run side by side while the CPU pool
+  computes its experts already in RAM; each late one is computed as it lands. If a read fails, the request ends with an
+  error. On Linux the reads go around the OS file cache, so RAM serves better as the expert tier's
+  (`--resident-budget-gib`) than as file cache. A start with the free RAM to keep the whole file cached computes these
+  experts from there instead.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside

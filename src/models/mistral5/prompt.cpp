@@ -307,7 +307,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    if (began_ && !aged_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -566,7 +566,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
-    began_ = false;
+    began_ = aged_ = false;
     cudaStreamSynchronize(st);
     free_all();
     return restore_tier(st, err, boundary_);

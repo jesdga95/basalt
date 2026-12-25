@@ -39,6 +39,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
+        if (!m_.experts()->all_on_card()) prompt_->windows_ran();
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -230,6 +231,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     head_rows_ = 0;
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     if (done == r.n_tokens) {
         stale_ = false;
         cells_valid_ = r.pos + done;
@@ -394,6 +396,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
+    if (m_.experts()->failed(err)) return {model::Status::Error, err};
     stale_ = false;
     cells_valid_ = pos + n_rows;
     return {};
