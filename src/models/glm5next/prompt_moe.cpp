@@ -221,7 +221,7 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
             map_pin_[pairs_[(size_t) i]] = (int32_t) at++;
         }
         prefill::PeerShare::Expert x1;
-        x1.blob = src.peer ? src.peer : src.pinned;
+        x1.blob = src.peer ? src.peer : src.pinned ? src.pinned : tier->host_blob(il, e);
         x1.on_peer = src.peer != nullptr;
         x1.tok = tk.data();
         x1.n = (int) tk.size();
