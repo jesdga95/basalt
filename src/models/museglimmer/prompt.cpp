@@ -460,7 +460,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             prefetched_l = -1;
         }
         const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
-        const bool need_stage = (stage_host && !used_prefetch) ||
+        // A short read can expand the prefetched cells into the same idle planes as a full chunk.
+        a.prefetched = used_prefetch;
+        const bool need_stage = (stage_host && (!used_prefetch || a.kv_type == KvType::I8)) ||
                                 (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= kExpandRows &&
                                  pos0 + rows >= kExpandCells);
         a.host_vmm = stage_host && !used_prefetch;
