@@ -580,6 +580,9 @@ class ServicePrompt:
                 print(line, flush=True)
         return now
 
+    def _minimum_image_area(self):
+        return getattr(getattr(self, "request_ctx", None), "min_image_area", 0)
+
     def _without_unreadable(self, messages, image_access) -> list | None:
         """The conversation with each earlier picture or video that cannot be read on its own replaced by a note; None
         when there is none. Clients resend the whole conversation every turn, so one that does not read (a file gone, a
@@ -605,7 +608,8 @@ class ServicePrompt:
                 e = refusal_of[key]
                 if e is None:
                     continue
-                if str(e).startswith(POLICY):
+                # A different media failure can send the batch here before the canvas check.
+                if str(e).startswith(POLICY) or (item["type"] == "image" and self._minimum_image_area()):
                     return None
                 why = e.log_line if isinstance(e, ImageRefused) else e
                 what, note = ("picture", OMITTED_IMAGE) if item["type"] == "image" else ("video", OMITTED_VIDEO)
@@ -632,7 +636,7 @@ class ServicePrompt:
         (self.embeddings.path); per item its result (an image's token count, a video's VideoRows), and the ms the
         encode took. A refusal is raised for the caller to log."""
         from serve import service
-        minimum = getattr(getattr(self, "request_ctx", None), "min_image_area", 0)
+        minimum = self._minimum_image_area()
         if images and (service.DEBUG or minimum):
             with reporting(len(images), verbose=service.DEBUG) as report:
                 result = self._encode_items(media, images, videos, image_access)

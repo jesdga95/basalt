@@ -151,6 +151,29 @@ class VisionDebugTests(unittest.TestCase):
         v._enc.assert_called_once()
         self.assertEqual(out.getvalue(), "")
 
+    def test_minimum_area_mixes_new_and_engine_cached_images_in_input_order(self):
+        v = dynamic()
+        self.addCleanup(v.close)
+        large, small = picture(128, 64), picture(64, 64)
+        encode = v.engine.encode_images
+
+        def fitted(jobs):
+            return [line + " fit=64x64" for line in encode(jobs)]
+
+        with mock.patch.object(v.engine, "encode_images", side_effect=fitted) as calls:
+            file, _ = v.encode([large])
+            file.read()
+            v._forget(file.media[0].key)
+            with mock.patch("serve.engine.vision.load_image", side_effect=[small, large]), \
+                    debug.reporting(2, verbose=False) as report:
+                combined, _ = v.encode(v.read(["new", "cached"]))
+            self.assertEqual([info.hit for info in report.infos], [False, True])
+            self.assertEqual([len(c.args[0]) for c in calls.call_args_list], [1, 1])
+            debug.check_area(report, 2, 50)
+            with self.assertRaisesRegex(debug.ImageDetailError, "image 2: 128x64 fits 64x64"):
+                debug.check_area(report, 2, 51)
+            combined.read()
+
     def test_detail_geometry_uses_the_same_jpeg_orientation_as_normalization(self):
         from serve.engine.vision import Vision
         upright = picture(240, 120)

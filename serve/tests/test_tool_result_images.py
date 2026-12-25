@@ -448,6 +448,18 @@ class History(Base):
                 self.assertIn("the image could not be read: corrupt", log)
                 self.assertEqual(vision.got[-1], PNG + b"B")
 
+    def test_minimum_area_disallows_omitting_unverifiable_earlier_images(self):
+        for dialect, api, path, build in CASES:
+            post, engine, _ = self.serve(dialect, RefusingVision)
+            for sources in ([BAD], [A, BAD]):
+                with self.subTest(dialect=dialect.name, api=api, count=len(sources)):
+                    body = build({"a": [image(src) for src in sources]}, user=[text("NEXT")])
+                    body["min_image_area_percent"] = 1
+                    status, raw, log = self.post_logged(post, path, body)
+                    self.assertEqual(status, 400, raw)
+                    self.assertNotIn("was left out", log)
+                    self.assertEqual(engine.requests, [])
+
     def test_an_earlier_picture_whose_file_is_gone_becomes_a_note(self):
         with tempfile.TemporaryDirectory() as d:
             gone = str(Path(d) / "gone.png")
