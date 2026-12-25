@@ -171,8 +171,8 @@ positions are masked.
   AngelSlim's), which the server reads from the template, so the stop token, thinking tags, tool tags and image tokens follow the
   pack. Token text inside a message stays text.
 - **Thinking** with `reasoning_effort` set to `none` renders `no_think` (an empty `<think></think>`). The levels
-  `low`, `medium` and `high` render `high`. Only the original release accepts `max`.
-  [Hy4.1-flash](hy41-flash.md#chat) refuses it. Both refuse numbers. `chat_template_kwargs.preserve_reasoning` is the template's
+  `low`, `medium` and `high` render `high`. `max` renders `max`, or `high` on [Hy4.1-flash](hy41-flash.md#chat), whose
+  template has no `max`. Both refuse numbers. `chat_template_kwargs.preserve_reasoning` is the template's
   `preserved_thinking`. A thinking budget closes the thinking with `</think>`.
 - **Tools:** the model writes
   `<tool_calls><tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call></tool_calls>`. Each value is read by the

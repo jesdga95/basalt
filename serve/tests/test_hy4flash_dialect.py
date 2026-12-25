@@ -35,6 +35,12 @@ def pack_template() -> str:
             .replace("should be no_think/high/max", "should be no_think/low/high/max"))
 
 
+def hy41_template() -> str:
+    """Hy4.1's template differs from the Hy4 fixture in the allowed list and its two error messages."""
+    return (OFFICIAL.replace("['max', 'high', 'no_think']", "['no_think', 'high']")
+            .replace("should be no_think/high/max", "should be no_think/high"))
+
+
 class HyTokenizer(ByteTokenizer):
     """One id per byte, and the dialect's tokens as specials."""
     SPECIALS = Tags(OFFICIAL_SUFFIX).all()
@@ -117,16 +123,19 @@ class Controls(unittest.TestCase):
         self.assertEqual(self.prompt(reasoning_effort="max"), self.head + "max" + self.tail + self.open)
 
     def test_hy41_template_efforts(self):
-        # Hy4.1 differs from the Hy4 fixture in the allowed list and its two error messages.
-        source = (OFFICIAL.replace("['max', 'high', 'no_think']", "['no_think', 'high']")
-                  .replace("should be no_think/high/max", "should be no_think/high"))
-        self.svc.template = self.svc.dialect.template(source)
+        self.svc.template = self.svc.dialect.template(hy41_template())
         self.assertEqual(self.svc.supported_efforts(), ["high", "none"])
         self.assertEqual(self.svc.default_effort(), "high")
-        self.assertEqual(self.prompt(), self.head + "high" + self.tail + self.open)
+        high = self.head + "high" + self.tail + self.open
+        self.assertEqual(self.prompt(), high)
         self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
-        with self.assertRaises(ValueError):
-            self.prompt(reasoning_effort="max")
+        # It has no `max`: a client's, an uncapped budget's and the server default's all render its highest level.
+        for body in ({"reasoning_effort": "max"}, {"reasoning_effort": "xhigh"}, {"reasoning_budget": -1}):
+            msgs, tools, kwargs = openai_to_messages({"messages": self.msgs, **body})
+            self.assertEqual(self.svc.render_prompt(msgs, tools, kwargs), high, body)
+        self.svc.reasoning_effort = "max"
+        self.assertEqual(self.prompt(**self.svc.thinking_kwargs({})), high)
+        self.assertEqual(self.svc.default_effort(), "high")
 
     def test_off_is_no_think_with_an_empty_think(self):
         self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)

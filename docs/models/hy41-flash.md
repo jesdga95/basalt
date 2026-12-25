@@ -128,7 +128,6 @@ The target checks every draft, so the drafter's rounding affects speed only. Pac
 
 ## Chat
 
-The released Hy4.1 template supports `high` (the default) and `none`. Requests for
-`low` and `medium` render as `high`. The template rejects `max`, including the
-`xhigh` alias. Read the supported tiers from `/v1/models` when switching between
+The released Hy4.1 template supports `high` (the default) and `none`. `low`, `medium`, `xhigh`
+and `max` render as `high`. Read the supported tiers from `/v1/models` when switching between
 Hy4 releases. The original Hy4-flash template also supports `max`.

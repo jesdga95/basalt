@@ -25,6 +25,7 @@ from serve.models.qwen4 import Qwen4
 from serve.models import Dialect
 from serve.router import Router
 from serve.service import Service
+from serve.tests.test_hy4flash_dialect import hy41_template
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -130,7 +131,7 @@ def dialect_services(effort=None):
         ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
         ("ernie55", Ernie55(), ""), ("mistral5", Mistral5(), ""),
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
-        ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
+        ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")), ("hy41flash", Hy4Flash(), hy41_template()),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
         ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
@@ -240,7 +241,7 @@ class EffortTiers(unittest.TestCase):
     def test_the_servers_reasoning_effort_is_the_default(self):
         for name, svc in dialect_services("low"):
             if svc.dialect.caps["supports_reasoning_effort"]:
-                self.assertEqual(svc.default_effort(), "low" if name != "hy4flash" else "high", name)   # Hy4's low is high
+                self.assertEqual(svc.default_effort(), "high" if name in ("hy4flash", "hy41flash") else "low", name)   # Hy4's low is high
         for name, svc in dialect_services("none"):
             if svc.dialect.caps["supports_reasoning_effort"]:
                 if name in ("mistral5", "museglimmer"):                 # always thinks: `none` asks for `low`
