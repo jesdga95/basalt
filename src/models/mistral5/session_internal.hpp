@@ -170,7 +170,7 @@ public:
     /// A pass of up to `rows` rows at pos0 (`rows` comes back as those taken); `windows` set when there is no room for the
     /// path's buffers and the rows should be read in decode windows.
     bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const std::function<bool()>& stop,
-                  bool& windows, std::string& err);
+                  bool& windows, std::string& err, int plan_rows = 0);
 
 private:
     bool begin(int rows, bool& windows, std::string& err);

@@ -373,7 +373,10 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     std::string err;
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
-        if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+        // A completed prompt pass (or prior settle) already left gs_/gconv_/h_last_ at pos; keep any open prompt path
+        // intact across mid-prompt checkpoints instead of reclaiming and re-lending experts between parts.
+        const bool settled = pos > 0 && win_rows_ == 0 && pos == win_pos_;
+        if (!settled && (!prompt_end(err) || !settle(pos, err))) return {model::Status::Error, "mistral5: " + err};
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }

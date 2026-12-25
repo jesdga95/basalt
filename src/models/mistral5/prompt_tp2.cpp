@@ -414,8 +414,8 @@ bool TpPromptPath::end(std::string& err) {
 }
 
 bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
-                            const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
-    if (!begin(rows, windows, err)) return false;
+                            const std::function<bool()>& stop_fn, bool& windows, std::string& err, int plan_rows) {
+    if (!begin(std::max(rows, plan_rows), windows, err)) return false;
     if (windows) return true;
 
     const int R = rows_;
@@ -919,14 +919,15 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
         const int64_t at = r.pos + t0;
         int n = r.n_tokens - t0;
         if (t0 > 0 && !settle(at, err)) return false;
-        const bool tail = n <= chunk_from();
+        const bool tail = n <= chunk_from() && !(tp_prompt_->began() && r.more && n >= TpPromptPath::kMinChunk);
         if (windows || tail) {
             // End the prompt path (reclaiming VRAM slots) before decode tail windows run promotions.
             if (!prompt_end(err)) return false;
             n = std::min(w_.R, n);
             if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err)) return false;
         } else {
-            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r.stop, windows, err)) {
+            const int plan_rows = (!r.others && r.total_tokens > r.n_tokens) ? r.total_tokens - t0 : n;
+            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r.stop, windows, err, plan_rows)) {
                 if (err == "cancelled") {
                     err.clear();
                     break;
