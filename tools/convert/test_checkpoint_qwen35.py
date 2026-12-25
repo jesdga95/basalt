@@ -754,24 +754,25 @@ class Qwen35RefusalTest(unittest.TestCase):
             self.plan(edit=lambda c: c["text_config"].update(num_experts=8))
 
     def test_other_gdn_geometry(self):
-        for key, n in (("linear_num_value_heads", 16), ("linear_num_value_heads", 64), ("linear_num_key_heads", 8)):
+        for key, n in (("linear_num_value_heads", 24), ("linear_num_value_heads", 64), ("linear_num_key_heads", 8)):
             with self.subTest(key=key, n=n), self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
                 self.plan(edit=lambda c: c["text_config"].update({key: n}))
 
-    def test_moe_checkpoint_with_48_value_heads(self):
+    def test_moe_checkpoint_with_other_value_heads(self):
         # the qwen35moe plan takes 32 value heads only
         shapes = {k: s for k, s in zip(M.EXPERT_KEYS, ((4, 2 * FF, H), (4, H, FF)))}
         extra = {prefix + k: ("BF16", s, bytes(2 * int(np.prod(s))))
                  for prefix in (f"{M.LAYER_PREFIX}0.", f"{M.LAYER_PREFIX}1.", M.MTP_PREFIX) for k, s in shapes.items()}
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            Fixture(d, extra)
-            cfg = json.loads((d / "config.json").read_text())
-            cfg["text_config"].update(model_type=M.MoePlan.TEXT_TYPE, num_experts=4, num_experts_per_tok=1,
-                                      moe_intermediate_size=FF, shared_expert_intermediate_size=FF)
-            (d / "config.json").write_text(json.dumps(cfg))
-            with self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
-                M.MoePlan(C.Checkpoint(d))
+        for n in (48, 16):
+            with self.subTest(n=n), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                Fixture(d, extra, v_heads=n)
+                cfg = json.loads((d / "config.json").read_text())
+                cfg["text_config"].update(model_type=M.MoePlan.TEXT_TYPE, num_experts=4, num_experts_per_tok=1,
+                                          moe_intermediate_size=FF, shared_expert_intermediate_size=FF)
+                (d / "config.json").write_text(json.dumps(cfg))
+                with self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
+                    M.MoePlan(C.Checkpoint(d))
 
     def test_wrong_model_type(self):
         with self.assertRaisesRegex(S.ConvertError, "qwen3_5_text"):

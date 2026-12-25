@@ -12,7 +12,8 @@ weight_scale, weight_global_scale, its reciprocal the tensor scale).
                           head order), the FP32 per-tensor weight_scale as `<name>.scale` (F32 [1])
                         a BF16 head: rounded once to F8_E4M3 rows, each row's FP32 scale its amax / 448 as
                           `output.scale` (F32 [rows]), the codes to nearest; with --head nvfp4 to NVFP4_PLANES (per
-                          16 values the UE4M3 scale of least squared error, tensor scale amax / (6 x 448))
+                          16 values the UE4M3 scale of least squared error, tensor scale amax / (6 x 448)); a tied head
+                          (tie_word_embeddings, no lm_head) is the token embedding, rounded the same way
                         BF16 projections (the drafter's): Q8_0
                         norms F32 with the offset "+1" folded in (exact), the GDN gated norm as stored
                         GDN value heads in the GGUF order (value head h meets key head h % 16)
@@ -90,6 +91,7 @@ GLOBAL = {
     "mtp.pre_fc_norm_embedding.weight": ("mtp.pre_fc_norm_embedding.weight", "F32", "norm"),
     "mtp.pre_fc_norm_hidden.weight": ("mtp.pre_fc_norm_hidden.weight", "F32", "norm"),
 }
+EMBED = "model.language_model.embed_tokens.weight"
 QUANT_SIDE = re.compile(r"\.(weight_scale|weight_scale_2|input_scale|weight_global_scale|input_global_scale)$")
 METHODS = dict(C.METHODS, id="as stored")
 
@@ -112,7 +114,7 @@ class Plan:
     ARCH = ARCH
     TEXT_TYPE = "qwen3_5_text"
     RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
-    ALLOWED_V_HEADS = (32, S.GDN_V_HEADS)   # the GDN value head counts a checkpoint may have
+    ALLOWED_V_HEADS = (16, 32, S.GDN_V_HEADS)   # the GDN value head counts a checkpoint may have
     DENSE = True                        # a dense FFN: the checkpoint has no experts
 
     def keys(self, ck: C.Checkpoint):
@@ -146,10 +148,13 @@ class Plan:
         self.amax: dict[str, float] = {}      # FP4Q tensor -> its largest |value|
         self.row_scale: dict[str, np.ndarray] = {}   # F8Q tensor -> its rows' scales (float32)
         unknown = []
-        for k in self.keys(ck):
+        sources = [(k, k) for k in self.keys(ck)]     # (checkpoint tensor, the name whose rule it follows)
+        if C.tied_head(ck, tc, default=False) and EMBED in ck.t:
+            sources.append((EMBED, "lm_head.weight"))
+        for k, rule_name in sources:
             if k.startswith("model.visual.") or QUANT_SIDE.search(k):
                 continue
-            key = k[:-len("_packed")] if k.endswith(".weight_packed") else k    # compressed-tensors' NVFP4 codes
+            key = re.sub(r"\.weight_packed$", ".weight", rule_name)    # compressed-tensors' NVFP4 codes
             m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", key)
             mm = re.fullmatch(r"mtp\.layers\.0\.(.+)", key)
             if m:
