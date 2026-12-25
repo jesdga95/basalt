@@ -344,8 +344,7 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
                     }
             }
             const int so = (c & 1) * C::ACT_BYTES;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            auto run_subblock = [&](int j) {
                 uint32_t a[2][4];
                 [[maybe_unused]] float dw[2][2], nm[2][2];
                 [[maybe_unused]] uint32_t scp[2][2];
@@ -432,6 +431,13 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
                         }
                     }
                 }
+            };
+            if constexpr (WT == T_Q2_K) {
+#pragma unroll 1
+                for (int j = 0; j < 4; ++j) run_subblock(j);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) run_subblock(j);
             }
             if (c == 0 && tid == 0) misc[1] = nxt;
         }
