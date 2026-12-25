@@ -19,7 +19,10 @@
 #include <fcntl.h>    // _O_RDONLY, _O_BINARY
 #include <io.h>       // _wopen, _waccess, _close, _fileno, _get_osfhandle
 #include <sys/stat.h>  // _S_IREAD, _S_IWRITE
+#include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 #else
@@ -280,6 +283,8 @@ int open_unbuffered(const std::string& path) {
         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr));
 }
 
+int open_fd_around_cache(const std::string& path) { return open_unbuffered(path); }
+
 int open_write_utf8(const std::string& path) {
     return _wopen(to_wide_path(path).c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
 }
@@ -467,6 +472,8 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
     (void) posix_fadvise(fd, (off_t) off, (off_t) bytes, POSIX_FADV_DONTNEED);
 }
 
+int open_fd_around_cache(const std::string& path) { return open_fd_utf8(path); }
+
 int open_unbuffered(int fd) {
     if (fd < 0) return -1;
     // The descriptor's own path, reopened: /proc/self/fd names the file a descriptor stands for, so this is a second
@@ -636,6 +643,30 @@ uint64_t disk_free_bytes(const std::string& path) {
     return ec ? 0 : (uint64_t) s.available;
 }
 
+#if defined(_WIN32)
+namespace {
+/// A read an unbuffered descriptor refuses for its alignment: whole pages through a buffer of its own.
+bool pread_pages(int fd, uint8_t* p, uint64_t n, uint64_t off) {
+    constexpr uint64_t kPage = 4096, kMost = 2ull << 20;
+    const uint64_t cap = std::min(kMost, (off % kPage + n + kPage - 1) / kPage * kPage);
+    const std::unique_ptr<void, void (*)(void*)> pages(VirtualAlloc(nullptr, cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
+                                                       [](void* b) { if (b) VirtualFree(b, 0, MEM_RELEASE); });
+    if (!pages) return false;
+    while (n > 0) {
+        const uint64_t skip = off % kPage, want = std::min(cap, (skip + n + kPage - 1) / kPage * kPage);
+        const int64_t got = pread(fd, pages.get(), (size_t) want, off - skip);
+        if (got <= (int64_t) skip) return false;
+        const uint64_t take = std::min(n, (uint64_t) got - skip);
+        std::memcpy(p, (const uint8_t*) pages.get() + skip, take);
+        p += take;
+        off += take;
+        n -= take;
+    }
+    return true;
+}
+}  // namespace
+#endif
+
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
     uint8_t* p = (uint8_t*) dst;
     while (n > 0) {
@@ -644,6 +675,8 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
 #if !defined(_WIN32)
             // A signal can interrupt a read before it has transferred anything; that one is restarted.
             if (got < 0 && errno == EINTR) continue;
+#else
+            if (got < 0 && GetLastError() == ERROR_INVALID_PARAMETER) return pread_pages(fd, p, n, off);
 #endif
             return false;
         }

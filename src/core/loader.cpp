@@ -490,7 +490,7 @@ struct Loader::Impl {
                 f.owns_buffered = false;
             } else {
                 f.direct = allow_direct ? platform::open_unbuffered(file.path) : -1;
-                f.buffered = platform::open_fd_utf8(file.path);
+                f.buffered = platform::open_fd_around_cache(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
                 err = "cannot open " + (file.fd >= 0 ? key : file.path);

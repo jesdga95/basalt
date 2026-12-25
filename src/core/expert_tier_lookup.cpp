@@ -197,7 +197,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++n_peer_hits;
         } else {
             lk.dev[i] = nullptr;
-            lk.host[i] = blob_of(layer, e);
+            lk.host[i] = late_reads() && !pinned(layer, e) ? nullptr : blob_of(layer, e);   // the CPU share read it: no need to map the pack
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
             ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);

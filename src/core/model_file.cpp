@@ -78,7 +78,7 @@ bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std:
     if (off > kMaxU64 - r.offset || n > kMaxU64 - (r.offset + off)) { err = "read offset overflows in " + r.path; return false; }
     constexpr uint64_t kDirectMin = 256ull << 10;
     if (n >= kDirectMin && pread_direct(r.path, dst, n, r.offset + off)) return true;
-    const int fd = platform::open_fd_utf8(r.path);
+    const int fd = platform::open_fd_around_cache(r.path);
     if (fd < 0) { err = "cannot open " + r.path; return false; }
     const bool ok = platform::pread_all(fd, dst, n, r.offset + off);
     platform::close_fd(fd);
@@ -320,7 +320,7 @@ std::string part_path_of(const std::string& first, uint32_t index) {
 bool read_head(const std::string& path, uint64_t& actual, std::vector<uint8_t>& head) {
     head.assign((size_t) kHeaderBytes, 0);
     if (!platform::file_size(path, actual) || actual < kHeaderBytes) return false;
-    const int fd = platform::open_fd_utf8(path);
+    const int fd = platform::open_fd_around_cache(path);
     if (fd < 0) return false;
     const bool ok = platform::pread_all(fd, head.data(), kHeaderBytes, 0);
     platform::close_fd(fd);

@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <map>
@@ -562,9 +563,22 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        std::call_once(map_once_, [this] { map_data(); });
+        return base_ + data_start_ + t.offset;
+    }
 
 private:
+    // A virtual view maps its file only when a tensor is read from it: the engine keeps one for the metadata alone, and on
+    // Windows a mapped view makes NTFS complete every unbuffered read of the file one at a time.
+    void map_data() const {
+        if (base_ != nullptr) return;
+        std::string why;
+        auto m = platform::MappedFile::open_ro(data_path_, &why);
+        if (!m) throw std::runtime_error(why);
+        map_ = std::move(*m);
+        base_ = map_.data();
+    }
     void open() {
         // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
         // to them.
@@ -572,7 +586,18 @@ private:
         const auto& reg = gguf_virtual_registry();
         const auto it = range_bytes_ ? reg.end() : reg.find(path_);
         const bool is_virtual = it != reg.end();
-        auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
+        if (is_virtual) {
+            data_path_ = it->second->data_path.empty() ? path_ : it->second->data_path;
+            if (!platform::file_size(data_path_, size_)) throw std::runtime_error("cannot open " + data_path_);
+            virtual_ = true;
+            meta_ = it->second->meta;
+            tensors_ = it->second->tensors;
+            version_ = 3;
+            data_start_ = 0;
+            alignment_ = 1;
+            return;
+        }
+        auto m = platform::MappedFile::open_ro(path_, &why);
         if (!m) throw std::runtime_error(why);
         map_ = std::move(*m);
         base_ = map_.data();
@@ -582,15 +607,6 @@ private:
             base_ += range_off_;
             size_ = range_bytes_;
             parse();
-            return;
-        }
-        if (is_virtual) {
-            virtual_ = true;
-            meta_ = it->second->meta;
-            tensors_ = it->second->tensors;
-            version_ = 3;
-            data_start_ = 0;
-            alignment_ = 1;
             return;
         }
         parse();
@@ -653,11 +669,13 @@ private:
     }
 
     std::string path_;
-    const uint8_t* base_ = nullptr;
+    mutable const uint8_t* base_ = nullptr;   // null in a virtual view until a tensor is read
+    mutable std::once_flag map_once_;
+    std::string data_path_;                   // a virtual view's data file
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
     uint64_t range_off_ = 0, range_bytes_ = 0;
     uint32_t version_ = 0;
-    platform::MappedFile map_;
+    mutable platform::MappedFile map_;
     bool virtual_ = false;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;

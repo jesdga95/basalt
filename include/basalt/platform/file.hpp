@@ -45,6 +45,11 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode);
 /// The descriptor's handle is one the OS opened, so a read through it needs no second handle: see `pread`.
 int open_fd_utf8(const std::string& path);
 
+/// `open_fd_utf8` for a file whose other handles read around the file cache. On Windows this one does too: NTFS completes
+/// the unbuffered reads of a file one at a time while a handle that reads through the cache is in use. `pread_all` takes
+/// any offset and size on it. Linux has no such rule, and there it is `open_fd_utf8`.
+int open_fd_around_cache(const std::string& path);
+
 /// Closes a descriptor, from `open_fd_utf8` or any other open.
 void close_fd(int fd);
 
