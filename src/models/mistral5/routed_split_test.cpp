@@ -129,8 +129,7 @@ int main() {
     for (const bool all : {false, true})
         check(routed_room_backed(all, true, 100, 100) && !routed_room_backed(all, true, 99, 100), "what is told decides");
     const uint64_t pins = room.pinned();
-    check(routed_pin_need(true, room, 2 * pins) == pins, "every layer page-locked: the room alone, whatever the probe takes");
-    check(routed_pin_need(false, room, 2 * pins) == 2 * pins && routed_pin_need(false, room, 1) == pins, "a layer refused: the probe's bytes too");
+    check(routed_pin_need(room, 2 * pins) == 2 * pins && routed_pin_need(room, 1) == pins, "the probe's bytes where they are more than the room");
 
     // the two kinds of memory keep their own time
     LinkTimes link;

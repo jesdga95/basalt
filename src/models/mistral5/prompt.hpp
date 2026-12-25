@@ -290,6 +290,7 @@ private:
     const char* routed_unfit() const;
     bool routed_fits() const { return routed_unfit() == nullptr; }
     void routed_measure();
+    bool routed_pins_left(uint64_t& left) const;
     double held_copy_ms() const;
     bool routed_open();
     void routed_close();

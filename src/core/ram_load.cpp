@@ -50,8 +50,9 @@ struct PrimaryCtxFns {
 }
 
 bool query_host_pin_budget(uint64_t& limit, std::string& why, bool host_vmm, bool current_only,
-                           const std::vector<int>* mapped = nullptr) {
+                           const std::vector<int>* mapped = nullptr, bool settled = false) {
     if constexpr (!platform::kBoundHostRegistration) {
+        (void) settled;
         (void) host_vmm;
         (void) current_only;
         (void) mapped;
@@ -101,7 +102,7 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool host_vmm, boo
         }
         using platform::PinMapping;
         const auto mapping = devices.size() > 1 ? PinMapping::Shared :
-                             host_vmm ? PinMapping::SingleVmm : PinMapping::Portable;
+                             host_vmm ? (settled ? PinMapping::SettledVmm : PinMapping::SingleVmm) : PinMapping::Portable;
         bool known = false;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (!valid[i]) continue;
@@ -373,14 +374,17 @@ HostVmmTrack g_host_vmm_shared{};
 }  // namespace
 
 bool host_pin_left(uint64_t& left) {
-    std::string why;
-    bool known = host_pin_budget(left, why);
-    if (!known) left = ~uint64_t(0);
     std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+    const bool one = g_host_vmm_shared.pinned == 0 && std::any_of(std::begin(g_host_vmm_dev), std::end(g_host_vmm_dev),
+                                                                  [](const HostVmmTrack& t) { return t.pinned > 0; });
+    std::string why;
+    bool known = query_host_pin_budget(left, why, /*host_vmm=*/one, /*current_only=*/false, nullptr, /*settled=*/one);
+    if (!known) left = ~uint64_t(0);
     const auto keep = [&](const HostVmmTrack& t) {
         if (!t.budget_known && !t.refused) return;
         known = true;
-        left = t.refused ? 0 : pin_left(left, t.initial_budget, t.pinned);
+        const uint64_t limit = one ? settled_pin_limit(t.initial_budget, t.initial_host_cap, t.initial_vram_cap) : t.initial_budget;
+        left = t.refused ? 0 : pin_left(left, limit, t.pinned);
     };
     keep(g_host_vmm_shared);
     for (const HostVmmTrack& t : g_host_vmm_dev) keep(t);

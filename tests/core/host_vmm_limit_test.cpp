@@ -63,6 +63,16 @@ int run_host_vmm_limit_test() {
     check(basalt::core::pin_left(gib(1), gib(36), gib(20)) == gib(1), "the driver's budget is nearer");
     check(basalt::core::pin_left(gib(20), gib(36), gib(36)) == 0 && basalt::core::pin_left(gib(20), gib(30), gib(36)) == 0, "a limit that is reached");
 
+    // a tier that is in: the OS's budget gives its cushion back, the card's memory and a limit lowered since give nothing
+    using basalt::core::settled_pin_limit;
+    constexpr uint64_t cushion = basalt::platform::kPinCushion, none = ~uint64_t(0);
+    check(settled_pin_limit(gib(43), gib(43), none) == gib(43) + cushion, "the OS's budget set the limit");
+    check(settled_pin_limit(gib(43), gib(43), gib(43.25)) == gib(43.25), "the card's memory ends the cushion");
+    check(settled_pin_limit(gib(43), gib(43), gib(43)) == gib(43), "both at one figure: no more than the card's memory allows");
+    check(settled_pin_limit(gib(40), gib(43), gib(40)) == gib(40), "the card's memory set the limit");
+    check(settled_pin_limit(gib(30), gib(43), gib(60)) == gib(30), "a limit lowered after a rollback");
+    check(settled_pin_limit(none, none, none) == none && settled_pin_limit(0, 0, 0) == 0, "nothing known, nothing allowed");
+
     std::printf("host_vmm_limit_test: ok (%d checks)\n", checks);
     return 0;
 }

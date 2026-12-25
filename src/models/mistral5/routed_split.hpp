@@ -45,11 +45,8 @@ inline bool routed_room_opens(uint64_t ram, uint64_t taken, const RoutedRoom& r)
     return ram >= taken && ram - taken >= r.pinned() + r.pageable;
 }
 
-/// What must be left to page-lock before the start: the room, and where the driver refused a layer also what the link's probe takes
-/// for a moment.
-inline uint64_t routed_pin_need(bool all_locked, const RoutedRoom& r, uint64_t probe) {
-    return all_locked ? r.pinned() : std::max<uint64_t>(r.pinned(), probe);
-}
+/// What must be left to page-lock before the start: the room, or what the link's probe takes for a moment where that is more.
+inline uint64_t routed_pin_need(const RoutedRoom& r, uint64_t probe) { return std::max<uint64_t>(r.pinned(), probe); }
 
 /// Whether the start may page-lock `need` bytes more. `told`: it is known what the driver still backs, `left`. Where it is not, only if
 /// every layer was page-locked: past what a driver backs, a card can stop answering for good.

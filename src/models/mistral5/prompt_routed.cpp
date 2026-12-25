@@ -22,6 +22,13 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+// What the driver still backs for the routed reads' pins, where it tells. Host K/V is page-locked as conversations grow, so its cells come first.
+bool PromptPath::routed_pins_left(uint64_t& left) const {
+    const bool told = core::host_pin_left(left);
+    left -= std::min(left, m_.kv_host_bytes());
+    return told;
+}
+
 // Whether the experts left the RAM for the routed reads' room (the dry run counts it by the same rule), and the link such a read splits
 // its experts by. A card that shares the host's memory opens none: its KV and buffers grow in what the experts leave.
 void PromptPath::routed_measure() {
@@ -43,9 +50,9 @@ void PromptPath::routed_measure() {
     all_locked_ = true;
     for (int l = 0; l < g.n_moe; ++l)
         for (int e = 0; e < g.n_expert && all_locked_; ++e) all_locked_ = m_.tier()->locate(l, e).dev || m_.tier()->pinned_blob(l, e);
-    const uint64_t need = routed_pin_need(all_locked_, room, core::kLinkProbeBytes);
+    const uint64_t need = routed_pin_need(room, core::kLinkProbeBytes);
     uint64_t left = 0;
-    const bool told = core::host_pin_left(left);
+    const bool told = routed_pins_left(left);
     if (!routed_room_backed(all_locked_, told, left, need)) {
         if (told)
             basalt::log::info("basalt mistral5",
@@ -100,7 +107,7 @@ bool PromptPath::start_routed(std::string& err) {
     const bool probed = copy_ms_.locked > 0;   // else its pins may already have been the ones past what the driver backs: on to the check
     const RoutedRoom room = routed_room(m_.geo().n_expert, m_.geo().n_used, m_.geo().n_latent);
     uint64_t left = 0;   // what the driver still backs, where it tells: a room the start can do without does not go past it
-    const bool told = core::host_pin_left(left), backed = routed_room_backed(all_locked_, told, left, room.pinned());
+    const bool told = routed_pins_left(left), backed = routed_room_backed(all_locked_, told, left, room.pinned());
     if (probed && backed && routed_open()) {
         basalt::log::info("basalt mistral5", "prompt path: routed reads hold %llu MiB of the %llu MiB of RAM the experts left",
                           (unsigned long long) ((room.pinned() + room.pageable) >> 20),
@@ -114,6 +121,13 @@ bool PromptPath::start_routed(std::string& err) {
     // as after the tier's pins: past what the driver backs the card stops answering for good, so the start ends here, not a request
     std::string dead;
     if (core::devices_allocate({-1}, dead)) return true;
+    if (acts_) {   // the room goes back first, reads do without it
+        routed_close();
+        if (core::devices_allocate({-1}, dead)) {
+            basalt::log::warn("basalt mistral5", "prompt path: the card could not allocate beside the routed reads' room, every read copies all off-card experts in");
+            return true;
+        }
+    }
     err = "the device cannot allocate after pinning the routed reads' room (" + dead + "); pin less with a smaller --resident-budget-gib";
     return false;
 }
