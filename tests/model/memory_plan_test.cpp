@@ -478,6 +478,7 @@ int main() {
         CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
+#if BASALT_CUDA_CC >= 120
         // the GDN split only on a peer of this build's compute capability
         CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
         CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
@@ -494,6 +495,7 @@ int main() {
         CHECK(basalt::core::cuda_cc_peer_compiled(8, 6) && basalt::core::cuda_cc_peer_compiled(8, 0));
 #else
         CHECK(!basalt::core::cuda_cc_peer_compiled(8, 6) && !basalt::core::cuda_cc_peer_compiled(8, 0));
+#endif
 #endif
         constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
         using basalt::models::qwen4exp::engine_local::peer_keep_bytes;

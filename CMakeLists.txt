@@ -198,7 +198,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
 # A build for a card before the RTX 50 series holds DeepSeek-V4.1-Flash alone. These libraries need newer instructions, and
 # only other models and the tests link them.
 if(BASALT_CUDA_CC LESS 120)
-  foreach(_lib fp8_tma prefill_fp4 prefill_fp8 prefill_i8 prefill_q8 window_gemm)
+  foreach(_lib fp8_tma prefill_fp4 prefill_fp8 prefill_i8 prefill_q8 stq_dense_kernels window_gemm)
     if(TARGET ${_lib})
       set_target_properties(${_lib} PROPERTIES EXCLUDE_FROM_ALL ON)
     endif()
