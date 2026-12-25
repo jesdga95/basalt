@@ -166,8 +166,8 @@ modes it runs.
   small-row rule. Read-ahead and decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
-- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as in decode: a prompt
-  goes through them once, and their copies in the cache would only cost CPU time and free RAM.
+- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
+  brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
