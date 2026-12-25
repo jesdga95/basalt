@@ -10,6 +10,8 @@ namespace basalt::audio {
 
 /// A clip's longest duration (the video decoder's limit): a small file may claim hours at a low sample rate.
 inline constexpr int kMaxAudioSeconds = 600;
+/// A clip's highest sample rate: a resampler's filter grows with it, and a small file may claim any.
+inline constexpr int kMaxAudioRate = 768000;
 
 struct AudioPcm {
     int sample_rate = 0;
@@ -29,7 +31,7 @@ bool decode_wav_memory(const uint8_t* data, size_t size, int target_sample_rate,
                        AudioPcm& out, std::string& err);
 
 /// Decodes a local audio file to mono float32 PCM at `target_sample_rate` (default 16000 Hz):
-/// WAV files decode directly with no external dependency; MP3/FLAC/OGG/M4A/etc. use dynamic FFmpeg.
+/// PCM and float WAV files decode directly with no external dependency; MP3/FLAC/OGG/M4A and compressed WAV use dynamic FFmpeg.
 bool decode_audio_file(const std::string& path, int target_sample_rate,
                        AudioPcm& out, std::string& err);
 
