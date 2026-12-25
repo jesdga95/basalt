@@ -187,8 +187,8 @@ template<int TG, int TD>
 __global__ void dm_vram_tma_kernel(const DmPlan* __restrict__ plan, const block_q8_1* __restrict__ xq,
                                    NativeExpertLayout L, float* gate, float* up, float* out, unsigned int* sync) {}
 #define DM_TMA_STUB(TG, TD)                                                                            \
-    template __global__ void dm_vram_tma_kernel<TG, TD>(const DmPlan*, const block_q8_1*, NativeExpertLayout, \
-                                                         float*, float*, float*, unsigned int*);
+    template __global__ void dm_vram_tma_kernel<TG, TD>(const DmPlan* __restrict__, const block_q8_1* __restrict__, \
+                                                         NativeExpertLayout, float*, float*, float*, unsigned int*);
 DM_PAIRS(DM_TMA_STUB)
 #undef DM_TMA_STUB
 #endif  // sm_90+ (the TMA pipeline)

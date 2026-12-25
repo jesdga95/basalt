@@ -10,7 +10,7 @@
 
 namespace basalt::kernels {
 
-// d += A B: sm_80+ m16n8k32 s8, below it four m8n8k16. Fragment layout (lane l: g = l/4, t = l%4):
+// d = A B (d starts from zero): sm_80+ m16n8k32 s8, below it four m8n8k16. Fragment layout (lane l: g = l/4, t = l%4):
 // A a0 = row g k 0..15, a1 = row g+8 k 0..15, a2 = row g k 16..31, a3 = row g+8 k 16..31; B b0 = k 0..15,
 // b1 = k 16..31. Each m16n8k32 A word is one lane's 4 k values, so the row-g words are a0 and a2 and the
 // row-g+8 words a1 and a3.
