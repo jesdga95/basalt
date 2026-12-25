@@ -21,12 +21,14 @@
 // where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
 // a decode window.
 
+#include "sm_count_cache.hpp"
 #include "gqa_common.cuh"
 #include "gqa_decode.cuh"
 #include "gqa_mma.cuh"
 #include "gqa_decode_mma.cuh"
 #include "gqa_prompt_common.cuh"
 #include "gqa_prompt_f16.cuh"
+#include "gqa_prompt_fold.cuh"
 #include "gqa_prompt_i8.cuh"
 
 namespace basalt::kernels {
@@ -178,7 +180,8 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 }
 
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
-                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
+                          float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16,
+                          bool fold, int live_chunks) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
@@ -217,8 +220,70 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         }
     }
     const cudaStream_t s = (cudaStream_t) stream;
-    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide);
-    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide);
+    if (head_dim == 128) launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide, fold, live_chunks);
+    else launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, out16, wide, fold, live_chunks);
+}
+
+int fold_sms() {   // the current card's SMs
+    static SmCountCache<> cache;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 1;
+    return cache.get(dev, [](int d, int& v) { return cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) == cudaSuccess; });
+}
+
+/// The prompt fold kernel with NW warps a block (16 rows of a KV group per warp): the same bits for every NW.
+template <int NW>
+void launch_fold(const float* q, const __half* kc, const __half* vc, int n_head, int n_kv, int64_t pos0, int T, int gx,
+                 float scale, float* out, cudaStream_t s) {
+    constexpr size_t smem = sizeof(FoldSmem<128, NW>);
+    if (cudaFuncSetAttribute(prompt_fold_kernel<128, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) !=
+        cudaSuccess) {
+        basalt::log::error("basalt", "gqa_fold_attn: shared memory attribute refused");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) ((T * (n_head / n_kv) + 16 * NW - 1) / (16 * NW)), (unsigned) n_kv);
+    check_prior("gqa fold attention");
+    launch_pdl(prompt_fold_kernel<128, NW>, grid, dim3(32 * NW), smem, s, q, kc, vc, n_head, n_kv, pos0, T, gx, scale, out);
+    check("gqa fold attention");
+}
+
+void gqa_fold_attn(const float* q, int n_head, int n_kv, int head_dim, const uint16_t* k_cache, const uint16_t* v_cache,
+                   int64_t pos0, int T, int64_t cap, float* scratch, float* out, void* stream, int prompt_rows) {
+    if (T < 1 || cap <= 0 || pos0 < 0 || pos0 + T > cap || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
+        head_dim != 128) {
+        basalt::log::error("basalt", "gqa_fold_attn: invalid arguments");
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int G = n_head / n_kv;
+    const float scale = 1.4426950408889634f / sqrtf((float) head_dim);
+    // the splits of gqa_window_attn_segs for this capacity (scratch_cells = cap), so the same bits
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK) + 1;
+    const int gx = decode_splits(n_chunks);
+    if (T >= prompt_rows) {
+        // A block fills most of an SM, and a wide one costs less a row: the narrowest whose blocks run all at once.
+        const auto run = [&]<int NW>() {
+            launch_fold<NW>(q, (const __half*) k_cache, (const __half*) v_cache, n_head, n_kv, pos0, T, gx, scale, out, s);
+        };
+        const int tiles = std::max(1, fold_sms() / n_kv), rows = (T * G + tiles - 1) / tiles;   // rows a block
+        if (rows <= 64) run.template operator()<4>();
+        else if (rows <= 96) run.template operator()<6>();
+        else if (rows <= 128) run.template operator()<8>();
+        else run.template operator()<12>();
+        return;
+    }
+    DecSegs d;
+    d.n = 1;
+    d.row0[1] = T;
+    d.kc[0] = (const __half*) k_cache;
+    d.vc[0] = (const __half*) v_cache;
+    Range& r = d.r[0];
+    r.pos0 = pos0;
+    r.hi = pos0 + T;
+    r.window = cap;
+    r.cap = cap;
+    r.causal = 1;
+    launch_segs<128>(q, n_head, n_kv, d, scratch, n_chunks, out, s, nullptr, nullptr, false, true);
 }
 
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }

@@ -49,6 +49,7 @@ __device__ __forceinline__ bool kv_far(const KvFar& f, int64_t& c) {
 constexpr int kMaxSegs = kWindowSegsMax;
 struct DecSegs {
     int n = 1;
+    int splits = 0;   // the splits of the call when its grid leaves out the empty last ones; 0: the grid's
     int row0[kMaxSegs + 1] = {};
     int tile0[kMaxSegs + 1] = {};
     const __half* kc[kMaxSegs] = {};
@@ -71,6 +72,8 @@ __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
 }
 __device__ __forceinline__ int seg_n(const DecSegs& s) { return s.n; }
 __device__ __forceinline__ int seg_n(const DevDecSegs& s) { return s.meta->n; }
+__device__ __forceinline__ int seg_splits(const DecSegs& s, int grid) { return s.splits ? s.splits : grid; }
+__device__ __forceinline__ int seg_splits(const DevDecSegs&, int grid) { return grid; }
 __device__ __forceinline__ const int* seg_row0(const DecSegs& s) { return s.row0; }
 __device__ __forceinline__ const int* seg_row0(const DevDecSegs& s) { return s.meta->row0; }
 __device__ __forceinline__ const int* seg_tile0(const DecSegs& s) { return s.tile0; }
@@ -104,10 +107,23 @@ __device__ __forceinline__ int64_t row_base_from(const Range& r, int64_t p0) {
     return max(r.min_pos, p0 - r.window + 1) / CHUNK;
 }
 
+// A running softmax total (max tm, sum tl, values) folded with a split of max rm: the scales of the old total and of the
+// split against the new max, which tm takes.
+struct FoldScale {
+    float total, split;
+};
+__device__ __forceinline__ FoldScale fold_split(float& tm, float rm) {
+    const float m = fmaxf(tm, rm);
+    const FoldScale f = {exp2f(tm - m), exp2f(rm - m)};
+    tm = m;
+    return f;
+}
+
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
 // saw no cell of it ({max kNeg, sum 0, zeros}: every term they add is an exact zero), so the merge stops at the last
-// split that holds one of its cells; the sums and their order are those of the full loop.
-template <int HD, class SegView = DecSegs>
+// split that holds one of its cells; the sums and their order are those of the full loop.  Fold: the splits folded one
+// by one in order (fold_split), not against the row's max first.
+template <int HD, class SegView = DecSegs, bool Fold = false>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
                                                           uint16_t* gated16, const SegView segs) {
     pdl_launch_dependents();
@@ -120,14 +136,22 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const int64_t base = row_base_from(r, row_pos0(r));
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - base;   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
-    float m = kNeg;
-    for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
-    float l = 0.0f, a = 0.0f;
-    for (int b = 0; b < used; ++b) {
-        const float* pb = p + (int64_t) b * (HD + 2);
-        const float w = exp2f(pb[0] - m);
-        l = fmaf(pb[1], w, l);
-        a = fmaf(pb[2 + d], w, a);
+    float m = kNeg, l = 0.0f, a = 0.0f;
+    if constexpr (Fold) {
+        for (int b = 0; b < used; ++b) {
+            const float* pb = p + (int64_t) b * (HD + 2);
+            const FoldScale f = fold_split(m, pb[0]);
+            l = fmaf(pb[1], f.split, l * f.total);
+            a = fmaf(pb[2 + d], f.split, a * f.total);
+        }
+    } else {
+        for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
+        for (int b = 0; b < used; ++b) {
+            const float* pb = p + (int64_t) b * (HD + 2);
+            const float w = exp2f(pb[0] - m);
+            l = fmaf(pb[1], w, l);
+            a = fmaf(pb[2 + d], w, a);
+        }
     }
     const float o = a / l;
     const int64_t i = ((int64_t) row * n_head + h) * HD + d;
