@@ -839,7 +839,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         head_vstate_.record(false, T);
     }
     // lab: ahead of end_window: the promotions it queues are megabytes on the same copy engine
-    if (T > 1 && draw_kernel_ && sampling_.n_drawn > 0)
+    if ((T > 1 || half == Half::Second) && draw_kernel_ && sampling_.n_drawn > 0)
         DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
     for (int c = card_lo; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     static const bool look_for_nan = std::getenv("LAB_NAN") != nullptr;   // lab

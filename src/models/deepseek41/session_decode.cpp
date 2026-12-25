@@ -479,7 +479,7 @@ model::Result Session::copy_logits(int row, float* out) {
 }
 
 // How the next pick is drawn: the shared sampler when the request samples, biases or penalizes, else the argmax.
-bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
+bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err, bool piped) {
     history_len_ = 0;
     draw_kernel_ = false;
     if (r.sampling != nullptr) {
@@ -508,10 +508,10 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&
                             last_drawn_.anchor == r.tokens[0];
     last_drawn_.drawn = false;   // single-use: never pair an older proposal with a later window
-    if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
+    if ((piped || (r.drawn_drafts && r.row_tokens && r.n_tokens > 1)) && !sampling_.greedy &&
         sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
-        const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
-        while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
+        const int lim = std::min(r.n_tokens - (piped ? 0 : 1), std::min(last_drawn_.n, kDsparkBlock));
+        while (drawn_n < lim && (drawn_n == r.n_tokens - 1 || last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n])) ++drawn_n;
     }
     if (drawn_n > 0) {
         if (h_drawn_ == nullptr) {

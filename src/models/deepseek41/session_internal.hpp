@@ -402,7 +402,7 @@ private:
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool can_use_vhead(int ncols, bool want_logits) const;
     bool ensure_exact_head(std::string& err);
-    bool prepare_draw(const model::DecodeRequest& r, std::string& err);
+    bool prepare_draw(const model::DecodeRequest& r, std::string& err, bool piped = false);   ///< `piped` (lab: LAB_PIPE): the last row has a guess behind it as well, the one whose first half is under way
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);

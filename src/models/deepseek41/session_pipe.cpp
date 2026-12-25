@@ -246,14 +246,26 @@ model::Result Session::pipe_window(const model::DecodeRequest& r) {
     q.live = true;
     Session& t = *q.twin;
     hand_x_ = t.hand_x_, hand_coef_ = t.hand_coef_, hand_m_ = t.hand_m_;
-    if (!prepare_draw(r, err)) return {model::Status::Error, err};
+    // A client that draws its tokens: a guess is kept with the chance min(1, p/q), else the token is drawn from the rest (kernels/sampler.hpp), also the guess behind this window's last row. Whatever its stated chance is: a
+    // test that depended on the guess would bend the draw.
+    const DsparkDraft& d = last_block_;
+    const int along = pipe_along(pos, tokens[0]);
+    last_drawn_.drawn = false;
+    if (d.drawn && along >= 0 && along < d.n) {
+        last_drawn_.drawn = true, last_drawn_.pos = pos, last_drawn_.anchor = tokens[0], last_drawn_.n = d.n - along;
+        for (int i = 0; i < last_drawn_.n; ++i) {
+            last_drawn_.token[i] = d.token[i + along];
+            std::copy_n(d.q_ids[i + along], kDsparkQMax, last_drawn_.q_ids[i]);
+            std::copy_n(d.q_p[i + along], kDsparkQMax, last_drawn_.q_p[i]);
+        }
+    }
+    if (!prepare_draw(r, err, /*piped=*/true)) return {model::Status::Error, err};
     // The next window's first half, beside this one's second. LAB_PIPE_GUESS=c (0): when the drafter gives its first token a chance of c or more (2: never, for comparisons); a further one joins it from LAB_PIPE_SURE (0.7) on,
     // up to LAB_PIPE_ROWS (4) rows: it costs both halves the time of a row, and saves a window when it is right.
     static const float least = [] { const char* v = std::getenv("LAB_PIPE_GUESS"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
     static const float sure = [] { const char* v = std::getenv("LAB_PIPE_SURE"); return v != nullptr ? (float) std::atof(v) : 0.7f; }();
     static const int most = [] { const char* v = std::getenv("LAB_PIPE_ROWS"); return v != nullptr ? std::clamp(std::atoi(v), 1, kMaxWindow) : 4; }();
-    const DsparkDraft& d = last_block_;
-    const int along = pipe_along(pos, tokens[0]), first = along < 0 ? d.n : along + T - 1;   // the block's token for the position behind this window
+    const int first = along < 0 ? d.n : along + T - 1;   // the block's token for the position behind this window
     if (first < d.n && d.conf[first] >= least && pos + T + most + 1 <= m_.context() && (T == 1 || !q.no_ahead)) {
         int n = 1;
         while (n < most && !q.no_ahead && first + n < d.n && d.conf[first + n] >= sure) ++n;
