@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/session.cpp - the session's state layout, KV mapping, zeroing and copying.
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "session_internal.hpp"
 #include "layer_internal.hpp"
@@ -82,9 +83,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
     s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) +
+                  basalt::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) +
+                  basalt::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
@@ -96,7 +99,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    s.qsa_states = new QsaState[(size_t) std::max<int64_t>(g.n_qsa_layers(), s.qsa_ord0 + s.qsa_alloc)]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
