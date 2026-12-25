@@ -673,12 +673,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
-    std::vector<model::KvFloorLaid> laid;
-    if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(want)}}, laid);
-        !e.empty())
-        return {model::Status::Error, e};
-    floor_extras_ = {laid[0].extra};
     ctx_ = want;
+    floor_extras_ = {0};
     std::string mix_err;
     assign_host_vmm_layers(pack_, want, kv_, has_drafter(), verify_rows(), gran, (int) n_sess, free_b, one_conv,
                            req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto, host_vmm_layer_, floor_shape_,
@@ -904,22 +900,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                           : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
     c.workspace = shared;
-    uint64_t need = shared + c.reserve + c.kv_full;
+    const uint64_t need = shared + c.reserve + c.kv_full;
     const int globals = global_layers(g);
     int spilled = kv_host_vmm ? globals : 0;
-    if (kv_auto && kv_host_vmm) {
-        std::vector<uint8_t> host_layer;
-        std::vector<core::KvFloorShape> shapes;
-        std::string mix_err;
-        uint64_t extra = 0;
-        const uint64_t base = shape.plan.conv(want);
-        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, free_b, need, req.kv_floor, true, true,
-                                          host_layer, shape, shapes, extra, mix_err);
-        const uint64_t kept = shape.plan.conv(want) - base;   // the global layers that stay in VRAM
-        c.kv_full += kept;
-        need += kept;
-    }
-    c.kv_per_token = (uint64_t) (globals - spilled) * 2 * cell_bytes(g, kv, false);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
@@ -929,12 +912,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
                 std::to_string(free_b >> 20) + " MiB available; lower --max-context";
     } else {
-        std::vector<model::KvFloorLaid> laid;
-        p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_b - need, UINT64_MAX, 0, shape.plan.conv(want)}}, laid);
-        need += laid[0].extra;
-        c.kv = laid[0].bytes;
-        c.kv_full = std::max(c.kv_full, c.kv);
+        std::vector<uint8_t> host_layer;
+        std::vector<core::KvFloorShape> shapes;
+        uint64_t extra = 0;
+        const uint64_t base = shape.plan.conv(want);
+        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, free_b, need, req.kv_floor, kv_host_vmm, kv_auto,
+                                          host_layer, shape, shapes, extra, p.why);
+        c.kv = req.kv_floor != 0 ? shape.plan.bytes(req.kv_floor) : 0;
+        c.kv_full = std::max(c.kv_full + shape.plan.conv(want) - base, c.kv);   // with the global layers that stay in VRAM
     }
+    c.kv_per_token = (uint64_t) (globals - spilled) * 2 * cell_bytes(g, kv, false);
     if (p.why.empty()) {
         const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter, rows, kv_host_vmm, alloc_slots) + c.reserve;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
