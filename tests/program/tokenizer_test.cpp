@@ -238,6 +238,31 @@ void cased_digits() {
     CHECK((ends == std::vector<size_t>{4, 7, 8, 9, 12, 14}));
 }
 
+void cased_single_digits() {
+    // Dory's split: no contraction suffix and single digits (`{contractions, right_digits, digits}`).
+    using basalt::program::tokenizer::pretok_cased;
+    auto pieces = [](std::string_view s) {
+        std::vector<size_t> ends;
+        pretok_cased(s.data(), s.size(), ends, {false, false, 1});
+        std::vector<std::string> out;
+        size_t start = 0;
+        for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
+        return out;
+    };
+    CHECK((pieces("don't") == std::vector<std::string>{"don", "'t"}));
+    CHECK((pieces("I'LL") == std::vector<std::string>{"I", "'LL"}));
+    CHECK((pieces("12345") == std::vector<std::string>{"1", "2", "3", "4", "5"}));
+    CHECK((pieces("x1") == std::vector<std::string>{"x", "1"}));
+    CHECK((pieces("HeLLo") == std::vector<std::string>{"He", "LLo"}));
+    CHECK((pieces("\xE4\xB8\xAD\xE6\x96\x87 \xE4\xB8\xAD") == std::vector<std::string>{"\xE4\xB8\xAD\xE6\x96\x87", " \xE4\xB8\xAD"}));
+    CHECK((pieces("e\xCC\x81t") == std::vector<std::string>{"e\xCC\x81t"}));
+    CHECK((pieces("a/b") == std::vector<std::string>{"a", "/b"}));
+    CHECK((pieces("x.\n\ny") == std::vector<std::string>{"x", ".\n\n", "y"}));
+    CHECK((pieces("end  ") == std::vector<std::string>{"end", "  "}));
+    CHECK((pieces("a  b") == std::vector<std::string>{"a", " ", " b"}));
+    CHECK((pieces("") == std::vector<std::string>{}));
+}
+
 void sentencepiece() {
     auto pretok_whole = [](const char*, size_t size, std::vector<size_t>& ends) {
         ends.clear();
@@ -856,6 +881,7 @@ void memo_and_map_edges() {
 int main(int argc, char** argv) {
     synthetic();
     cased_digits();
+    cased_single_digits();
     sentencepiece();
     glm4_pieces();
     json_scan_edges();

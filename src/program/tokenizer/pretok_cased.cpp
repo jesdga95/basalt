@@ -557,7 +557,7 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
             }
         }
 
-        // \p{N}{1,3}, or with `right_digits` \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the run's leading digits that leave a
+        // \p{N}{1,digits}, or with `right_digits` \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the run's leading digits that leave a
         // multiple of three after them
         if (cur.fl & kNumber) {
             const auto next_digit = [&](size_t q) -> size_t {   // the end of the digit at q, or 0
@@ -568,7 +568,7 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
                 const uint32_t c = decode_cp(s, size, q, len);
                 return table[c] & kNumber ? q + len : 0;
             };
-            int take = 3;
+            int take = how.digits;
             // After the leading 1-3 digits all remaining groups in this run have length three.
             if (how.right_digits && pos >= digit_end) {
                 digit_end = cur.next;

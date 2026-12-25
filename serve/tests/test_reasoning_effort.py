@@ -13,6 +13,7 @@ from serve.engine.mock import MockEngine
 from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, effort_kwargs, openai_to_messages
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
+from serve.models.dory2 import Dory2
 from serve.models.ernie55 import Ernie55
 from serve.models.mistral5 import Mistral5
 from serve.models.gemma4 import Gemma4
@@ -138,6 +139,7 @@ def dialect_services(effort=None):
         ("ernie55", Ernie55(), ""), ("mistral5", Mistral5(), ""),
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")), ("hy41flash", Hy4Flash(), hy41_template()),
+        ("dory2", Dory2(), fixture("dory2_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
         ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
@@ -248,7 +250,8 @@ class EffortTiers(unittest.TestCase):
     def test_the_servers_reasoning_effort_is_the_default(self):
         for name, svc in dialect_services("low"):
             if svc.dialect.caps["supports_reasoning_effort"]:
-                self.assertEqual(svc.default_effort(), "high" if name in ("hy4flash", "hy41flash") else "low", name)   # Hy4's low is high
+                same = {"hy4flash": "high", "hy41flash": "high", "dory2": "medium"}             # their low renders as this tier
+                self.assertEqual(svc.default_effort(), same.get(name, "low"), name)
         for name, svc in dialect_services("none"):
             if svc.dialect.caps["supports_reasoning_effort"]:
                 if name in ("mistral5", "museglimmer"):                 # always thinks: `none` asks for `low`

@@ -106,6 +106,11 @@ int main(int argc, char** argv) {
 #else
     expect("glm5next", false);
 #endif
+#ifdef BASALT_MODEL_DORY2
+    expect("dory2", true);
+#else
+    expect("dory2", false);
+#endif
 #ifdef BASALT_MODEL_MISTRAL5
     expect("mistral5", true);
 #else

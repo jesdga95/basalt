@@ -921,20 +921,20 @@ def main():
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             import checkpoint_ernie55 as E
-            E.build(a, Job, fingerprint, die)
-            return
+            return E.build(a, Job, fingerprint, die)
         if qwen4:
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
             from_checkpoint(a)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "dory2":
+            import checkpoint_dory2
+            return checkpoint_dory2.build(a, Job, fingerprint, die)
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
-            M.build(a, Job, fingerprint, die)
-            return
+            return M.build(a, Job, fingerprint, die)
         import checkpoint_qwen35 as Q
-        Q.build(a, Job, fingerprint, die)
-        return
+        return Q.build(a, Job, fingerprint, die)
     if a.dflash2:
         ap.error("--dflash2 needs --checkpoint")
     if a.dense_q8_0:
