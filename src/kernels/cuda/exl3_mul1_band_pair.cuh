@@ -6,6 +6,7 @@
 #pragma once
 
 #include "exl3_band_pair.cuh"
+#include "stq_pair_common.cuh"   // cp_async_cg_16 (upstream 27812f15e misses this include)
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -101,9 +102,9 @@ __device__ __forceinline__ void issue_mul1_half(
     constexpr int HW = 16 * K2;  // words per 4-tile half-block
     if (lane < U4) {
         const size_t woff = (size_t) (4 * hidx) * W;
-        cp_async_cg_16((uint4*) dst_stage + lane, (const uint4*) (tiles0 + woff) + lane);
+        stq_detail::cp_async_cg_16((uint4*) dst_stage + lane, (const uint4*) (tiles0 + woff) + lane);
         if constexpr (NBANDS == 2) {
-            cp_async_cg_16((uint4*) (dst_stage + HW) + lane, (const uint4*) (tiles0 + (size_t) band_stride + woff) + lane);
+            stq_detail::cp_async_cg_16((uint4*) (dst_stage + HW) + lane, (const uint4*) (tiles0 + (size_t) band_stride + woff) + lane);
         }
     }
     cp_async_commit();
