@@ -77,6 +77,9 @@ void fill_blob(uint8_t* p, const cpu::NativeFmt& f, uint64_t seed) {
                 std::memcpy(p + off + b + bs - 8, sc, 8);
             } else if (type == GGML_TYPE_Q6_K) {
                 std::memcpy(p + off + b + bs - sizeof(d), &d, sizeof(d));
+            } else if (type == GGML_TYPE_Q5_K) {   // the block starts with d and dmin
+                const uint16_t sc[2] = {d, (uint16_t) (0x2800 + (p[off + b + 2] & 0xff))};
+                std::memcpy(p + off + b, sc, sizeof(sc));
             } else {
                 std::memcpy(p + off + b, &d, 2);
             }
@@ -141,13 +144,13 @@ int main(int argc, char** argv) {
     }
     std::vector<Format> formats;
     for (auto g : {std::pair<int, int>{22, 20}, {18, 20}, {21, 20}, {23, 20}, {22, 42}, {21, 42}, {42, 20}, {42, 42}, {40, 40},
-                   {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K}}) {
+                   {GGML_TYPE_Q5_K, GGML_TYPE_Q5_K}, {GGML_TYPE_Q6_K, GGML_TYPE_Q6_K}}) {
         Format fm;
         fm.gu = g.first;
         fm.d = g.second;
         std::string err;
-        // Q6_K needs a multiple of 256 for the down projection's input width.
-        const int width = fm.d == GGML_TYPE_Q6_K ? 512 : FF;
+        // Q5_K and Q6_K need a multiple of 256 for the down projection's input width.
+        const int width = fm.d == GGML_TYPE_Q5_K || fm.d == GGML_TYPE_Q6_K ? 512 : FF;
         if (!cpu::native_fmt(fm.gu, fm.d, H, width, fm.f, err)) {
             std::printf("native_fmt(%d, %d): %s\n", fm.gu, fm.d, err.c_str());
             return 1;

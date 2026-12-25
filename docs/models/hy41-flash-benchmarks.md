@@ -152,6 +152,21 @@ and different token sequences, these small changes may reflect sampling variatio
 In a separate greedy check with frozen placement, all 128 output IDs matched on a
 512-token WikiText prompt.
 
+### Q5_K CPU scheduling with DFly2.1
+
+Hybrid CPUs now split Q5_K batches as finely as Q6_K ones: 16 tasks per thread, where Q5_K had 8 on AVX2. In the
+Q6_K/Q5_K pack this covers the 24 Q5_K layers. The table compares `3cb5bd4e9` (A) with the same commit plus this change (B)
+on the PC above (Core Ultra 9 285K, RTX 5090 and RTX 5060 Ti) with the Q4_0 and Q8_0 drafter, 15 workers and 768 MiB
+reserved on each GPU. There were four runs per build in the order ABBABAAB, given as mean ± standard deviation in tok/s.
+
+| Build | Conversation | Structured output | Prose | CPU pool (GB/s) |
+| --- | ---: | ---: | ---: | ---: |
+| A | 60.7 ± 0.7 | 96.4 ± 0.4 | 66.6 ± 0.7 | 55.4, 56.0, 55.8, 55.6 |
+| B | 61.1 ± 1.4 | 96.7 ± 0.3 | 67.0 ± 0.4 | 56.4, 56.3, 56.4, 56.0 |
+
+The pool's rate rose about 1%. The tok/s means rose 0.3 to 0.6%, which is within the variation between runs. The split
+does not change any output: `pool_native_test` compares Q5_K experts with a single thread bit for bit.
+
 ### DFly2.1 verification time
 
 Two fresh processes used the same settings as B above with the peer wait counter from
