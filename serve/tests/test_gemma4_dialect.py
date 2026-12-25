@@ -680,3 +680,27 @@ class Gemma4AudioEndpointTest(unittest.TestCase):
                  {"type": "function_call_output", "call_id": "c1", "output": output}]
         with self.assertRaisesRegex(ResponsesError, "input_audio"):
             input_messages({"input": items})
+
+
+class Gemma4EarlierAudioTest(unittest.TestCase):
+    def test_an_earlier_clip_that_cannot_be_read_becomes_a_note(self):
+        import contextlib
+        import io
+        import tempfile
+
+        from serve.service_prompt import OMITTED_AUDIO
+        from serve.tests.test_video import FakeVision, service
+
+        def gone(source, allowed=None):
+            raise ValueError("no such file")
+        clip = {"role": "user", "content": [{"type": "audio", "source": "gone.wav"}]}
+        messages = [clip, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "and?"}]
+        with tempfile.TemporaryDirectory() as d:
+            vision = FakeVision(d)
+            vision.read_audio = gone
+            _, svc = service(vision)
+            with contextlib.redirect_stdout(io.StringIO()):
+                kept = svc._without_unreadable(messages, None)
+                asked = svc._without_unreadable([clip], None)
+        self.assertEqual(kept[0]["content"], [{"type": "text", "text": OMITTED_AUDIO}])
+        self.assertIsNone(asked)

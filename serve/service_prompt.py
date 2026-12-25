@@ -17,9 +17,11 @@ from serve.engine.vision import AUDIO_REQUEST_BYTES, IMAGE_WAITING_BYTES, VIDEO_
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
-# what an earlier picture or video that cannot be read becomes in the prompt
+# what an earlier picture, video or audio clip that cannot be read becomes in the prompt
 OMITTED_IMAGE = "[image omitted: it could not be read]"
 OMITTED_VIDEO = "[video omitted: it could not be read]"
+OMITTED_AUDIO = "[audio omitted: it could not be read]"
+OMITTED = {"image": ("picture", OMITTED_IMAGE), "video": ("video", OMITTED_VIDEO), "audio": ("audio clip", OMITTED_AUDIO)}
 
 
 def continued_reply(messages, thinking: bool) -> tuple[list, str]:
@@ -614,7 +616,7 @@ class ServicePrompt:
         return now
 
     def _without_unreadable(self, messages, image_access) -> list | None:
-        """The conversation with each earlier picture or video that cannot be read on its own replaced by a note; None
+        """The conversation with each earlier picture, video or audio clip that cannot be read on its own replaced by a note; None
         when there is none. Clients resend the whole conversation every turn, so one that does not read (a file gone, a
         link expired, a format another server took, a video past the encoder's limits) would fail every later request.
         Those from the last user message on, when the model has not replied after them, are the turn being asked and keep
@@ -630,7 +632,7 @@ class ServicePrompt:
                 continue
             parts = list(content)
             for n, item in enumerate(parts):
-                if not isinstance(item, dict) or item.get("type") not in ("image", "video"):
+                if not isinstance(item, dict) or item.get("type") not in OMITTED:
                     continue
                 key = tuple(sorted(item.items()))         # a video's sampling is part of what is read
                 if key not in refusal_of:
@@ -641,7 +643,7 @@ class ServicePrompt:
                 if str(e).startswith(POLICY):
                     return None
                 why = e.log_line if isinstance(e, ImageRefused) else e
-                what, note = ("picture", OMITTED_IMAGE) if item["type"] == "image" else ("video", OMITTED_VIDEO)
+                what, note = OMITTED[item["type"]]
                 print(f"[server] warning: an earlier {m.get('role')} {what} was left out of the prompt: {why}", flush=True)
                 parts[n] = {"type": "text", "text": note}
                 out[i] = {**m, "content": parts}
@@ -649,9 +651,10 @@ class ServicePrompt:
         return out if left_out else None
 
     def _unreadable(self, item, image_access) -> ValueError | None:
-        """The refusal one picture or video gets when read and encoded alone; None when it reads (its rows are then
+        """The refusal one media item gets when read and encoded alone; None when it reads (its rows are then
         cached)."""
-        images, videos = ([item["source"]], []) if item["type"] == "image" else ([], [item])
+        images = [item["source"]] if item["type"] == "image" else []
+        videos = [item] if item["type"] == "video" else []
         try:
             self._encode_media([item], images, videos, image_access)
         except ValueError as e:
