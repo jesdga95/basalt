@@ -173,6 +173,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
         map_.note(layer, e);
+        if (!profile_looks_.empty()) ++profile_looks_[idx];
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;

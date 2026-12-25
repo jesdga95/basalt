@@ -63,13 +63,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 runs in chunks
   of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A final tail of up to 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
@@ -92,7 +92,11 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
-- **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
+- **Decode:** the card computes its resident experts from a table of their weights. When all experts are on the main
+  card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
+  subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
+  expert per verification row, including rejected rows. The host path counts each distinct expert once
+  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can

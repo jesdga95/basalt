@@ -97,10 +97,13 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
     return true;
 }
 
+/// Check both output names at load and again at each save, before opening the temporary file.
+bool check_profile_save_path(const std::string& path, const std::string& model, std::string& err);
+
 /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16
 /// layer, uint16 expert), then the n_layers x n_expert int32 table of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete, so a reader (the
 /// next start) never sees half a file.  False with `err` when it could not be written.
-bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+bool write_expert_profile(const std::string& path, const std::string& model, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
 
 class ExpertSource;

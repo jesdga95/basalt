@@ -1,11 +1,14 @@
-"""A tiny synthetic BF16 hy_v4_flash GGUF converted by `--nvfp4`: the experts' NVFP4 blobs decoded against the source, the Q8_0 and
+"""Synthetic BF16 hy_v4_flash conversions: Q6_K and NVFP4 routed experts, the Q8_0 and
 Q6_K projections, the head, the E4M3 Engram table and its error figures, the float tensors as stored, the sections and meta,
 the tokenizer check, and `--verify` on the result (it must catch a flipped byte in every rounded section)."""
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -117,6 +120,7 @@ class Hy4FlashBf16Test(unittest.TestCase):
         self.src[H.ENGRAM_TENSOR] = self.table
         g.add_raw(H.ENGRAM_TENSOR, [WIDTH, TABLE_ROWS], "BF16", self.table)
         self.gguf = g.write(self.t / "hy-bf16.gguf")
+        self.writer = g
         self.hf = self.t / "hf"
         self.hf.mkdir()
         (self.hf / "LICENSE").write_text("Tencent Hy License, Version 1.0\n")
@@ -155,7 +159,7 @@ class Hy4FlashBf16Test(unittest.TestCase):
 
     def args(self, **kw):
         d = dict(gguf=[str(self.gguf)], mmproj=str(self.mmproj), out=str(self.t / "out.basalt"), name=None, no_vision=False,
-                 force=False, hf_dir=str(self.hf), dfly=str(self.dfly), dense_q6k=False, workers=2, dry_run=False)
+                 force=False, hf_dir=str(self.hf), dfly=str(self.dfly), nvfp4=True, dense_q6k=False, workers=2, dry_run=False)
         d.update(kw)
         return type("A", (), d)()
 
@@ -166,6 +170,139 @@ class Hy4FlashBf16Test(unittest.TestCase):
     def tensor(self, m, meta, name):
         e = meta["tensors"][name]
         return m.read("gguf")[e["offset"]:e["offset"] + e["bytes"]], e
+
+    def test_checkpoint_experts_match_separate_gguf_projections(self):
+        cfg = self.hf / "config.json"
+        conf = json.loads(cfg.read_text())
+        conf["text_config"].update(n_routed_experts=N_EXPERT, num_hidden_layers=3,
+                                   moe_intermediate_size=256, routed_expert_hidden_size=512)
+        cfg.write_text(json.dumps(conf))
+        g = self.writer
+        g.tensors = [t for t in g.tensors if not S.is_expert(t.name) and t.name != H.ENGRAM_TENSOR]
+        backbone = g.write(self.t / "Hy4.1-flash-BF16.gguf")
+        g.add_raw(H.ENGRAM_TENSOR, [WIDTH, TABLE_ROWS], "BF16", self.table)
+        for i, layer in enumerate((1, 11, 21, 31)):
+            name = f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"
+            size = len(self.table) // 4
+            header = json.dumps({name: dict(dtype="BF16", shape=[TABLE_ROWS // 4, WIDTH], data_offsets=[0, size])}).encode()
+            table = self.hf / f"model-{8 - i:05}-of-00008.safetensors"
+            table.write_bytes(len(header).to_bytes(8, "little") + header + self.table[i * size:(i + 1) * size])
+        expected_q6 = bytearray()
+        for layer in (1, 2):
+            mats = []
+            for role in H.ROLES:
+                shape = (N_EXPERT, 512, 256) if role == "down" else (N_EXPERT, 256, 512)
+                data = np.frombuffer(bf16_bytes(self.rng.standard_normal(shape).astype(np.float32)), "<u2").reshape(shape)
+                mats.append(data)
+                g.add_raw(f"blk.{layer}.ffn_{role}_exps.weight", list(reversed(shape)), "BF16", data.tobytes())
+            for expert in range(N_EXPERT):
+                for matrix in mats:
+                    expected_q6.extend(S.q6_k(bf16_to_f32(matrix[expert].tobytes())))
+            for i, (role, data) in enumerate((("gate_up", np.concatenate(mats[:2], axis=1)), ("down", mats[2]))):
+                name = f"model.layers.{layer}.mlp.experts.{role}_proj"
+                header = json.dumps({name: dict(dtype="BF16", shape=data.shape, data_offsets=[0, data.nbytes])}).encode()
+                path = self.hf / f"model-{2 * layer - 1 + i:05}-of-00008.safetensors"
+                path.write_bytes(len(header).to_bytes(8, "little") + header + data.tobytes())
+        full = g.write(self.t / "full.gguf")
+        reference = self.build(gguf=[str(full)])
+        out = self.t / "mixed.basalt"
+        convert.convert_bf16(self.args(gguf=[str(backbone)], out=str(out)))
+        pack = ModelFile(str(out))
+        for section in ("experts", "experts.layout", "dense", "gguf", "engram"):
+            self.assertEqual(pack.read(section), reference.read(section), section)
+        self.assertEqual(verify_pack._main([str(out), "--gguf", str(backbone), "--workers", "2", "--hf-dir", str(self.hf)]), 0)
+        # The Engram table alone may come from the checkpoint, and a split GGUF's first shard may hold only the metadata.
+        tableless, first, second = GGUFWriter(), GGUFWriter(), GGUFWriter()
+        tableless.metadata, tableless.tensors = g.metadata, [t for t in g.tensors if t.name != H.ENGRAM_TENSOR]
+        tableless = tableless.write(self.t / "Hy4.1-flash-tableless.gguf")
+        first.metadata, second.tensors = dict(g.metadata), g.tensors
+        for i, shard in enumerate((first, second)):
+            for key, value in (("no", i), ("count", 2), ("tensors.count", len(g.tensors))):
+                shard.add("split." + key, value, "u32")
+        first = first.write(self.t / "Hy4.1-flash-BF16-00001-of-00002.gguf")
+        second.write(self.t / "Hy4.1-flash-BF16-00002-of-00002.gguf")
+        # Hy4.1 chooses K-quant experts without a quantization flag, for both checkpoint and full GGUF inputs. The Q5_K
+        # layers default only for the real layer set, so this two-layer model stays Q6_K.
+        for src in (backbone, full, tableless, first):
+            dest = self.t / (src.stem + ".basalt")
+            argv = ["convert.py", "--gguf", str(src), "--hf-dir", str(self.hf), "--mmproj", str(self.mmproj),
+                    "--out", str(dest), "--workers", "2", "--dfly", str(self.dfly)]
+            if src == full:
+                argv.extend(["--name", "Hy4.1-flash Q6_K"])
+            with mock.patch.object(sys, "argv", argv):
+                convert.main()
+            result = ModelFile(str(dest))
+            meta = json.loads(result.read("meta"))
+            self.assertEqual(meta["name"], "Hy4.1-flash Q6_K")
+            self.assertEqual(meta["quantized_from"]["expert_variant"], "Q6_K")
+            self.assertEqual(meta["quantized_from"]["dense_variant"], "Q8_0")
+            for section in ("gguf", "dense", "engram", "dfly"):
+                self.assertEqual(result.read(section), reference.read(section), section)
+            blob = 3 * 512 * 210
+            self.assertEqual(result.read("experts.layout").decode().splitlines()[1:],
+                             [f"1 14 14 0 {blob}", f"2 14 14 {N_EXPERT * blob} {blob}"])
+            self.assertEqual(result.read("experts"), expected_q6)
+            self.assertTrue(verify_pack.verify(str(dest), str(src), 2, hf_dir=self.hf))
+        real = range(1, 42)
+        self.assertEqual([l for l in real if l not in H.q5k_layers(None, real)], list(range(17, 34)))
+        self.assertEqual(list(H.q5k_layers("none", real)), [])
+        self.assertEqual(list(H.q5k_layers("2,5-6", real)), [2, 5, 6])
+        # --experts-q5k: one layer, then all of them.
+        q6, q5 = 3 * 512 * 210, 3 * 512 * 176
+        for layers, name, want in (("2", "Q6_K-Q5_K", [(1, 14, 0, q6), (2, 13, N_EXPERT * q6, q5)]),
+                                   ("1-2", "Q5_K", [(1, 13, 0, q5), (2, 13, N_EXPERT * q5, q5)])):
+            dest, log = self.t / f"q5k-{layers}.basalt", io.StringIO()
+            with contextlib.redirect_stdout(log):
+                convert.convert_bf16(self.args(gguf=[str(full)], out=str(dest), nvfp4=False, experts_q5k=layers))
+            self.assertIn("routed experts: " + ("Q6_K, Q5_K in layers 2\n" if layers == "2" else "Q5_K\n"), log.getvalue())
+            result = ModelFile(str(dest))
+            self.assertTrue(json.loads(result.read("meta"))["name"].endswith(" " + name))
+            self.assertEqual(result.read("experts.layout").decode().splitlines()[1:],
+                             [f"{l} {t} {t} {off} {blob}" for l, t, off, blob in want])
+            got = result.read("experts")
+            if layers == "2":
+                self.assertEqual(got[:N_EXPERT * q6], bytes(expected_q6[:N_EXPERT * q6]))
+            self.assertEqual(got[-N_EXPERT * q5:], b"".join(
+                S.q5_k(bf16_to_f32(matrix[e].tobytes())) for e in range(N_EXPERT) for matrix in mats))
+            self.assertTrue(verify_pack.verify(str(dest), str(full), 2, hf_dir=self.hf))
+        for layers, why in (("7", r"layers \[7\] have no routed experts"), ("2-1", "'2-1' is neither"), ("all", "'all' is neither"),
+                            ("", "names no layer"), (",", "names no layer")):
+            with self.assertRaisesRegex(SystemExit, why):
+                convert.convert_bf16(self.args(gguf=[str(full)], out=str(self.t / "no.basalt"), nvfp4=False, experts_q5k=layers))
+        with self.assertRaisesRegex(S.ConvertError, "supply .*--hf-dir"):
+            verify_pack.verify(str(out), str(backbone), 2)
+        expected = table.read_bytes()
+        table.write_bytes(expected.replace(b"[10, 96]", b"[15, 64]"))
+        with self.assertRaisesRegex(SystemExit, "engram_layer.*must be BF16"):
+            convert.convert_bf16(self.args(gguf=[str(backbone)], out=str(self.t / "wrong-table.basalt")))
+        table.write_bytes(expected)
+        path.unlink()
+        with self.assertRaisesRegex(SystemExit, "missing .*down_proj"):
+            convert.convert_bf16(self.args(gguf=[str(backbone)], out=str(self.t / "missing.basalt")))
+
+    def test_hy41_target_without_drafter(self):
+        self.gguf = self.gguf.rename(self.t / "Hy4.1-flash-BF16.gguf")
+        cfg = self.hf / "config.json"
+        conf = json.loads(cfg.read_text())
+        conf.update(dfly_mtp_fusion="fuse012", dfly_enable_hidden_correction=False,
+                    dfly_enable_logit_correction=True, dfly_block_size=8)
+        cfg.write_text(json.dumps(conf))
+        with self.assertRaisesRegex(SystemExit, "whole 256-value blocks"):
+            self.build(nvfp4=False)
+        with self.assertRaisesRegex(SystemExit, "DFly2.1"):
+            self.build()
+        m = self.build(dfly=None)
+        meta = json.loads(m.read("meta"))
+        self.assertEqual(meta["name"], "Hy4.1-flash NVFP4")
+        self.assertEqual(meta["arch"], "hy4flash")
+        self.assertEqual(meta["hf_config"], conf)
+        self.assertIsNone(meta["dfly2"])
+        self.assertNotIn("dfly", m.names())
+
+    def test_invalid_expert_variant(self):
+        source = S.SourceModel([self.gguf], frozenset())
+        with self.assertRaisesRegex(S.ConvertError, "unsupported Hy4 expert variant"):
+            H.Plan(source, False, expert_variant="Q4")
 
     def test_sections_and_meta(self):
         m = self.build()
