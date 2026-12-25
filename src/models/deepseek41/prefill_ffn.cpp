@@ -1,6 +1,5 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -71,7 +70,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     PromptHost& host = m_.prompt_host();
     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
-    if (all_stq_ && host.ring && m_.cards() == 1 && !tier_->peer() && core::current_device_integrated()) {
+    if (prefillp::stq_file_reader_allowed(m_.cards(), tier_->peer() != nullptr, all_stq_) && host.ring) {
         const auto stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
         if (stride * prefillp::kFileBanks * prefillp::kFileBatch <= slot_ * host.ring_pieces) file_stride_ = stride;
     }
