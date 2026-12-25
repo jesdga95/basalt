@@ -152,9 +152,9 @@ int main() {
         tp_reserve_stage_slots(tiny, 28, 512, true, true, 0, plan_av, st);
         CHECK(st[0] == 0 && st[1] == kAsyncStageSlots);
         const int64_t exact_av[2] = {64, 64};
-        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 120, plan_av, st);
+        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 128 - 2 * kAsyncStageSlots + 1, plan_av, st);
         CHECK(st[0] == 0 && st[1] == 0 && plan_av[0] == 64 && plan_av[1] == 64);
-        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 100, plan_av, st);
+        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 128 - 2 * kAsyncStageSlots, plan_av, st);
         CHECK(st[0] == kAsyncStageSlots && st[1] == kAsyncStageSlots);
     }
     // Promotion EMA and bandwidth-aware rank tie-breaking.
