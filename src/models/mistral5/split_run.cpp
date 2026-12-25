@@ -4,11 +4,15 @@
 
 #include "models/mistral5/model.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/elementwise.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 
@@ -50,8 +54,127 @@ uint64_t split_hop_bytes(int rows, int n_embd, SplitHopTransport transport) {
     return 4 * split_handoff_streams_bytes(rows, n_embd);
 }
 
+std::vector<SplitHopTransport>& split_hop_transport_override_for_test() {
+    static std::vector<SplitHopTransport> override_hops;
+    return override_hops;
+}
+
+std::vector<SplitHopTransport> split_hop_policy(const std::vector<int>& devices, bool same,
+                                                const std::function<bool(int, int)>& can_peer,
+                                                const std::vector<bool>& optional_fits) {
+    const size_t n = devices.size();
+    std::vector<SplitHopTransport> out(n, SplitHopTransport::kLegacyMapped);
+    if (same || n < 2) return out;
+    std::map<std::pair<int, int>, bool> cache;
+    const auto probe = [&](int a, int b) -> bool {
+        if (a == b || !can_peer) return false;
+        const std::pair<int, int> key{a, b};
+        if (const auto it = cache.find(key); it != cache.end()) return it->second;
+        const bool ok = can_peer(a, b);
+        cache.emplace(key, ok);
+        return ok;
+    };
+    for (size_t c = 0; c < n; ++c) {
+        if (c < optional_fits.size() && !optional_fits[c]) {
+            out[c] = SplitHopTransport::kLegacyMapped;
+            continue;
+        }
+        const int src_dev = devices[c];
+        const int dst_dev = devices[(c + 1) % n];
+        if (src_dev == dst_dev) {
+            out[c] = SplitHopTransport::kLegacyMapped;
+            continue;
+        }
+        const bool src_peer = probe(src_dev, dst_dev);
+        const bool dst_peer = probe(dst_dev, src_dev);
+        out[c] = split_hop_transport(src_dev, dst_dev, false, src_peer, dst_peer);
+    }
+    return out;
+}
+
+namespace {
+
+void destroy_hop(SplitHop& h, int src_dev, int dst_dev) {
+    {
+        const core::OnDevice on(src_dev);
+        for (int i = 0; i < 2; ++i) {
+            if (h.ready[i]) {
+                (void) cudaEventDestroy(h.ready[i]);
+                h.ready[i] = nullptr;
+            }
+            if (h.src_dev[i]) {
+                (void) cudaFree(h.src_dev[i]);
+                h.src_dev[i] = nullptr;
+            }
+            if (h.pinned[i]) {
+                (void) cudaFreeHost(h.pinned[i]);
+                h.pinned[i] = nullptr;
+            }
+        }
+    }
+    {
+        const core::OnDevice on(dst_dev);
+        for (int i = 0; i < 2; ++i) {
+            if (h.consumed[i]) {
+                (void) cudaEventDestroy(h.consumed[i]);
+                h.consumed[i] = nullptr;
+            }
+            if (h.dst_dev[i]) {
+                (void) cudaFree(h.dst_dev[i]);
+                h.dst_dev[i] = nullptr;
+            }
+        }
+    }
+    h.transport = SplitHopTransport::kLegacyMapped;
+    h.slot = 0;
+    h.bytes = 0;
+    (void) cudaGetLastError();
+}
+
+bool init_hop(SplitHop& h, int src_dev, int dst_dev, uint64_t bytes, SplitHopTransport transport) {
+    destroy_hop(h, src_dev, dst_dev);
+    if (transport == SplitHopTransport::kLegacyMapped || bytes == 0) return true;
+    h.transport = transport;
+    h.bytes = bytes;
+    h.slot = 0;
+    bool ok = true;
+    {
+        const core::OnDevice on(src_dev);
+        for (int i = 0; i < 2 && ok; ++i) {
+            if (cudaEventCreateWithFlags(&h.ready[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+            if (ok && cudaMalloc(&h.src_dev[i], (size_t) bytes) != cudaSuccess) ok = false;
+            if (ok && transport == SplitHopTransport::kAsyncMapped) {
+                if (cudaHostAlloc((void**) &h.pinned[i], (size_t) bytes, cudaHostAllocPortable) != cudaSuccess)
+                    ok = false;
+            }
+        }
+    }
+    if (ok) {
+        const core::OnDevice on(dst_dev);
+        for (int i = 0; i < 2 && ok; ++i) {
+            if (cudaEventCreateWithFlags(&h.consumed[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+            if (ok && cudaMalloc(&h.dst_dev[i], (size_t) bytes) != cudaSuccess) ok = false;
+        }
+    }
+    if (!ok) {
+        destroy_hop(h, src_dev, dst_dev);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 SplitShared::~SplitShared() {
     if (!cards.empty()) sync();
+    const int n = (int) cards.size();
+    for (int c = 0; c < n; ++c) {
+        const int dst = (c + 1) % n;
+        if (c < (int) window_hops.size()) destroy_hop(window_hops[(size_t) c], cards[(size_t) c].dev, cards[(size_t) dst].dev);
+        if (c < (int) prompt_hops.size()) destroy_hop(prompt_hops[(size_t) c], cards[(size_t) c].dev, cards[(size_t) dst].dev);
+    }
+    window_hops.clear();
+    prompt_hops.clear();
     for (Card& cd : cards) {
         const core::OnDevice on(cd.dev);
         for (cudaEvent_t e : cd.stage_ev)
@@ -89,6 +212,13 @@ bool SplitShared::init(const Mistral5Model& m, cudaStream_t main_stream, std::st
     cards.assign((size_t) std::max(n, 0), Card{});
     into.assign((size_t) std::max(n, 0), Hand{});
     ret = Hand{};
+    window_hops.assign((size_t) std::max(n, 0), SplitHop{});
+    prompt_hops.assign((size_t) std::max(n, 0), SplitHop{});
+    prompt_legacy_src_.assign((size_t) std::max(n, 0), nullptr);
+    prompt_optional_fits_.assign((size_t) std::max(n, 0), false);
+    window_rows_ = rows;
+    prompt_rows_ = 0;
+    n_embd_ = (int) m.geo().n_embd;
     for (int c = 0; c < n; ++c) {
         Card& cd = cards[(size_t) c];
         cd.dev = m.card_device(c);
@@ -182,6 +312,64 @@ bool SplitShared::init(const Mistral5Model& m, cudaStream_t main_stream, std::st
     return true;
 }
 
+bool SplitShared::init_optional_hops(const Mistral5Model& m, std::string& err) {
+    (void) err;
+    const int n = (int) cards.size();
+    if (same_ || n < 2 || window_rows_ <= 0 || n_embd_ <= 0) return true;
+    const SplitOptionalPlan& opt = m.split_optional_plan();
+    prompt_optional_fits_.assign((size_t) n, false);
+    std::vector<bool> window_fits((size_t) n, false);
+    if (opt.cards.size() == (size_t) n) {
+        for (int c = 0; c < n; ++c) {
+            window_fits[(size_t) c] = opt.cards[(size_t) c].window_transport > 0;
+            prompt_optional_fits_[(size_t) c] = opt.cards[(size_t) c].prompt_transport > 0;
+        }
+    }
+    std::vector<int> devs((size_t) n, 0);
+    for (int c = 0; c < n; ++c) devs[(size_t) c] = cards[(size_t) c].dev;
+    const uint64_t stream_bytes = split_handoff_streams_bytes(window_rows_, n_embd_);
+    std::vector<SplitHopTransport> policy = split_hop_policy(
+        devs, same_, [](int a, int b) { return core::can_access_peer(a, b); }, window_fits);
+    const auto& override_hops = split_hop_transport_override_for_test();
+    if (override_hops.size() == (size_t) n) {
+        for (int c = 0; c < n; ++c) {
+            if (!window_fits[(size_t) c]) {
+                policy[(size_t) c] = SplitHopTransport::kLegacyMapped;
+                continue;
+            }
+            SplitHopTransport want = override_hops[(size_t) c];
+            const int dst = (c + 1) % n;
+            if (want == SplitHopTransport::kPeer && devs[(size_t) c] != devs[(size_t) dst] &&
+                !(core::can_access_peer(devs[(size_t) c], devs[(size_t) dst]) &&
+                  core::can_access_peer(devs[(size_t) dst], devs[(size_t) c]))) {
+                want = SplitHopTransport::kAsyncMapped;
+            }
+            policy[(size_t) c] = want;
+        }
+    }
+    std::map<int, uint64_t> dev_reserved;
+    for (int c = 0; c < n; ++c) {
+        const int src_dev = devs[(size_t) c];
+        const int dst_dev = devs[(size_t) ((c + 1) % n)];
+        const SplitHopTransport tr = policy[(size_t) c];
+        if (tr != SplitHopTransport::kLegacyMapped && stream_bytes > 0) {
+            const uint64_t need_per_dev = 2 * stream_bytes;
+            const uint64_t src_free = core::card_free_bytes(src_dev);
+            const uint64_t dst_free = core::card_free_bytes(dst_dev);
+            const uint64_t src_need = kSplitMargin + dev_reserved[src_dev] + need_per_dev;
+            const uint64_t dst_need = kSplitMargin + dev_reserved[dst_dev] + need_per_dev;
+            if (src_free <= src_need || dst_free <= dst_need ||
+                !init_hop(window_hops[(size_t) c], src_dev, dst_dev, stream_bytes, tr)) {
+                window_hops[(size_t) c].transport = SplitHopTransport::kLegacyMapped;
+            } else {
+                dev_reserved[src_dev] += need_per_dev;
+                dev_reserved[dst_dev] += need_per_dev;
+            }
+        }
+    }
+    return true;
+}
+
 bool SplitShared::stage(int card, const int32_t* tokens, int rows, int64_t pos0, std::string& err, int adapter_idx) {
     if (card < 0 || card >= (int) cards.size()) {
         err = "a split window named a missing card";
@@ -210,6 +398,317 @@ bool SplitShared::stage(int card, const int32_t* tokens, int rows, int64_t pos0,
         err = "the split staging copy failed";
         return false;
     }
+    return true;
+}
+
+SplitHopTransport SplitShared::window_hop_transport(int src_card) const {
+    if (src_card < 0 || src_card >= (int) window_hops.size()) return SplitHopTransport::kLegacyMapped;
+    return window_hops[(size_t) src_card].transport;
+}
+
+SplitHopTransport SplitShared::prompt_hop_transport(int src_card) const {
+    if (src_card < 0 || src_card >= (int) prompt_hops.size()) return SplitHopTransport::kLegacyMapped;
+    return prompt_hops[(size_t) src_card].transport;
+}
+
+bool SplitShared::ensure_prompt_hops(int rows, std::string& err) {
+    (void) err;
+    const int n = (int) cards.size();
+    if (same_ || n < 2 || rows <= 0 || n_embd_ <= 0) return true;
+    if (rows <= prompt_rows_ && (int) prompt_hops.size() == n) return true;
+    // Drain all card streams before reallocating prompt hop rings.
+    if (!sync()) {
+        err = "the split prompt's stream sync failed before transport reallocation";
+        return false;
+    }
+    for (int c = 0; c < n; ++c) {
+        const int dst = (c + 1) % n;
+        if (c < (int) prompt_hops.size())
+            destroy_hop(prompt_hops[(size_t) c], cards[(size_t) c].dev, cards[(size_t) dst].dev);
+    }
+    prompt_hops.assign((size_t) n, SplitHop{});
+    prompt_rows_ = rows;
+    std::vector<int> devs((size_t) n, 0);
+    for (int c = 0; c < n; ++c) devs[(size_t) c] = cards[(size_t) c].dev;
+    std::vector<SplitHopTransport> policy = split_hop_policy(
+        devs, same_, [](int a, int b) { return core::can_access_peer(a, b); }, prompt_optional_fits_);
+    const auto& override_hops = split_hop_transport_override_for_test();
+    if (override_hops.size() == (size_t) n) {
+        for (int c = 0; c < n; ++c) {
+            if (c >= (int) prompt_optional_fits_.size() || !prompt_optional_fits_[(size_t) c]) {
+                policy[(size_t) c] = SplitHopTransport::kLegacyMapped;
+                continue;
+            }
+            SplitHopTransport want = override_hops[(size_t) c];
+            const int dst = (c + 1) % n;
+            if (want == SplitHopTransport::kPeer && devs[(size_t) c] != devs[(size_t) dst] &&
+                !(core::can_access_peer(devs[(size_t) c], devs[(size_t) dst]) &&
+                  core::can_access_peer(devs[(size_t) dst], devs[(size_t) c]))) {
+                want = SplitHopTransport::kAsyncMapped;
+            }
+            policy[(size_t) c] = want;
+        }
+    }
+    const uint64_t bytes = split_handoff_streams_bytes(rows, n_embd_);
+    std::map<int, uint64_t> dev_reserved;
+    for (int c = 0; c < n; ++c) {
+        const int src_dev = devs[(size_t) c];
+        const int dst_dev = devs[(size_t) ((c + 1) % n)];
+        const SplitHopTransport tr = policy[(size_t) c];
+        if (tr == SplitHopTransport::kLegacyMapped || bytes == 0) continue;
+        const uint64_t need_per_dev = 2 * bytes;
+        const uint64_t src_free = core::card_free_bytes(src_dev);
+        const uint64_t dst_free = core::card_free_bytes(dst_dev);
+        const uint64_t src_need = kSplitMargin + dev_reserved[src_dev] + need_per_dev;
+        const uint64_t dst_need = kSplitMargin + dev_reserved[dst_dev] + need_per_dev;
+        if (src_free <= src_need || dst_free <= dst_need ||
+            !init_hop(prompt_hops[(size_t) c], src_dev, dst_dev, bytes, tr)) {
+            prompt_hops[(size_t) c].transport = SplitHopTransport::kLegacyMapped;
+        } else {
+            dev_reserved[src_dev] += need_per_dev;
+            dev_reserved[dst_dev] += need_per_dev;
+        }
+    }
+    return true;
+}
+
+bool SplitShared::send_window_hop(int src_card, const float* src_streams, int rows, cudaStream_t src_stream, std::string& err) {
+    const int n = (int) cards.size();
+    if (src_card < 0 || src_card >= n) {
+        err = "mistral5: invalid split hop source card";
+        return false;
+    }
+    const int dst_card = (src_card + 1) % n;
+    const int64_t elems = (int64_t) rows * (int64_t) kStreams * (int64_t) n_embd_;
+    const size_t bytes = (size_t) elems * sizeof(float);
+    SplitHop& h = window_hops[(size_t) src_card];
+    if (h.transport == SplitHopTransport::kLegacyMapped) {
+        const Hand& out = dst_card == 0 ? ret : into[(size_t) dst_card];
+        basalt::kernels::copy_from_mapped(out.streams_dev, src_streams, elems, (void*) src_stream);
+        if (const cudaError_t e = cudaEventRecord(cards[(size_t) src_card].done, src_stream); e != cudaSuccess) {
+            err = std::string("mistral5: the split window's card ") + std::to_string(src_card) +
+                  " event failed: " + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    }
+    const int s = h.slot & 1;
+    if (const cudaError_t e = cudaStreamWaitEvent(src_stream, h.consumed[s], 0); e != cudaSuccess) {
+        err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+              " consumed wait failed: " + cudaGetErrorString(e);
+        return false;
+    }
+    if (h.transport == SplitHopTransport::kPeer) {
+        basalt::kernels::copy_peer(h.dst_dev[s], src_streams, elems, (void*) src_stream);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+                  " copy_peer failed: " + cudaGetErrorString(e);
+            return false;
+        }
+    } else {
+        if (const cudaError_t e = cudaMemcpyAsync(h.pinned[s], src_streams, bytes, cudaMemcpyDeviceToHost, src_stream);
+            e != cudaSuccess) {
+            err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+                  " async D2H failed: " + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    if (const cudaError_t e = cudaEventRecord(h.ready[s], src_stream); e != cudaSuccess) {
+        err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+              " ready event failed: " + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+bool SplitShared::recv_window_hop(int src_card, float* dst_streams, int rows, cudaStream_t dst_stream, std::string& err) {
+    const int n = (int) cards.size();
+    if (src_card < 0 || src_card >= n) {
+        err = "mistral5: invalid split hop source card";
+        return false;
+    }
+    const int dst_card = (src_card + 1) % n;
+    const int64_t elems = (int64_t) rows * (int64_t) kStreams * (int64_t) n_embd_;
+    const size_t bytes = (size_t) elems * sizeof(float);
+    SplitHop& h = window_hops[(size_t) src_card];
+    if (h.transport == SplitHopTransport::kLegacyMapped) {
+        if (const cudaError_t e = cudaStreamWaitEvent(dst_stream, cards[(size_t) src_card].done, 0); e != cudaSuccess) {
+            err = std::string("mistral5: the split window's wait for card ") + std::to_string(src_card) +
+                  " failed: " + cudaGetErrorString(e);
+            return false;
+        }
+        const Hand& in_h = dst_card == 0 ? ret : into[(size_t) dst_card];
+        basalt::kernels::copy_from_mapped(dst_streams, in_h.streams_dev, elems, (void*) dst_stream);
+        return true;
+    }
+    const int s = h.slot & 1;
+    if (const cudaError_t e = cudaStreamWaitEvent(dst_stream, h.ready[s], 0); e != cudaSuccess) {
+        err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+              " ready wait failed: " + cudaGetErrorString(e);
+        return false;
+    }
+    if (h.transport == SplitHopTransport::kPeer) {
+        if (const cudaError_t e = cudaMemcpyAsync(dst_streams, h.dst_dev[s], bytes, cudaMemcpyDeviceToDevice, dst_stream);
+            e != cudaSuccess) {
+            err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+                  " dst D2D failed: " + cudaGetErrorString(e);
+            return false;
+        }
+    } else {
+        if (const cudaError_t e = cudaMemcpyAsync(dst_streams, h.pinned[s], bytes, cudaMemcpyHostToDevice, dst_stream);
+            e != cudaSuccess) {
+            err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+                  " async H2D failed: " + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    if (const cudaError_t e = cudaEventRecord(h.consumed[s], dst_stream); e != cudaSuccess) {
+        err = std::string("mistral5: split hop ") + std::to_string(src_card) +
+              " consumed event failed: " + cudaGetErrorString(e);
+        return false;
+    }
+    h.slot = (h.slot + 1) & 1;
+    return true;
+}
+
+bool SplitShared::send_prompt_hop(int src_card, const float* src_streams, int rows, cudaStream_t src_stream, std::string& err) {
+    const int n = (int) cards.size();
+    if (src_card < 0 || src_card >= n) {
+        err = "mistral5: invalid split prompt hop source card";
+        return false;
+    }
+    const int64_t elems = (int64_t) rows * (int64_t) kStreams * (int64_t) n_embd_;
+    const size_t bytes = (size_t) elems * sizeof(float);
+    SplitHop& h = prompt_hops[(size_t) src_card];
+    if (h.transport == SplitHopTransport::kLegacyMapped || (uint64_t) bytes > h.bytes) {
+        prompt_legacy_src_[(size_t) src_card] = src_streams;
+        if (const cudaError_t e = cudaEventRecord(cards[(size_t) src_card].done, src_stream); e != cudaSuccess) {
+            err = "the split prompt's card hand-off event failed";
+            return false;
+        }
+        return true;
+    }
+    const int s = h.slot & 1;
+    if (const cudaError_t e = cudaStreamWaitEvent(src_stream, h.consumed[s], 0); e != cudaSuccess) {
+        err = "the split prompt's hop consumed wait failed";
+        return false;
+    }
+    if (h.transport == SplitHopTransport::kPeer) {
+        basalt::kernels::copy_peer(h.dst_dev[s], src_streams, elems, (void*) src_stream);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            err = "the split prompt's copy_peer failed";
+            return false;
+        }
+    } else {
+        if (const cudaError_t e = cudaMemcpyAsync(h.pinned[s], src_streams, bytes, cudaMemcpyDeviceToHost, src_stream);
+            e != cudaSuccess) {
+            err = "the split prompt's async D2H failed";
+            return false;
+        }
+    }
+    if (const cudaError_t e = cudaEventRecord(h.ready[s], src_stream); e != cudaSuccess) {
+        err = "the split prompt's hop ready event failed";
+        return false;
+    }
+    return true;
+}
+
+bool SplitShared::recv_prompt_hop(int src_card, float* dst_streams, int rows, cudaStream_t dst_stream, std::string& err) {
+    const int n = (int) cards.size();
+    if (src_card < 0 || src_card >= n) {
+        err = "mistral5: invalid split prompt hop source card";
+        return false;
+    }
+    const int dst_card = (src_card + 1) % n;
+    const int64_t elems = (int64_t) rows * (int64_t) kStreams * (int64_t) n_embd_;
+    const size_t bytes = (size_t) elems * sizeof(float);
+    SplitHop& h = prompt_hops[(size_t) src_card];
+    if (h.transport == SplitHopTransport::kLegacyMapped || (uint64_t) bytes > h.bytes) {
+        if (const cudaError_t e = cudaStreamWaitEvent(dst_stream, cards[(size_t) src_card].done, 0); e != cudaSuccess) {
+            err = "the split prompt's card hand-off wait failed";
+            return false;
+        }
+        const int src_dev = cards[(size_t) src_card].dev;
+        const int dst_dev = cards[(size_t) dst_card].dev;
+        const float* src_streams = prompt_legacy_src_[(size_t) src_card];
+        if (!src_streams) {
+            err = "the split prompt's legacy source is missing";
+            return false;
+        }
+        if (!split_prompt_peer_copy(src_dev, dst_dev, same_)) {
+            if (cudaMemcpyAsync(dst_streams, src_streams, bytes, cudaMemcpyDeviceToDevice, dst_stream) != cudaSuccess) {
+                cudaGetLastError();
+                err = "the split prompt's stream hand-off failed";
+                return false;
+            }
+            return true;
+        }
+        Hand& hand = dst_card == 0 ? ret : into[(size_t) dst_card];
+        if (!hand.streams) {
+            err = "the split prompt's mapped hand-off buffer is missing";
+            return false;
+        }
+        const int64_t per_row = (int64_t) kStreams * (int64_t) n_embd_;
+        const int slice = std::max(1, window_rows_);
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            cudaGetLastError();
+            err = "the split prompt's device query failed";
+            return false;
+        }
+        bool ok = true;
+        cudaSetDevice(src_dev);
+        if (cudaStreamSynchronize(cards[(size_t) src_card].stream) != cudaSuccess) {
+            cudaGetLastError();
+            ok = false;
+        }
+        for (int r = 0; ok && r < rows; r += slice) {
+            const int take = std::min(slice, rows - r);
+            const size_t sb = (size_t) take * (size_t) per_row * sizeof(float);
+            cudaSetDevice(src_dev);
+            if (cudaMemcpy(hand.streams, src_streams + (size_t) r * (size_t) per_row, sb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaGetLastError();
+                ok = false;
+                break;
+            }
+            cudaSetDevice(dst_dev);
+            if (cudaMemcpyAsync(dst_streams + (size_t) r * (size_t) per_row, hand.streams, sb, cudaMemcpyHostToDevice, dst_stream) != cudaSuccess ||
+                cudaStreamSynchronize(dst_stream) != cudaSuccess) {
+                cudaGetLastError();
+                ok = false;
+                break;
+            }
+        }
+        cudaSetDevice(prev);
+        if (!ok) {
+            err = "the split prompt's stream hand-off failed";
+            return false;
+        }
+        return true;
+    }
+    const int s = h.slot & 1;
+    if (const cudaError_t e = cudaStreamWaitEvent(dst_stream, h.ready[s], 0); e != cudaSuccess) {
+        err = "the split prompt's hop ready wait failed";
+        return false;
+    }
+    if (h.transport == SplitHopTransport::kPeer) {
+        if (const cudaError_t e = cudaMemcpyAsync(dst_streams, h.dst_dev[s], bytes, cudaMemcpyDeviceToDevice, dst_stream);
+            e != cudaSuccess) {
+            err = "the split prompt's dst D2D failed";
+            return false;
+        }
+    } else {
+        if (const cudaError_t e = cudaMemcpyAsync(dst_streams, h.pinned[s], bytes, cudaMemcpyHostToDevice, dst_stream);
+            e != cudaSuccess) {
+            err = "the split prompt's async H2D failed";
+            return false;
+        }
+    }
+    if (const cudaError_t e = cudaEventRecord(h.consumed[s], dst_stream); e != cudaSuccess) {
+        err = "the split prompt's hop consumed event failed";
+        return false;
+    }
+    h.slot = (h.slot + 1) & 1;
     return true;
 }
 

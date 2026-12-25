@@ -1645,6 +1645,88 @@ void test_optional_plan_sheds_in_priority_order() {
           "the final fast paths are shed after every byte-carrying group");
 }
 
+void test_split_hop_policy_partial_mesh() {
+    // Three-card partial P2P mesh: 0->1 and 1->0 verified, 1->2 not verified, 2->1 verified,
+    // return 2->0 not verified (0->2 verified). Forward hops and return hops[cards-1] must be
+    // selected independently, with each ordered pair probed at most once.
+    const std::vector<int> devs = {0, 1, 2};
+    int calls[3][3] = {};
+    const bool matrix[3][3] = {
+        {false, true,  true },
+        {true,  false, false},
+        {false, true,  false},
+    };
+    const auto probe = [&](int src, int dst) -> bool {
+        if (src >= 0 && src < 3 && dst >= 0 && dst < 3) ++calls[src][dst];
+        return src >= 0 && src < 3 && dst >= 0 && dst < 3 ? matrix[src][dst] : false;
+    };
+    const std::vector<SplitHopTransport> policy = split_hop_policy(devs, false, probe, {true, true, true});
+    check(policy.size() == 3 &&
+              policy[0] == SplitHopTransport::kPeer &&
+              policy[1] == SplitHopTransport::kAsyncMapped &&
+              policy[2] == SplitHopTransport::kAsyncMapped,
+          "partial 3-card mesh selects kPeer for 0->1 and kAsyncMapped for 1->2 and return 2->0");
+    check(calls[0][1] == 1 && calls[1][0] == 1 && calls[1][2] == 1 && calls[2][1] == 1 &&
+              calls[2][0] == 1 && calls[0][2] == 1,
+          "each ordered adjacent/return pair is probed once");
+
+    // Two-card ring shares ordered pairs between forward (0->1) and return (1->0): probe once per ordered pair.
+    int calls2[2][2] = {};
+    const auto probe2 = [&](int src, int dst) -> bool {
+        if (src >= 0 && src < 2 && dst >= 0 && dst < 2) ++calls2[src][dst];
+        return src != dst;
+    };
+    const std::vector<SplitHopTransport> p2 = split_hop_policy({0, 1}, false, probe2, {true, true});
+    check(p2.size() == 2 && p2[0] == SplitHopTransport::kPeer && p2[1] == SplitHopTransport::kPeer &&
+              calls2[0][1] == 1 && calls2[1][0] == 1,
+          "two-card ring probes each ordered pair once across forward and return hops");
+
+    // Optional storage shed on a single hop falls back to kLegacyMapped only on that hop.
+    const std::vector<SplitHopTransport> shed = split_hop_policy(devs, false, probe, {true, false, true});
+    check(shed.size() == 3 && shed[0] == SplitHopTransport::kPeer &&
+              shed[1] == SplitHopTransport::kLegacyMapped && shed[2] == SplitHopTransport::kAsyncMapped,
+          "shedding optional storage falls back to kLegacyMapped only on the shed hop");
+
+    // --diag-gpu-same forces kLegacyMapped on every hop without probing peer access.
+    int same_calls = 0;
+    const std::vector<SplitHopTransport> same_p = split_hop_policy(
+        devs, true, [&](int, int) { ++same_calls; return true; }, {true, true, true});
+    check(same_p.size() == 3 && same_p[0] == SplitHopTransport::kLegacyMapped &&
+              same_p[1] == SplitHopTransport::kLegacyMapped && same_p[2] == SplitHopTransport::kLegacyMapped &&
+              same_calls == 0,
+          "--diag-gpu-same selects kLegacyMapped for all hops without peer probing");
+
+    // Actual-row byte accounting for prompt hops vs window_rows() accounting.
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, false);
+    add_block(g, Kind::Gdp, true);
+    Pack pack = make_pack(g, kBlockBytes);
+    const auto cards3 = make_cards(3, 64 * kGiB);
+    model::LoadRequest req3 = equal_request(3);
+    const std::vector<uint64_t> free3 = equal_free(3, 64 * kGiB);
+    const SplitPlan req_plan = split_spec_required_of(pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256);
+    check(req_plan.ok(), "3-card partial-mesh required split plans");
+    if (req_plan.ok()) {
+        SplitOptionalPlanInput in;
+        in.enabled = true;
+        in.window_rows = 16;
+        in.prompt_rows = 352;
+        in.hop_transport = policy;
+        in.vram_resident.assign(3, true);
+        const SplitOptionalPlan opt = split_optional_plan_of(
+            req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &in);
+        const uint64_t win_b = split_hop_bytes(16, g.n_embd, SplitHopTransport::kPeer);
+        const uint64_t prompt_b = split_hop_bytes(352, g.n_embd, SplitHopTransport::kPeer);
+        check(opt.prefill_pipeline && opt.cards.size() == 3 && prompt_b != win_b &&
+                  opt.cards[0].window_transport == win_b && opt.cards[1].window_transport == win_b &&
+                  opt.cards[2].window_transport == win_b &&
+                  opt.cards[0].prompt_transport == prompt_b && opt.cards[1].prompt_transport == prompt_b &&
+                  opt.cards[2].prompt_transport == prompt_b,
+              "prompt hops account actual prompt_rows bytes rather than window_rows bytes");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1671,5 +1753,6 @@ int main() {
 
     test_optional_plan_preserves_required_state();
     test_optional_plan_sheds_in_priority_order();
+    test_split_hop_policy_partial_mesh();
     return fail ? 1 : 0;
 }

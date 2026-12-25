@@ -10,6 +10,7 @@
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/core/card_link.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/split_run.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -1008,6 +1009,72 @@ void try_peer3(const model::ModelAdapter& a, const std::string& pack, const std:
     check(sane, "three-card peer mode prefills a 351-token prompt in the 352-row setup and decodes in-vocabulary picks");
 }
 
+struct HopOverrideGuard {
+    std::vector<models::mistral5::SplitHopTransport>& slot;
+    std::vector<models::mistral5::SplitHopTransport> prev;
+    explicit HopOverrideGuard(std::vector<models::mistral5::SplitHopTransport> next)
+        : slot(models::mistral5::split_hop_transport_override_for_test()), prev(slot) {
+        slot = std::move(next);
+    }
+    ~HopOverrideGuard() { slot = std::move(prev); }
+};
+
+void test_split_mixed_hop_gpu_parity(const model::ModelAdapter& a, const std::string& pack,
+                                     const std::vector<int>& devs, const Out& ref) {
+    const auto check_policy = [&](int cards, const std::vector<models::mistral5::SplitHopTransport>& hops,
+                                  const std::string& tag) {
+        HopOverrideGuard guard(hops);
+        Setup su;
+        su.cards = cards;
+        su.mtp = true;
+        if (cards == 2) {
+            su.cut = 2;
+        } else {
+            su.given = true;
+            su.shares = {0.336, 0.332, 0.332};
+        }
+        compare(ref, run(a, pack, su, devs), tag);
+    };
+
+    check_policy(2,
+                 {models::mistral5::SplitHopTransport::kLegacyMapped,
+                  models::mistral5::SplitHopTransport::kLegacyMapped},
+                 "mixed-hop forced legacy/legacy, 2 cards");
+    check_policy(2,
+                 {models::mistral5::SplitHopTransport::kAsyncMapped,
+                  models::mistral5::SplitHopTransport::kAsyncMapped},
+                 "mixed-hop forced async/async, 2 cards");
+    check_policy(2,
+                 {models::mistral5::SplitHopTransport::kAsyncMapped,
+                  models::mistral5::SplitHopTransport::kLegacyMapped},
+                 "mixed-hop async forward + legacy return, 2 cards");
+
+    const bool peer01 = core::can_access_peer(devs[0], devs[1]) && core::can_access_peer(devs[1], devs[0]);
+    if (peer01) {
+        check_policy(2,
+                     {models::mistral5::SplitHopTransport::kPeer,
+                      models::mistral5::SplitHopTransport::kPeer},
+                     "mixed-hop verified peer/peer, 2 cards");
+    } else {
+        std::printf("skip: cross-GPU P2P peer parity is unverified on this host (core::can_access_peer false for %d<->%d)\n",
+                    devs[0], devs[1]);
+        check_policy(2,
+                     {models::mistral5::SplitHopTransport::kPeer,
+                      models::mistral5::SplitHopTransport::kPeer},
+                     "mixed-hop peer request falls back to async mapped, 2 cards");
+    }
+
+    if (devs.size() >= 3) {
+        check_policy(3,
+                     {models::mistral5::SplitHopTransport::kAsyncMapped,
+                      models::mistral5::SplitHopTransport::kLegacyMapped,
+                      models::mistral5::SplitHopTransport::kAsyncMapped},
+                     "mixed-hop 3-card async/legacy/async fallback");
+    } else {
+        std::printf("skip: 3-card mixed-hop GPU parity needs three sm_120 GPUs (%d available)\n", (int) devs.size());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1147,6 +1214,7 @@ int main(int argc, char** argv) {
     }
     try_peer(*a, pack, devs);
     try_peer3(*a, pack, devs);
+    test_split_mixed_hop_gpu_parity(*a, pack, devs, ref);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

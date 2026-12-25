@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,14 @@ int split_prompt_chunk_rows(int requested, const std::vector<int>& card_chunk_ro
 std::vector<int> split_prompt_card_order(int cards);
 /// Whether a split prompt's stream hand-off copies between devices with a peer copy rather than same-device D2D.
 bool split_prompt_peer_copy(int src_dev, int dst_dev, bool same);
+/// Per-hop transport policy for a ring of `devices` (outgoing hop c -> (c+1)%n, return hop at n-1).
+/// Probes each ordered device pair at most once. When `optional_fits` is non-empty and false for hop c,
+/// hop c falls back to kLegacyMapped without affecting other hops.
+std::vector<SplitHopTransport> split_hop_policy(const std::vector<int>& devices, bool same,
+                                                const std::function<bool(int, int)>& can_peer,
+                                                const std::vector<bool>& optional_fits = {});
+/// Test-only hook: optional per-hop transport override applied by SplitShared::init (empty: topology-driven).
+std::vector<SplitHopTransport>& split_hop_transport_override_for_test();
 struct SplitShared {
     struct Card {
         int dev = 0;
@@ -53,9 +62,17 @@ struct SplitShared {
     Hand ret;                              ///< the last card's rows back to card 0
     std::vector<void*> host;               ///< mapped-pinned allocations
     bool same_ = false;
+    std::vector<SplitHop> window_hops;     ///< [card]: outgoing hop c -> (c+1)%n; [cards-1] is return hop
+    std::vector<SplitHop> prompt_hops;     ///< [card]: outgoing prompt hop c -> (c+1)%n; [cards-1] is return hop
+    int window_rows_ = 0;
+    int prompt_rows_ = 0;
+    int n_embd_ = 0;
+    std::vector<const float*> prompt_legacy_src_;
+    std::vector<bool> prompt_optional_fits_;
 
     ~SplitShared();
     bool init(const Mistral5Model& m, cudaStream_t main_stream, std::string& err);
+    bool init_optional_hops(const Mistral5Model& m, std::string& err);
     bool sync() const;
     Card& card(int card) { return cards[(size_t) card]; }
     const Card& card(int card) const { return cards[(size_t) card]; }
@@ -64,6 +81,13 @@ struct SplitShared {
     /// Stage `rows` tokens and positions into card `card`'s Work.io from its pinned slot, with the adapter
     /// index (-1: no adapter) in the third plane.
     bool stage(int card, const int32_t* tokens, int rows, int64_t pos0, std::string& err, int adapter_idx = -1);
+    SplitHopTransport window_hop_transport(int src_card) const;
+    SplitHopTransport prompt_hop_transport(int src_card) const;
+    bool ensure_prompt_hops(int rows, std::string& err);
+    bool send_window_hop(int src_card, const float* src_streams, int rows, cudaStream_t src_stream, std::string& err);
+    bool recv_window_hop(int src_card, float* dst_streams, int rows, cudaStream_t dst_stream, std::string& err);
+    bool send_prompt_hop(int src_card, const float* src_streams, int rows, cudaStream_t src_stream, std::string& err);
+    bool recv_prompt_hop(int src_card, float* dst_streams, int rows, cudaStream_t dst_stream, std::string& err);
 };
 
 }  // namespace basalt::models::mistral5

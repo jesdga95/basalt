@@ -119,17 +119,14 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
                 body_range(w, rows, head, keys, true, m_.block_end(0), m_.block_end(0), 0, true);
             }
         } else {
-            const int64_t streams_n = (int64_t) rows * kStreams * E;
             for (int c = 0; c < n; ++c) {
                 const core::OnDevice on(m_.card_device(c));
                 SplitShared::Card& cd = sp->card(c);
                 Work& w = cd.work;
                 const cudaStream_t st = cd.stream;
                 if (c > 0) {
-                    if (const cudaError_t e = cudaStreamWaitEvent(st, sp->card(c - 1).done, 0); e != cudaSuccess)
-                        throw std::runtime_error(std::string("mistral5: the split window's wait for card ") +
-                                                 std::to_string(c - 1) + " failed: " + cudaGetErrorString(e));
-                    bk::copy_from_mapped(w.streams, sp->hand_into(c).streams_dev, streams_n, st);
+                    if (!sp->recv_window_hop(c - 1, w.streams, rows, st, err))
+                        throw std::runtime_error(err);
                     const bk::PdlScope pdl(true, true);
                     body_range(w, rows, 0, keys, true, m_.block_begin(c), m_.block_end(c), c, false);
                 } else {
@@ -138,21 +135,16 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
                     else embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
                     body_range(w, rows, 0, keys, true, m_.block_begin(c), m_.block_end(c), c, false);
                 }
-                const SplitShared::Hand& out = c + 1 < n ? sp->hand_into(c + 1) : sp->ret;
-                bk::copy_from_mapped(out.streams_dev, w.streams, streams_n, st);
-                if (const cudaError_t e = cudaEventRecord(cd.done, st); e != cudaSuccess)
-                    throw std::runtime_error(std::string("mistral5: the split window's card ") + std::to_string(c) +
-                                             " event failed: " + cudaGetErrorString(e));
+                if (!sp->send_window_hop(c, w.streams, rows, st, err))
+                    throw std::runtime_error(err);
             }
             {
                 const core::OnDevice on(m_.card_device(0));
                 SplitShared::Card& cd = sp->card(0);
                 Work& w = cd.work;
                 const cudaStream_t st = cd.stream;
-                if (const cudaError_t e = cudaStreamWaitEvent(st, sp->card(n - 1).done, 0); e != cudaSuccess)
-                    throw std::runtime_error(std::string("mistral5: the split window's return wait failed: ") +
-                                             cudaGetErrorString(e));
-                bk::copy_from_mapped(w.streams, sp->ret.streams_dev, streams_n, st);
+                if (!sp->recv_window_hop(n - 1, w.streams, rows, st, err))
+                    throw std::runtime_error(err);
                 const bk::PdlScope pdl(true, true);
                 body_range(w, rows, head, keys, true, m_.block_end(0), m_.block_end(0), 0, true);
             }

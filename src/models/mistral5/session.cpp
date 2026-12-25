@@ -587,6 +587,10 @@ bool Mistral5Model::shared_init(std::string& err) {
         split_optional_ = split_optional_plan_of(required, pack_, g, flags(), kv_, ctx_, slots_, batch_rows_, mtp_, budget, split_cards_, split_same(), reserve_mib_, adapter_dense_bytes_, &in);
         split_optional_ready_ = true;
     }
+    if (split() && split_shared_ && !split_shared_->init_optional_hops(*this, err)) {
+        split_shared_.reset();
+        return false;
+    }
     return true;
 }
 

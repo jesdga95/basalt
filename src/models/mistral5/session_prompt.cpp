@@ -231,6 +231,8 @@ bool Session::prefill_step_split(const int32_t* tokens, const float* embeds, int
         end_all(&ignored);
         return false;
     };
+    if (!sp->ensure_prompt_hops(rows, err))
+        return fail(err.empty() ? "the split prompt's hop transport setup failed" : err);
     try {
         const size_t blocks = m_.blocks().size();
         std::vector<LiveTick> ticks(callbacks.live ? blocks : 0);
@@ -311,80 +313,27 @@ bool Session::prefill_step_split(const int32_t* tokens, const float* embeds, int
             m_.prompt(c).start(stream_of(c));
         }
         const int64_t keys = keys_of(pos0 + rows - 1);
-        const size_t handoff = (size_t) rows * kStreams * (size_t) E * sizeof(float);
-        // A card-to-card copy needs verified peer access both ways (an integrity-probed pair); otherwise the rows go
-        // through the split's mapped-pinned hand-off buffer in window-sized slices, as a window's rows do.
-        const auto host_bounce = [&](float* dst, int dst_card, const float* src, int src_card, cudaStream_t st) -> bool {
-            const int src_dev = m_.card_device(src_card), dst_dev = m_.card_device(dst_card);
-            SplitShared::Hand& h = dst_card == 0 ? sp->ret : sp->hand_into(dst_card);
-            if (!h.streams) return false;
-            const int64_t per_row = (int64_t) kStreams * E;
-            const int slice = std::max(1, m_.window_rows());
-            int prev = 0;
-            if (cudaGetDevice(&prev) != cudaSuccess) {
-                cudaGetLastError();
-                return false;
-            }
-            bool ok = true;
-            cudaSetDevice(src_dev);
-            if (cudaStreamSynchronize(stream_of(src_card)) != cudaSuccess) {
-                cudaGetLastError();
-                ok = false;
-            }
-            for (int r = 0; ok && r < rows; r += slice) {
-                const int n = std::min(slice, rows - r);
-                const size_t bytes = (size_t) n * (size_t) per_row * sizeof(float);
-                cudaSetDevice(src_dev);
-                if (cudaMemcpy(h.streams, src + (size_t) r * (size_t) per_row, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    cudaGetLastError();
-                    ok = false;
-                    break;
-                }
-                cudaSetDevice(dst_dev);
-                if (cudaMemcpyAsync(dst + (size_t) r * (size_t) per_row, h.streams, bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                    cudaStreamSynchronize(st) != cudaSuccess) {
-                    cudaGetLastError();
-                    ok = false;
-                    break;
-                }
-            }
-            cudaSetDevice(prev);
-            return ok;
-        };
-        const auto copy_streams = [&](int dst_card, int src_card, cudaStream_t st) -> bool {
-            const int src_dev = m_.card_device(src_card), dst_dev = m_.card_device(dst_card);
-            const float* src = m_.prompt(src_card).work().streams;
-            float* dst = m_.prompt(dst_card).work().streams;
-            if (split_prompt_peer_copy(src_dev, dst_dev, m_.split_same())) {
-                if (core::can_access_peer(src_dev, dst_dev) && core::can_access_peer(dst_dev, src_dev))
-                    return cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, handoff, st) == cudaSuccess;
-                return host_bounce(dst, dst_card, src, src_card, st);
-            }
-            return cudaMemcpyAsync(dst, src, handoff, cudaMemcpyDeviceToDevice, st) == cudaSuccess;
-        };
         for (const int c : split_prompt_card_order(ncards)) {
             const core::OnDevice on(m_.card_device(c));
             PromptPath& p = m_.prompt(c);
             const cudaStream_t st = stream_of(c);
             if (c > 0) {
-                if (cudaStreamWaitEvent(st, sp->card(c - 1).done, 0) != cudaSuccess)
-                    return fail("the split prompt's card hand-off wait failed");
-                if (!copy_streams(c, c - 1, st)) return fail("the split prompt's stream hand-off failed");
+                if (!sp->recv_prompt_hop(c - 1, p.work().streams, rows, st, err))
+                    return fail(err.empty() ? "the split prompt's stream hand-off failed" : err);
             }
             prompt_ = &p;
             body_range(p.work(), rows, 0, keys, false, m_.block_begin(c), m_.block_end(c), c, false, 0, pos0 + rows, progress);
-            if (cudaEventRecord(sp->card(c).done, st) != cudaSuccess)
-                return fail("the split prompt's card hand-off event failed");
+            if (!sp->send_prompt_hop(c, p.work().streams, rows, st, err))
+                return fail(err.empty() ? "the split prompt's card hand-off event failed" : err);
         }
         {
             const core::OnDevice on0(m_.card_device(0));
             const cudaStream_t st0 = stream_of(0);
             const int last = ncards - 1;
-            if (cudaStreamWaitEvent(st0, sp->card(last).done, 0) != cudaSuccess)
-                return fail("the split prompt's return wait failed");
-            if (!copy_streams(0, last, st0)) return fail("the split prompt's stream return failed");
             prompt_ = &m_.prompt(0);
             Work& w0 = prompt_->work();
+            if (!sp->recv_prompt_hop(last, w0.streams, rows, st0, err))
+                return fail(err.empty() ? "the split prompt's stream return failed" : err);
             body_range(w0, rows, 0, keys, false, m_.block_end(0), m_.block_end(0), 0, true, 0, pos0 + rows, progress);
         }
         {
