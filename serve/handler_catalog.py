@@ -61,6 +61,11 @@ def catalog_routes(router, shared):
         def _catalog_dir(self, req) -> None:
             """POST /api/model-catalog/dir {"dir": path|null}: show or change the folder packs are found in."""
             from serve import model_catalog
+            from serve.pack_download import manager_for
+            busy = manager_for(shared).busy()
+            if busy:
+                return self._json(409, {"error": {"message": "the model folder cannot change while a pack download is "
+                                                             f"running or paused ({', '.join(busy)}): finish or cancel it first"}})
             value = req.get("dir")
             if value is None or (isinstance(value, str) and not value.strip()):
                 model_catalog.clear_dir(shared)
