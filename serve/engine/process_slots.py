@@ -219,10 +219,12 @@ class EngineSlots:
             return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
+            return not entry[1] and self._behind_read(plen)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            if entry[1]:            # a shorter request may now pass the longer ones in the slot line
+                self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
         try:
@@ -282,6 +284,10 @@ class EngineSlots:
                     and getattr(self, "prompt_waiting", 0) == 0
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
+
+    def _behind_read(self, plen: int) -> bool:
+        """Whether a prompt of this length waits for a read that gave way (slot_cv held)."""
+        return any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
 
     def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
         """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it

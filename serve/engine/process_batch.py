@@ -299,7 +299,7 @@ class EngineBatch:
                                     # a request not yet entitled to ask for room holds no place in the slot line
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
-                                            ticket = self.admission.join(session if pin_session else None)
+                                            ticket = self.admission.join(session if pin_session else None, size())
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None
@@ -309,7 +309,7 @@ class EngineBatch:
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
-                                        if self.admission.may_go(ticket, busy_sessions):
+                                        if self.admission.may_go(ticket, busy_sessions, self._behind_read):
                                             self.note_slot_choice(slot, cur_meets, size(), session, turns)
                                             self.slot_busy[slot] = True
                                             self.claim_slot(slot, session)

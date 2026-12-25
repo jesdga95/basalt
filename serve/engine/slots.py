@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Set
+from collections.abc import Callable, Set
 
 class Waiter:
-    __slots__ = ("ticket", "pinned_session")
+    __slots__ = ("ticket", "pinned_session", "size")
 
-    def __init__(self, ticket: int, pinned_session: str | None):
+    def __init__(self, ticket: int, pinned_session: str | None, size: int = 0):
         self.ticket = ticket
         self.pinned_session = pinned_session
+        self.size = size
 
 
 class RoomWaiter:
@@ -27,8 +28,8 @@ class AdmissionQueue:
         self.waiters, self._tickets = [], itertools.count()
         self.room, self._arrivals = [], itertools.count()
 
-    def join(self, pinned_session: str | None = None) -> Waiter:
-        w = Waiter(next(self._tickets), pinned_session)
+    def join(self, pinned_session: str | None = None, size: int = 0) -> Waiter:
+        w = Waiter(next(self._tickets), pinned_session, size)
         self.waiters.append(w)
         return w
 
@@ -36,11 +37,13 @@ class AdmissionQueue:
         if w in self.waiters:
             self.waiters.remove(w)
 
-    def may_go(self, w: Waiter, busy_sessions: Set[str] = frozenset()) -> bool:
-        """Waiters pinned to a busy session keep their place without blocking free slots."""
+    def may_go(self, w: Waiter, busy_sessions: Set[str] = frozenset(), behind: Callable[[int], bool] | None = None) -> bool:
+        """Waiters pinned to a busy session keep their place without blocking free slots, and so do those whose prompt
+        waits for a read that gave way (`behind(size)`)."""
         if not self.waiters:
             return True
-        first = next((waiter for waiter in self.waiters if waiter.pinned_session not in busy_sessions), None)
+        first = next((waiter for waiter in self.waiters if waiter.pinned_session not in busy_sessions and
+                      not (behind and behind(waiter.size))), None)
         return first is w
 
     def arrive(self) -> RoomWaiter:
