@@ -486,6 +486,7 @@ private:
     void head_batch_tp2(int rank, Work& w, int rows, int vhead_mode);
     void scatter_batch_tp2(int rank, const Work& w, int vhead_mode);
     bool batch_reserve_tp2(const model::DecodeRequest& r, std::string& err);
+    model::Result decode_single_batch_tp2(const model::DecodeRequest& r);
     bool batch_stage_tp2(const model::BatchView& v, std::string& err);
     bool batch_forward_tp2(const model::BatchView& v, std::string& err);
     void batch_take_tp2(const model::BatchView& v, int i);

@@ -496,7 +496,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
         }
     }
 
-    constexpr size_t kMaxTpBatchGraphs = 24;
+    constexpr size_t kMaxTpBatchGraphs = 32;
     if (mode == Mode::Capture) {
         const auto cap_t0 = std::chrono::steady_clock::now();
         if (b0.tp_batch_graphs.size() >= 12) {
@@ -736,6 +736,40 @@ bool Session::batch_end_tp2(std::optional<cudaError_t> synced) {
     any_head_ = false;
     batch_div_ = false;
     return ok && s1;
+}
+
+model::Result Session::decode_single_batch_tp2(const model::DecodeRequest& r) {
+    if (stale_ && r.pos > 0) return stale();
+    if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
+    if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
+    model::BatchWindow w;
+    std::string err;
+    if (!w.build(&r, 1, m_.batch_rows(), m_.context(), err)) return {model::Status::Error, "mistral5: " + err};
+    const int head = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+    model::BatchSession* self = this;
+    const model::BatchView v{w, &self, &r, &head, 1, stream_};
+    if (!batch_stage_tp2(v, err)) return {model::Status::Error, "mistral5: " + err};
+    bool open = true;
+    struct End {
+        Session& s;
+        bool& open;
+        ~End() {
+            if (open) s.batch_end_tp2(std::nullopt);
+        }
+    } end{*this, open};
+    if (!batch_forward_tp2(v, err)) return {model::Status::Error, "mistral5: " + err};
+    batch_take_tp2(v, 0);
+    const int32_t* picks = head > 0 ? batch_draw_tp2(v, 0, err) : nullptr;
+    if (head > 0 && picks == nullptr) return {model::Status::Error, "mistral5: " + err};
+    const cudaError_t synced = core::window_sync::host_sync(stream_);
+    open = false;
+    if (!batch_end_tp2(synced) || synced != cudaSuccess)
+        return {model::Status::Error, "mistral5: the tensor pair's window failed"};
+    if (head > 0) {
+        if (r.row_tokens) std::copy(picks, picks + head, r.row_tokens);
+        if (r.next_token) *r.next_token = picks[head - 1];
+    }
+    return {};
 }
 
 model::Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {

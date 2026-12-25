@@ -161,7 +161,8 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
     if (m_.tp2()) {
-        if (count <= 1 || !m_.mtp(0) || m_.batch_rows() < count || count > kTpMaxSlots || !m_.draft_map(0) || !m_.draft_map(1)) {
+        if (count < 1 || (count == 1 && (m_.slots() <= 1 || m_.batch_rows() <= 0)) || !m_.mtp(0) ||
+            m_.batch_rows() < count || count > kTpMaxSlots || !m_.draft_map(0) || !m_.draft_map(1)) {
             for (int i = 0; i < count; ++i) {
                 Session* s = static_cast<Session*>(peers[i]);
                 if (model::Result r = s->draft_begin_tp2(anchors[i], pos[i], n[i]); !r.ok()) return r;
@@ -544,7 +545,13 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
-    if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
+    if (m_.tp2()) {
+        if (m_.slots() > 1 && m_.batch_rows() > 0 && m_.mtp(0) && m_.draft_map(0) && m_.draft_map(1)) {
+            model::ModelSession* self = this;
+            return draft_batch(&self, &anchor, &pos, &n, 1);
+        }
+        return draft_begin_tp2(anchor, pos, n);
+    }
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
