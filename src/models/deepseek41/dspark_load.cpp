@@ -80,6 +80,12 @@ std::string dspark_fixed_metadata_problem(const std::map<std::string, MetaValue>
     if (const auto* v = get("dflash.attention.sliding_window");
         v && (!integer_meta(v->type) || v->u != kDsparkWindow))
         return "dflash.attention.sliding_window must be the integer " + std::to_string(kDsparkWindow);
+    if (const auto* v = get("dflash.expert_gating_func");
+        v && (!integer_meta(v->type) || v->u != 4))
+        return "dflash.expert_gating_func must be the integer 4 (sqrtsoftplus)";
+    if (const auto* v = get("dflash.expert_weights_norm");
+        v && (v->type != MetaType::BOOL || v->u != 1))
+        return "dflash.expert_weights_norm must be the boolean true";
     if (const auto* v = get("dflash.expert_weights_scale");
         v && (!float_meta(v->type) || v->f != kExpertWeightScale))
         return "dflash.expert_weights_scale must be the float " + std::to_string(kExpertWeightScale);

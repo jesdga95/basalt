@@ -307,9 +307,13 @@ def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | N
                           ("expert_used_count", USED), ("block_size", BLOCK)):
         if integer(f"dflash.{key}") != expected:
             fail(f"dflash.{key} must be {expected}")
-    for key, expected in (("dflash.expert_feed_forward_length", FF), ("dflash.attention.sliding_window", 128)):
+    for key, expected in (("dflash.expert_feed_forward_length", FF), ("dflash.attention.sliding_window", 128),
+                          ("dflash.expert_gating_func", 4)):
         if key in g.metadata and integer(key) != expected:
             fail(f"{key} must be {expected}")
+    norm = "dflash.expert_weights_norm"
+    if norm in g.metadata and (g.meta_types.get(norm) != "bool" or g.metadata[norm] is not True):
+        fail(f"{norm} must be the boolean true")
     scale = "dflash.expert_weights_scale"
     if scale in g.metadata and (g.meta_types.get(scale) not in {"f32", "f64"} or g.metadata[scale] != 1.5):
         fail(f"{scale} must be the float 1.5")

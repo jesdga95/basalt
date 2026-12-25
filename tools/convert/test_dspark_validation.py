@@ -152,6 +152,10 @@ class DSparkValidationTest(unittest.TestCase):
             ("dflash.block_size", (4, "u32")),
             ("dflash.attention.sliding_window", (256, "u32")),
             ("dflash.attention.sliding_window", (128.0, "f32")),
+            ("dflash.expert_gating_func", (1, "u32")),
+            ("dflash.expert_gating_func", (4.0, "f32")),
+            ("dflash.expert_weights_norm", (False, "bool")),
+            ("dflash.expert_weights_norm", (1, "u32")),
             ("dflash.expert_weights_scale", (2.0, "f32")),
             ("dflash.expert_weights_scale", (True, "bool")),
             ("dflash.swiglu_clamp_exp", ([10.0, 9.0, 10.0], "array:f32")),
@@ -177,10 +181,13 @@ class DSparkValidationTest(unittest.TestCase):
                     check_dspark_tensors(g)
 
     def test_accepts_matching_optional_runtime_metadata(self):
+        check_dspark_tensors(self.write_header())
         for integer, floating in (("u32", "f32"), ("i32", "f64")):
             with self.subTest(integer=integer, floating=floating):
                 check_dspark_tensors(self.write_header(metadata={
                     "dflash.attention.sliding_window": (128, integer),
+                    "dflash.expert_gating_func": (4, integer),
+                    "dflash.expert_weights_norm": (True, "bool"),
                     "dflash.expert_weights_scale": (1.5, floating),
                     "dflash.swiglu_clamp_exp": ([10.0] * 3, f"array:{floating}"),
                     "dflash.swiglu_clamp_shexp": ([10.0] * 3, f"array:{floating}"),

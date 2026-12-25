@@ -83,6 +83,32 @@ inline void parity_dspark_validation() {
     window.type = MetaType::I32;
     ok = dspark_fixed_metadata_problem(meta).empty() && ok;
 
+    const char* gate_key = "dflash.expert_gating_func";
+    MetaValue& gate_func = meta[gate_key];
+    gate_func.type = MetaType::U32;
+    gate_func.u = 4;
+    ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+    gate_func.u = 1;
+    ok = rejects_metadata(gate_key) && ok;
+    gate_func.u = 4;
+    gate_func.type = MetaType::F32;
+    gate_func.f = 4.0;
+    ok = rejects_metadata(gate_key) && ok;
+    gate_func.type = MetaType::I32;
+    ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+
+    const char* norm_key = "dflash.expert_weights_norm";
+    MetaValue& norm = meta[norm_key];
+    norm.type = MetaType::BOOL;
+    norm.u = 1;
+    ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+    norm.u = 0;
+    ok = rejects_metadata(norm_key) && ok;
+    norm.u = 1;
+    norm.type = MetaType::U32;
+    ok = rejects_metadata(norm_key) && ok;
+    norm.type = MetaType::BOOL;
+
     const char* scale_key = "dflash.expert_weights_scale";
     MetaValue& scale = meta[scale_key];
     scale.type = MetaType::F32;
