@@ -56,7 +56,6 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     stage(w_, tokens, rows, pos0);
     window_cold_ = rows == kSoloRows;   // exclude the wide shape until its graph is cached
     const int64_t keys = keys_of(pos0 + rows - 1);
-    lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them

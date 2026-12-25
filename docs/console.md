@@ -163,7 +163,7 @@ Share in the top bar draws a share card, a PNG to post, of two kinds:
   build. It needs a loaded model with a measured speed.
 - **Bench:** the Benchmark's results, with Run again.
 
-Switch style flips a card to Salty's look, a trading card in one of his poses. Copy image needs HTTPS or `localhost`;
+Switch style flips a card to Salty's look, a trading card in one of his poses; he moves on screen and stands still in the image. Copy image needs HTTPS or `localhost`;
 Download works anywhere. The card is always in English, whatever the console's language.
 
 ## Pricing and totals

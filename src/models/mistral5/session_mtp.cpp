@@ -360,7 +360,7 @@ model::Result Session::draft_pass(int first, int n, int64_t keys) {
     std::string err;
     static_assert(kMaxDrafts < 16);
     const bool ram = first == 0 && m_.experts()->draft_ram_step0();
-    const uint64_t key = draft_graph_key(keys, ds_.collect, first, n, ram);
+    const uint64_t key = draft_graph_key(keys, ds_.collect, first, n, ram, m_.experts()->off_card());
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);

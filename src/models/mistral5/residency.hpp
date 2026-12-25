@@ -123,10 +123,11 @@ inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head
 
 inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 18); }
 
-constexpr int kDraftGraphSuffixBits = 10;   // four bits per step bound, collection and the step-zero RAM policy
-inline uint64_t draft_graph_key(int64_t keys, bool collect, int first, int n, bool ram) {
-    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) ram << 9) | ((uint64_t) collect << 8) |
-           ((uint64_t) first << 4) | (uint64_t) n;
+// Two four-bit step bounds plus collection, step-zero RAM and host hand-off bits.
+constexpr int kDraftGraphSuffixBits = 11;
+inline uint64_t draft_graph_key(int64_t keys, bool collect, int first, int n, bool ram, bool off_card) {
+    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) off_card << 10) | ((uint64_t) ram << 9) |
+           ((uint64_t) collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
 }
 
 inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftGraphSuffixBits); }

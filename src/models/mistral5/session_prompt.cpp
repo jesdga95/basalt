@@ -259,12 +259,8 @@ int Session::prefill_alone_rows() const {
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
-// A staged pass still has a substantial transfer cost even when only nonempty experts are required.
-// Retain the original crossover and the same prompt arithmetic on each side of the boundary.
-int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
-}
+// Keep the prompt path stable across placement changes. Chunks and windows round differently.
+int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
@@ -461,10 +457,29 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
+        const uint64_t required = room + (boundary >= 0 ? 0 : tier->free_floor());
+        bool tier_ok = true;
         if (tier->partial_lend()) {
-            if (!(boundary >= 0 ? tier->lend_bytes(room) : tier->lend(room)))
-                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                                  " MiB)"};
+            // Desktop use on WDDM (or another card owner) can take back part of the room a lend just freed. Lend in
+            // bounded rounds, each asking only for the room that is still missing, until the encoder's buffers fit;
+            // stop as soon as a lend gives nothing more up or the card cannot be asked for it safely.
+            for (int round = 0; round < 8; ++round) {
+                const int64_t mapped = tier->mapped_base();
+                const int64_t slots = tier->slots();
+                const uint64_t ask = boundary >= 0 ? (round == 0 ? room : required > free_b ? required - free_b : 0) : room;
+                const bool lent = boundary >= 0 ? tier->lend_bytes(ask) : tier->lend(ask);
+                if (tier->tier_failed()) {
+                    tier_ok = false;
+                    break;
+                }
+                tier->settle();
+                if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    break;
+                }
+                if (free_b >= required || !lent) break;
+                if (tier->mapped_base() >= mapped && tier->slots() >= slots) break;
+            }
         } else if (tier->main_card_homes() > 0) {
             tier->shrink();
         } else {
@@ -472,8 +487,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         }
         tier->settle();
         const auto status = core::gpu_mem_info(&free_b, &total_b);
-        const uint64_t required = room + (boundary >= 0 ? 0 : tier->free_floor());
-        if (status != cudaSuccess || free_b < required) {
+        if (status != cudaSuccess || !tier_ok || free_b < required) {
             if (status != cudaSuccess) (void) cudaGetLastError();
             if (!prompt_->restore_tier(stream_, err, boundary)) return {model::Status::Error, "mistral5: " + err};
             if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};

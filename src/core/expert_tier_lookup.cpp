@@ -58,8 +58,7 @@ void ExpertTier::apply(const PeerMove& m) {
     }
 }
 
-// A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
-// in the order they were claimed, before its next lookup.
+// Land a layer's pending copies in claim order before its next lookup.
 void ExpertTier::land(int layer) {
     finish_bulk();
     if (tier_failed_) return;
@@ -173,6 +172,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
         map_.note(layer, e);
+        if (!profile_looks_.empty()) ++profile_looks_[idx];
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;

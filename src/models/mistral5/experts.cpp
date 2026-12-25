@@ -361,6 +361,7 @@ struct TierExperts::Impl {
         else if (incremental) dirty &= ~(1u << learn_layers);
         if (!extra) remember();   // temporary tables invalidate the snapshot until prompt_begin rebuilds it
         residency.commit(tab_n(), next_on_card);
+        off = !residency.all_on_card;
         mtp_on_card = 0;
         if (n_layers == learn_layers + 1) {
             const size_t base = (size_t) learn_layers * n_expert;
@@ -573,8 +574,6 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
-    // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
-    p.off = true;
     if (automatic && m.slots() == 1 && m.mtp() && !tier.peer() && !tier.frozen() && !tier.spill().experts &&
         !tier.reads_open() && !core::current_device_integrated() && n_layers == g.n_moe + 1)
         p.draft_bytes = m.pack().experts.back().blob_bytes;
@@ -583,13 +582,15 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         std::all_of(m.pack().experts.begin(), m.pack().experts.end(),
                     [&](const auto& layer) { return layer.blob_bytes == p.draft_bytes; }))
         p.routed.enable(p.draft_bytes);
-    if (p.off) {
-        p.server = std::thread([&p] { p.serve(); });
-        if (!tier.peer() && tier.pool()->split_for_driver(p.server))
-            basalt::log::info("basalt mistral5", "expert workers grouped by %d L3 caches", tier.pool()->groups());
+    // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
+    p.server = std::thread([&p] { p.serve(); });
+    if (p.off && !tier.peer() && tier.pool()->split_for_driver(p.server))
+        basalt::log::info("basalt mistral5", "expert workers grouped by %d L3 caches", tier.pool()->groups());
+    if (!p.off)
+        basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
+    else
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
-    }
     return out;
 }
 
@@ -612,8 +613,8 @@ int32_t* TierExperts::choices(int l, int rows) const {
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
-    if (!p.off) return true;
     if (failed(err)) return false;
+    if (!p.off && p.tables) return true;
     p.nap.wake();
     return p.ready(stream, err, Impl::Refresh::Window);
 }
@@ -814,7 +815,10 @@ void TierExperts::issue_copies(bool scored) {
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!p.off) {
+        p.tier->record_resident_routes((int64_t) rows * p.k * p.learn_layers);
+        return;
+    }
     p.log_rows = rows;
     if (p.direct_on) {
         if (std::string e; !p.pd->settle(e)) p.fail(e);
@@ -841,7 +845,6 @@ void TierExperts::settle_rows(int row0, int kept) {
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool save_draft, PromptLayers* keep) {
     Impl& p = *impl_;
-    if (!p.off) return true;
     if (failed(err)) return false;
     if (p.extra) {
         if (cudaStreamSynchronize(stream) != cudaSuccess) {

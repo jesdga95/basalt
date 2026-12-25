@@ -117,11 +117,13 @@ int main() {
             for (int first = 0; first < steps; ++first) {
                 for (bool collect : {false, true}) {
                     for (bool ram : {false, true}) {
-                        const auto key = draft_graph_key(bucket, collect, first, steps, ram);
-                        check(std::find(seen.begin(), seen.end(), key) == seen.end(),
-                              "draft graphs distinguish step bounds, collection and RAM policy");
-                        check(draft_graph_keys(key) == bucket, "draft eviction recovers the original bucket");
-                        seen.push_back(key);
+                        for (bool off : {false, true}) {
+                            const auto key = draft_graph_key(bucket, collect, first, steps, ram, off);
+                            check(std::find(seen.begin(), seen.end(), key) == seen.end(),
+                                  "draft graphs distinguish step bounds, collection, RAM policy and host hand-off");
+                            check(draft_graph_keys(key) == bucket, "draft eviction recovers the original bucket");
+                            seen.push_back(key);
+                        }
                     }
                 }
             }

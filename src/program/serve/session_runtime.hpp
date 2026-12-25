@@ -75,6 +75,7 @@ public:
     int init_before_input() override;
     std::string identity_words() const;
     int init_after_input() override;
+    void at_exit() override { sessions_[0]->end_serving(); }
     void print_info() override;
     bool prompt_window_ready();
     bool read_window_ready();

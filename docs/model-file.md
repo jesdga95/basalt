@@ -41,7 +41,7 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
   budget with `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`. The budget limits
   worker buffers (at least `64M`), with interpreter and metadata overhead additional. On Windows the option also
   caps the process working set. Packs converted from the special BF16 source format use a separate verifier and
-  require omitting `--max-ram`.
+  require omitting `--max-ram`. They need `--hf-dir` when the GGUF lacked tensors that came from the checkpoint.
 
 ## Build a pack from a GGUF
 

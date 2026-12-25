@@ -65,8 +65,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt processing** normally switches from decode windows to chunks above 320 rows with off-card
-  experts or 32 rows with every expert on the card. Short reads can share batch windows with other requests.
+- **Prompt processing** normally switches from decode windows to chunks above 320 rows on one card or with
+  off-card experts, or above 32 rows on fully resident TP2. Short reads can share batch windows with other requests.
   A short solo read may keep a ready set of decode copies instead.
 - **Prompt passes** let adjacent chunks of up to 16,384 rows share a sweep over the experts. Each chunk
   keeps its own residual streams and positions. If one chunk cannot fit, the engine halves the width and
@@ -114,6 +114,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   requires one slot, MTP, an SM 120 device, compatible CPU workers and independent RAM and GPU homes.
   The draft layer keeps its original layout. An unsupported exponent restores the original target layout.
 - **Decode** runs the resident experts on the card while the worker pool handles the remaining rows.
+  When all experts reside on the main card, decode skips the host hand-off until a placement change
+  moves experts off the card. Such windows count one hit per selection per row, including rejected
+  rows. With a host hand-off the counters count each distinct expert once per layer and window.
   With one slot, one GPU and automatic placement, spare VRAM can hold extra copies of draft experts and
   frequently missed routed experts. The main table changes only after the transfers complete. A prompt or
   growing KV cache can reclaim the copies. The extra copies stay off for fixed budgets, file-backed
