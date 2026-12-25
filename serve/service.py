@@ -371,6 +371,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     notified = True
                                     on_taken()               # the engine has the prompt: it is answering it
                                 n += 1
+                                if live is not None:
+                                    live.decoded = n
+                                    if live.t_decode is None:
+                                        live.t_decode = time.monotonic()
                                 if t in self.stop_ids:
                                     for _ev in _drain_pending():
                                         yield "event", _ev
@@ -728,6 +732,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                             wrap_up = wrap_up or ("loop" if looped else "budget")
                         for t in extra:
                             n += 1
+                            if live is not None:
+                                live.decoded = n
+                                if live.t_decode is None:
+                                    live.t_decode = time.monotonic()
                             raw_ids.append(t)
                             thinking_n += parser.state == "reasoning"
                             state0 = parser.state
