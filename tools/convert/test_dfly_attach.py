@@ -125,7 +125,7 @@ class DflyAttachTest(unittest.TestCase):
                     self.assertFalse(undo.exists())
 
         with mock.patch.object(model_file, "_sync", check_after_truncate):
-            parts = model_file.split_in_place(str(self.pack), 2 * model_file.SECTION_ALIGN, chunk=128)
+            parts = model_file.split_in_place(str(self.pack), 2 * model_file.SECTION_ALIGN)
         self.assertTrue(checked)
         self.assertEqual(len(parts), 2)
         self.assertEqual(model_file.verify_all(parts[0]), [])
