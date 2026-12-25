@@ -23,6 +23,7 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "router_warp_sum.cuh"
 #include "sm_count_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -42,12 +43,6 @@ constexpr int kRowsMinTok = 64;     // tokens from which a launch takes several 
 constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch takes 8 gate rows a block (a batch window)
 constexpr int kXregWindowTok = 17;  // tokens from which a BF16 gate's batch window takes the register-cached path
 constexpr int kBatchRows = 128;     // the rows of the widest batch window
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-    return v;
-}
 
 __device__ __forceinline__ float4 load_w4(const float* __restrict__ p, int i) {
     return reinterpret_cast<const float4*>(p)[i];
@@ -174,28 +169,6 @@ router_logits_3072_kernel(const float* __restrict__ x, const uint16_t* __restric
     __shared__ float red[NT * (kLogitThreads / 32)];
     const int row = blockIdx.x;
     router_logits_row<uint16_t, 3>(gate + (size_t) row * 3072, x, 3072, NT, logits, 512, row, red);
-}
-
-// The sums of 32 values across a warp's lanes, one value left a lane: lane l ends with the sum over the lanes of a[l].
-// Each stage pairs the lanes xor 16, 8, 4, 2, 1 like warp_sum does and adds the same two numbers, so the bits are warp_sum's,
-// but a lane trades half of its values for the partner's other half instead of shuffling all of them: 31 shuffles for the 32
-// values where warp_sum takes 160.
-__device__ __forceinline__ void warp_sums32(float (&a)[32], int lane) {
-#define BASALT_SUMS_STAGE(N, MASK)                                        \
-    {                                                                      \
-        const bool hi = (lane & (MASK)) != 0;                              \
-        _Pragma("unroll") for (int i = 0; i < (N); ++i) {                  \
-            const float send = hi ? a[i] : a[i + (N)];                     \
-            const float keep = hi ? a[i + (N)] : a[i];                     \
-            a[i] = keep + __shfl_xor_sync(0xffffffffu, send, (MASK));      \
-        }                                                                  \
-    }
-    BASALT_SUMS_STAGE(16, 16)
-    BASALT_SUMS_STAGE(8, 8)
-    BASALT_SUMS_STAGE(4, 4)
-    BASALT_SUMS_STAGE(2, 2)
-    BASALT_SUMS_STAGE(1, 1)
-#undef BASALT_SUMS_STAGE
 }
 
 // The same logits, MT token vectors held in registers per thread while sweeping e_per_block gate rows from L2:
