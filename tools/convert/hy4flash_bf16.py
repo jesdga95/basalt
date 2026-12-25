@@ -1,6 +1,7 @@
 """Hy4.1-flash and Hy4-flash packs from BF16 for tools/convert/convert.py.
 
-experts / experts.layout  Hy4.1 uses Q6_K (type 14) for gate, up and down. Optional NVFP4 (type 40) uses
+experts / experts.layout  Hy4.1 uses Q6_K (type 14) for gate, up and down, or Q5_K (type 13) in the layers
+                            --experts-q5k names. Optional NVFP4 (type 40) uses
                             the tensor scale amax / (6 x 448), per 16 values the UE4M3 scale of least squared error
                             near amax / 6; blobs [gate | up | down] plus the FP32 tail {s_gate, s_up, s_down, 0}
   gguf / dense / dense.index  every other tensor: BF16 projections as Q8_0 (Q6_K with --dense-q6k where rows are whole
@@ -36,8 +37,9 @@ from arch.hy4flash import ENGRAM_LAYERS, ENGRAM_SECTION, ENGRAM_TENSOR, F8_E4M3_
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 from gguf_reader import TensorInfo  # noqa: E402
 
-TYPE_ID = {"F32": 0, "Q8_0": 8, "Q6_K": 14, "BF16": 30, "NVFP4": 40}
+TYPE_ID = {"F32": 0, "Q8_0": 8, "Q5_K": 13, "Q6_K": 14, "BF16": 30, "NVFP4": 40}
 ROLES = ("gate", "up", "down")
+KQUANTS = {"Q5_K": (S.q5_k, S.Q5K_BYTES), "Q6_K": (S.q6_k, S.Q6K_BYTES)}   # the experts' 256-value-block formats
 ENGRAM_VALUES_PER_JOB = 1 << 22
 ROWS_VALUES_PER_JOB = 1 << 22
 NVFP4_EXPERTS_PER_JOB = 4
@@ -147,8 +149,8 @@ def _expert_job(args):
             x = S._bf16_to_f32(u).reshape(rows, cols)
             if not np.isfinite(x).all():
                 return f"expert {e}: a non-finite value"
-            if variant == "Q6_K":
-                out.append(S.q6_k(x))
+            if variant in KQUANTS:
+                out.append(KQUANTS[variant][0](x))
                 continue
             gs = Q.fp4q_global(float(np.abs(x).max()))
             codes, sc = Q.fp4q_bf16(u, x, gs)
@@ -228,7 +230,7 @@ def die_on(x):
 class Plan:
     """What the pack holds, from the BF16 GGUF's tensor table alone."""
 
-    def __init__(self, model: S.SourceModel, q6k: bool, hf_dir=None, expert_variant="NVFP4"):
+    def __init__(self, model: S.SourceModel, q6k: bool, hf_dir=None, expert_variant="NVFP4", q5k_layers=()):
         self.model, self.q6k = model, q6k
         T = {n: w[1] for n, w in model.where.items()}
         exps = sorted(int(m.group(1)) for n in T if (m := re.fullmatch(r"blk\.(\d+)\.ffn_gate_inp\.weight", n)))
@@ -278,19 +280,19 @@ class Plan:
             if self.dims not in (None, dims):
                 raise S.ConvertError(f"layer {l}: the expert matrices differ in shape from layer {exps[0]}'s")
             self.dims = dims
-        self.expert_variant = expert_variant
-        if expert_variant == "Q6_K":
-            if any(cols % S.Q6K_BLOCK for _, cols in self.dims):
-                raise S.ConvertError("Q6_K experts require rows of whole 256-value blocks")
-            self.blob = sum(rows * (cols // S.Q6K_BLOCK) * S.Q6K_BYTES for rows, cols in self.dims)
-        elif expert_variant == "NVFP4":
-            self.blob = sum(rows * S.nvfp4_row_bytes(cols) for rows, cols in self.dims) + S.NVFP4_TAIL
-        else:
-            raise S.ConvertError(f"unsupported Hy4 expert variant: {expert_variant}")
-        ty = TYPE_ID[expert_variant]
-        self.expert_bytes = len(exps) * self.n_expert * self.blob
-        self.layout = [(l, ty, ty, i * self.n_expert * self.blob, self.blob)
-                       for i, l in enumerate(exps)]
+        q5k = set(q5k_layers)
+        if q5k - set(exps):
+            raise S.ConvertError(f"--experts-q5k: layers {sorted(q5k - set(exps))} have no routed experts "
+                                 f"(the model's are {exps[0]}-{exps[-1]})")
+        if q5k == set(exps):
+            expert_variant, q5k = "Q5_K", set()
+        self.expert_variant, self.q5k_layers = expert_variant, sorted(q5k)
+        self.variants = {l: "Q5_K" if l in q5k else expert_variant for l in exps}
+        self.layout, self.expert_bytes = [], 0
+        for l, v in self.variants.items():
+            blob = self.blob_bytes(v)
+            self.layout.append((l, TYPE_ID[v], TYPE_ID[v], self.expert_bytes, blob))
+            self.expert_bytes += self.n_expert * blob
         # every other tensor: name -> (how, stored type)
         self.how: dict[str, tuple[str, str]] = {}
         for n, t in T.items():
@@ -320,11 +322,21 @@ class Plan:
         return {"Q8_0": n // 32 * 34, "Q6_K": n // S.Q6K_BLOCK * S.Q6K_BYTES, "BF16": n * 2, "F32": n * 4}[ty]
 
     # -- experts
+    def blob_bytes(self, variant: str) -> int:
+        """One expert's bytes."""
+        if variant in KQUANTS:
+            if any(cols % S.Q6K_BLOCK for _, cols in self.dims):
+                raise S.ConvertError(f"{variant} experts require rows of whole 256-value blocks")
+            return sum(rows * (cols // S.Q6K_BLOCK) * KQUANTS[variant][1] for rows, cols in self.dims)
+        if variant == "NVFP4":
+            return sum(rows * S.nvfp4_row_bytes(cols) for rows, cols in self.dims) + S.NVFP4_TAIL
+        raise S.ConvertError(f"unsupported Hy4 expert variant: {variant}")
+
     def expert_jobs(self, l):
-        mats = self.mats[l]
-        # Bound queued Q6_K output to one expert per job. The worker still reads one matrix at a time.
-        step = 1 if self.expert_variant == "Q6_K" else NVFP4_EXPERTS_PER_JOB
-        return [(mats, e, min(e + step, self.n_expert), self.expert_variant) for e in range(0, self.n_expert, step)]
+        mats, variant = self.mats[l], self.variants[l]
+        # Bound queued K-quant output to one expert per job. The worker still reads one matrix at a time.
+        step = 1 if variant in KQUANTS else NVFP4_EXPERTS_PER_JOB
+        return [(mats, e, min(e + step, self.n_expert), variant) for e in range(0, self.n_expert, step)]
 
     def expert_chunks(self, pool):
         for l in self.layers:
@@ -430,8 +442,9 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         if kv.get("general.architecture") != ARCH.gguf_architecture:
             raise S.ConvertError(f"{paths[0].name} is architecture {kv.get('general.architecture')!r}, not {ARCH.gguf_architecture}")
         family = ARCH.family_name(paths[0], kv)
-        variant = "NVFP4" if a.nvfp4 else "Q6_K"
-        plan = Plan(model, q6k, hf_dir, variant)
+        from checkpoint_gemma4 import parse_layers
+        plan = Plan(model, q6k, hf_dir, "NVFP4" if a.nvfp4 else "Q6_K", parse_layers(getattr(a, "experts_q5k", None)))
+        variant = plan.expert_variant + ("-Q5_K" if plan.q5k_layers else "")
         own = {ENGRAM_TENSOR: plan.engram}
         ARCH.check(kv, own)
         hf_meta = ARCH.hf_meta(hf_dir)
@@ -513,8 +526,9 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
                 "vision": vision,
                 "quantized_from": {
                     "source": "BF16 GGUF + BF16 safetensors" if plan.checkpoint_paths else "BF16 GGUF",
-                    "expert_variant": variant,
-                    "experts": "Q6_K: BF16 gate, up and down in 256-value blocks" if variant == "Q6_K" else
+                    "expert_variant": plan.expert_variant,
+                    **({"expert_q5k_layers": plan.q5k_layers} if plan.q5k_layers else {}),
+                    "experts": f"{variant}: BF16 gate, up and down in 256-value blocks" if plan.expert_variant in KQUANTS else
                     "NVFP4: per matrix tensor scale amax / (6 x 448), per 16 values the "
                     "UE4M3 scale of least squared error among half to four times amax / 6 (as the 27B pack); blobs "
                     "[gate | up | down] and the FP32 tail {s_gate, s_up, s_down, 0}",
@@ -583,7 +597,8 @@ def verify(pack: str, first_gguf, workers: int = 16, hf_dir=None) -> bool:
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
     model = S.SourceModel(paths, frozenset())
     # Earlier native packs only supported NVFP4 and did not record an expert variant.
-    plan = Plan(model, q["dense_variant"] == "Q6_K", hf_dir, q.get("expert_variant", "NVFP4"))
+    plan = Plan(model, q["dense_variant"] == "Q6_K", hf_dir, q.get("expert_variant", "NVFP4"),
+                q.get("expert_q5k_layers", ()))
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(model.where)} tensors")
     for n in m.names():
         off, size = m.section(n)

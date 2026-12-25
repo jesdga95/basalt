@@ -230,6 +230,24 @@ class Hy4FlashBf16Test(unittest.TestCase):
                              [f"1 14 14 0 {blob}", f"2 14 14 {N_EXPERT * blob} {blob}"])
             self.assertEqual(result.read("experts"), expected_q6)
             self.assertTrue(verify_pack.verify(str(dest), str(src), 2, hf_dir=self.hf))
+        # --experts-q5k: one layer, then all of them.
+        q6, q5 = 3 * 512 * 210, 3 * 512 * 176
+        for layers, name, want in (("2", "Q6_K-Q5_K", [(1, 14, 0, q6), (2, 13, N_EXPERT * q6, q5)]),
+                                   ("1-2", "Q5_K", [(1, 13, 0, q5), (2, 13, N_EXPERT * q5, q5)])):
+            dest = self.t / f"q5k-{layers}.basalt"
+            convert.convert_bf16(self.args(gguf=[str(full)], out=str(dest), nvfp4=False, experts_q5k=layers))
+            result = ModelFile(str(dest))
+            self.assertTrue(json.loads(result.read("meta"))["name"].endswith(" " + name))
+            self.assertEqual(result.read("experts.layout").decode().splitlines()[1:],
+                             [f"{l} {t} {t} {off} {blob}" for l, t, off, blob in want])
+            got = result.read("experts")
+            if layers == "2":
+                self.assertEqual(got[:N_EXPERT * q6], bytes(expected_q6[:N_EXPERT * q6]))
+            self.assertEqual(got[-N_EXPERT * q5:], b"".join(
+                S.q5_k(bf16_to_f32(matrix[e].tobytes())) for e in range(N_EXPERT) for matrix in mats))
+            self.assertTrue(verify_pack.verify(str(dest), str(full), 2, hf_dir=self.hf))
+        with self.assertRaisesRegex(SystemExit, r"layers \[7\] have no routed experts"):
+            convert.convert_bf16(self.args(gguf=[str(full)], out=str(self.t / "no.basalt"), nvfp4=False, experts_q5k="7"))
         with self.assertRaisesRegex(S.ConvertError, "supply .*--hf-dir"):
             verify_pack.verify(str(out), str(backbone), 2)
         expected = table.read_bytes()
