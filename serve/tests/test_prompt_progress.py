@@ -327,5 +327,89 @@ class EngineLines(unittest.TestCase):
         self.assertEqual(eng.prompt_progress()["read"], 40)
 
 
+class SlotReusedDuringPrefill(unittest.TestCase):
+    """/slots publishes each request's RESUME prefix count on PP/PL before the first token."""
+
+    def test_solo_and_raw_publish_reused_before_first_token(self):
+        tok = ByteTokenizer()
+        template = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                seen = []
+
+                class PeekEngine(MockEngine):
+                    def __init__(self):
+                        super().__init__(tok, "Hi.")
+                        self._tl = threading.local()
+
+                    def prompt_progress(self):
+                        return dict(getattr(self._tl, "state", None) or {})
+
+                    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                        self._tl.state = {"cache": 3, "read": 4, "total": len(ids), "ms": 10.0}
+                        yield None
+                        seen.append(svc.slot_table()[0][0])
+                        # A later RESUME on the same request keeps the first run's reuse count.
+                        self._tl.state = {"cache": 5, "read": 5, "total": len(ids), "ms": 12.0}
+                        yield None
+                        seen.append(svc.slot_table()[0][0])
+                        yield from super().generate(ids, max_new, sampling, cancel, embeddings, session)
+
+                svc = Service(PeekEngine(), tok, template)
+                prompt = tok.encode("hello world")
+                gen = svc.run_raw(prompt, 8, {}, threading.Event()) if raw else svc.run(
+                    prompt, False, None, 8, {}, threading.Event()
+                )
+                for _ in gen:
+                    pass
+                self.assertEqual((seen[0]["state"], seen[0]["reused"]), ("prefill", 3))
+                self.assertEqual((seen[1]["state"], seen[1]["reused"]), ("prefill", 3))
+
+    def test_concurrent_slots_keep_reused_isolated(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "Hi.")
+        eng.batch = 2
+        eng._tl = threading.local()
+        eng.prompt_progress = lambda: dict(getattr(eng._tl, "state", None) or {})
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st0 = {"busy": True, "first_token": None, "started": 1.0, "prompt_tokens": 200, "generated": 0,
+               "reused": None, "slot": 0, "thread": 10}
+        st1 = {"busy": True, "first_token": None, "started": 1.0, "prompt_tokens": 100, "generated": 0,
+               "reused": None, "slot": 1, "thread": 20}
+        svc.live_reqs = {1: (st0, []), 2: (st1, [])}
+
+        def read(st, cache):
+            eng._tl.state = {"cache": cache}
+            svc._note_read_reused(st)
+
+        t0 = threading.Thread(target=read, args=(st0, 120))
+        t1 = threading.Thread(target=read, args=(st1, 25))
+        t0.start()
+        t1.start()
+        t0.join()
+        t1.join()
+        rows, _ = svc.slot_table()
+        self.assertEqual((rows[0]["reused"], rows[1]["reused"]), (120, 25))
+
+    def test_invalid_clamped_and_post_first_token_cases(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "Hi.")
+        eng._tl = threading.local()
+        eng.prompt_progress = lambda: dict(getattr(eng._tl, "state", None) or {})
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st = {"prompt_tokens": 100, "reused": None, "first_token": None}
+        for bad in (None, True, False, -1, "5"):
+            eng._tl.state = {"cache": bad}
+            svc._note_read_reused(st)
+            self.assertIsNone(st["reused"])
+        eng._tl.state = {"cache": 150}
+        svc._note_read_reused(st)
+        self.assertEqual(st["reused"], 100)
+        st_decoding = {"prompt_tokens": 100, "reused": None, "first_token": 1.0}
+        eng._tl.state = {"cache": 40}
+        svc._note_read_reused(st_decoding)
+        self.assertIsNone(st_decoding["reused"])
+
+
 if __name__ == "__main__":
     unittest.main()

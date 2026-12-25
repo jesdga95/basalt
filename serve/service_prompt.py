@@ -401,6 +401,26 @@ class ServicePrompt:
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
         return ids, self.thinking_on(kwargs, force), max_new
 
+    @staticmethod
+    def _set_reused_from_progress(s: dict, pp: dict) -> None:
+        """Record the active read's RESUME prefix count on `s` once, until DONE reports the final value."""
+        cache = pp.get("cache")
+        if s.get("reused") is None and isinstance(cache, int) and not isinstance(cache, bool) and cache >= 0:
+            s["reused"] = min(cache, int(s.get("prompt_tokens") or cache))
+
+    def _note_read_reused(self, st=None) -> None:
+        """Publish this thread's RESUME prefix count on `st` during prefill so /slots can distinguish
+        cached prefix tokens from newly read ones before the first generated token."""
+        progress = getattr(self.engine, "prompt_progress", None)
+        pp = (progress() or {}) if callable(progress) else {}
+        cache = pp.get("cache")
+        if not isinstance(cache, int) or isinstance(cache, bool) or cache < 0:
+            return
+        with self.status_lock:
+            s = self.status if st is None else st
+            if s.get("first_token") is None:
+                self._set_reused_from_progress(s, pp)
+
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
             s = self.status if st is None else st
@@ -416,8 +436,7 @@ class ServicePrompt:
                 ms = pp.get("ms")
                 s["prompt_ms"] = round(ms, 1) if isinstance(ms, (int, float)) else s.get("prompt_ms")
                 # the reused prefix as the engine's RESUME line said it, until its DONE line gives it
-                if s.get("reused") is None and isinstance(pp.get("cache"), int):
-                    s["reused"] = min(pp["cache"], int(s.get("prompt_tokens") or pp["cache"]))
+                self._set_reused_from_progress(s, pp)
             (self.rate if rate is None else rate).append((time.time(), n))   # live rate window
             for ev in evs:
                 if ev.kind == "reasoning":
