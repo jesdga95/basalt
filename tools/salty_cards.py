@@ -25,6 +25,8 @@ POSES = {"wave": ("wave", 0), "hex": ("cast", 0), "focus": ("deep", 0), "rune": 
 
 STONE, GOLD, PALE, LAVA, RED = "#12161A", "#FFB547", "#FFF1D6", "#FF6B1C", "#C23A10"
 GLOW = ((17, "#AD4519"), (28, "#913614"), (39, "#702910"), (50, "#4E1E0F"), (60, "#371910"), (71, "#231714"), (82, "#181615"))   # how far each step of it goes
+# Overcharge: he glows himself, so his ground is cold basalt and the light comes from the lightning
+COLD = ((17, "#262C35"), (28, "#21272F"), (39, "#1D2229"), (50, "#191E24"), (62, "#161A20"))
 BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
 
 
@@ -39,7 +41,7 @@ def mix(a, b, t):
 class Ground:
     def __init__(self, pose):
         self.im, self.rnd = Image.new("RGB", (W, H), rgb(STONE)), random.Random(pose)
-        self.glow()
+        self.glow(*((COLD, "#8FA3B8", .10) if pose == "overcharge" else (GLOW, GOLD, .19)))
         getattr(self, pose)()
         self.platform()
 
@@ -67,16 +69,16 @@ class Ground:
         """A pointy one, 4s + 1 wide and high, whose edges are clean steps."""
         self.shape([(x, y - 2 * s), (x + 2 * s, y - s), (x + 2 * s, y + s), (x, y + 2 * s), (x - 2 * s, y + s), (x - 2 * s, y - s)], c, t)
 
-    def glow(self):
-        """An ember glow behind him in steps with broken edges, and rays from the same place; it is gone where the figures are."""
+    def glow(self, steps, ray, much):
+        """A glow behind him in steps with broken edges, and rays from the same place; it is gone where the figures are."""
         cx, cy = SALTY[0] - 1, SALTY[1] - 23
         for y in range(H):
             for x in range(W):
                 far = math.hypot((x - cx) * (1.3 if x < cx else 1), y - cy)
                 edge = far + (BAYER[y % 4][x % 4] - 7.5) / 16 * 7
-                c = next((rgb(c) for r, c in GLOW if edge < r), rgb(STONE))
+                c = next((rgb(c) for r, c in steps if edge < r), rgb(STONE))
                 if math.floor((math.degrees(math.atan2(y - cy, x - cx)) + 367) / 15) % 2:
-                    c = mix(c, GOLD, max(0, .19 * (1 - far / 80)))
+                    c = mix(c, ray, max(0, much * (1 - far / 80)))
                 self.im.putpixel((x, y), c)
 
     def platform(self):
@@ -141,6 +143,12 @@ class Ground:
 
     def overcharge(self):
         def bolt(*points):
+            way = [(a[0] + (b[0] - a[0]) * i / 12, a[1] + (b[1] - a[1]) * i / 12) for a, b in zip(points, points[1:]) for i in range(12)]
+            for y in range(H):                       # what it lights up around it
+                for x in range(ART_LEFT, W):
+                    near = min(math.hypot(x - p, y - q) for p, q in way) + (BAYER[y % 4][x % 4] - 7.5) / 16 * 3
+                    if near < 7:
+                        self.put(x, y, "#C24D1F" if near < 3.5 else "#8F3516", .6 if near < 3.5 else .4)
             for dx, c in ((-1, GOLD), (1, GOLD), (0, PALE)):
                 for a, b in zip(points, points[1:]):
                     self.line((a[0] + dx, a[1]), (b[0] + dx, b[1]), c)
