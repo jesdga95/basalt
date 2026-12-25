@@ -141,7 +141,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.lng { min-height: 32px; padding-left: 34px; }
 .pp .mi.lng[aria-checked="true"] { color: var(--fg); }
 /* the model menu: a model a row, the rows divided; the name over its facts (context | cards | size | inputs, divided by
-   short rules), then the row's power and sleep icons at the right */
+   short rules), then the row's power and sleep icons (or an adapter label) at the right */
 .pp.mdl { width: 290px; padding: 4px 0; max-height: min(460px, calc(100 * var(--vh) - 90px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--basalt-700) transparent; }   /* past about 8 models the list scrolls */
 @media (min-width: 761px) { .pp.mdl { width: max-content; min-width: 290px; max-width: 520px; } }
 .pp .mi.md { min-height: 50px; padding-top: 8px; padding-bottom: 8px; align-items: center; gap: 10px; color: var(--fg-2); }
@@ -167,6 +167,9 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md .fx .mo { display: inline-flex; gap: 6px; align-items: center; }
 .pp .mi.md .fx .mo i { display: inline-flex; font-style: normal; }
 .pp .mi.md .fx .mo svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.pp .mi.md .ad { flex: none; display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 4px; font: 400 var(--fs-label)/1 var(--font-mono); color: var(--fg-3); background: var(--basalt-800); }
+.pp .mi.md .ad.on { color: var(--accent); }
+.pp .mi.md.sub .tx { padding-inline-start: 12px; border-inline-start: 1px solid var(--line); }
 
 /* ---------- the locked screen (lock.js): the page body is one centred panel over the Share card's terrain ---------- */
 body.locked > main, body.locked > .tail { display: none; }

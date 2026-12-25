@@ -327,7 +327,8 @@ With several configured models the hold covers the router, and wake returns to t
 ### One model: `POST /sleep` and `POST /wake` with `{"model": NAME}`
 
 Naming a model sleeps or wakes that model alone, as `--idle-sleep` does it: its VRAM is freed, its process, RAM and
-conversations stay, and its next request wakes it. There is no hold: the other models keep serving, and inference,
+conversations stay, and its next request wakes it. An adapter entry shares its base model's engine: sleeping either sleeps
+both. There is no hold: the other models keep serving, and inference,
 swaps and `/load` go on as usual. Every replica of a pooled model sleeps or wakes. The router runs it between that
 model's requests, never during a swap, an unload, a load or another sleep. The answers are those above: `200` with
 `asleep` or `awake`, `409 busy` while the model has a request running or queued (or another model is swapping or
