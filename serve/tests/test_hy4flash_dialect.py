@@ -35,6 +35,12 @@ def pack_template() -> str:
             .replace("should be no_think/high/max", "should be no_think/low/high/max"))
 
 
+def hy41_template() -> str:
+    """Hy4.1's template differs from the Hy4 fixture in the allowed list and its two error messages."""
+    return (OFFICIAL.replace("['max', 'high', 'no_think']", "['no_think', 'high']")
+            .replace("should be no_think/high/max", "should be no_think/high"))
+
+
 class HyTokenizer(ByteTokenizer):
     """One id per byte, and the dialect's tokens as specials."""
     SPECIALS = Tags(OFFICIAL_SUFFIX).all()
@@ -115,6 +121,21 @@ class Controls(unittest.TestCase):
         for level in ("low", "medium", "high"):
             self.assertEqual(self.prompt(reasoning_effort=level), self.head + "high" + self.tail + self.open, level)
         self.assertEqual(self.prompt(reasoning_effort="max"), self.head + "max" + self.tail + self.open)
+
+    def test_hy41_template_efforts(self):
+        self.svc.template = self.svc.dialect.template(hy41_template())
+        self.assertEqual(self.svc.supported_efforts(), ["high", "none"])
+        self.assertEqual(self.svc.default_effort(), "high")
+        high = self.head + "high" + self.tail + self.open
+        self.assertEqual(self.prompt(), high)
+        self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
+        # It has no `max`: a client's, an uncapped budget's and the server default's all render its highest level.
+        for body in ({"reasoning_effort": "max"}, {"reasoning_effort": "xhigh"}, {"reasoning_budget": -1}):
+            msgs, tools, kwargs = openai_to_messages({"messages": self.msgs, **body})
+            self.assertEqual(self.svc.render_prompt(msgs, tools, kwargs), high, body)
+        self.svc.reasoning_effort = "max"
+        self.assertEqual(self.prompt(**self.svc.thinking_kwargs({})), high)
+        self.assertEqual(self.svc.default_effort(), "high")
 
     def test_off_is_no_think_with_an_empty_think(self):
         self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
@@ -214,7 +235,7 @@ def calls(*items):
     return T.calls + "".join(items) + T.calls_end
 
 
-def parse(text, thinking, cuts=None, tools=None):
+def parse(text, thinking, cuts=None, tools=({"name": "ping"},)):
     """(reasoning, content, calls, streamed argument JSON per call) from feeding `text` in pieces."""
     p = Hy4Parser(T, thinking=thinking, tools=tools)
     pieces, last = [], 0
@@ -480,7 +501,8 @@ class Served(unittest.TestCase):
 
     def test_props_reports_the_caps(self):
         with urllib.request.urlopen(self.base + "/props", timeout=10) as r:
-            self.assertEqual(json.loads(r.read().decode())["chat_template_caps"], Hy4Flash.caps)
+            caps = json.loads(r.read().decode())["chat_template_caps"]
+        self.assertEqual(caps, {**Hy4Flash.caps, **self.svc.effort_caps()})
 
     def test_non_streaming_truncated_tool_call_does_not_leak(self):
         # cut off mid-call: non-streaming OpenAI and Anthropic must not return executable tool calls

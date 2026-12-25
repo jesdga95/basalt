@@ -41,7 +41,7 @@ gpu 0,1: GPU 0 is listed twice
 gpu-mode "auto": expected peer, split or tensor
 gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more
 gpu-share: gpu names one card (gpu "0"); shares need two or more
-gpu-mode split: Hy4-flash does not run it; it runs peer
+gpu-mode split: GLM-5.3-Flash does not run it; it runs peer
 gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
 gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
 gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: ...; use gpu 0
@@ -106,6 +106,13 @@ The flow is the same for every model: parse and narrow the cards; check `gpu_mod
 mode takes, is refused before the load and in `--gpu-plan`); the model states what it can divide, the shared layer deals or cuts
 it (a split cut that fits is kept; without `gpu-share`, one that does not fit moves layers onto a card with room, and a
 part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
+
+Host VMM mappings for a RAM expert tier and its direct-staging ring are scoped to the model's cards (`ExpertTierSpec::gpus`):
+the access descriptors, cumulative pin budget (`host_vmm_pin_budget`) and mapped-VRAM limit
+(`min_mapped_vram`) cover only those cards, and each allocation is tracked per card when only one model card reads it.
+An extra host-mappable card visible to the process for an offloaded encoder or drafter is not a reader, so mapping the
+arena into it would consume that card's residency for nothing. With no card list, the helpers fall back to the previous
+behavior over the active host-mappable cards.
 
 ### What a model declares
 
@@ -175,7 +182,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
 | DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
-| Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
+| Hy4-flash and Hy4.1-flash | 4 cards: experts by layer block | 2 cards | refused |
 | ERNIE-5.5-Flash | 6 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
@@ -191,7 +198,9 @@ and Inkling's `InklingModel` derive both hooks.
 Model-specific peer behaviour worth knowing when extending:
 
 - **Flash-Next** takes its prompt stage cuts over layers 2..n and splits a part into stages only while no other slot decodes; a
-  peer takes a prompt chunk's routed-only rows up to `kPeerSlowRows`. `--diag-main-card-bits` makes a stage on another card compute
+  peer computes a per-layer balanced share of a routed-only prompt chunk's experts (up to `kStreamAllMinPeer - 1` tokens, with
+  prompt-split deferral kept at `kPeerSplitDeferMax`), using hardware-derived throughput rates and measured host links (driver-only
+  link rates under `--reproducible`). `--diag-main-card-bits` makes a stage on another card compute
   the main card's bits (its cuBLAS algorithms and the main card's SM count in kernel planning) so a peer or split is comparable
   bitwise against one card.
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
@@ -199,11 +208,14 @@ Model-specific peer behaviour worth knowing when extending:
   state on its card.
 - **Muse Glimmer** split: each card runs its layers after the preceding card's CUDA event. The fp32 residual and bf16
   attention input cross in mapped page-locked memory. A final graph on the main card handles the head and any returning
-  drafter taps. A prompt chunk or picture runs each card's prompt path in turn. Its window products plan by the main card's SM count and a later card's prompt products run the
+  drafter taps. For a two-card NVFP4 text prompt, the main card can start the next chunk once the second has taken
+  the current input. A stop drains the started chunk and reports the completed rows. Other prompts and pictures run
+  each card's prompt path in turn. Window products plan by the main card's SM count and later prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
   there after the main card's own taps, in their order, so the drafts are those of one card.
+  A lone request's window verifies the drafter's tree, each card on its own layers' cells.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

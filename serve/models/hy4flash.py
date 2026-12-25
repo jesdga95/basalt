@@ -94,7 +94,8 @@ class Hy4Parser:
             self.buf = ""
             return False
         t = self.t
-        end, calls = buf.find(t.think_end), buf.find(t.calls)
+        end = buf.find(t.think_end)
+        calls = buf.find(t.calls) if self.props else -1     # no tools offered: a call is text as written
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("reasoning", buf[:end]))
@@ -119,7 +120,7 @@ class Hy4Parser:
             out.append(Event("content", buf))
             self.buf = ""
             return False
-        calls = buf.find(self.t.calls)
+        calls = buf.find(self.t.calls) if self.props else -1
         if calls >= 0:
             if calls:
                 out.append(Event("content", buf[:calls]))
@@ -314,6 +315,7 @@ class Hy4Flash(Dialect):
 
     def __init__(self, suffix: str = OFFICIAL_SUFFIX):
         self.tags = Tags(suffix)
+        self.takes_max = True
         self._tokens()
 
     def _tokens(self) -> None:
@@ -323,11 +325,11 @@ class Hy4Flash(Dialect):
         self.image_pad, self.image_start = t.image_pad, t.image_start
 
     def effort_level(self, level):
-        """The frontend's level as the template takes it: `no_think` is the thinking switch's, `max` is its own, and
-        every other level is `high`."""
+        """The frontend's level as the template takes it: `no_think` is the thinking switch's, `max` is its own where
+        it has one, and every other level is `high`."""
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
-        return "max" if level == "max" else "high"
+        return "max" if level == "max" and self.takes_max else "high"
 
     def template_kwargs(self, kwargs):
         out = dict(kwargs)
@@ -340,7 +342,13 @@ class Hy4Flash(Dialect):
     def template(self, source):
         self.tags = Tags(suffix_of(source))
         self._tokens()
-        return frontend.ChatTemplate(source)
+        template = frontend.ChatTemplate(source)
+        try:
+            template.render([{"role": "user", "content": "x"}], reasoning_effort="max")
+            self.takes_max = True
+        except frontend.TemplateRequestError:     # Hy4.1's template stops at `high`
+            self.takes_max = False
+        return template
 
     def parser(self, thinking, tools, stream_tools=True):
         return Hy4Parser(self.tags, thinking=thinking, tools=tools, stream_tools=stream_tools)

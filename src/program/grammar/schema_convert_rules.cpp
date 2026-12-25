@@ -250,7 +250,7 @@ const std::unordered_map<std::string, BuiltinRule>& primitive_rules() {
         {"boolean", {"(\"true\" | \"false\")", {}}},
         {"decimal-part", {"[0-9]{1,16}", {}}},
         {"integral-part", {"[0] | [1-9] [0-9]{0,15}", {}}},
-        {"number", {"(\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? integral-part)?", {"integral-part", "decimal-part"}}},
+        {"number", {"(\"-\"? integral-part) (\".\" decimal-part)? ([eE] [-+]? [0-9]{1,16})?", {"integral-part", "decimal-part"}}},
         {"integer", {"(\"-\"? integral-part)", {"integral-part"}}},
         {"value", {"object | array | string | number | boolean | null", {"object", "array", "string", "number", "boolean", "null"}}},
         {"object", {"\"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"", {"string", "value"}}},

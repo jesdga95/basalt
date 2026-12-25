@@ -6,6 +6,7 @@
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/models/gemma4/context_refusal.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -507,9 +508,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     kv_floor_ = req.kv_floor;
     floor_shape_ = kv_floor_shape(pack_, kv_, drafter_ != nullptr, want, (int) n_sess, gran);
     if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
-                                                            " MiB, " + std::to_string(free_b >> 20) +
-                                                            " MiB available; lower --max-context or use --kv fp8")};
+        return {model::Status::Error, core::refuse_settings(context_refusal(want, one_conv, card_spare_, free_b, kv_))};
     const uint64_t one_cells = floor_shape_.plan.conv(want);
     std::vector<model::KvFloorLaid> laid;
     if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, one_cells}}, laid); !e.empty())
@@ -542,7 +541,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tier_) {
         std::string err;
-        if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+        if (!tier_->attach(err) || !(experts_ = TierExperts::make(geo(), stage_experts() > 0, *tier_, tier_rows_, err)))
             return {model::Status::Error, "gemma4: " + err};
     }
     {
@@ -718,8 +717,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "gemma4: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
     } else if (need > free_b) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
-                std::to_string(free_b >> 20) + " MiB available; lower --max-context or use --kv fp8";
+        p.why = context_refusal(want, need, c.reserve, free_b, kv);
     } else {
         // the start's KV floor (--kv-pool full|N), held before the tier: what it holds and its refusal, the start's own call
         std::vector<model::KvFloorLaid> laid;

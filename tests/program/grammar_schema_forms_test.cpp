@@ -1,5 +1,5 @@
 // tests/program/grammar_schema_forms_test.cpp - grammar_schema_test cases: JSON-argument forms, the ERNIE and shared-block
-// tool forms, open parameters, unordered nested objects and the union/param-close exclusion.
+// tool forms, open parameters, unordered nested objects, required key order and the union/param-close exclusion.
 #include "grammar_schema_fixture.hpp"
 
 namespace grammar_schema_test {
@@ -135,6 +135,9 @@ void test_message_per_call_form() {
     head_single.multiple_calls = false;
     head_single.include_head = true;
     auto one_head = Grammar::parse(tool_call_gbnf(tools, head_single, err), err);
+    ToolGrammarOptions take;
+    take.take_head = true;
+    auto g_take = Grammar::parse(tool_call_gbnf(tools, take, err), err);
     set_tool_form(saved);
     CHECK(g && one && g_head && one_head);
     if (!g || !one || !g_head || !one_head) return;
@@ -155,6 +158,8 @@ void test_message_per_call_form() {
     CHECK(!pre(g_head, " to=commentary<msg>wait"));
     CHECK(!pre(g_head, " to=ping<msg>" + fact5));
     CHECK(ok(one_head, " to=fact<msg>" + fact5) && !pre(one_head, " to=fact<msg>" + fact5 + "<eom>"));
+    CHECK(g_take && ok(g_take, fact5) && ok(g_take, " to=fact<msg>" + fact5 + "<eom><start>to=ping<msg>" + ping));   // with its header or without
+    CHECK(g_take && !pre(g_take, " to=ping<msg>" + fact5) && !pre(g_take, " to=user<msg>hi"));
 }
 
 // A reply of messages with their recipients in front: a JSON answer is held from its message's header on, the thinking
@@ -460,6 +465,58 @@ void test_unordered_nested_objects() {
     const std::string s = "<|m|>log<|j|>{\"name\":\"log\",\"args\":";
     CHECK(sg && call_ok(sg, s + R"({"details":{"amount":3,"unit":"oz","feed_method":"bottle"},"event_type":"feed"}}<|e|>)"));
     CHECK(sg && !pre(sg, s + R"({"event_type":"feed","details")"));        // top-level still sorted
+    set_tool_form(saved);
+}
+
+// Required keys come in any order up to ToolGrammarOptions::max_permute, in a JSON arguments object and in a nested one.
+// In a fixed order the closing quote of a declared key written early is refused, and an open object lets the model go on
+// writing that key as an undeclared one.
+void test_required_key_order() {
+    const ToolForm saved = tool_form();
+    std::string err;
+    auto schema = [](int n) {   // n required strings a, b, ... and an optional integer, open to undeclared keys
+        std::string props, required;
+        for (int i = 0; i < n; ++i) {
+            const std::string key = std::string("\"") + (char) ('a' + i) + "\"";
+            props += key + R"(:{"type":"string"},)";
+            required += (i ? "," : "") + key;
+        }
+        return R"({"type":"object","properties":{)" + props + R"("opt":{"type":"integer"}},"required":[)" + required +
+               R"(],"additionalProperties":true})";
+    };
+    auto object = [](const std::string& keys) {
+        std::string o;
+        for (char k : keys) o += (o.empty() ? "{\"" : ", \"") + std::string(1, k) + "\": \"v\"";
+        return o + "}";
+    };
+    auto tool = [&](const std::string& params, const ToolGrammarOptions& opt) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"t","parameters":)" + params + "}]", opt, err), err);
+    };
+
+    ToolForm f;
+    f.call_open = "[CALL]"; f.fn_mid = "[ARGS]"; f.json_args = true;
+    set_tool_form(f);
+    const std::string head = "[CALL]t[ARGS]";
+    auto g5 = tool(schema(5), ToolGrammarOptions{});
+    CHECK(g5 && call_ok(g5, head + object("abcde")) && call_ok(g5, head + object("edcba")));
+    CHECK(g5 && call_ok(g5, head + object("cabed")) && pre(g5, head + "{\"e\":"));
+    CHECK(g5 && call_ok(g5, head + R"({"e": "v", "opt": 1, "d": "v", "x": [], "c": "v", "b": "v", "a": "v"})"));
+    CHECK(g5 && !call_ok(g5, head + object("edcb")) && !pre(g5, head + R"({"e": "v", "e")"));   // each once
+    auto g6 = tool(schema(6), ToolGrammarOptions{});
+    CHECK(g6 && call_ok(g6, head + object("fedcba")) && !call_ok(g6, head + object("fedcb")));
+    // past max_permute the declared order
+    auto g7 = tool(schema(7), ToolGrammarOptions{});
+    CHECK(g7 && call_ok(g7, head + object("abcdefg")) && !pre(g7, head + "{\"g\":"));
+    ToolGrammarOptions one;
+    one.max_permute = 1;
+    auto g1 = tool(schema(2), one);
+    CHECK(g1 && call_ok(g1, head + object("ab")) && !pre(g1, head + "{\"b\":"));
+
+    set_test_tool_form();
+    auto gn = tool(R"({"type":"object","properties":{"o":)" + schema(5) + R"(},"required":["o"]})", ToolGrammarOptions{});
+    const std::string nhead = "<tool_call>\n<function=t>\n<parameter=o>\n";
+    const std::string tail = "\n</parameter>\n</function>\n</tool_call>";
+    CHECK(gn && call_ok(gn, nhead + object("edcba") + tail) && !call_ok(gn, nhead + object("edcb") + tail));
     set_tool_form(saved);
 }
 
@@ -780,6 +837,87 @@ void test_mixed_union_and_param_close_exclusion() {
         const char* max_neg25 = R"({"type":"integer","maximum":-25})";
         for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
         for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
+    }
+
+    // A property that merges the object it sits in expands without end and is refused, with one error for all of them.
+    // The same allOf may be open twice while a $ref gets its name.
+    {
+        auto merging = [](const std::string& ref) {
+            const std::string all = R"({"allOf":[{"$ref":")" + ref + R"("},{"type":"object","properties":{"z":{"type":"integer"}}}]})";
+            return R"({"type":"object","properties":{"x":)" + all + R"(,"y":)" + all + "}}";
+        };
+        auto refused = [&](const std::string& schema) {
+            err.clear();
+            const std::string cyclic = "Cyclic $ref in allOf";
+            return json_schema_to_gbnf(schema, err).empty() && err.find(cyclic) != std::string::npos &&
+                   err.find(cyclic) == err.rfind(cyclic);
+        };
+        CHECK(refused(R"({"$ref":"#/$defs/n","$defs":{"n":)" + merging("#/$defs/n") + "}}"));
+        CHECK(refused(merging("#")));
+        auto twice = build(R"({"allOf":[{"$ref":"#/$defs/d"},{"type":"object","properties":{"q":{"type":"integer"}}}],"$defs":{"d":{
+            "type":"object","properties":{"x":{"allOf":[{"type":"object","properties":{"k":{"$ref":"#/$defs/d"}}},
+                                                        {"type":"object","properties":{"z":{"type":"integer"}}}]}}}}})");
+        CHECK(twice && ok(twice, R"({"x":{"k":{"x":{"k":{},"z":1}},"z":2},"q":1})") && !pre(twice, R"({"x":{"k":{"x":{"k":1)"));
+    }
+
+    // A property whose rule name equals a built-in one after sanitizing leaves the built-in rule in place.
+    {
+        const char* optional_text = R"({"anyOf":[{"type":"string"},{"type":"null"}]})";
+        auto two = [&](const std::string& name, const std::string& second) {
+            return build(R"({"type":"object","properties":{")" + name + "\":" + optional_text + R"(,"b":)" + second +
+                         R"(},"required":[")" + name + R"(","b"]})");
+        };
+        auto d = two("date_time", R"({"type":"string","format":"date-time"})");
+        CHECK(d && ok(d, R"({"date_time":"x","b":"2026-01-02T03:04:05Z"})") && !pre(d, R"({"date_time":"x","b":"")"));
+        auto n = two("decimal_part", R"({"type":"number"})");
+        CHECK(n && ok(n, R"({"decimal_part":"x","b":1.5})") && !pre(n, R"({"decimal_part":"x","b":1.")"));
+        auto i = two("integral_part", R"({"type":"integer"})");
+        CHECK(i && ok(i, R"({"integral_part":"x","b":15})") && !pre(i, R"({"integral_part":"x","b":")"));
+    }
+
+    // json_schema + tools uses tool_form().trigger_pattern when set, leaving drafts before <|message|> untriggered.
+    {
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "<atem:function_calls>\n";
+        tf.call_close = "</atem:function_calls>";
+        tf.fn_open = "<atem:invoke name=\"";
+        tf.fn_mid = "\">\n";
+        tf.fn_close = "</atem:invoke>\n";
+        tf.param_open = "<atem:parameter name=\"";
+        tf.param_mid_text = tf.param_mid_value = "\">";
+        tf.param_close = "</atem:parameter>\n";
+        tf.text_end = "</atem:parameter>";
+        tf.trigger = "<atem:function_calls>";
+        tf.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
+        tf.call_head = " to=";
+        tf.call_join = "<|eom|><|start|>assistant to=";
+        tf.call_join_end = "<|message|>";
+        ReplyForm rf;
+        rf.answer_header = " to=user<|message|>";
+        set_tool_form(tf);
+        set_reply_form(rf);
+        err.clear();
+        const char* req =
+            R"({"kind":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]},"tools":[{"type":"function","function":{"name":"fact"}}]})";
+        auto r = grammar_from_request(req, err);
+        CHECK(r.grammar && err.empty() && r.triggers.words.size() == 1 && r.triggers.words[0] == " to=user<|message|>" &&
+              r.triggers.patterns.size() == 1 && r.triggers.patterns[0] == tf.trigger_pattern && r.triggers.once);
+        if (r.grammar) {
+            GrammarState draft(r.grammar, r.triggers);
+            CHECK(draft.accept(" to=self<|message|>plan <atem:function_calls>\n<atem:invoke name=\"bogus\">\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant") &&
+                  !draft.active());
+            CHECK(draft.accept(" to=user<|message|>") && draft.active());
+            CHECK(draft.accept(R"({"ok":true})") && draft.accepting());
+            GrammarState real(r.grammar, r.triggers);
+            CHECK(real.accept(" to=fact<|message|>\n") && !real.active());
+            CHECK(real.accept("<atem:function_calls>\n") && real.active());
+            CHECK(!real.allows("<atem:invoke name=\"bogus\">\n"));
+            CHECK(real.accept("<atem:invoke name=\"fact\">\n</atem:invoke>\n</atem:function_calls>") && real.accepting());
+        }
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
     }
 }
 }  // namespace grammar_schema_test

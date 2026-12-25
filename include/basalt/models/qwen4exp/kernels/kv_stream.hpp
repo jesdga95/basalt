@@ -18,8 +18,9 @@
 // updating the slot as well when the block is resident so resident slots never go stale. Page-aligned prompt appends
 // under `kv_mode == 1` write the staging pool and resident slots, then publish the new pages to the host copy via
 // `kv_save_to_host` on the history copy stream (complete before `Prefill::run` returns or invokes chunk callbacks).
-// Any path that overwrites `host` without updating mapped resident slots (snapshot restore, slot copy, prompt-split
-// state copy) must reset the residency map before the next prompt read so `kv_stage_selected` D2D reads stay coherent.
+// Any path that overwrites `host` (or the disk blocks of kv_disk.hpp) without updating mapped resident slots (snapshot
+// restore, slot copy, prompt-split state copy) must reset the residency map before the next prompt read so the D2D
+// reads of `kv_stage_selected` and `kv_disk_select_blocks` stay coherent.
 //
 // A RING (the MTP drafter, which only ever reads its last `window` cells) uses the same host copy with a static
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
@@ -29,6 +30,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace basalt::kernels {
 
@@ -45,7 +47,7 @@ struct KvHostPools {
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q80 = nullptr;     ///< k8v5 mode (kv_k8v5.hpp): block_q8_0_kv K + block_q5_1_kv V
     uint8_t* v_q51 = nullptr;
-    int64_t ring_blocks = 0;      ///< > 0 when host K/V arrays wrap as a circular ring (disk-backed INT8)
+    int64_t ring_blocks = 0;      ///< > 0 when host K/V arrays wrap as a circular ring (disk-backed INT8 or FP16)
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_q80 != nullptr; }
 };
 
@@ -82,7 +84,8 @@ inline int64_t kv_stream_window_blocks(const QsaShapes& s, int64_t rows) {
 }
 
 /// Every block evicted: page table all -1, slots free, counters zero.
-void kv_stream_reset(const KvStreamMap& m, void* stream);
+/// Pass err to return a launch failure to the caller. Other callers treat a launch error as fatal.
+bool kv_stream_reset(const KvStreamMap& m, void* stream, std::string* err = nullptr);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call

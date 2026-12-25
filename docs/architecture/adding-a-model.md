@@ -102,9 +102,14 @@ floor is held already, and `--kv-pool full|N` changes nothing.
 
 `src/models/registry_table.cpp` is the one list of every supported model, and `src/program/model_registry.cpp` matches a pack against it and reads its quant. The pack's display name is read nowhere. The table sits under `src/models/` because shared code may not name a model; it is data only and lists every model whether or not the build has it, so a build of one model reads another's pack the same way. A new model needs:
 
-- A line in the table: the model's name as community rows write it, its architecture (`general.architecture`, and a second spelling when a converted pack keeps the source file's), the key prefix of its `gguf_kv`, and the shape fingerprint (layer count, width and routed expert count, `0` for none), taken from the release as its adapter and loader check it. Two models of one architecture differ by shape. A pack that matches no line is "Unknown": nothing is guessed.
-- The KV format a community row passes when the model does not take int8, in the same line, if any.
-- Nothing for the quant. It is read from the pack's tensor formats: the routed experts' gate/up type with the most bytes in `experts.layout`, else the quantized dense type with the most bytes. A new tensor type needs its label in `format_label` only when its ggml name is not how the format is written.
+- A line in the table with the community name, architecture (`general.architecture` and an optional second spelling),
+  `gguf_kv` prefix and shape fingerprint (layer count, width and routed expert count, `0` for none).
+  Use the dimensions the adapter and loader check. A pack that matches no line is "Unknown".
+- If releases share those dimensions, put the more specific entry first and give it an additional
+  integer dimension from the pack's `hf_config`. Hy4.1-flash uses the logit correction rank.
+  Test both the specific entry and the fallback with the same backbone shape.
+- The KV format a community row passes when the model does not take int8 or marks it experimental, in the same line, if any.
+- Nothing for the quant. It is read from the pack's tensor formats: the routed experts' gate/up type with the most bytes in `experts.layout`, else the quantized dense type with the most bytes. A converter that mixes expert types by layer records the main one in `meta.quantized_from.expert_variant`, and the label names them all (`Q6_K-Q5_K`). A new tensor type needs its label in `format_label` only when its ggml name is not how the format is written.
 - A test entry in `tests/program/model_registry_test.cpp` (the shape, and a case for any new quant rule).
 - The name in `MODELS` of `tools/check_benchmarks.py` and in [models.json](../models/models.json); `tools/test_model_registry.py` and `tools/test_model_metadata.py` fail when either differs from the table.
 
@@ -127,10 +132,12 @@ Check a real pack with `model_registry_test PACK`, which prints the model and qu
   total by it: `loaded 76.8GiB 30.1s  cuda0=12.5GiB ram=64.3GiB`), then calls the model's `attach`: what needs the bytes landed (packed forms,
   checks, timing a peer's cards) and the sessions, when nothing was sized after them. A model makes its sessions in
   `plan` instead when a cache or tier sizes itself from the memory they leave. `core/ram_load` allocates and pins the RAM tier:
-  `plan` allocates it, the pass gives it its pages as it reads into it, and it is pinned once its reads have landed (in
-  `attach`, or as a step of the plan, `LoadPlan::after_reads`, when the pass copies from it), so a start holds no RAM before
-  its bytes arrive; a tier sized before that pin leaves the VRAM the pin maps on its card free (`pin_mapping_bytes`);
-  a peer's prompt stages take the shared `core::PromptStage` and its start lines (`basalt/core/prompt_stage.hpp`).
+  `plan` allocates it and reads populate its pages. Host file ranges that share a `LoadItem::ready` callback run it once
+  on the worker that finishes their last piece. The expert tier uses one group per layer so registration can overlap the
+  remaining reads. A tier with a shared registration budget or under CMA pressure waits for the whole pass. Other consumers
+  can pin in `attach` or in `LoadPlan::after_reads` before copies from RAM. Sizing must leave room for the mapping on the
+  card (`pin_mapping_bytes`). A peer's prompt stages take the shared `core::PromptStage` and its start lines
+  (`basalt/core/prompt_stage.hpp`).
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
 - Several GPUs: `ModelAdapter::gpu_modes()` states the most cards each `gpu-mode` takes (0: not run; the shared code refuses it
   before the load, listing the modes the model runs). A mode is a hook class the loaded model derives from, like batching:

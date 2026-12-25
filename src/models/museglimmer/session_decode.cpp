@@ -6,6 +6,7 @@ namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
+    keep_before(r.pos);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
@@ -18,7 +19,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
+        const int64_t left = std::min<int64_t>(r.output_remaining, m_.context() - r.pos);
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0))
+            return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
@@ -41,13 +44,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
 // leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
-// out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold no tree: they verify
-// the path.
+// out: the kept path is shorter, never wrong. On a split every card gets the key tables with the window's rows
+// (split_window) and runs the same attention over its own layers' cells, so a row's bits are still those of its path's
+// window; the kept path's cells then move on each card, on that card's stream. The later cards' taps come back with the
+// rows as in any window (split_head_body), so the tap sums, the logits and the draws stay on the main card.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -99,13 +104,23 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
-        tc.n = g_.n_layers;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
-        }
         tc.w0 = r.pos;
-        tree_compact(tc, stream_);
+        // each card moves its own layers' cells, on its own stream: the main card's on the session's, a later card's
+        // ([split]) after its window's graph, and done before the call returns, so the later cards are idle between the
+        // windows as they are after a path window (kv_back, a prompt chunk and the next window count on it)
+        for (int card = 0; card < m_.cut().cards(); ++card) {
+            const core::OnDevice on(m_.device_of(card));
+            tc.n = 0;
+            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l, ++tc.n) {
+                tc.c[tc.n] = caches_[(size_t) l];
+                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            }
+            tree_compact(tc, card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
+        }
+        if (m_.cut().split() && !split_sync()) {
+            res = {model::Status::Error, "museglimmer: a card's stream failed"};
+            return true;
+        }
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
@@ -128,6 +143,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    keep_before(0);
     if (stale_) {
         err = stale().message;
         return false;
@@ -140,7 +156,14 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
-    key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
+    stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
+    if (adapted_) key.push_back(1);
+    if (m_.kv_host_vmm()) {
+        for (int i = 0; i < v.n; ++i) {
+            key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
+            key.push_back((uint64_t) host_stage_bucket(v.reqs[i].pos + v.reqs[i].n_tokens, m_.context()));
+        }
+    }
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
         for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
@@ -150,10 +173,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    mirrored_ = 0;
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
+    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
+    else body(v.w.rows, v.w.rows, sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
@@ -231,9 +255,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     return {};
 }
 
-// the KV format and the weights' placement (a community row reads both): every weight on the card
+// the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
-    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) + " host_weight_bytes=0 host_embedding_bytes=0 " +
+    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+           " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.host_embedding_bytes()) + " " +
            program::spill_words({});
 }
 
@@ -262,6 +287,7 @@ model::Result Session::copy_logits(int row, float* out) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    keep_before(n);
     hist_.assign(tokens, tokens + n);
     return {};
 }

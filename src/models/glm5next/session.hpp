@@ -75,6 +75,9 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     /// Where each routed expert lives now, for that command's expert-map line.
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    /// The INFO line's words: the expert tiers' sizes, the cache format and the experts only the file holds. The
+    /// drafter's tier counts here, unlike in `expert_counts`: a draft reads its experts from the file too.
+    std::string info_words() const override;
     /// A conversation's state that is not indexed by position - the KDA recurrent state and conv windows, the indexer's
     /// pending window - for checkpoints and parked conversations; the positional part (latents, pooled keys) goes
     /// through the cells below.
@@ -82,6 +85,9 @@ public:
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int64_t disk_row_cells() const override;
@@ -107,6 +113,7 @@ private:
     CacheDims dims_;
     GlmCaches caches_;
     uint64_t context_ = 0;
+    int64_t cells_valid_ = 0;
     int n_seq_ = 0;
     int n_vocab_ = 0;
     float* logits_ = nullptr;

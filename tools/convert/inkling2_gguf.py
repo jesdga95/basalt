@@ -376,10 +376,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    try:
-        paths = source_paths(a.gguf)
-    except S.ConvertError as e:
-        die(str(e))
+    paths = source_paths(a.gguf)
 
     shards = [GGUFFile(p) for p in paths]
     src_kv = shards[0].metadata

@@ -3,6 +3,8 @@
 Tencent's Hy4-flash (`tencent/Hy4-flash`). Runs with the same command as any model: `basalt serve PACK`. What it supports next
 to the others: [models](index.md). Rounding and quality: [precision](../precision/hy4-flash.md).
 
+Hy4.1-flash runs on the same architecture: [guide](hy41-flash.md).
+
 ## Pack
 
 The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
@@ -41,8 +43,10 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 - **Attention:** MLA over one shared latent. A position's cache row is 576 values (the normed 512-value latent and 64 roped
   values); attention has a learnable sink and a sigmoid output gate. 12 sparse layers (0, 1, 5, 9, ..., 41; 32 heads) keep
   every position's row, and an indexer picks the 2,048 positions each row attends: it pools one key per 4 positions and keeps
-  the best 511 groups plus the current one. Up to 2,048 positions it keeps them all. 30 sliding-window layers (64 heads) attend
-  the last 512 positions.
+  the best 511 groups plus the current one. Up to 2,048 positions it keeps them all. Beyond that point, a small difference
+  in scores can change which four positions make the cutoff. Verification windows of up to eight rows score each row
+  in the same FP32 accumulation order as single-token decoding. The 30 sliding-window layers (64 heads) attend the last
+  512 positions.
 - **MoE:** layer 0 is a dense FFN; layers 1 to 41 have 512 routed experts (top 16) and one shared expert. The routed experts
   run in a 1,536-wide latent: the layer projects its input down to it and the experts' sum back up, so an expert's three
   matrices are 1,536 x 1,536.
@@ -75,14 +79,17 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Context:** `--max-context` from 1,024 up to 1,048,576, default 8,192. The 12 sparse layers keep a row of every position;
   the window layers' rings do not grow.
-- **Cache precision:** `--kv fp16` (default) keeps the rows in fp16; `--kv fp8` stores vLLM's 656-byte FP8 row
-  ([precision](../precision/hy4-flash.md#attention-caches)); `--kv f32` keeps the sparse layers' rows in fp32, twice `fp16`'s.
+- **Cache precision** defaults to `--kv fp16`. Choose `--kv fp8` or the experimental `--kv int8` and `--kv nvfp4`
+  to compress the sparse rows. The window rings and pooled keys stay in FP16. See the
+  [layouts](../precision/hy4-flash.md#attention-caches) and [Hy4.1 quality results](../precision/hy41-flash.md#cache-precision).
   With the pooled indexer keys, a position takes:
 
   | | Per position | 128K | 256K | 1M |
   | --- | ---: | ---: | ---: | ---: |
   | `--kv fp16` | 14.6 KB | 1.8 GiB | 3.6 GiB | 14.3 GiB |
   | `--kv fp8` | 8.6 KB | 1.1 GiB | 2.1 GiB | 8.4 GiB |
+  | `--kv int8` | 9.2 KB | 1.1 GiB | 2.3 GiB | 9.0 GiB |
+  | `--kv nvfp4` | 5.8 KB | 0.7 GiB | 1.4 GiB | 5.6 GiB |
 
 - **KV pool:** every conversation backs its caches, and its slot's rings and logits, from each card's KV pool as it grows
   ([continuous batching](../architecture/continuous.md)). The pool holds one conversation of the whole `--max-context`; the
@@ -126,15 +133,15 @@ refused with the modes it runs.
 On when the pack has the DFly2 drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance, and the
 draft policy picks the window by expected tokens per millisecond, as for DeepSeek
 (`include/basalt/spec/draft_policy.hpp`). The heads run one draft at a time, each draft's chance before its pass over the
-vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 6: the last accepted
-token plus the whole block); `--spec 0` turns it off.
+vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 8; 6, the last
+accepted token plus the whole block, with `--suffix-draft 0`); `--spec 0` turns it off.
 
 The drafter is five dense MLA layers that read target layers 25, 29, 33, 37 and 41: each attends the positions that target layer's
 indexer selected, in that layer's cache, so its cost does not grow with the context. It keeps no cache of its own, and
 the target checks every draft: output is plain decoding's ([precision](../precision/hy4-flash.md#drafting)). Its projections
 are rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0. Its drafts pick from the
 target's own Q8_0 head through a 2-bit copy of every row (116 MB): the rows near the copy's best are scored exactly, as the
-target scores them. It works with either `--kv`. The start line:
+target scores them. DFly can read FP16, FP8, INT8 and NVFP4 sparse rows. The start line:
 
 ```
 basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the GPU (Q8_0 and Q4_0 projections)
@@ -163,12 +170,14 @@ positions are masked.
 - **Template:** the pack's own Jinja template. Its special tokens carry a suffix (`:opensource` in Tencent's release, another in
   AngelSlim's), which the server reads from the template, so the stop token, thinking tags, tool tags and image tokens follow the
   pack. Token text inside a message stays text.
-- **Thinking:** `reasoning_effort` `none` renders `no_think` (an empty `<think></think>`); `low`, `medium` and `high` render
-  `high`; `max` renders `max`; a number is refused. `chat_template_kwargs.preserve_reasoning` is the template's
+- **Thinking** with `reasoning_effort` set to `none` renders `no_think` (an empty `<think></think>`). The levels
+  `low`, `medium` and `high` render `high`. `max` renders `max`, or `high` on [Hy4.1-flash](hy41-flash.md#chat), whose
+  template has no `max`. Both refuse numbers. `chat_template_kwargs.preserve_reasoning` is the template's
   `preserved_thinking`. A thinking budget closes the thinking with `</think>`.
 - **Tools:** the model writes
   `<tool_calls><tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call></tool_calls>`. Each value is read by the
   request's schema for that parameter (text where a string is allowed, JSON otherwise); several calls per turn are supported.
+  When the request offers no tools, a call stays in the thinking or answer as text.
 - **Sampling:** the pack's defaults are temperature 0.9, top_p 1.0 and no top_k; a request's fields win.
 
 ## Lossy flags

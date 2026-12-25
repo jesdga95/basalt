@@ -247,6 +247,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         if (!filled) basalt::platform::mark_shared_region_filled(a->mapping_base, arena_hash, fill_id);
     }
     arena_ = a;
+    layout_ = lay;
     base_ = a->data();
     pinned_bytes_ = a->registered_bytes;
     // device aliases of the mapped registration, for the PCIe share of the misses
@@ -266,7 +267,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     }
     blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
-    reads_ = 0;
+    reads_.store(0, std::memory_order_relaxed);
     note_ = filled ? a->note + "; filled by another engine, nothing read" : a->note;
     gib_per_s_ = arena_s > 0 ? (double) want / 1073741824.0 / arena_s : 0.0;
     return true;
@@ -285,37 +286,33 @@ void ArenaExpertSource::close() {
 
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
-    map_.prefetch(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
+    map_.prefetch(layout_.blob_offset(layer, expert), layout_.blob_size(layer, expert));
 }
 
 // Only the pages wholly inside the blob: a page shared with a neighbour the CPU may still read stays (see
 // MappedFile::release).
 uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
-    return map_.release(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
+    return map_.release(layout_.blob_offset(layer, expert), layout_.blob_size(layer, expert));
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
-    return lay.blob_offset(layer, expert) + lay.blob_size(layer, expert) <= pinned_bytes_;
+    return layout_.blob_offset(layer, expert) + layout_.blob_size(layer, expert) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
-    if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
+    if (slice_bytes_ == 0) return dev_slice_[0] + layout_.blob_offset(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (lay.blob_offset(layer, expert) - lay.layer_offset(layer));
+    return dev_slice_[(size_t) layer] + (layout_.blob_offset(layer, expert) - layout_.layer_offset(layer));
 }
 
 const uint8_t* ArenaExpertSource::resident_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_ || layer * n_expert_ + expert >= blobs_)
         return nullptr;
-    return base_ + basalt::kernels::cpu::expert_layout().blob_offset(layer, expert);
+    return base_ + layout_.blob_offset(layer, expert);
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
@@ -323,10 +320,10 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
-    ++reads_;
+    reads_.fetch_add(1, std::memory_order_relaxed);
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
-    return base_ + basalt::kernels::cpu::expert_layout().blob_offset(layer, expert);
+    return base_ + layout_.blob_offset(layer, expert);
 }
 
 }  // namespace basalt::core

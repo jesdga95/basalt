@@ -466,6 +466,18 @@ class Inkling2GgufTest(unittest.TestCase):
                             self.assertEqual(got_dn, dn[e * dn_eb:(e + 1) * dn_eb])
                             np.testing.assert_allclose(got_tail, [1.0, 1.0, s_dn, 0.0], rtol=0, atol=0)
 
+    def test_ud_nvfp4_down_refused(self):
+        """An NVFP4 down beside a gate/up type outside `STORED_MIXED_GU_TYPES` (IQ1_M here) is refused."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny-ud-nvfp4.gguf", td / "tiny-ud-nvfp4.basalt"
+            _write_synthetic_inkling2_gguf(src, "UD", ud_gate_up="IQ1_M", ud_down="NVFP4")
+            r = self._run_convert(src, out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("layer 0: scaled experts gate_up IQ1_M / down NVFP4 are not types the engine runs",
+                          r.stderr + r.stdout)
+            self.assertFalse(out.exists())
+
     def test_ud_scale_shape_refused(self):
         """A `.scale` that is not one FP32 per expert is refused, naming the tensor."""
         with tempfile.TemporaryDirectory() as d:

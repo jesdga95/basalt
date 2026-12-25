@@ -61,6 +61,22 @@ class LiveRate(unittest.TestCase):
                 self.svc._progress(0, st=st)
             self.assertIn(want, out.getvalue())
 
+    def test_waiting_slot_does_not_print_the_readers_progress(self):
+        eng = self.svc.engine = ProcessEngine.__new__(ProcessEngine)
+        eng.batch = 2
+        eng._start_read()
+        eng._note_live("PL 1600 3838 3900 410.3")
+        st = {"started": time.time() - 10, "first_token": None, "prompt_tokens": 3838}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            waiter = threading.Thread(target=self.svc._progress, args=(0,), kwargs={"st": dict(st, slot=1)})
+            waiter.start()
+            waiter.join()
+            self.svc._progress(0, st=dict(st, slot=0))
+        waiting, reading = out.getvalue().splitlines()
+        self.assertIn("s2 read  pp=3838 ", waiting)
+        self.assertNotIn("t/s", waiting)
+        self.assertIn("s1 read  pp=1600/3838 410t/s ", reading)
+
     def test_done_line_formats(self):
         from serve.service_core import done_line, request_timings
         last = {"prompt_ms": 1200.0, "decode_ms": 8560.0, "generated": 412, "reused": 3700,
@@ -230,6 +246,7 @@ class LiveRate(unittest.TestCase):
         self.svc.status.update(first_token=time.time(), generated=1)
         self.assertEqual(self.svc._prefill_tok_s_mean(), 0.0)
         self.assertEqual(list(gen), [])
+        self.assertEqual((engine.progress, engine.prefill_tok_s_mean), (None, None))
         timings = request_timings(12000, 1, engine.last)
         self.assertEqual(timings["prompt_per_second"], 1000.0)
         engine.lines.put("PP 8000 12000")
@@ -406,6 +423,7 @@ class WebApp(unittest.TestCase):
                            ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
                            ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-card-wave.webp", "image/webp"),
+                           ("/web/buddy.css", "text/css"), ("/web/buddy-art.js", "javascript"), ("/web/salty-pixel.webp", "image/webp"),
                            ("/fonts/geist-latin-wght.woff2", "font/woff2"),
                            ("/fonts/geist-mono-latin-wght.woff2", "font/woff2")):
             with self.subTest(path=path):

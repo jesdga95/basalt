@@ -2,9 +2,11 @@
 // the KV pool does not offer the slot while that request holds its prompt, under its own handle or a new one after a
 // wait for room, and a PFREE of another prompt or of none leaves it waiting. Once the server frees the request's
 // prompt (the client left), the part read is an idle conversation the pool and the idle expiry may take, even when
-// newer prompts had pushed that prompt out.
+// newer prompts had pushed that prompt out. A request the pool cannot back beside a read that gave way takes the cells
+// that read has not reached, then the read's own; it is refused only when the pool cannot hold it alone.
 #include "session_runtime.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -120,9 +122,132 @@ void test_released_when_its_prompt_was_pushed_out() {
     CHECK(h.offered() == (std::vector<int>{1, 2}));
 }
 
+/// A pool of `room` positions; each session backs its cells from it.
+struct FakePool {
+    int64_t room = 0;
+    std::vector<int64_t> backed;
+    int64_t used_beside(int b) const {
+        int64_t n = 0;
+        for (int i = 0; i < (int) backed.size(); ++i) n += i == b ? 0 : backed[(size_t) i];
+        return n;
+    }
+};
+
+struct PoolSession final : basalt::model::ModelSession {
+    FakePool& pool;
+    int slot;
+    PoolSession(FakePool& p, int b) : pool(p), slot(b) {}
+    basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
+    basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
+    basalt::model::Result kv_back(int64_t positions) override {
+        int64_t& mine = pool.backed[(size_t) slot];
+        if (pool.used_beside(slot) + positions > pool.room) return {basalt::model::Status::Refused, "no room"};
+        mine = std::max(mine, positions);
+        return {};
+    }
+    void kv_trim(int64_t positions) override {
+        pool.backed[(size_t) slot] = std::min(pool.backed[(size_t) slot], positions);
+    }
+    int kv_fits_after(int64_t positions, const basalt::model::ModelSession& freed) override {
+        const int64_t gone = pool.backed[(size_t) static_cast<const PoolSession&>(freed).slot];
+        return pool.used_beside(slot) - gone + positions <= pool.room;
+    }
+    std::string kv_pool_line() const override { return "slot backs " + std::to_string(pool.backed[(size_t) slot]); }
+};
+
+/// Slot 1 holds a read of `total` tokens that gave way at `read`, its whole prompt backed; a request asks for slot 0.
+struct PoolHarness {
+    basalt::program::CommonOptions opts;
+    basalt::core::ModelFile model_file;
+    std::string err;
+    FakePool pool;
+    basalt::model::Started started;
+    std::unique_ptr<SessionRuntime> rt;
+
+    PoolHarness(int64_t room, int64_t read, int64_t total) {
+        opts.batch = 3;
+        opts.max_context = 1000;
+        opts.conversation_cache_mib = 0;
+        opts.conversation_cache_slots = 0;
+        opts.conversation_cache_min_tokens = 100000;   // a conversation that leaves VRAM is dropped: no cells to copy here
+        pool.room = room;
+        pool.backed = {0, total, 0};
+        started.model = std::make_unique<FakeModel>();
+        for (int b = 0; b < 3; ++b) started.sessions.push_back(std::make_unique<PoolSession>(pool, b));
+        rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
+        rt->bs.resize(3);
+        gave_way(1, read, total);
+    }
+
+    void gave_way(int b, int64_t read, int64_t total) {
+        Runtime::BSlot& sl = rt->bs[(size_t) b];
+        sl.cached = sl.partial = sl.partial_from0 = true;
+        sl.ids.assign((size_t) read, b);
+        sl.partial_prompt.assign((size_t) total, b);
+        sl.partial_owner = rt->hold_prompt({sl.partial_prompt, false});
+        pool.backed[(size_t) b] = total;
+    }
+
+    bool admit(int b, int64_t positions) { return rt->pool_admit(b, positions).ok(); }
+};
+
+void test_a_request_takes_the_cells_a_read_has_not_reached() {
+    PoolHarness h(/*room=*/500, /*read=*/200, /*total=*/470);
+    CHECK(h.admit(0, 230));
+    CHECK(h.rt->bs[1].partial && h.rt->bs[1].cached);   // the read waits on, its part in VRAM
+    CHECK(h.pool.backed[1] == 200);
+    CHECK(h.pool.backed[0] == 230);
+}
+
+void test_a_read_keeps_its_cells_while_the_pool_has_room() {
+    PoolHarness h(/*room=*/800, /*read=*/200, /*total=*/470);
+    CHECK(h.admit(0, 230));
+    CHECK(h.rt->bs[1].partial);
+    CHECK(h.pool.backed[1] == 470);
+}
+
+void test_a_part_read_leaves_when_nothing_runs() {
+    PoolHarness h(/*room=*/500, /*read=*/400, /*total=*/470);
+    CHECK(h.admit(0, 230));
+    CHECK(!h.rt->bs[1].partial && !h.rt->bs[1].cached);
+    CHECK(h.pool.backed[1] == 0);
+}
+
+void test_a_part_read_stays_while_a_slot_runs() {
+    PoolHarness h(/*room=*/500, /*read=*/200, /*total=*/400);
+    h.rt->bs[2].active = true;
+    h.rt->bs[2].p = 100;
+    h.pool.backed[2] = 100;
+    CHECK(!h.admit(0, 230));   // it waits: slot 2's end gives room back
+    CHECK(h.rt->bs[1].partial && h.rt->bs[1].cached);
+    CHECK(h.pool.backed[1] == 200);
+}
+
+void test_two_reads_that_gave_way_do_not_block_each_other() {
+    PoolHarness h(/*room=*/500, /*read=*/300, /*total=*/470);
+    h.pool.backed[1] = 300;
+    h.gave_way(0, 200, 220);
+    h.pool.backed[0] = 200;
+    CHECK(h.admit(1, 470));   // the longer read goes on: the other's part leaves
+    CHECK(h.rt->bs[1].partial);                // its own part is still its own
+    CHECK(!h.rt->bs[0].cached);
+}
+
+void test_a_prompt_over_the_pool_is_refused() {
+    PoolHarness h(/*room=*/500, /*read=*/200, /*total=*/470);
+    CHECK(!h.admit(0, 600));
+    CHECK(h.pool.backed[0] == 0);
+}
+
 }  // namespace
 
 int main() {
+    test_a_request_takes_the_cells_a_read_has_not_reached();
+    test_a_read_keeps_its_cells_while_the_pool_has_room();
+    test_a_part_read_leaves_when_nothing_runs();
+    test_a_part_read_stays_while_a_slot_runs();
+    test_two_reads_that_gave_way_do_not_block_each_other();
+    test_a_prompt_over_the_pool_is_refused();
     test_released_when_its_request_leaves();
     test_kept_while_its_request_holds_the_prompt();
     test_released_when_its_prompt_was_pushed_out();

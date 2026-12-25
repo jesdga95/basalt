@@ -2,6 +2,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_source.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
@@ -392,8 +395,11 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    const cudaError_t me = zero_stream ? cudaMemsetAsync(base_, 0, (size_t) want, (cudaStream_t) zero_stream)
-                                       : cudaMemset(base_, 0, (size_t) want);
+    // cudaMemset on device memory returns before it has run, and a fill on a non-blocking stream is not ordered after
+    // it: without `zero_stream` the zeroing is waited for, so it cannot land on a slot that was just filled.
+    cudaError_t me = zero_stream ? cudaMemsetAsync(base_, 0, (size_t) want, (cudaStream_t) zero_stream)
+                                 : cudaMemset(base_, 0, (size_t) want);
+    if (me == cudaSuccess && !zero_stream) me = cudaStreamSynchronize(nullptr);
     if (me != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
@@ -582,6 +588,28 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return false;
     }
     ++fills_;
+    return true;
+}
+
+bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
+                                std::string& err) {
+    constexpr uint64_t kBatch = 256ull << 20;   // a batch is copied before the next pages come in and can push it out
+    const auto& lay = kernels::cpu::expert_layout();
+    for (size_t from = 0, to = 0; from < fills.size(); from = to) {
+        std::vector<platform::ViewRange> blobs, mapped;
+        for (uint64_t bytes = 0; to < fills.size() && bytes < kBatch; ++to) {
+            const int64_t layer = fills[to].first / n_expert_, expert = fills[to].first % n_expert_;
+            blobs.push_back({src.blob(layer, expert), lay.blob_size(layer, expert)});
+            if (blobs.back().p == nullptr) { err = "an expert has no host copy"; return false; }
+            if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
+            bytes += blobs.back().bytes;
+        }
+        platform::bring_in(mapped);
+        for (size_t k = from; k < to; ++k) {
+            const platform::ViewRange& b = blobs[k - from];
+            if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return false;
+        }
+    }
     return true;
 }
 

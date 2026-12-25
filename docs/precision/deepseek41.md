@@ -9,7 +9,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 ## Summary
 
 - **Placement decides rounding.** A GPU expert and a CPU expert differ by about 1% of a layer's routed output, so a different RAM
-  tier size can change the text. A fixed prompt on a fixed memory budget repeats exactly.
+  tier size can change the text. For repeatable prompt routing across restarts, pin placement and use `--reproducible`.
 - **Drafting does not change output.** With placement fixed, every row of a verify window equals plain decode's, bit for bit.
 - **Against BF16:** the published pack scores KLD 0.2779 and top-1 83.88% ([table](#against-the-bf16-reference)).
 
@@ -19,7 +19,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 |---|---|---|
 | Routed experts (UD-IQ1_M) | IQ1_S, IQ2_XXS or IQ2_XS gate/up; IQ1_S, IQ2_XXS, IQ2_S or IQ2_XS down | q8_1 activations (GPU), Q8_K (CPU); fp32 scales |
 | Routed experts (UD-Q2_K_XL) | IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS gate/up; IQ2_XXS, IQ3_XXS, IQ3_S or MXFP4 down | q8_1 activations (GPU), Q8_K (CPU; MXFP4: Q8_0); fp32 scales |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw) | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles: W16 types 192..212 (n24..64) and 213..216 (sub-24 n16..22) with a 16-bit codeword window; W18 types 217..227 (n44..64) with an 18-bit window; 1.00 to 4.00 bpw; a pack may mix both windows per expert | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
 | Attention and shared-expert projections | Q6_K, Q5_K or Q8_0 | q8_1 (decode); fp16 block-scaled int8 mma (prompt) |
 | Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
@@ -50,10 +50,10 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
   (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.
   These are paired standard errors over 100 WikiText-2 chunks with FP8 KV and speculation off
   ([measurement and revisions](https://github.com/jesdga95/basalt/pull/2293)).
-- **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
+- **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly; for repeatable prompt routing across restarts when heterogeneous CPU+GPU prefill is active, pin placement and use `--reproducible`.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
-- **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding.
+- **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding. W16 type ids `192..212` and `213..216` decode a 16-bit PAIR1 window and W18 type ids `217..227` an 18-bit window (rates 44..64); a mixed `16+18` pack selects the window per expert, with decode bit-exact against the CPU reference for both windows.
 
 ## Prompt path
 
@@ -91,6 +91,13 @@ noise:
 
 Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) and top-1 -0.05 points (-0.24 to +0.14).
 
+On a single discrete card without peers or STQ/EXL3 layers, prompt chunks of at least 128 tokens with fewer than
+50,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. GPU MMQ uses q8_1
+activations, while CPU experts use the same native quantization as decode (for example Q8_K for IQ weights).
+Each distinct input is quantized once, even when several experts use it. The split depends on the measured rates,
+cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
+`--reproducible` skips calibration and retains the fixed limit of eight rows per CPU expert.
+
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
@@ -103,7 +110,7 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 
 ## Verify windows
 
-`--spec` runs up to 8 rows at once (the default is 6). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
+`--spec` runs up to 8 rows at once (the default; 6 with `--suffix-draft 0`). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
 temperature 1 matches plain decode. With tiers moving, rows round as under any placement: forced through the plain text, 15 to 25 prose
 picks and 1 to 6 code picks differ over 800 tokens.
 
@@ -111,6 +118,20 @@ Where a promotion lands decides which experts the CPU computes later, so it move
 only when what it replaces there has gone unused 1,280 lookups longer than the main card's oldest (rather than any longer) scores
 within noise against BF16 (100 chunks, homes main card 35, second card 45, RAM 304): KLD 0.27971 with the any-longer rule and 0.27944
 with the margin, paired by chunk -0.00027 (95% CI -0.00199 to +0.00144), top-1 83.89% and 83.77% (-0.12 points, -0.32 to +0.07).
+
+Bandwidth-proportional rank striping, load-aware peer promotion and background main-to-peer rebalancing in `--gpu-mode peer` leave
+decode execution bitwise identical across the two cards (1-token decode-only prompts match 900/900 greedy tokens with frozen tiers),
+but moving experts between the main card and the second card changes which experts join the peer-side prompt reduction (`PeerShare`),
+which copies survive a prompt cache loan, and which misses are promoted in adaptive mode. Against `dsv41-bf16-base.kld`
+(SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, 100 WikiText-2 chunks, 25,500 rows at `T = 3` with
+256-token peer prefill and `--kv fp8`) on `DeepSeek-V4.1-Flash-1214` (two cards at 300 W each, 133 peer homes and 251 RAM homes per
+layer), both frozen zero-loan striping (`--expert-cache 4000 --diag-tier-frozen`, 100 main copies, 0 loans, 0 promotions) and default
+adaptive placement (116 main copies, loans and promotions active) stay within noise:
+
+| Mode | Placement | PPL | PPL ratio (B/A) | KLD mean | Paired KLD (B - A, 95% CI) | Top-1 | Paired Top-1 (95% CI) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Frozen, zero loans (`--expert-cache 4000`) | banded -> striped (`42.9%/34.2% -> 34.6%/42.6%`, CPU `22.8%`) | 2.8059 -> 2.8021 | 0.99867 (0.99553 to 1.00182) | 0.22673 -> 0.22663 | -0.00010 (-0.00166 to +0.00146) | 85.68% -> 85.75% | +0.06 pp (-0.12 to +0.25) |
+| Default adaptive | banded -> striped (`55.7%/42.3% -> 36.9%/61.2%`, CPU `1.7% -> 1.6%`) | 2.8072 -> 2.8093 | 1.00074 (0.99779 to 1.00371) | 0.22848 -> 0.22687 | -0.00160 (-0.00306 to -0.00015) | 85.62% -> 85.68% | +0.06 pp (-0.13 to +0.26) |
 
 ## Against llama.cpp
 
@@ -232,6 +253,6 @@ boosts by about half (its text is easier: base PPL 2.2717 there against 2.7314 o
 Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases)):
 
 ```sh
-basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
-basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 -t conv,struct,prose --seed 1 -- --route-prior 0.1
+basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
+basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer -t conv,struct,prose --seed 1 -- --route-prior 0.1
 ```

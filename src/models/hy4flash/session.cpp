@@ -238,7 +238,7 @@ model::Result Session::prepare() {
 
 bool Session::drafter_init(std::string& e) {
     if (!dfly_.init(m_.dfly(), (int) (g_.idx_top_k + g_.idx_pool), m_.context(),
-                    [this](int32_t t, float* o) { return m_.embedding_row(t, o); }, m_.diag_dump(), fp8(), e))
+                    [this](int32_t t, float* o) { return m_.embedding_row(t, o); }, m_.diag_dump(), m_.cache_format(), e))
         return false;
     dfly_.on_row([this](int j, int32_t tok) { early_draft_row(j, tok); });
     return true;
@@ -384,7 +384,7 @@ std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& 
     return s;
 }
 
-uint64_t Hy4Model::cache_row_bytes() const { return cache_fp8() ? kFp8RowBytes : (uint64_t) kRowWidth * (cache_f32() ? 4 : 2); }
+uint64_t Hy4Model::cache_row_bytes() const { return kv_row_bytes(cache_format()); }
 
 uint64_t Hy4Model::ring_bytes() const { return (uint64_t) (pack_.geo.window + kSwaStep) * kRowWidth * (cache_f32() ? 4 : 2); }
 

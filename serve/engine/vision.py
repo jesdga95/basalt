@@ -498,7 +498,10 @@ class Vision:
     def _encode_video(self, data: bytes, opts: dict, pins: list[str], needed: bool = False) -> Media:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
-        key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
+        # Hash separately to avoid copying the entire clip on each follow-up turn.
+        digest = hashlib.sha256(data)
+        digest.update(b"\0" + words.encode())
+        key = "v-" + digest.hexdigest()[:32]
         with self.lock:
             if (named := self._named(key, needed)) is not None:
                 return named
@@ -679,7 +682,7 @@ class Vision:
 
     def _evict(self) -> None:
         for k in [k for k in self.cache if k not in self.pinned]:
-            if self.cache_bytes <= VISION_CACHE_BYTES:
+            if self.cache_bytes <= getattr(self, "cache_limit", VISION_CACHE_BYTES):
                 break
             self._forget(k)
 

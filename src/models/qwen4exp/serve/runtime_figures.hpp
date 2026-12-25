@@ -65,6 +65,7 @@ struct Context {
     const bool& no_spec;
     std::string& err;
     double& main_link_gbps;
+    double peer_link_gbps;
     basalt::core::ModelGeometry& g;
     int64_t& K;
     std::vector<std::pair<int32_t, int32_t>>& profile;
@@ -74,7 +75,6 @@ struct Context {
     basalt::core::WeightTable& wt;
     int32_t*& d_mrope;
     std::vector<int32_t>& mrope_host;
-    std::string& cvec_summary;
     basalt::core::SessionState& ss;
     cudaStream_t& main_stream;
     void* const& main_cs;

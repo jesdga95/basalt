@@ -70,7 +70,7 @@ struct ExpertLayout {
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere.
 bool cpu_avx512_ok();
-/// The separately compiled AVX-512 gate/up rows require VNNI and BMI2, but no VBMI.
+/// The VBMI-free AVX-512 kernels (IQ no-VBMI gate/up, EXL3, STQ PAIR1, MXFP4) require VNNI and BMI2, but no VBMI.
 bool cpu_avx512_novbmi_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and the ggml dot products).
