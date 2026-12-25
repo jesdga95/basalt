@@ -50,7 +50,9 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 bool PrefillFfnImpl::init(std::string& err) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
+    namespace iq1 = basalt::prefill::iq1;
     all_stq_ = !m_.pack().experts.empty();
+    bool any_iq1 = false;
     for (const ExpertLayer& e : m_.pack().experts) {
         if (layer_is_exl3(e)) {
             has_stq_ = true;
@@ -61,6 +63,8 @@ bool PrefillFfnImpl::init(std::string& err) {
             err = "deepseek41: the prompt MMQ path does not cover an expert format of this pack";
             return false;
         }
+        const Iq1Products on_iq1 = iq1_products(e, g_);
+        any_iq1 = any_iq1 || on_iq1.gu || on_iq1.down;
     }
     // the host buffers were allocated with the tier, before it took the free RAM
     tier_tried_ = true;
@@ -80,9 +84,10 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
-    // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
-    const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                              has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
+    // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows. The IQ1 products
+    // read tiles, those of the down product written into xq1_ too, once the gate/up product has read it.
+    const size_t xq1_bytes = std::max({mmq::q8_bytes((int64_t) R, g_.n_embd), has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0,
+                                       any_iq1 ? iq1::tile_bytes((int64_t) R, kStageExperts, g_.n_embd) : 0});
     const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                               has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
@@ -145,6 +150,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     mmq::iota(ident_, (int64_t) E, nullptr);
     cudaDeviceSynchronize();
+    if (any_iq1) iq1_ = std::make_unique<iq1::Context>();
     // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait
     // for the expert copies queued on the card
     std::vector<std::pair<int, int64_t>> routed, all, pointers;
@@ -309,6 +315,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             std::string& err) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
+    namespace iq1 = basalt::prefill::iq1;
     const int K = g_.n_used;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     cudaStream_t st = (cudaStream_t) stream;
@@ -372,7 +379,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                                     used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
     const uint64_t first = launch_;
     const size_t stride = staged_stride(el);
-    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    const Iq1Products on_iq1 = iq1_products(el, g_);
+    if (!used.empty())
+        mmq::quantize(x, nullptr, xq_tok_, on_iq1.gu ? iq1::kRowsType : el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
     // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
     int64_t pos = 0;
@@ -471,7 +480,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             !stage_ok(cudaMemcpyAsync(bnd_d, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, copy_), err) ||
             !stage_ok(cudaEventRecord(B.copied, copy_), err) || !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err))
             return false;
-        mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
+        if (on_iq1.gu) iq1_->gather(xq_tok_, T, B.tok, bnd_d, nb, rows, g_.n_embd, xq1_, st);
+        else mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
         for (int i = 0; i < nd; ++i)
             if (!stage_ok(cudaMemcpyAsync(down[i].dst, down[i].src, L.bytes - L.down_off, cudaMemcpyHostToDevice, copy_),
                           err)) return false;
@@ -491,11 +501,14 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         p.max_rows = max_rows;
         p.dst = gu_;
         p.ld_dst = p.w_rows;
-        ctx_.run(p, st);
+        if (on_iq1.gu) iq1_->run(p, st);
+        else ctx_.run(p, st);
         // NVFP4 scale tails reach the activation with the down rows.
         if (nd && !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err)) return false;
         const mmq::ClampedTails tails = clamped_tails_of(el, zero_copy ? B.w_gu : nullptr, B.blobs, bnd_d, nb);
-        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
+        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, on_iq1.down ? iq1::kRowsType : el.d_type, rows, g_.n_ff_exp,
+                                     g_.clamp_exp[(size_t) il], st, &tails);
+        if (on_iq1.down) iq1_->gather(xq2_, rows, ident_, bnd_d, nb, rows, g_.n_ff_exp, xq1_, st);
         mmq::Product d;
         d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
         d.w_ptrs = zero_copy ? B.w_dn : nullptr;
@@ -504,14 +517,15 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         d.w_cols = g_.n_ff_exp;
         d.expert_bytes = stride;
         d.n = nb;
-        d.xq = xq2_;
+        d.xq = on_iq1.down ? xq1_ : xq2_;
         d.bounds = bnd_d;
-        d.ids = ident_ + pos;
+        d.ids = ident_;
         d.total_rows = rows;
         d.max_rows = max_rows;
-        d.dst = rows_;
+        d.dst = rows_ + (size_t) pos * (size_t) g_.n_embd;
         d.ld_dst = g_.n_embd;
-        ctx_.run(d, st);
+        if (on_iq1.down) iq1_->run(d, st);
+        else ctx_.run(d, st);
         if (!stage_ok(cudaEventRecord(B.done, st), err)) return false;
         b0 += (size_t) nb;
         pos += rows;

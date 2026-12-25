@@ -639,6 +639,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
 bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                                   std::string& err, cudaEvent_t input_ready) {
     namespace mmq = basalt::prefill::mmq;
+    namespace iq1 = basalt::prefill::iq1;
     const int K = g_.n_used, NE = g_.n_expert;
     const int G = (NE + kStageExperts - 1) / kStageExperts;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
@@ -724,7 +725,9 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     // On large-token layers where copy_ has slack, hold the next layer's H2D copies behind PeerShare::done_event() so
     // the reduced return transfer into main-card memory gets uncontested PCIe RX bandwidth.
     const int lim_layer = defer_next ? tl_cur : -1;
-    if (tok_n > 0) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    const Iq1Products on_iq1 = iq1_products(el, g_);
+    if (tok_n > 0)
+        mmq::quantize(x, nullptr, xq_tok_, on_iq1.gu ? iq1::kRowsType : el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
@@ -737,11 +740,11 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             const int64_t rows = rg.rows, max_rows = rg.max_rows;
             const int32_t* const bnd_d = bnd_all_ + rg.bnd_off;
             const int32_t* tk = tok_all_ + start[(size_t) q0];
-            const int32_t* pr = ident_ + start[(size_t) q0];
             uint8_t* blobs = zero_copy ? nullptr : (D.blobs + staged_stride(el) * (size_t) (q0 - e0));
             const void* const* w_gu = zero_copy ? (D.w_gu + (q0 - e0)) : nullptr;
             const void* const* w_dn = zero_copy ? (D.w_dn + (q0 - e0)) : nullptr;
-            mmq::gather_q8(xq_tok_, T, tk, xq1_, rows, g_.n_embd, st);
+            if (on_iq1.gu) iq1_->gather(xq_tok_, T, tk, bnd_d, q1 - q0, rows, g_.n_embd, xq1_, st);
+            else mmq::gather_q8(xq_tok_, T, tk, xq1_, rows, g_.n_embd, st);
             mmq::Product p;
             p.w = zero_copy ? nullptr : blobs;
             p.w_ptrs = w_gu;
@@ -757,9 +760,12 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             p.max_rows = max_rows;
             p.dst = gu_;
             p.ld_dst = p.w_rows;
-            ctx_.run(p, st);
+            if (on_iq1.gu) iq1_->run(p, st);
+            else ctx_.run(p, st);
             const mmq::ClampedTails tails = clamped_tails_of(el, w_gu, blobs, bnd_d, q1 - q0);
-            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
+            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, on_iq1.down ? iq1::kRowsType : el.d_type, rows, g_.n_ff_exp,
+                                         g_.clamp_exp[(size_t) il], st, &tails);
+            if (on_iq1.down) iq1_->gather(xq2_, rows, ident_, bnd_d, q1 - q0, rows, g_.n_ff_exp, xq1_, st);
             mmq::Product d;
             d.w = zero_copy ? nullptr : (blobs + L.down_off);
             d.w_ptrs = w_dn;
@@ -768,14 +774,15 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             d.w_cols = g_.n_ff_exp;
             d.expert_bytes = staged_stride(el);
             d.n = q1 - q0;
-            d.xq = xq2_;
+            d.xq = on_iq1.down ? xq1_ : xq2_;
             d.bounds = bnd_d;
-            d.ids = pr;
+            d.ids = ident_;
             d.total_rows = rows;
             d.max_rows = max_rows;
-            d.dst = rows_;
+            d.dst = rows_ + (size_t) start[(size_t) q0] * (size_t) g_.n_embd;
             d.ld_dst = g_.n_embd;
-            ctx_.run(d, st);
+            if (on_iq1.down) iq1_->run(d, st);
+            else ctx_.run(d, st);
         }
         cudaEventRecord(D.done, st);
         ++consumed_;
