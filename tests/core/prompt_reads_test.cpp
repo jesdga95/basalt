@@ -120,6 +120,24 @@ int main() {
         check(r.take(got, 1, 1) && std::memcmp(got[0].data, &bytes[blob(0, 7, false).off], kBlob) == 0, "it reads on after a failure");
         cudaStreamSynchronize(st);
     }
+    {
+        // A ring that is not page aligned makes every request invalid. Unissued guesses are dropped without failing the
+        // caller's wanted reads; only a wanted request that cannot be read fails take().
+        PromptReads d;
+        std::string err;
+        check(d.open(path.string(), ring + 1, ring_bytes, kBlob, kLayers * kExperts, 0, err), err.c_str());
+        std::vector<PromptReads::Blob> guesses;
+        for (int e = 0; e < kExperts; ++e) guesses.push_back(blob(0, e, true));
+        d.guess(guesses);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::vector<PromptReads::Landed> got;
+        check(d.take(got, 0, 1), "failed guesses do not poison an unrelated take");
+        d.want({blob(0, 1, false)});
+        got.clear();
+        check(!d.take(got, 1, 1), "a wanted read that cannot be issued fails take");
+        d.clear();
+        check(d.take(got, 0, 1), "take works again after clear");
+    }
     std::filesystem::remove(path);
     cudaStreamDestroy(st);
     cudaFree(card);

@@ -183,7 +183,7 @@ void PromptReads::start_reads(std::unique_lock<std::mutex>& lk) {
     for (size_t i = ok; i < reqs.size(); ++i) {   // never issued: they end here, as failed
         Place& a = place_[(size_t) (reqs[i].tag >> 32)];
         a.bad = true;
-        failed_ = true;
+        if (a.wanted) failed_ = true;   // an unissued guess is dropped without failing the caller's wanted reads
         if (--a.left > 0) continue;
         --reading_;
         free_place((int) (reqs[i].tag >> 32));
