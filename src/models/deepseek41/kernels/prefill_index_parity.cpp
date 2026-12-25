@@ -309,6 +309,18 @@ void bench() {
     bench_line("indexer_select_batch Level1 T=1024",
                bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, dpos.p, T, ws.p, s); }, 10),
                (double) n_comp * kIdxRowBytes);
+    // the prompt's call shapes: tokens a call and key rows
+    for (const auto& [t, n] : {std::pair{183, 98304}, std::pair{343, 49152}}) {
+        Dev<uint8_t> keys(packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 57));
+        for (int i = 0; i < t; ++i) pos[i] = 2 * n - t + i;
+        Dev<int32_t> at(std::vector<int32_t>(pos.begin(), pos.begin() + t));
+        Dev<char> room(indexer_batch_workspace_bytes(t, n));
+        a.mode = IndexMode::Full; a.n_comp = n; a.comp_ik = keys.p;
+        char name[96];
+        std::snprintf(name, sizeof name, "indexer_select_batch Full T=%d n=%d", t, n);
+        bench_line(name, bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, at.p, t, room.p, s); }, 20),
+                   (double) n * kIdxRowBytes);
+    }
 }
 
 }  // namespace
@@ -321,6 +333,8 @@ int main() {
         test_window(v);
         test_compress(v);
         test_indexer(v, 900, 12);
+        test_indexer(v, 20, 1);      // less than one 64-row tile
+        test_indexer(v, 4100, 57);   // a block walks several tiles, the last one partial, and the last tokens are under eight
         // Ratio two, with no spare key rows. Cover the reported 6708 and 12288 token offsets,
         // cross the 16K boundary, and reach 32K.
         for (int rows : {3354, 6144, 8193, 16384}) test_indexer(v, rows, 1);

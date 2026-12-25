@@ -236,6 +236,20 @@ int device_sms() {
     return 128;
 }
 
+#if BASALT_CUDA_CC < 100
+void launch_idx_score_bf16(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
+                           const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    static std::atomic<bool> attr[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {   // over the 48 KB a kernel gets unasked
+        const bool ok = cudaFuncSetAttribute(idx_score_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBfSmem) == cudaSuccess;
+        if (ok && dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
+    }
+    idx_score_bf16_kernel<<<g, kBfThreads, kBfSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+}
+#endif
+
 #if BASALT_CUDA_CC >= 100
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,

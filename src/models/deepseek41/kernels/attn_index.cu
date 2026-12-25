@@ -411,6 +411,13 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
         launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
     } else
+#else
+    if (a.format == CacheFormat::Fp8 && a.mode != IndexMode::Level2) {
+        // a block reads 128 KB of queries before its first 5 KB tile of keys, so few blocks walk many tiles each
+        const int n_tiles = (a.n_comp + kBfRows - 1) / kBfRows, gy = (n_tokens + kBfTok - 1) / kBfTok;
+        const int gx = std::max(1, std::min(n_tiles, (8 * device_sms() + gy - 1) / gy));
+        launch_idx_score_bf16(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+    } else
 #endif
     {
         score_rows(a, w, pos, n_tokens, n_blk, w_scale, s);
