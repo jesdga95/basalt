@@ -480,6 +480,8 @@ public:
     const float* zero_row() const { return zero_row_; }
 
     void report(const char* tag) const;
+    /// Fully resident windows can bypass lookup. Count their routes in request and shutdown statistics.
+    void record_resident_routes(int64_t routes) { hits_ += routes; }
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
