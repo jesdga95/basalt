@@ -426,11 +426,12 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             "type": "string",
             "pattern": "[0-9]+"
         })""",
+        // intentional divergence from llama.cpp: JSON Schema patterns are unanchored (ECMA-262 substring
+        // match), so wrap with JSON-safe char* on each side instead of degrading to any string
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-            root ::= string
+            root ::= "\"" (char* ([0-9]+) char*) "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
-            string ::= "\"" char* "\""
         )"""
     });
 
