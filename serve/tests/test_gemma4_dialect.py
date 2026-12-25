@@ -284,6 +284,51 @@ class Parse(unittest.TestCase):
                     (body, chunk),
                 )
 
+    def test_top_level_whitespace_and_json_quoted_keys(self):
+        for body, args in (
+            ('city:<|"|>Paris<|"|>, n:3', {"city": "Paris", "n": 3}),
+            (' tool_names : ["alert"] , opts : {} ', {"tool_names": ["alert"], "opts": {}}),
+            ("   ", {}),
+            (' <|"|>a b<|"|> : <|"|>x<|"|> , <|"|>c<|"|> : 2 ', {"a b": "x", "c": 2}),
+            ('"tool_names": ["alert"], "count": 2', {"tool_names": ["alert"], "count": 2}),
+            (r'"caf\u00e9" : "r\u00e9sum\u00e9" , "a:b,c" : 1', {"café": "résumé", "a:b,c": 1}),
+            (r'"\uD83D\ude00": true', {"\U0001f600": True}),
+            ('a: 1, ', {"a": 1}),
+        ):
+            for chunk in splits(body):
+                events = parse(call("enable_tools", body), chunk)
+                streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), args, (body, chunk))
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                    [("enable_tools", args)],
+                    (body, chunk),
+                )
+        # Whitespace before a canonical string value still streams incrementally.
+        events = parse(call("f", 'a: <|"|>one two<|"|>'), 1)
+        pieces = [e.text for e in events if e.kind == "tool_args"]
+        self.assertGreater(len(pieces), 5)
+        self.assertEqual(json.loads("".join(pieces)), {"a": "one two"})
+        # Non-streaming tool collection produces the same arguments.
+        non_stream = parse(call("enable_tools", ' "tool_names" : ["alert"] , opts : {} '), 3, stream_tools=False)
+        self.assertEqual([(e.kind, e.call.name, e.call.arguments) for e in non_stream],
+                         [("tool_call", "enable_tools", {"tool_names": ["alert"], "opts": {}})])
+
+    def test_malformed_and_truncated_top_level_quoted_keys(self):
+        for body, args in ((r'"\u12zz":1', {}), ('"a" 1', {}), ('<|"|>a<|"|> 1', {}), ('a:1, "b" 2', {"a": 1})):
+            reply = "Before." + call("f", body) + "After."
+            for chunk in splits(reply):
+                events = parse(reply, chunk)
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args, (body, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], body)
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
+        head = CALL + "call:f{"
+        for cut, want in (('a:1, "b', {"a": 1}), ('a:1, "b" ', {"a": 1}), ('a:1, <|"|>b<|"|> ', {"a": 1}), ('a: ', {})):
+            for chunk in splits(cut):
+                events = parse(head + cut, chunk)
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), want, (cut, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
+
     def test_a_string_is_streamed_as_it_arrives(self):
         reply = call("f", 'a:<|"|>one two<|"|>')
         events = parse(reply, 1)
@@ -403,6 +448,7 @@ class Tokens(unittest.TestCase):
         d = Gemma4()
         self.assertEqual(d.stop_texts, (END_TURN, EOS, RESPONSE))
         self.assertEqual(d.reasoning_close, CLOSE)
+        self.assertEqual(d.reasoning_ban, CHANNEL)
         self.assertEqual((d.image_start, d.image_pad), (IMAGE, IMAGE_PAD))
         self.assertTrue(d.in_engine_vision)
         self.assertEqual(d.call_newlines, 0)
@@ -472,6 +518,66 @@ class Run(unittest.TestCase):
                         done = out[-1][1]
                         self.assertEqual(done["finish"], "stop")
                         self.assertEqual(done["reasoning_tokens"] > 0, want[0][0] == "reasoning")
+
+    def test_thinking_budget_wrap_bans_reopening_channel(self):
+        for batch, capabilities, expect_ban in (
+            (0, None, True),
+            (0, {"context": 4096}, False),
+            (1, {"context": 4096, "logit_bias": 262144, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 262144, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 262144}, False),
+            (4, {"context": 4096, "slot_bias": 1}, False),
+        ):
+            with self.subTest(batch=batch, capabilities=capabilities):
+                self.check_thinking_budget_wrap(batch, capabilities, expect_ban)
+
+    def check_thinking_budget_wrap(self, batch, capabilities, expect_ban):
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        svc.engine.batch = batch
+        svc.engine.info = capabilities
+        tok = svc.tok
+        close_ids = tok.encode(CLOSE, parse_special=True)
+        channel_id = tok.encode(CHANNEL, parse_special=True)[0]
+        samplings = []
+
+        def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            closed = list(ids[-len(close_ids):]) == close_ids
+            bias = ((sampling or {}).get(BIAS_KEY) or {}).get(channel_id)
+            samplings.append((closed, bias))
+            if len(samplings) == 1:
+                text = HEAD + "pondering " * 30
+            elif not closed:
+                text = "still pondering " * 30
+            elif bias == -100.0:
+                text = "the answer" + END_TURN
+            else:
+                text = HEAD + "again " * 30
+            yield from tok.encode(text, parse_special=True)[:int(max_new)]
+
+        svc.engine.generate = scripted
+        ids = svc.encode_prompt([USER], None, {})
+        evs = [x for k, x in svc.run(ids, True, None, 200, {"reasoning_budget_tokens": 20}, threading.Event())
+               if k == "event"]
+        self.assertTrue(any(closed for closed, _ in samplings))
+        for closed, bias in samplings:
+            self.assertEqual(bias, -100.0 if closed and expect_ban else None)
+        self.assertEqual(("content", "the answer") in merged(evs), expect_ban)
+
+    def test_ban_reasoning_handles_none_sampling_and_unregistered_opener(self):
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        channel_id = svc.tok.encode(CHANNEL, parse_special=True)[0]
+        banned = svc._ban_reasoning(None)
+        self.assertEqual(banned, {BIAS_KEY: {channel_id: -100.0}})
+        existing_bias = {42: 1.5}
+        sampling = {"temperature": 0.7, BIAS_KEY: existing_bias}
+        merged_sampling = svc._ban_reasoning(sampling)
+        self.assertEqual(merged_sampling[BIAS_KEY], {42: 1.5, channel_id: -100.0})
+        self.assertEqual(existing_bias, {42: 1.5})
+        self.assertEqual(sampling, {"temperature": 0.7, BIAS_KEY: {42: 1.5}})
+        svc.tok = ByteTokenizer()   # lacks <|channel> as a single special token
+        self.assertEqual(svc._ban_reasoning({"temperature": 0.7}), {"temperature": 0.7})
 
 
 if __name__ == "__main__":

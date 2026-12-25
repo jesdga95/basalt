@@ -21,7 +21,7 @@ TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 
 
 class EnumDecodingParity(unittest.TestCase):
-    """_text_kinds and _decode_param match C++ schema.cpp for string and mixed/nullable enums."""
+    """_text_kinds and _decode_param match C++ schema_tools.cpp for string and mixed/nullable enums."""
 
     def test_all_string_enum_without_type_stays_string(self):
         schema = {"enum": ["true", "false", "123", "null"]}

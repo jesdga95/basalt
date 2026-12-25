@@ -38,9 +38,9 @@ constexpr int kWidth = 2560, kFF = 640;
 int main(int argc, char** argv) {
     const double seconds = argc > 1 ? std::atof(argv[1]) : 20.0;
     const int workers = argc > 2 ? std::atoi(argv[2]) : (int) cpu::physical_cores(true).size();
-    if (!cpu::cpu_avx2_ok()) {
-        std::printf("CPU lacks AVX2: pool_stress SKIPPED\n");
-        return 0;
+    if (!cpu::cpu_kernels_ok()) {
+        std::printf("pool_stress SKIPPED: neither AVX2 nor NEON is available\n");
+        return 77;
     }
     constexpr int NJ = 4;
     std::vector<float> out((size_t) NJ * kWidth);

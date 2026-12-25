@@ -71,6 +71,22 @@ On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
 
+A DFlash 2 block drafter in the pack drafts instead of the MTP (`--drafter mtp` takes the MTP). For
+[incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), which was trained on the mean
+of each target layer's hyper-connection streams:
+
+```sh
+python3 tools/convert/convert.py --drafter Qwen3.8-Flash-Next-DFlash2 --drafter-hc-mean --into PACK.basalt --undo-dir UNDO
+```
+
+With the default eight-row MTP window and multiple server slots, a single active request can use idle verification
+rows for a complete repeating series during greedy, unconstrained decoding. On one GPU, the request needs
+sustained high acceptance and time for the adaptive cache to learn its experts. In peer mode, the adaptive
+tiers need earlier traffic to warm up. A request that starts with cold tiers keeps the ordinary window.
+Once warm, they can serve the first complete proposal from a request that has run alone. After a shared
+round, the remaining request has to sustain high acceptance on its own.
+The engine captures the wider graph on demand, and the neural draft window stays at eight rows.
+
 ## Parallel slots
 
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64
@@ -92,7 +108,8 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 
 - **Template and calls:** the checkpoint's template (`serve/chat_template.jinja` shape) with
   `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn. A
-  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking.
+  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking. When the request offers no
+  tools (including `tool_choice: "none"`), a call stays in the thinking or answer as text.
 - **A call inside the thinking:** the model may write the call before its own `</think>`. A call there ends the thinking
   and is a call, as Qwen's own parsers take one: at the start of a line, outside code. A tag the thinking mentions in a
   sentence, on a line with no name behind it, or inside a code fence or an inline span stays thinking text, so a turn
@@ -103,7 +120,8 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
   its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
   on, so the answer is not cut in the middle of a sentence. A quote that closes one, as at the end of an answer wrapped
   in quotes, opens nothing, so the marker after it ends the turn. An apostrophe inside a word is no quote at all:
-  `It's called 'strata'` ends after its pair of quotes, and the marker there ends the turn.
+  `It's called 'strata'` ends after its pair of quotes, and the marker there ends the turn. A `'` or `"` right after a
+  digit is a measure (`6'9"`), so the marker after it ends the turn, also where the model did open a quote there.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 

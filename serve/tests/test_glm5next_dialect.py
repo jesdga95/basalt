@@ -3,6 +3,7 @@ reply parsed into reasoning, answer and calls, and the architecture's place in t
 pack. Every marker here comes from the dialect module, which holds the spellings of the pack's own vocabulary."""
 import json
 import random
+import threading
 import unittest
 from pathlib import Path
 
@@ -95,6 +96,21 @@ class Parser(unittest.TestCase):
                 _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=cuts)
                 self.assertEqual([c.arguments for c in calls], [{"message": want}])
                 self.assertEqual(json.loads(streamed), {"message": want})
+
+    def test_the_outer_newlines_of_a_string_argument_are_its_own(self):
+        # the template writes a value with nothing around it, so every newline between the markers belongs to it
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {
+            "content": {"type": "string"}, "note": {"type": ["string", "null"]}, "count": {"type": "integer"},
+            "meta": {"type": "object"}}}}]
+        raw = {"content": "\n\n    a = 1\n\n    b = 2\n", "note": "\n", "undeclared": "\nx\n", "count": "\n5\n",
+               "meta": '\n{"k": "v"}\n'}
+        want = {**raw, "count": 5, "meta": {"k": "v"}}
+        text = call("write", **raw) + call("write", content="    x\n", note="\nnull\n")
+        for step in (len(text), 1, 2, 3, 7, 16):
+            with self.subTest(step=step):
+                _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=range(step, len(text), step))
+                self.assertEqual([c.arguments for c in calls], [want, {"content": "    x\n", "note": None}])
+                self.assertEqual(streamed, "".join(json.dumps(c.arguments) for c in calls))
 
     def test_nullable_string_and_string_enum_parameters_stay_text(self):
         tools = [{"name": "lookup", "parameters": {"type": "object", "properties": {
@@ -214,15 +230,98 @@ class Parser(unittest.TestCase):
 
     def test_the_forced_opening_of_a_tool_choice_is_read_back_as_a_call(self):
         dialect = Glm5Next()
-        _, _, calls, _ = parse(dialect.forced_opening("get_weather") + "city" + KEY_END + VALUE + "Paris"
-                               + VALUE_END + CALL_END, thinking=False)
+        opening = dialect.forced_opening("get_weather")
+        reply = opening + KEY + "city" + KEY_END + VALUE + "Paris" + VALUE_END + CALL_END
+        _, _, calls, _ = parse(reply, thinking=False, cuts=[len(opening)])
         self.assertEqual([(c.name, c.arguments) for c in calls], [("get_weather", {"city": "Paris"})])
 
     def test_the_forced_opening_is_the_templates_own_tight_form(self):
-        # The engine replays its tool grammar over the forced opening before the model is asked, and that grammar
-        # comes from the adapter's ToolForm: `call_open` NAME `fn_mid`, with nothing between the three.
-        self.assertEqual(Glm5Next().forced_opening("get_weather"), CALL + "get_weather" + KEY)
+        self.assertEqual(Glm5Next().forced_opening("ping") + CALL_END, call("ping"))
         self.assertEqual(Glm5Next().forced_opening(None), CALL)
+
+
+class ForcedChoice(unittest.TestCase):
+    """Without a grammar the model can still extend the name the server wrote."""
+
+    def events(self, suffix, *, thinking=False, stream=True, choice="search", params=None,
+               grammar=False, strict=False, expected_opening=None):
+        from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+        from serve.engine.mock import MockEngine
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        dialect = Glm5Next()
+        tok = ByteTokenizer()
+        tok.SPECIALS = tok.SPECIALS + ["<|user|>", "<|observation|>", THINK_END]
+        script = (["done" + THINK_END] if thinking else []) + [suffix + "<|endoftext|>"]
+        engine = MockEngine(tok, script)
+        svc = Service(engine, tok, dialect.template(TEMPLATE), dialect=dialect, grammar=grammar)
+        tools = [{"name": "search_web", "parameters": {"type": "object"}},
+                 {"name": "search", "parameters": params or {"type": "object"}}]
+        tc = {"type": "function", "name": choice} if choice else "required"
+        raw = [{"type": "function", "function": dict(tool, strict=strict)} for tool in tools]
+        prompt_tools, tools, force = svc.chat_tools(tc, tools, raw)
+        spec = svc.grammar_for(tools, tc, raw, None)
+        ids, thinking, limit = svc.prepare(MESSAGES, prompt_tools, {"enable_thinking": thinking}, 256, force=force)
+        events = [ev for kind, ev in svc.run(ids, thinking, tools, limit, {GRAMMAR_KEY: spec}, threading.Event(),
+                                             force=force, stream_tools=stream) if kind == "event"]
+        self.assertTrue(tok.decode(engine.last_prompt).endswith(force))
+        self.assertEqual(force, expected_opening or CALL + (choice or ""))
+        return [ev for ev in events if ev.kind.startswith("tool")]
+
+    def test_required_argument_delimits_a_forced_name_without_grammar(self):
+        params = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+        for thinking in (False, True):
+            for stream in (False, True):
+                for grammar, strict in ((False, False), (True, False), (False, True)):
+                    with self.subTest(thinking=thinking, stream=stream, grammar=grammar, strict=strict):
+                        prefix = CALL + "search" + ("" if grammar or strict else KEY)
+                        suffix = call("search", q="Paris").removeprefix(prefix)
+                        events = self.events(suffix, thinking=thinking, stream=stream, params=params,
+                                             grammar=grammar, strict=strict, expected_opening=prefix)
+                        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                         [("search", {"q": "Paris"})])
+                        if stream:
+                            self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")),
+                                             {"q": "Paris"})
+
+    def test_prefilled_key_still_filters_later_calls_by_name(self):
+        params = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+        prefix = CALL + "search" + KEY
+        suffix = call("search", q="Paris").removeprefix(prefix) + call("search_web", q="Nice")
+        events = self.events(suffix, params=params, expected_opening=prefix)
+        self.assertEqual([e.call.name for e in events if e.kind == "tool_start"], ["search"])
+        self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"q": "Paris"})
+
+    def test_optional_argument_can_be_omitted(self):
+        params = {"type": "object", "properties": {"q": {"type": "string"}}, "required": []}
+        events = self.events(CALL_END, params=params)
+        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"], [("search", {})])
+
+    def test_named_choice_never_streams_or_returns_a_longer_name(self):
+        for thinking in (False, True):
+            for stream in (False, True):
+                for args in ({}, {"q": "Paris"}):
+                    with self.subTest(thinking=thinking, stream=stream, args=args):
+                        suffix = call("search_web", **args).removeprefix(CALL + "search")
+                        self.assertEqual(self.events(suffix, thinking=thinking, stream=stream), [])
+
+    def test_rejected_call_does_not_leak_fragments_or_hide_a_later_match(self):
+        wrong = call("search_web", q="Paris").removeprefix(CALL + "search")
+        self.assertEqual(self.events(wrong.removesuffix(CALL_END)), [])
+        events = self.events(wrong + call("search", q="Nice"))
+        self.assertEqual([e.call.name for e in events if e.kind == "tool_start"], ["search"])
+        self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"q": "Nice"})
+
+    def test_exact_name_and_unnamed_choice_keep_their_arguments(self):
+        for name, choice, args in (("search", "search", {}), ("search", "search", {"q": "Paris", "lang": "fr"}),
+                                   ("search_web", None, {"q": "Paris"})):
+            with self.subTest(name=name, choice=choice):
+                suffix = call(name, **args).removeprefix(CALL + (choice or ""))
+                events = self.events(suffix, choice=choice)
+                self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                 [(name, args)])
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args)
 
 
 class Template(unittest.TestCase):

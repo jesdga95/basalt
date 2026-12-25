@@ -27,4 +27,16 @@ void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64
 void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                     const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream);
 
+/// Per-shard top-1 + log-sum-exp partial for 2-GPU vocab-sharded draft screening (16 bytes).
+struct alignas(16) MxScreenPartial {
+    int32_t id;      ///< mapped token id of shard's best exact row (or 0 if all rows masked)
+    float best_ex;   ///< exact logit of shard's best row (-inf if all rows masked)
+    float lse_m;     ///< reference max logit for shard's denominator sum (best_ex, or -inf if empty)
+    float lse_sum;   ///< sum_{r in shard} exp(score_r - lse_m) with rescored rows swapped to exact (0 if empty)
+};
+/// Runs the 2-bit screen + exact rescore on one shard of rows, writing its 16-byte `MxScreenPartial` (device pointer)
+/// for cross-rank reduction (`tp_draft_screen_reduce`). Capturable.
+void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream);
+
 }  // namespace basalt::kernels

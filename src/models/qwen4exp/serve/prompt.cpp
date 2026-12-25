@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../load/split_budget.hpp"
@@ -57,6 +58,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
     }
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && !tp.active && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
+    sp.set_link_gbps(main_link_gbps);
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
     return 0;
@@ -351,7 +353,16 @@ int Engine::init_prompt() {
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
     if (peer.valid()) {
         if (!sp.set_peer(&peer, err)) {   // the routed-only chunks' rows, up to kPeerSlowRows
-            basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
+            // EXL3/STQ packs have no MMQ prompt plan, so the peer takes no prompt share
+            bool exl3 = false;
+            for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
+                if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.gu_type))
+                    exl3 = true;
+            if (exl3)
+                basalt::log::warn("basalt serve", "EXL3/STQ experts: the prompt path stays on the primary GPU, which "
+                                     "computes the peer's experts from their blobs");
+            else
+                basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
         }
         split_peer_rows = sp.peer_routed_rows_max();
@@ -406,6 +417,7 @@ int Engine::init_prompt() {
         if (ok) {
             st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
             st.sp.set_stage(st.lo, -1, nullptr);
+            st.sp.set_link_gbps(st.link_gbps);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
                             (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at));
         }

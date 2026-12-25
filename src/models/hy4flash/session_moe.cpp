@@ -58,6 +58,7 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
 // Small pinned staging (h_x, h_rows) for the current card, separated so split loads allocate every card's staging
 // before any card's ExpertTier pins host RAM.
 bool Session::ensure_tier_staging(std::string& err) {
+    if (d_rows_ && d_x_) return true;
     const int card = card_;
     Hy4Model::SharedTier& shared = m_.shared_tier(card);
     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
@@ -68,7 +69,14 @@ bool Session::ensure_tier_staging(std::string& err) {
         err = "cannot allocate the pinned expert staging";
         return false;
     }
-    return true;
+    const auto map = [&](float*& dst, float* host, const char* name) {
+        void* mapped = nullptr;
+        const auto status = cudaHostGetDevicePointer(&mapped, host, 0);
+        if (status == cudaSuccess) { dst = static_cast<float*>(mapped); return true; }
+        err = std::string("cannot map the expert ") + name + ": " + cudaGetErrorString(status);
+        return false;
+    };
+    return map(d_rows_, shared.h_rows, "rows") && map(d_x_, shared.h_x, "inputs");
 }
 
 // The expert tier, opened by the first session while the model starts and shared by the rest: the sessions run one at a
@@ -96,11 +104,6 @@ bool Session::ensure_tier(std::string& err) {
     tier_ = shared.tier;
     h_x_ = shared.h_x;
     h_rows_ = shared.h_rows;
-    if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_x_, h_x_, 0) != cudaSuccess) {
-        err = "cannot map the expert rows";
-        return false;
-    }
     return true;
 }
 

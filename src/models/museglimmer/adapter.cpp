@@ -46,10 +46,21 @@ public:
         f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
+        f.text_never = {"</atemp", "</atemi", "</atemf"};   // </atemparameter> and the like: the closing tag without its colon
         f.trigger = "<atem:function_calls>";
+        f.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
+        f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
+        f.call_note = " constrain=";
+        return f;
+    }
+    // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
+    program::grammar::ReplyForm reply_form() const override {
+        program::grammar::ReplyForm f;
+        f.answer_header = " to=user<|message|>";
         return f;
     }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
@@ -61,6 +72,8 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+    bool kv_resident_host() const override { return true; }
+    bool kv_resident_auto() const override { return true; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
@@ -68,6 +81,16 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
+        if (o.prompt_cache_every % kChunk != 0) {
+            basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kChunk);
+            return 2;
+        }
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt museglimmer", "--kv-resident %lld: museglimmer supports 0, host, or auto",
+                               (long long) o.kv_resident);
+            return 2;
+        }
         const int block = draft_block(o.model);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);

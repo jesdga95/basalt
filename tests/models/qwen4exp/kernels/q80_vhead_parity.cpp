@@ -115,8 +115,8 @@ std::vector<float> chain_table(const std::vector<uint8_t>& hw, const uint8_t* xq
 }
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
 
-// The wide exact pass (q80p_mmvq past 8 columns) against native_mmvq one column at a time, bitwise: random Q8_0 rows of
-// n_in, the window's columns at several widths. Returns 1 on a difference.
+// Compare the wide exact pass with the CPU chain reference bit for bit, including the first
+// one-group widths and the boundary where a second column group starts.
 int wide_check(int n_in, int rows, cudaStream_t s) {
     constexpr int kCols = 224;
     const int nb = n_in / 32;
@@ -153,7 +153,7 @@ int wide_check(int n_in, int rows, cudaStream_t s) {
     const std::vector<float> one = chain_table(hw, hxq.data(), kCols, rows, nb);
     std::vector<float> got(one.size());
     int fail = 0;
-    for (const int nc : {9, 16, 17, 40, 96, 224}) {
+    for (const int nc : {6, 7, 8, 9, 16, 17, 40, 96, 224}) {
         ck(cudaMemsetAsync(y1, 0xff, (size_t) kCols * rows * 4, s), "wide clear");
         k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
         ck(cudaMemcpyAsync(got.data(), y1, (size_t) nc * rows * 4, cudaMemcpyDeviceToHost, s), "wide got");
@@ -480,29 +480,45 @@ int main(int argc, char** argv) {
         void *wq = nullptr, *scr1 = nullptr, *list = nullptr, *link = nullptr, *input = nullptr, *xq1 = nullptr;
         int* kd1 = nullptr;
         float* y2 = nullptr;
+        int devices = 0;
+        ck(cudaGetDeviceCount(&devices), "device count");
+        const int peer = devices > 1 && r0 == split_rows ? 1 : 0;
+        cudaStream_t ps = s;
+        ck(cudaStreamSynchronize(s), "weights ready");
+        ck(cudaSetDevice(peer), "share device");
+        if (peer) ck(cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking), "peer stream");
         ck(cudaMalloc(&wq, (size_t) r1 * kRb), "share");
-        ck(cudaMemcpyAsync(wq, (const uint8_t*) wp + (size_t) r0 * kRb, (size_t) r1 * kRb, cudaMemcpyDeviceToDevice, s),
-           "share copy");
+        const auto* weights = (const uint8_t*) wp + (size_t) r0 * kRb;
+        if (peer) ck(cudaMemcpyPeerAsync(wq, peer, weights, 0, (size_t) r1 * kRb, ps), "peer copy");
+        else ck(cudaMemcpyAsync(wq, weights, (size_t) r1 * kRb, cudaMemcpyDeviceToDevice, ps), "local copy");
         ck(cudaMalloc((void**) &y2, (size_t) kMaxT * r1 * 4), "y2");
         ck(cudaMalloc(&scr1, k::q80p_vhead_scratch_bytes()), "scratch1");
-        ck(cudaMemset(scr1, 0, k::q80p_vhead_scratch_bytes()), "scratch1 zero");
+        ck(cudaMemsetAsync(scr1, 0, k::q80p_vhead_scratch_bytes(), ps), "scratch1 zero");
         ck(cudaHostAlloc(&list, k::q80p_vhead_list_bytes(kMaxT, r1), cudaHostAllocMapped | cudaHostAllocPortable), "list");
         ck(cudaHostAlloc(&link, k::q80p_vhead_link_bytes(), cudaHostAllocMapped | cudaHostAllocPortable), "link");
         std::memset(link, 0, k::q80p_vhead_link_bytes());
         ck(cudaHostAlloc(&input, k::q80p_vhead_input_bytes(kNin, kMaxT), cudaHostAllocMapped | cudaHostAllocPortable), "in");
         ck(cudaMalloc(&xq1, xb), "xq1");
         ck(cudaMalloc((void**) &kd1, sizeof(int)), "k1");
-        unsigned seq = 0;
-        // one stream here, in the order the cards meet: this card posts and publishes before the share fetches and lists
+        ck(cudaStreamSynchronize(ps), "share ready");
+        ck(cudaSetDevice(0), "main device");
+        auto* words = static_cast<unsigned*>(link);
+        words[0] = 0x7ffffffeu;
+        std::printf("split head rollover on device %d\n", peer);
         auto split_head = [&](int nc) {
             ck(cudaStreamSynchronize(s), "seq sync");
-            ((volatile unsigned*) link)[0] = ++seq;
+            const unsigned prev = words[0];
+            k::q80p_vhead_begin(link);
+            if (words[0] != (prev == 0x7fffffffu ? 1u : prev + 1)) fail = 1;
             k::q80p_vhead_post(xq, kNin, nc, kd, input, link, s);
             k::q80p_vhead(wp, xq, y1, kNin, rows, nc, kd, scratch, s, r0, (unsigned*) link);
-            k::q80p_vhead_fetch(input, link, xq1, kd1, kNin, nc, scr1, s);
-            k::q80p_vhead(wq, xq1, y2, kNin, r1, nc, kd1, scr1, s, -1, nullptr, (const unsigned*) link);
-            k::q80p_vhead_list(y2, r1, nc, kd1, scr1, list, link, s);
+            if (peer) ck(cudaSetDevice(peer), "peer launch");
+            k::q80p_vhead_fetch(input, link, xq1, kd1, kNin, nc, scr1, ps);
+            k::q80p_vhead(wq, xq1, y2, kNin, r1, nc, kd1, scr1, ps, -1, nullptr, (const unsigned*) link);
+            k::q80p_vhead_list(y2, r1, nc, kd1, scr1, list, link, ps);
+            if (peer) ck(cudaSetDevice(0), "main launch");
             k::q80p_vhead_merge(y1, rows, r0, nc, r1, kd, list, link, s);
+            if (peer) ck(cudaStreamSynchronize(ps), "peer drain");
         };
         for (int K : {1, 20, 64, 0}) {
             ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k up");
@@ -582,7 +598,10 @@ int main(int argc, char** argv) {
             if (differ) fail = 1;
             cudaFree(o0); cudaFree(o1); cudaFree(qd); cudaFree(p0); cudaFree(p1);
         }
+        ck(cudaSetDevice(peer), "share cleanup");
+        if (peer) ck(cudaStreamDestroy(ps), "destroy peer stream");
         cudaFree(wq); cudaFree(y2); cudaFree(scr1); cudaFree(xq1); cudaFree(kd1); cudaFreeHost(list); cudaFreeHost(link);
+        ck(cudaSetDevice(0), "restore device");
         cudaFreeHost(input);
     }
 
@@ -643,14 +662,13 @@ int main(int argc, char** argv) {
         ck(cudaMemset(scr0, 0, k::q80p_vhead_scratch_bytes()), "scratch0 zero");
         ck(cudaMalloc(&xq1, xb), "xq1");
         ck(cudaMalloc((void**) &kd1, sizeof(int)), "k1");
-        unsigned seq = 0;
         for (int nc = 1; nc <= kMaxT; ++nc) {
             float tot[4] = {0, 0, 0, 0};
             for (int it = 0; it < iters; ++it)
                 for (int v : {2, 0, 1}) {   // the share (after this card's post and publication, untimed), then this card
                     if (v == 2) {
                         ck(cudaStreamSynchronize(s), "seq sync");
-                        ((volatile unsigned*) link)[0] = ++seq;
+                        k::q80p_vhead_begin(link);
                         k::q80p_vhead_post(xq, kNin, nc, kd, input, link, s);
                         k::q80p_vhead(wp, xq, y1, kNin, rows, nc, kd, scr0, s, r0, (unsigned*) link);
                     }

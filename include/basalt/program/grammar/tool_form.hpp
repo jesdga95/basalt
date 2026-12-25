@@ -2,6 +2,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace basalt::program::grammar {
 
@@ -16,10 +17,23 @@ struct ToolForm {
     std::string param_close_text;                     ///< optional close for text/string parameters (defaults to param_close)
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
     std::string text_end;                             ///< what ends a parameter's free text
+    /// Optional: text no parameter's free text holds beside text_end, the start of a closing tag as the model misspells it. The
+    /// parser would end the value there and the grammar go on in it, so the reply could not end.
+    std::vector<std::string> text_never;
     /// Optional, for a model that writes each call as a message of its own: what ends one call's message and opens the next
     /// up to the tool's name (call_join NAME call_join_end, then the call). The header of the first call is no part of the
     /// grammar, which starts at the trigger.
     std::string call_join, call_join_end;
+    /// Prefix before NAME + call_join_end on the first call when ToolGrammarOptions::include_head enforces a forced opening.
+    std::string call_head;
+    /// Optional, with call_head and call_join_end (a control token): the first characters of call_open. The guard then
+    /// holds a call from its message's start, not from the whole trigger: once a header names a tool of the request, or a
+    /// message opens with call_start. A control token of this form is structure to it, never text: not in a parameter's
+    /// value, and not after call_start. The same characters spelled out in ordinary tokens stay text. Every header names its
+    /// message's recipient (call_head) before it ends: without one a model answers for the tool it meant to call.
+    std::string call_start;
+    /// Optional, with call_start: what may follow a header's recipient up to the header's end, its first characters (" constrain=").
+    std::string call_note;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the

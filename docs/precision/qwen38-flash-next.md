@@ -60,8 +60,8 @@ themselves have the same bits solo and batched ([greedy identity](quality.md#gre
 | Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
 | Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
-| Routed experts, fused int8 (native packs, chunks of 6,144 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K or Q8_0 gate/up (uniform, plus IQ2_S+IQ2_XXS on v1), Q2_0, IQ4_NL or Q8_0 down (plus Q4_K down where 256 divides expert width) | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |
-| Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
+| Routed experts, fused int8 (native packs, chunks of 2,048 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K or Q8_0 gate/up (uniform, plus IQ2_S+IQ2_XXS on v1), Q2_0, IQ4_NL or Q8_0 down (plus Q4_K down where 256 divides expert width) | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |
+| Routed experts, CPU pool (chunks under 2,048 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate | output within 1.5e-3 of an FP64 reference |
 | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
 
@@ -79,6 +79,7 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 | FP4 vs MMQ speed, 400 W + 180 W, cold | MMQ 17 to 19% slower: 16K 6,456 against 7,807 tok/s; 64K 8,201 against 10,126 tok/s |
 | CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
 | Fused int8 kernels for every format of a native pack, against the earlier kernels (GSQ-RCO IQ3_XXS, RTX 5080, 360 W; wikitext-2 KLD against llama.cpp on the same GGUF, 4 chunks of 16,384, 8,192 prefilled, paired) | KLD +0.00003 [-0.00032, +0.00035]; top-1 -0.09 points [-0.27, +0.12]; within noise |
+| Streamed walk from 2,048-token chunks instead of 6,144 (same setup, 12 chunks of 4,096, 2,048 prefilled, paired) | KLD -0.00023 [-0.00069, +0.00018]; top-1 -0.02 points [-0.24, +0.18]; within noise |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
 
 ## QAD checkpoint
@@ -237,7 +238,8 @@ Quality: the Q6_K against Q8_0 dense row of [measured costs](#measured-costs).
 ## Drafting does not change output
 
 The drafter proposes; verify decides. A window runs T rows (default 8) through the same kernels. Each row's logits equal plain decode's
-at any width, and a rejected row leaves no trace.
+at any width, and a rejected row leaves no trace. Solo windows of 17 to 32 rows use `rec_tree32_kernel` for the recurrence.
+The wide cases in `dec_gdn_parity` check bitwise agreement across window widths from 1 to 32.
 
 - **Exactness:** 275 prompts, 256 greedy tokens, `--spec 0` against `--spec 7`, tiers pinned. IQ3_XXS: 275 identical, 62,271 of 62,271
   logit rows bit-identical, 69.9% of drafts accepted, 183.9 to 319.8 tok/s. IQ3_S: 275 identical, 60,878 of 60,878 rows, 70.1% accepted,

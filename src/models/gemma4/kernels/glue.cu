@@ -104,8 +104,8 @@ __global__ void __launch_bounds__(kThreads) gelu_pack_kernel(const float* __rest
     act[r * ld + i] = bk::bf16_from_f32(i < n ? gelu_tanh(g[r * ld_gu + i]) * u[r * ld_gu + i] : 0.f);
 }
 
-__global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* __restrict__ g, const float* __restrict__ u, int n,
-                                                             int64_t ld_gu, int64_t ld, float* __restrict__ out) {
+__global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* g, const float* __restrict__ u, int n,
+                                                           int64_t ld_gu, int64_t ld, float* out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int r = blockIdx.y;

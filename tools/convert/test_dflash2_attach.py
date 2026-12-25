@@ -1,5 +1,6 @@
 """The DFlash 2 drafter's rounding for the section: which tensors take which type, the Q8_0 bytes and the NVFP4 planes."""
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -182,6 +183,36 @@ class SectionRecords(unittest.TestCase):
         self.assertEqual(blob2, S.q8_0(S._bf16_to_f32(raw2)))
         norm = bf16_rows(1, 64, 7)
         self.assertEqual(D.round_tensor("layers.0.input_layernorm.weight", norm, [64]), (norm.tobytes(), "BF16", None))
+
+
+class TargetLayers(unittest.TestCase):
+    def record(self, targets, **kw):
+        H = 64
+        shapes = {n: [H, H] for n in D.wanted(1)} | {"fc.weight": [H, H * len(targets)]}
+        head, at = {}, 0
+        for name, (rows, K) in shapes.items():
+            head[name] = {"dtype": "BF16", "shape": [rows, K], "data_offsets": [at, at + rows * K * 2]}
+            at += rows * K * 2
+        cfg = {"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1, "hidden_size": H, "vocab_size": 100,
+               "layer_types": ["sliding_attention"], "sliding_window": 32, "num_attention_heads": 2, "num_key_value_heads": 1,
+               "head_dim": 128, "intermediate_size": H, "rope_theta": 1e4,
+               "dflash_config": {"conv_kernel_size": 2, "target_layer_ids": targets, "block_size": 8, "mask_token_id": 9,
+                                 "conv_group_size": 16, "selector_rank": 8, "selector_top_k": 4}}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "model.safetensors"
+            text = json.dumps(head).encode()
+            path.write_bytes(len(text).to_bytes(8, "little") + text + bytes(at))
+            return D.dflash2_record(path, cfg, H, 100, 48, **kw)
+
+    def test_block_input_is_the_default(self):
+        r = self.record([0, 5])
+        self.assertEqual(r["target_layers"], [0, 5])
+        self.assertNotIn("mean_layers", r)
+
+    def test_mean_has_its_own_layer_key(self):
+        r = self.record([45, 5], hc_mean=True)
+        self.assertEqual(r["mean_layers"], [45, 5])
+        self.assertNotIn("target_layers", r)
 
 
 class Rope(unittest.TestCase):

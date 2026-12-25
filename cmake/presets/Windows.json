@@ -4,9 +4,8 @@
     {
       "name": "release",
       "displayName": "Release (Visual Studio)",
-      "description": "The newest Visual Studio installed, with the CUDA toolkit CUDA_PATH names: no Developer prompt needed",
-      "binaryDir": "${sourceDir}/build",
-      "toolset": { "value": "cuda=$env{CUDA_PATH}", "strategy": "set" }
+      "description": "The newest Visual Studio installed, with its CUDA toolkit: no Developer prompt needed",
+      "binaryDir": "${sourceDir}/build"
     }
   ],
   "buildPresets": [

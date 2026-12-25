@@ -79,7 +79,7 @@ int main() {
     }
 
     for (int N : {2304, kN}) {
-        for (int T : {1, 2, 3, 6, 8, 16}) {
+        for (int T : {1, 2, 3, 6, 8, 16, 124, 512}) {
             const std::vector<float> x = dstest::randn((size_t) T * N, 31 + T + N);
             Dev<float> dx(x), dst((size_t) (T + 1) * 4 * N);
             check(cudaMemsetAsync(dst.p, 0, dst.n * sizeof(float), st), "memset");
@@ -97,6 +97,89 @@ int main() {
                         tail ? "untouched" : "WRITTEN");
             v.expect(same && tail, "broadcast_streams replicates each row into four streams and nothing else");
         }
+    }
+
+    // put_words across all three size tiers (<= 256, <= 1024, > 1024) and multi-chunk wide upload.
+    for (int nw : {1, 32, 134, 256, 257, 600, 1024, 1025, 2000, 3500}) {
+        std::vector<int32_t> src((size_t) nw);
+        for (int32_t& e : src) e = (int32_t) (g() & 0x7fffffff);
+        const int cap = nw + 64;
+        Dev<int32_t> dst((size_t) cap);
+        std::vector<int32_t> init((size_t) cap, -7);
+        check(cudaMemcpyAsync(dst.p, init.data(), (size_t) cap * sizeof(int32_t), cudaMemcpyHostToDevice, st), "init");
+        put_words(src.data(), dst.p, nw, st);
+        check(cudaStreamSynchronize(st), "sync");
+        const std::vector<int32_t> got = dst.down();
+        const bool same = std::memcmp(got.data(), src.data(), (size_t) nw * sizeof(int32_t)) == 0;
+        const bool tail = std::all_of(got.begin() + nw, got.end(), [](int32_t e) { return e == -7; });
+        std::printf("put_words %4d: %s, past the end %s\n", nw, same ? "same" : "DIFFER",
+                    tail ? "untouched" : "WRITTEN");
+        v.expect(same && tail, "put_words lands all words and nothing past the end");
+    }
+
+    // argmax_rows across solo and multi-batch row counts against sequential argmax_index and fp64 CPU reference,
+    // including lowest-index tie-breaking and repeated calls reusing the workspace.
+    {
+        constexpr int kV = 129280;
+        Dev<uint8_t> am_ws(argmax_workspace_bytes());
+        check(cudaMemsetAsync(am_ws.p, 0, am_ws.n, st), "zero am_ws");
+        for (int R : {1, 2, 6, 8, 12}) {
+            std::vector<float> logits = dstest::randn((size_t) R * kV, 73 + R);
+            // Plant explicit ties (lowest index must win) and an all-neg-inf row (index 0).
+            if (R >= 2) {
+                logits[1234] = 99.5f;
+                logits[kV - 17] = 99.5f;
+                logits[(size_t) kV + 50000] = 42.0f;
+                logits[(size_t) kV + 50001] = 42.0f;
+            }
+            if (R >= 6) {
+                for (int j = 0; j < kV; ++j) logits[(size_t) 5 * kV + j] = -INFINITY;
+            }
+            std::vector<int32_t> cpu_ref((size_t) R, 0);
+            for (int r = 0; r < R; ++r) {
+                double bv = -INFINITY;
+                int bi = 0;
+                bool any = false;
+                for (int j = 0; j < kV; ++j) {
+                    const double val = (double) logits[(size_t) r * kV + j];
+                    if (val > bv) {
+                        bv = val;
+                        bi = j;
+                        any = true;
+                    }
+                }
+                cpu_ref[(size_t) r] = any ? bi : 0;
+            }
+            Dev<float> dl(logits);
+            Dev<int32_t> out_seq((size_t) R), out_bat((size_t) R);
+            for (int r = 0; r < R; ++r) argmax_index(dl.p + (size_t) r * kV, kV, out_seq.p + r, am_ws.p, st);
+            // Run twice to exercise workspace done-counter wrap-around across calls.
+            argmax_rows(dl.p, R, kV, out_bat.p, am_ws.p, st);
+            argmax_rows(dl.p, R, kV, out_bat.p, am_ws.p, st);
+            check(cudaStreamSynchronize(st), "argmax sync");
+            const std::vector<int32_t> seq = out_seq.down(), bat = out_bat.down();
+            const bool ok_seq = (bat == seq), ok_cpu = (bat == cpu_ref);
+            std::printf("argmax_rows R=%2d V=%d: vs seq %s, vs cpu %s\n", R, kV, ok_seq ? "exact" : "DIFFER",
+                        ok_cpu ? "exact" : "DIFFER");
+            v.expect(ok_seq && ok_cpu, "argmax_rows matches argmax_index and CPU reference exactly");
+        }
+        Dev<float> dl_b((size_t) 8 * kV);
+        Dev<int32_t> out_b(8);
+        for (int R : {6, 8}) {
+            char name[64];
+            std::snprintf(name, sizeof name, "argmax_rows R=%d V=%d", R, kV);
+            dstest::bench_line(name, dstest::bench_stream_us([&](void* s) { argmax_rows(dl_b.p, R, kV, out_b.p, am_ws.p, s); }),
+                               (double) R * kV * 4);
+        }
+    }
+
+    Dev<int32_t> pw_dst(3072);
+    std::vector<int32_t> pw_src(3072, 1);
+    for (int nw : {134, 600, 1932}) {
+        char name[64];
+        std::snprintf(name, sizeof name, "put_words %d words", nw);
+        dstest::bench_line(name, dstest::bench_stream_us([&](void* s) { put_words(pw_src.data(), pw_dst.p, nw, s); }),
+                           (double) nw * 4);
     }
 
     Dev<float> dx((size_t) kMaxT * kN);

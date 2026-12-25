@@ -3,12 +3,15 @@
 
 #include "basalt/core/conversation_store.hpp"
 
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -33,6 +36,10 @@ constexpr int64_t kRefreshEvery = 1;       // seconds between looks at what othe
 const char* const kShared = ".shared";
 const char* const kLockName = ".shared/lock";      // held by what removes or places files in the directory
 const char* const kWriterName = ".shared/writer";  // held by the process that writes a conversation
+// The serving threads take these locks with a bound: a holder that does not let go costs a dropped write or an
+// unlocked pass (the fallbacks below already are), never the request loop that waited for it.
+constexpr int64_t kDirLockWaitMs = 10000;     // the directory lock: a pass over the listing waits this long
+constexpr int64_t kWriterLockWaitMs = 30000;  // the writer lock: one conversation write at a time
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
 constexpr uint32_t kLive = 0xFFFFFFFFu;
 const char* const kExt = ".bcs";
@@ -48,12 +55,12 @@ enum Kind : uint32_t {
 struct Header {
     char magic[8];
     uint32_t version, header_bytes;
-    uint32_t file_kind, cvec;
+    uint32_t file_kind, one;                   // `one`: 1 in every file
     uint64_t identity, key, prefix_key, file_bytes;
     int64_t geometry[18];
     int64_t layer_lo, layer_hi;
     int64_t n_ids, n_imgs, n_checks, n_kv;
-    int64_t block_cells, n_blocks, position;   // a block's index, a state's tokens
+    int64_t block_cells, n_blocks, position;   // a block's index, a state's tokens, a conversation's adapter id
     uint32_t n_sections, pad;
     uint64_t table_offset, table_bytes, hash_offset, hash_count;
     uint64_t table_hash, hashes_hash, header_hash;
@@ -149,9 +156,11 @@ private:
 
 uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<ConversationImageKey>& imgs);
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec);
+// What the hash of a key's tokens starts from: 1 for the base model, else the adapter's id hashed.
+uint64_t adapter_seed(uint64_t adapter);
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
 
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
 
 // the images of `all` that start before `tokens`
 std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
@@ -269,20 +278,43 @@ inline uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cel
 
 using namespace conversation_store_format;
 
-// The directory's lock file for this process, taken once however deep the calls that hold it go (all of them under
-// mu_, which keeps the depth).  Not taken, it holds nothing: the store goes on as the only process in the directory.
+// The directory's lock file for this process, taken once however deep the calls that hold it go.  The OS lock is
+// taken before the caller takes mu_, so a holder that does not let go costs a dropped operation, never a
+// mutex held through the wait; dir_lock_mu_ keeps a nested scope from mistaking an acquisition still in
+// progress for a held lock.  Fail-closed: when the outermost acquisition fails, held() is false and the
+// caller skips the operation that needed the lock - a depth counted without holding it would let two
+// processes remove and place files in one directory at once.
 class ConversationStore::DirLock {
 public:
     explicit DirLock(ConversationStore& st) : st_(st) {
-        if (st_.dir_lock_depth_++ == 0 &&
-            !basalt::platform::lock_file(st_.dir_ + "/" + kLockName, st_.dir_lock_))
-            basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s", st_.dir_.c_str(), kLockName);
+        std::lock_guard<std::mutex> guard(st_.dir_lock_mu_);
+        if (st_.dir_lock_depth_++ > 0) return;   // nested: the outermost scope holds (or failed) the OS lock
+        try {
+            if (!basalt::platform::lock_file_within(st_.dir_ + "/" + kLockName, kDirLockWaitMs, st_.dir_lock_,
+                                                    [] { basalt::core::progress_beat(); })) {
+                basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s: %s (%lld ms waited)",
+                                  st_.dir_.c_str(), kLockName,
+                                  basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()).c_str(),
+                                  (long long) basalt::platform::lock_waited_ms());
+                return;   // depth stays counted, held stays false: nested scopes report the failure too
+            }
+        } catch (...) {
+            --st_.dir_lock_depth_;   // no DirLock object is made: do not leave the depth counted
+            throw;
+        }
+        st_.dir_lock_held_ = true;
     }
     ~DirLock() {
-        if (--st_.dir_lock_depth_ == 0) basalt::platform::unlock_file(st_.dir_lock_);
+        std::lock_guard<std::mutex> guard(st_.dir_lock_mu_);
+        if (--st_.dir_lock_depth_ == 0) {
+            basalt::platform::unlock_file(st_.dir_lock_);
+            st_.dir_lock_held_ = false;
+        }
     }
     DirLock(const DirLock&) = delete;
     DirLock& operator=(const DirLock&) = delete;
+    /// Whether the directory's OS lock is held (nested scopes report the outermost acquisition).
+    bool held() const { return st_.dir_lock_held_; }
 
 private:
     ConversationStore& st_;
@@ -302,7 +334,7 @@ struct ConversationStore::Entry {
     uint64_t key = 0, bytes = 0, used = 0;
     int64_t mtime = 0;                        ///< last written or read, by any process (the file's write time)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
-    bool cvec = true;
+    uint64_t adapter = 0;
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order

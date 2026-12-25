@@ -54,8 +54,9 @@ WinStats window_stats(const LogBlock& b) {
     for (const auto& v : by) n_all += v.size();
     for (size_t t = 0; t < by.size(); ++t) {
         if (by[t].empty()) continue;
-        std::sort(by[t].begin(), by[t].end());
-        s.verify_ms[t] = by[t][by[t].size() / 2];
+        const auto mid = by[t].begin() + by[t].size() / 2;
+        std::nth_element(by[t].begin(), mid, by[t].end());
+        s.verify_ms[t] = *mid;
         s.share[t] = (double) by[t].size() / (double) std::max<size_t>(n_all, 1);
         s.mix += s.share[t] * s.verify_ms[t];
     }
@@ -157,12 +158,12 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         // fresh process and each prefill depth in its own, so every measurement is the first of its kind.
         struct Session {
             std::vector<std::string> decode;
-            std::vector<long long> depths;
+            std::vector<PrefillDepth> depths;
         };
         std::vector<Session> sessions;
         if (o.community) {
             sessions.push_back({o.decode, {}});
-            for (long long d : o.depths) sessions.push_back({{}, {d}});
+            for (const auto& d : o.depths) sessions.push_back({{}, {d}});
         } else {
             sessions.push_back({o.decode, o.depths});
         }
@@ -288,11 +289,10 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 results.push_back(std::move(r));
             }
             for (size_t pi = 0; pi < sess.depths.size() && !failed; ++pi) {
-                const long long depth = sess.depths[pi];
+                const auto [depth, n_body] = sess.depths[pi];
                 const auto& pre = prefill_parts[0];
                 const auto& body = prefill_parts[1];
                 const auto& post = prefill_parts[2];
-                const size_t n_body = std::max<size_t>(1, (size_t) std::llround((double) body.size() * (double) depth / (double) kPrefillBase));
                 std::vector<int64_t> ids(pre);
                 // a nonce below the vocabulary (the engine reports its size as logit_bias), so no prompt prefix repeats
                 const int64_t n_vocab = eng.info.count("logit_bias") ? std::atoll(eng.info["logit_bias"].c_str()) : 0;
@@ -317,13 +317,13 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 results.push_back(std::move(r));
             }
         }
-        std::vector<Nvml::Snap> gpus_end;
-        for (size_t i = 0; i < nvml.count(); ++i) gpus_end.push_back(nvml.snap(i));
+        for (size_t i = 0; i < gpus_start.size(); ++i) {
+            const double before = gpus_start[i].effective_power_limit_w();
+            const double after = nvml.snap(i).effective_power_limit_w();
+            if (before > 0 && after > 0 && before != after)
+                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.10g W -> %.10g W)", i, before, after);
+        }
         eng.stop();
-        for (size_t i = 0; i < gpus_end.size() && i < gpus_start.size(); ++i)
-            if (gpus_end[i].power_limit_w != gpus_start[i].power_limit_w)
-                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
-                             gpus_start[i].power_limit_w, gpus_end[i].power_limit_w);
         }
         if (failed) return 1;
 

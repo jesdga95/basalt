@@ -1,15 +1,18 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
 #include "session_runtime.hpp"
+#include "park_mount.hpp"
 
 namespace basalt::program::serve {
 
 void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
+    forced_ = 0;
     n_draft_ = 0;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
-    drafts_.assign((size_t) max_window(), 0);
+    // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
+    drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
     if (rt_.sfx && (!in_slot || solo_req))
@@ -52,7 +55,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
     if (most > neural) {
-        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
+        const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, fields);
         if (series > 0) {
             T = series + 1;
             from_sfx = true;
@@ -108,7 +112,8 @@ int SessionRequest::before_window(int T, int64_t at) {
 }
 
 int32_t* SessionRequest::history_stage() {
-    history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+    // A greedy lookup can feed more rows than a neural window. Each input row needs its own penalty history.
+    history_.resize(window.size() * hist_n);
     return history_.data();
 }
 
@@ -122,17 +127,19 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.tokens = window.data();
     d.n_tokens = T;
     d.pos = p;
+    d.output_remaining = max_new - produced_n;
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
     d.sampling = &req_sp;
-    d.history = hist_n > 0 ? history_.data() + (tail_only ? (size_t) e0 * hist_n : 0) : nullptr;
+    d.history = hist_n > 0 ? history_.data() : nullptr;
     d.history_len = hist_n;
-    req_sp.counter = draws_;
+    forced_ = e0;
+    req_sp.counter = window_counter(draws_, e0);
     tree_acc_ = -1;
-    if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+    if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
     const basalt::model::Result r = rt_.session().decode_window(d);
     if (r.ok() && tree_acc_ >= 0)
         for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
@@ -168,7 +175,7 @@ void SessionRequest::note_draft_probs(bool from_sfx, int n_neural) {
 // each row's pick is the draw of its own index, whatever the width of the window
 bool SessionRequest::commit(int keep, std::string& e, int phase) {
     if (phase != 2) return true;
-    draws_ += (uint64_t) keep;
+    draws_ += (uint64_t) (keep - forced_);
     basalt::model::ModelSession* s = &rt_.session();
     const basalt::model::Result r = s->decode_kept(&s, &keep, 1);
     if (!r.ok()) e = r.message;
@@ -228,8 +235,24 @@ bool SessionRequest::release_room() {
     return true;
 }
 
+bool SessionRequest::capture_neutral_snap(int64_t to, ConvCheckpoint& out) {
+    if (to < 1) return false;
+    runtime_.ckd_finish();
+    out = {};
+    out.ids.assign(ids32.begin(), ids32.begin() + to);
+    out.imgs = runtime_.imgs_below(runtime_.req_imgs, to);
+    const basalt::model::Result r = rt_.save_running_now(out.state_a, to);
+    if (!r.ok()) {
+        runtime_.note_state_refused("a decode-only prompt snapshot", r.message);
+        out = {};
+        return false;
+    }
+    return true;
+}
+
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    if (r.ok()) r = rt_.session().set_history(c.ids.data(), (int64_t) c.ids.size());
     if (!r.ok()) runtime_.err = r.message;
     return r.ok();
 }
@@ -244,22 +267,31 @@ Flow SessionRequest::set_sampling() {
     return Flow::proceed;
 }
 
-// a slot's prompt lookup history: the conversation, then the token its first window feeds
 void SessionRequest::slot_init(BSlot& sl) {
+    if (!batch_first && n_draft_ > 0) {
+        sl.n_dr = std::min(n_draft_, (int) std::size(sl.dr));
+        std::copy_n(drafts_.data(), sl.n_dr, sl.dr);
+        std::copy_n(conf_.data(), sl.n_dr, sl.dprob);
+    }
+    // The slot's lookup history is the conversation followed by the first token.
     if (!rt_.lookup_on()) return;
     if (!sl.sfx)
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
-                                                               (size_t) runtime_.o.max_context + 4096);
+                                                               (size_t) runtime_.o.max_context + 4096,
+                                                               rt_.lookup_fill_cap());
+    sl.sbuf = std::move(sbuf_);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
 }
 
 Flow SessionRequest::restore_image() {
     const int64_t positions = (int64_t) incoming->live.ids.size();
-    // a conversation stored by a build whose running state had another layout is read again, not mounted
-    bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
+    // a conversation stored by a build whose running state had another layout is read again, not mounted.
+    // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
+    // the restore below reports the pool's own refusal.
+    bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
     for (const ConvCheckpoint& c : incoming->checkpoints)
-        sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
+        sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
@@ -268,7 +300,16 @@ Flow SessionRequest::restore_image() {
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
-        drop_incoming();
+        if (sized && incoming_lent) {
+            return_incoming();
+            drop_incoming();
+        } else if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
+            // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
+            // back to the cache for a later turn instead of being lost.
+            repark_refused(*rt_.conversations, incoming, rt_.bs.size());
+        } else {
+            drop_incoming();
+        }
         runtime_.live.clear();
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
@@ -304,6 +345,9 @@ SessionRequest::DoneCounts SessionRequest::done_counts() {
 }
 
 void SessionRequest::progress_line(const char* tag, int64_t at_pos) {
+    // A line is emitted only after work has landed (a chunk or an image), so it counts as progress for the
+    // stall watchdog: a run of adjacent pictures beats here even when the model reports no progress itself.
+    basalt::core::progress_beat();
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     basalt::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
                            ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);

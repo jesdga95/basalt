@@ -11,6 +11,9 @@ def main(bench, engine):
         log = Path(tmp) / "windows.log"
         log.write_text("R temp=0.6 S=32\n"
                        "W 16 0 0 0 8 0\n"
+                       "W 16 0 0 0 12 0\n"
+                       "W 16 0 0 0 2 0\n"
+                       "W 16 0 0 0 5 0\n"
                        "W 17 0 0 0 20 0\n"
                        "W 17 0 0 0 6 0\n"
                        "W 17 0 0 0 12 0\n"
@@ -20,8 +23,8 @@ def main(bench, engine):
                                        "--power-label", "test", "--", "windows", log])
     row = json.loads(out)["results"][0]
     assert row["verify_ms_by_t"] == {"16": 8, "17": 12, "32": 17}, row
-    assert row["window_share_by_t"] == {"16": 0.2, "17": 0.6, "32": 0.2}, row
-    assert row["mix_verify_ms"] == 12.2, row
+    assert row["window_share_by_t"] == {"16": 0.5, "17": 0.375, "32": 0.125}, row
+    assert row["mix_verify_ms"] == 10.625, row
 
 
 if __name__ == "__main__":

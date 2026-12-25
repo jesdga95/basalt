@@ -1,7 +1,9 @@
 """A single run: one request on the engine's request line."""
 from __future__ import annotations
 
+from collections import deque
 import queue
+import threading
 import time
 
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
@@ -12,9 +14,22 @@ from serve.prompt import PromptText
 from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
 
+_BURST_MAX = 64
+
 
 class EngineSolo:
     """ProcessEngine's single-request generation."""
+
+    def _burst_state(self):
+        state = getattr(self, "_burst_local", None)
+        if state is None:
+            state = threading.local()
+            self._burst_local = state
+        return state
+
+    def has_buffered_token(self) -> bool:
+        """True when at least one more token from the current engine burst is already queued."""
+        return bool(getattr(self._burst_state(), "more", False))
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                  pin_session=False, stamps=None):
@@ -92,9 +107,7 @@ class EngineSolo:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
                                              pin_session=pin_session, stamps=stamps)
             return
-        self.progress = None
-        self._reset_read()
-        self.prefill_tok_s_mean = None
+        self._start_read()
         if text is not None:
             body = text.text
             clip = " clip=1" if text.clip else ""
@@ -119,6 +132,10 @@ class EngineSolo:
         beat = time.monotonic()
         soft_sent = False
         lp = None                                         # the P line of the next T line (logprobs)
+        pending_lines: deque = deque()                    # non-T/P lines popped during a burst drain
+        ready_tokens: deque = deque()                     # immediately queued T tokens (with paired P)
+        burst_state = self._burst_state()
+        burst_state.more = False
         detach_cancel = _attach_wake(cancel, lines)
         detach_stop = _attach_wake(stop_soon, lines)
         try:
@@ -138,6 +155,12 @@ class EngineSolo:
                     soft_sent = True
                 if cancel.is_set():
                     return
+                if ready_tokens:
+                    tok = ready_tokens.popleft()
+                    burst_state.more = bool(ready_tokens)
+                    yield tok
+                    continue
+                burst_state.more = False
                 wait = 10.0
                 if clock.allow > 0:
                     wait = min(wait, clock.deadline() - time.monotonic())
@@ -146,17 +169,20 @@ class EngineSolo:
                         raise self._silent(f"the engine said nothing for "
                                            f"{time.monotonic() - clock.progress_at:.0f} s during "
                                            "the request", run)
-                try:
-                    line = lines.get(timeout=min(wait, 0.5))     # polls plain Event; WakeEvent wakes at once
-                except queue.Empty:
-                    if cancel.is_set():
-                        return
-                    if clock.expired(time.monotonic()):
-                        continue                          # enforce the expired deadline before another heartbeat
-                    if time.monotonic() - beat >= 10.0:
-                        beat = time.monotonic()
-                        yield None                        # 10 s heartbeat
-                    continue
+                if pending_lines:
+                    line = pending_lines.popleft()
+                else:
+                    try:
+                        line = lines.get(timeout=min(wait, 0.5))     # polls plain Event; WakeEvent wakes at once
+                    except queue.Empty:
+                        if cancel.is_set():
+                            return
+                        if clock.expired(time.monotonic()):
+                            continue                          # enforce the expired deadline before another heartbeat
+                        if time.monotonic() - beat >= 10.0:
+                            beat = time.monotonic()
+                            yield None                        # 10 s heartbeat
+                        continue
                 if line is _WAKE:
                     continue
                 if line is None:
@@ -167,11 +193,37 @@ class EngineSolo:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    if self.progress is not None:
+                        self._end_read()
                     clock.token()
                     if cancel.is_set():
                         return
-                    yield logprob_token(int(line[2:]), lp)
+                    first_tok = logprob_token(int(line[2:]), lp)
                     lp = None
+                    # Drain immediately queued P/T lines without blocking so bursts coalesce cleanly.
+                    drained_n = 0
+                    while not cancel.is_set() and drained_n < _BURST_MAX:
+                        try:
+                            nxt = lines.get_nowait()
+                        except queue.Empty:
+                            break
+                        if nxt is _WAKE:
+                            continue
+                        if nxt is None:
+                            pending_lines.append(nxt)
+                            break
+                        if nxt.startswith("P "):
+                            lp = logprob_line(nxt.split()[1:])
+                        elif nxt.startswith("T "):
+                            clock.token()
+                            ready_tokens.append(logprob_token(int(nxt[2:]), lp))
+                            lp = None
+                            drained_n += 1
+                        else:
+                            pending_lines.append(nxt)
+                            break
+                    burst_state.more = bool(ready_tokens)
+                    yield first_tok
                 elif line.startswith("PT ") and text is not None:   # the engine tokenized the text
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].lstrip("-").isdigit():
@@ -210,6 +262,8 @@ class EngineSolo:
                     err = line[4:].strip()
                     raise request_err(err, text.explain(err) if text is not None else None)
         finally:
+            burst_state.more = False
+            self._end_read()
             detach_cancel()
             detach_stop()
             if not done and self._run is run:             # consumer left early: STOP and drain to DONE
@@ -226,13 +280,16 @@ class EngineSolo:
                 heard = time.monotonic()
                 while True:
                     left = drain_allow - (time.monotonic() - heard) if drain_allow > 0 else None
-                    try:
-                        if left is not None and left <= 0:
-                            raise queue.Empty
-                        line = lines.get(timeout=left)
-                    except queue.Empty:
-                        raise self._silent("the engine did not finish the request after it was stopped (STOP) "
-                                           f"within {drain_allow:.0f} s", run) from None
+                    if pending_lines:
+                        line = pending_lines.popleft()
+                    else:
+                        try:
+                            if left is not None and left <= 0:
+                                raise queue.Empty
+                            line = lines.get(timeout=left)
+                        except queue.Empty:
+                            raise self._silent("the engine did not finish the request after it was stopped (STOP) "
+                                               f"within {drain_allow:.0f} s", run) from None
                     if line is _WAKE:
                         continue
                     if line is None or line.startswith("ERR"):

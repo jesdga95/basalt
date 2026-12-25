@@ -49,15 +49,14 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
 }
 
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
-/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), a held prompt's PFREE, and
-/// a stop for a slot that is not running (one that ended meanwhile, or the slot being admitted). The server sends PFREE
-/// and BSTOP as a request ends, so holding the windows behind them left the running slots without one for the rest of
-/// a long read. Any other command keeps its place before the next window.
+/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), and a stop for a slot
+/// that is not running (one that ended meanwhile, or the slot being admitted). These lines do not hold running slots
+/// behind a long read. Any other command keeps its place before the next window.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE" || cmd.rfind("PFREE ", 0) == 0) { ++i; continue; }   // passed over, not popped
+        if (cmd == "TRACE") { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
         if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }
@@ -79,6 +78,16 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
     for (const Slot& s : slots)
         if (s.active && (!s.swapped || s.stop)) return true;
     return false;
+}
+
+/// The sampler counter of a window whose first `forced` rows are prompt rows: the sampler adds the row, so row `forced`
+/// draws index `drawn`.
+inline uint64_t window_counter(uint64_t drawn, int forced) { return drawn - (uint64_t) forced; }
+
+/// A prompt's tail past its turn checkpoint, `at` == `turn_at`, read whole by the first decode window: it ends the
+/// prompt (`to` == `n` - 1, past `at`) and fits in `rows`.
+inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_t n, int64_t rows) {
+    return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.

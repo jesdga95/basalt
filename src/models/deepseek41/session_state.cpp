@@ -21,7 +21,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (!ops_) return {model::Status::Error, "no state yet"};
-    if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    if (pos < 0 || pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    kv_valid_ = pos;
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -135,6 +136,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+    kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {
         size_t n0 = 0;
@@ -144,13 +146,49 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         const std::vector<core::ConversationKv> head_kv(kv.begin() + (ptrdiff_t) at, kv.end());
         if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
     }
+    cells_restored(positions);
+    return {};
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || !copies_cells() || !ops_ || !src->ops_ ||
+        positions <= 0 || positions > src->kv_valid_ || !prefillp::may_save(positions, src->whole_from_))
+        return false;
+    for (int c = 0; c < nc_; ++c)
+        if (!op_[c] || !src->op_[c]) return false;
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Error, "deepseek41: invalid source for slot checkpoint"};
+    const auto& src = static_cast<const Session&>(from);
+    if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
+    std::string err;
+    kv_valid_ = 0;
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[c]->copy_prefix(*src.op_[c], positions, src.stream_on(c), stream_on(c), err)) {
+            kv_valid_ = 0;
+            return {model::Status::Error, err.empty() ? "deepseek41: copying a slot checkpoint failed" : err};
+        }
+    }
+    cells_restored(positions);
+    return {};
+}
+
+void Session::cells_restored(int64_t positions) {
     kv_valid_ = positions;
+    whole_from_ = 0;
     feat_n_ = 0;
     staged_ = false;
-    last_drawn_.drawn = false;
+    holding_ = false;
+    held_ = {};
+    last_drawn_ = {};
     has_sampling_ = false;
+    drop_row0();
+    if (prefill_) prefill_->cancel_ahead();
     if (drafter_) drafter_->reset(dwin_);
-    return {};
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
@@ -184,6 +222,21 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) backed / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    std::array<core::KvCardNeed, 2> cards{};
+    size_t n = 0;
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[(size_t) c] || !other->op_[(size_t) c]) continue;
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards[n++] = {op_[(size_t) c]->kv_growth(positions), shared.pool.free(), other->op_[(size_t) c]->kv_pool_held()};
+    }
+    return core::kv_pool_fits_after(cards.data(), n);
 }
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).

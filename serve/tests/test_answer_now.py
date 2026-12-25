@@ -274,7 +274,7 @@ class AnswerNowServer(unittest.TestCase):
         self.assertEqual(props["basalt"], {"version": None, "capabilities": ["answer_now", "logprobs", "documents"]})
         self.assertEqual(set(props), {"default_generation_settings", "total_slots", "model_alias", "chat_template",
                                       "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "basalt"})
-        self.engine.info = {"version": "0.4.0"}
+        self.svc.build = {"version": "0.4.0", "commit": "4503d9a78a"}    # the binary's --version, read once at start
         _, _, props = self.request("/props")
         self.assertEqual((props["build_info"], props["basalt"]["version"]), ("basalt 0.4.0", "0.4.0"))
         # "video" while the encoder reads video, and not when it found no FFmpeg

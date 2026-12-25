@@ -25,10 +25,13 @@ int main() {
     // --vision (the server's `vision: dynamic`) keeps it off and the start names the flag
     {
         PipeBatchStart s = base();
-        s.vision = true;
+        s.vision_in_engine = true;
         CHECK(!pipe_batch_wanted(s));
         const char* why = pipe_batch_off_reason(s);
         CHECK(why != nullptr && std::strstr(why, "--vision") != nullptr);
+        // --vision cpu handles pictures outside the engine. Text windows can still use both chains.
+        s.vision_in_engine = false;
+        CHECK(pipe_batch_wanted(s) && pipe_batch_off_reason(s) == nullptr);
     }
     // every other condition has its own reason
     {
@@ -43,13 +46,13 @@ int main() {
     }
     // a start with no batch windows to pipeline stays silent: one slot, one card, three cards, no server
     {
-        PipeBatchStart s = base(); s.vision = true; s.batch = 1;
+        PipeBatchStart s = base(); s.vision_in_engine = true; s.batch = 1;
         CHECK(!pipe_batch_wanted(s) && pipe_batch_off_reason(s) == nullptr);
-        s = base(); s.vision = true; s.multi_gpu = false;
+        s = base(); s.vision_in_engine = true; s.multi_gpu = false;
         CHECK(!pipe_batch_wanted(s) && pipe_batch_off_reason(s) == nullptr);
-        s = base(); s.vision = true; s.cards = 3;
+        s = base(); s.vision_in_engine = true; s.cards = 3;
         CHECK(!pipe_batch_wanted(s) && pipe_batch_off_reason(s) == nullptr);
-        s = base(); s.vision = true; s.serve = false;
+        s = base(); s.vision_in_engine = true; s.serve = false;
         CHECK(!pipe_batch_wanted(s) && pipe_batch_off_reason(s) == nullptr);
     }
     if (g_fail != 0) return 1;

@@ -10,7 +10,8 @@ using namespace mtp_detail;
 bool MtpDrafter::prewarm(std::string& err) {
     if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
-    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    // the chain's steps, as in draft_rows: bounded by the window's rows, the caller's ask, and kMtpChainMax - 1
+    const int max_steps = std::min(std::min(max_t_ - 1, max_drafts_), kMtpChainMax - 1);
     if (cond_off_ || max_steps < 2) return true;
     const int saved = tier_;
     bool ok = true;

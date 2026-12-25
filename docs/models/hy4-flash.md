@@ -126,8 +126,8 @@ refused with the modes it runs.
 On when the pack has the DFly2 drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance, and the
 draft policy picks the window by expected tokens per millisecond, as for DeepSeek
 (`include/basalt/spec/draft_policy.hpp`). The heads run one draft at a time, each draft's chance before its pass over the
-vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 6: the last accepted
-token plus the whole block); `--spec 0` turns it off.
+vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 8; 6, the last
+accepted token plus the whole block, with `--suffix-draft 0`); `--spec 0` turns it off.
 
 The drafter is five dense MLA layers that read target layers 25, 29, 33, 37 and 41: each attends the positions that target layer's
 indexer selected, in that layer's cache, so its cost does not grow with the context. It keeps no cache of its own, and
@@ -169,6 +169,7 @@ positions are masked.
 - **Tools:** the model writes
   `<tool_calls><tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call></tool_calls>`. Each value is read by the
   request's schema for that parameter (text where a string is allowed, JSON otherwise); several calls per turn are supported.
+  When the request offers no tools, a call stays in the thinking or answer as text.
 - **Sampling:** the pack's defaults are temperature 0.9, top_p 1.0 and no top_k; a request's fields win.
 
 ## Lossy flags

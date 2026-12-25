@@ -33,11 +33,14 @@ inline bool test_scan_bits() {
         const auto y = host(out, (size_t) R * cols), s = host(state, count);
         const auto hy = fnv1a64(y.data(), y.size() * sizeof(float)), hs = fnv1a64(s.data(), s.size() * sizeof(float));
         ok &= hy == outputs[n - 1] && hs == states[n - 1];
-        constexpr int cut = 63;
-        gdp_scan_prompt(conv, g.conv_cols(), ab, lab, split, split, cut, g, out, nullptr);
-        gdp_scan_prompt(conv + cut * g.conv_cols(), g.conv_cols(), ab + cut * lab, lab, split, split, R - cut, g,
-                        out + cut * cols, nullptr);
-        ok &= host(out, y.size()) == y && host(split, count) == s;
+        // Exercise both sides of the first ring wrap, including a separate destination for the state.
+        for (int cut : {7, 8, 9, 63}) {
+            cudaMemset(out, 0xff, y.size() * sizeof(float));
+            gdp_scan_prompt(conv, g.conv_cols(), ab, lab, split, state, cut, g, out, nullptr);
+            gdp_scan_prompt(conv + cut * g.conv_cols(), g.conv_cols(), ab + cut * lab, lab, state, state, R - cut, g,
+                            out + cut * cols, nullptr);
+            ok &= host(out, y.size()) == y && host(state, count) == s;
+        }
         cudaFree(split);
         cudaFree(conv), cudaFree(ab), cudaFree(state), cudaFree(out);
     }

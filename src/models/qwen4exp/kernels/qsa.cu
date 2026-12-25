@@ -139,7 +139,9 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
         v_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(vcur[i]));
     }
     if (host.k_pool != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        // the host copy is a circular ring in disk-backed mode (`ring_blocks` blocks): block -> block % ring_blocks
+        const long long blk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks) : (pos / page_size);
+        const long long row = (blk * kv_heads + h) * page_size + (pos % page_size);
         host.k_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(kcur[i]));
         host.v_pool[row * head_dim + d] = f16_from_f32(q8_1_finite(vcur[i]));
     }
