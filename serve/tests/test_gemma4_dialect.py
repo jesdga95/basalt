@@ -656,3 +656,27 @@ class Gemma4AudioDialectTest(unittest.TestCase):
         from serve import frontend
         with self.assertRaisesRegex(ValueError, "format must be a string"):
             frontend._parts_of([{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": 5}}])
+
+
+class Gemma4AudioEndpointTest(unittest.TestCase):
+    """An audio block of every API reaches the media list, from a user turn and from a tool result."""
+
+    WAV = "data:audio/wav;base64,UklGRg=="
+    BLOCK = {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "UklGRg=="}}
+
+    def sources(self, messages):
+        from serve.frontend import media_of
+        return [(m["type"], m["source"]) for m in media_of(messages)]
+
+    def test_anthropic_user_turn(self):
+        from serve.frontend import anthropic_to_messages
+        messages = anthropic_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, self.BLOCK]}]})[0]
+        self.assertEqual(self.sources(messages), [("audio", self.WAV)])
+
+    def test_responses_tool_output_of_one_clip_is_no_text(self):
+        from serve.api.responses import ResponsesError, input_messages
+        output = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+        items = [{"type": "function_call", "call_id": "c1", "name": "rec", "arguments": "{}"},
+                 {"type": "function_call_output", "call_id": "c1", "output": output}]
+        with self.assertRaisesRegex(ResponsesError, "input_audio"):
+            input_messages({"input": items})

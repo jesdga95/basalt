@@ -9,10 +9,12 @@
 #include <string>
 #include <vector>
 
+using basalt::program::serve::first_media_pad;
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::meet_held;
 using basalt::program::serve::respell_before_media;
 using basalt::program::serve::respell_cap;
+using basalt::program::serve::respell_introduces_pad;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
 using basalt::program::serve::splice_held;
@@ -218,6 +220,15 @@ int run_prefix_anchor_test() {
         offered = 0;
         cache.each_live_ids(0, [&](const std::vector<int32_t>&) { ++offered; });
         check(offered == 1, "a parked conversation with pictures is not offered");
+    }
+    {   // an image, a video and an audio pad are all media: a respelling cannot carry any of them
+        const Ids ids{1, 20, 21, 22};
+        check(first_media_pad(ids.data(), 4, -1, -1, 22) == 3, "audio alone is found");
+        check(first_media_pad(ids.data(), 4, 22, 21, 20) == 1, "the first of the three kinds is found");
+        check(first_media_pad(ids.data(), 4, -1, -1, -1) == -1, "no pad configured");
+        const HeldMeet m{4, 3, false};
+        check(respell_introduces_pad(ids.data(), 1, m, -1, -1, 21), "an audio pad past the shared start refuses");
+        check(!respell_introduces_pad(ids.data(), 1, m, -1, -1, 30), "a pad the held ids lack does not");
     }
     constexpr int64_t ctx = 8 + 6 + 16;
     check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
