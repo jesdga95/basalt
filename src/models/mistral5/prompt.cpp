@@ -410,15 +410,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        // without partial_lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
-        if (!shrunk && !tier->partial_lend()) {
-            shrunk = true;
-            tier->shrink();
-            tier->settle();
-            most = most_off();
-            round = -1;
-            continue;
-        }
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
@@ -429,6 +420,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
+        }
+        // without base partial lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
+        if (!lent && !shrunk && boundary_ < 0 && tier->mapped_ext() > 0) {
+            shrunk = true;
+            tier->shrink();
+            tier->settle();
+            most = most_off();
+            round = -1;
+            continue;
         }
         if (!lent && tail_rows > 0) {   // the riding piece's stream goes first, and the chunks' streams are asked for as a read without
             tail_rows = 0;              // a rider asks: its first pass is the first of the passes the chunks spread over evenly
