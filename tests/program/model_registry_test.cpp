@@ -119,6 +119,19 @@ int main(int argc, char** argv) {
     check(identify("qwen4exp", "qwen4exp", 40, 2048, 256, "0 22 42 0 5174400\n1 22 20 5174400 5174401\n").quant == "IQ2_S", "a bare majority names the pack");
     check(identify("qwen4exp", "qwen4exp", 40, 2048, 256, "0 23 20 0 5174400\n1 22 42 5174400 5174400\n").quant == "Unknown", "an exact tie has no majority");
     check(identify("qwen4exp", "qwen4exp", 40, 2048, 256, "0 22 42 0 0\n1 23 20 0 0\n").quant == "Unknown", "zero-byte rows still vote");
+    // a mix chosen by layer at conversion: the main type the meta records and then the others, whichever holds more bytes
+    const auto recorded = [](const std::string& from, const std::string& layout, const std::string& name = "") {
+        std::string text = meta_text("hy4flash", "hy_v4_flash", 42, 3072, 512, "{}", name);
+        text.insert(text.size() - 1, ",\"quantized_from\":" + from);
+        return identify_pack_meta(parse(text), layout).quant;
+    };
+    const std::string mixed = "1 13 13 0 600\n17 14 14 600 500\n";
+    check(recorded("{\"expert_variant\":\"Q6_K\"}", mixed) == "Q6_K-Q5_K", "a recorded mix is named by its types, the main one first",
+          recorded("{\"expert_variant\":\"Q6_K\"}", mixed));
+    check(recorded("{\"expert_variant\":\"Q5_K\"}", "1 13 13 0 600\n17 13 13 600 600\n") == "Q5_K", "a pack of one recorded type is that type");
+    check(recorded("{\"expert_variant\":\"NVFP4\"}", mixed) == "Q5_K" && recorded("{}", mixed) == "Q5_K" && recorded("\"BF16\"", mixed) == "Q5_K",
+          "a mix that records none of its types takes the majority");
+    check(recorded("{\"expert_variant\":\"Q6_K\"}", mixed, "Some Pack UD-Q5_K_XL") == "Q5_K_XL", "the UD tag comes before a recorded mix");
     // no experts: the dense weights' format, the quantized type with the most bytes
     check(identify("qwen35", "qwen35", 64, 5120, -1, "", "{\"a\":{\"type\":\"NVFP4_PLANES\",\"bytes\":900},\"b\":{\"type\":\"Q8_0\",\"bytes\":50},\"c\":{\"type\":\"BF16\",\"bytes\":9999}}").quant == "NVFP4",
           "NVFP4_PLANES dense is NVFP4, full precision tensors do not vote");

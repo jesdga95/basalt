@@ -14,7 +14,8 @@ Release archives omit `docs/community/` and `tools/check_benchmarks.py`. Clone t
 
 The row records the executable version (`engine_version`) and commit, the registered model name
 (`model`), the weight format (`quant`) and the KV cache format (`kv`). UD packs that mix expert
-block types use the UD tag in their name, for example `IQ2_XS`. Compare rows for the same model.
+block types use the UD tag in their name, for example `IQ2_XS`. A pack whose expert types were chosen by
+layer names them all, for example `Q6_K-Q5_K`. Compare rows for the same model.
 
 The preset selects INT8 KV when the model supports it and does not mark it experimental. Otherwise it
 uses the model's registered community format: FP8 for DeepSeek and ERNIE-5.5-Flash, experimental
