@@ -692,7 +692,7 @@ int main_(int argc, char** argv) {
                         "place), values that differ in bits: R_out %zu, mixed %zu, inject %s, q8_1 bytes %zu\n",
                         mode_name(mode), inject, TM, launches[0], launches[1], linj.c_str(), launches[3]);
         }
-    for (int T : {1, 4, 5, 8}) {
+    for (int T : {1, 3, 4, 5, 6, 7, 8}) {
         const Out a = run(d, T, Mode::Parts, true, 0), b = run(d, T, Mode::Parts, true, 0, true);
         if (!same(a.mixed.data(), b.mixed.data(), a.mixed.size()) || !same(a.Rout.data(), b.Rout.data(), a.Rout.size()) ||
             !same(a.inject.data(), b.inject.data(), a.inject.size()))
@@ -700,7 +700,7 @@ int main_(int argc, char** argv) {
     }
     // six in-place reads in a row (parts, inject): one at a time against a PDL-chained graph, and route against route
     static const char* const kRouteNames[] = {"", "stream        ", "encoded       ", "encoded, plain"};
-    for (int T = 2; T <= TM; ++T) {
+    for (int T = 1; T <= TM; ++T) {
         Out eager[4];
         for (int route = T <= kStreamKernelColumns ? 1 : 2; route <= 3; ++route) {
             eager[route] = run_chain(d, T, route, 6, false, route % 2 ? 0xff : 0x7f);

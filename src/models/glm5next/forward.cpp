@@ -58,6 +58,11 @@ namespace {
 constexpr int kHcCoef = kernels::kHcCoef;   // 24: pre(4) + post(4) + comb(16)
 constexpr int kHcMult = kernels::kHcMult;   // the stream count
 
+int draft_selection_stride(const Geometry& g, uint64_t context) {
+    const int pools = (int) (context / (uint64_t) g.kpool);
+    return cell_expand_n_sel(g.kpool, std::max(1, std::min(pools, g.idx_top_k / g.kpool)), true);
+}
+
 }  // namespace
 
 /// One KDA layer's saved state and conv window, as kda_first_ keeps them.
@@ -242,11 +247,18 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // a grouped kernel and a tier of their own. Short of any of that every token stays a full forward, which is what
     // the line below says in so many words.
     if (ok_ && geo_.nextn > 0 && geo_.index_share_mtp && model_.has_draft_experts() && model_.draft_tier()) {
+        mtp_sel_stride_ = draft_selection_stride(geo_, session_.context());
         if (ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_h_), (size_t) kMtpKeep * E * sizeof(float)),
                "drafter hidden", err) &&
+            ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_ids_), (size_t) kMtpKeep * mtp_sel_stride_ * sizeof(int32_t)),
+               "drafter cells", err) &&
             ck(cudaMalloc(reinterpret_cast<void**>(&mtp_logits_), (size_t) geo_.n_vocab * sizeof(float)),
-               "drafter logits", err))
+               "drafter logits", err) &&
+            ck(cudaMemset(mtp_prev_h_, 0, (size_t) kMtpKeep * E * sizeof(float)), "empty drafter hidden", err) &&
+            ck(cudaMemset(mtp_prev_ids_, 0, (size_t) kMtpKeep * mtp_sel_stride_ * sizeof(int32_t)), "empty drafter cells", err)) {
             drafts_ = true;
+            held_bytes_ += ((uint64_t) kMtpKeep * (E + mtp_sel_stride_) + geo_.n_vocab) * sizeof(float);
+        }
     } else if (ok_ && geo_.nextn > 0 && model_.drafting_asked()) {
         // Only a start that asked for drafts has anything to be told about: without --spec the block's experts were never
         // asked for, and a full forward per token is the answer the start chose.
@@ -269,8 +281,10 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
         cudaFree(conv_pack_);
         conv_pack_ = nullptr;
         cudaFree(mtp_prev_h_);
+        cudaFree(mtp_prev_ids_);
         cudaFree(mtp_logits_);
         mtp_prev_h_ = mtp_logits_ = nullptr;
+        mtp_prev_ids_ = nullptr;
         drafts_ = false;
         if (err.empty()) err = "glm5next forward: the pack has fewer KDA layers than its geometry describes";
     } else if (drafts_) {
@@ -353,8 +367,8 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     const int E = geo_.n_embd, nH = geo_.n_head, HD = geo_.kda_head_dim, D = nH * HD, KV = geo_.kv_lora;
     const int T = max_tokens, KP = geo_.kpool, IDD = geo_.idx_dim;
     const uint64_t n_pool_max = session_.caches().context() / (uint64_t) KP;
-    const int n_top_max = std::max(1, std::min((int) n_pool_max, geo_.idx_top_k / KP));
-    const int n_sel_max = cell_expand_n_sel(KP, n_top_max, true);
+    const int n_sel_max = draft_selection_stride(geo_, session_.context());
+    const int n_top_max = (n_sel_max - KP + 1) / KP;
     const int sh = geo_.shared_ffn() * geo_.n_shared;
     const int wide = std::max(geo_.n_ff, geo_.n_ff_exp);
     const int wider = std::max(KV, nH * geo_.v_dim);
@@ -424,19 +438,6 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     if (drafts_) {
         good &= alloc(&s->mtp_e, TE, "drafter embeddings");
         good &= alloc(&s->mtp_cat, TE * 2, "drafter merge rows");
-        // The cells of the window's last row outlive the window in `mtp_prev_ids_`, at the same row stride.
-        if (mtp_sel_stride_ != n_sel_max) {
-            cudaFree(mtp_prev_ids_);
-            mtp_prev_ids_ = nullptr;
-            mtp_sel_stride_ = 0;
-            mtp_prev_pos_ = -1;
-            mtp_keep_ = 0;
-            if (ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_ids_),
-                              (size_t) kMtpKeep * n_sel_max * sizeof(int32_t)), "drafter cells", err))
-                mtp_sel_stride_ = n_sel_max;
-            else
-                good = false;
-        }
     }
     good &= alloc(&s->g_d, (size_t) T * wide, "MLP gate");
     good &= alloc(&s->u_d, (size_t) T * wide, "MLP up");
@@ -502,11 +503,43 @@ bool GlmForward::settle_at(int64_t pos, std::string& err) {
     return false;
 }
 
-void GlmForward::restored(int64_t pos) {
+size_t GlmForward::checkpoint_bytes(const Geometry& g, uint64_t context) {
+    return g.nextn > 0 ? 2 * sizeof(int32_t) +
+           ((size_t) g.n_embd + draft_selection_stride(g, context)) * sizeof(float) : 0;
+}
+
+bool GlmForward::running_state(int64_t pos, bool save, core::RunningState& state, std::string& err) {
+    if (!drafts_) return true;
+    const int row = save && pos > 0 ? mtp_keep_row(pos - 1) : 0;
+    if (row < 0) {
+        err = "glm5next: the checkpoint has no predecessor hidden for its drafter";
+        return false;
+    }
+    const int32_t head[2] = {1, save && pos > 0 ? mtp_prev_n_sel_[row] : 0};
+    state.head.resize(sizeof head);
+    if (save) std::memcpy(state.head.data(), head, sizeof head);
+    state.regions.push_back({mtp_prev_h_ + (size_t) row * geo_.n_embd, (size_t) geo_.n_embd * sizeof(float)});
+    state.regions.push_back({mtp_prev_ids_ + (size_t) row * mtp_sel_stride_, (size_t) mtp_sel_stride_ * sizeof(int32_t)});
+    return true;
+}
+
+bool GlmForward::restored(int64_t pos, const uint8_t* head, std::string& err) {
+    int32_t saved[2]{};
+    if (drafts_) {
+        if (head) std::memcpy(saved, head, sizeof saved);
+        if (!head || saved[0] != 1 || saved[1] < 0 || saved[1] > mtp_sel_stride_ ||
+            (pos > 0 && saved[1] == 0) || (pos == 0 && saved[1] != 0)) {
+            err = "glm5next: invalid drafter checkpoint";
+            return false;
+        }
+    }
     kda_end_ = pos;
     kda_first_pos_ = -1;
-    mtp_keep_ = 0;
-    mtp_prev_pos_ = -1;
+    mtp_keep_ = drafts_ && pos > 0 ? 1 : 0;
+    mtp_prev_pos_ = mtp_keep_ ? pos - 1 : -1;
+    mtp_prev_n_sel_[0] = saved[1];
+    mtp_prev_n_sel_[1] = 0;
+    return true;
 }
 
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
@@ -683,6 +716,10 @@ uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide) {
     for (int l = 0; l < g.n_model_layers(); ++l) if (!g.is_mla(l)) ++n_kda;
     if (D > 0) bytes += (uint64_t) n_kda * 3 * g.conv * D * sizeof(float);
     if (wide) bytes += (uint64_t) n_kda * kda_first_floats(g) * sizeof(float);
+    if (g.nextn > 0) {
+        const int stride = cell_expand_n_sel(g.kpool, std::max(1, g.idx_top_k / g.kpool), true);
+        bytes += (2ull * (g.n_embd + stride) + g.n_vocab) * sizeof(float);
+    }
     // A window wider than the narrow product's columns multiplies a packed weight through MMQ, which steps along its
     // rows 256 values at a time: a weight whose rows are shorter than a whole tile gets a padded copy of its own bytes,
     // kept for the rest of the session. Which of them that is comes from the same kernel's rule.

@@ -3,6 +3,7 @@
 // the view's hints (which may do nothing, but must not fault).
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -61,6 +62,26 @@ int main() {
     }
 
     std::string err;
+    {   // the pages of a view come back together: a hole between two ranges, an unaligned one, and an empty list
+        auto m = MappedFile::open_ro(path, &err);
+        if (m) m->release(0, total);
+        const int fd = basalt::platform::open_fd_utf8(path);   // out of the page cache too, where the system allows it
+        if (fd >= 0) {
+            basalt::platform::sync_fd(fd);
+            basalt::platform::advise_dontneed(fd, 0, total);
+            basalt::platform::close_fd(fd);
+        }
+        const std::vector<basalt::platform::ViewRange> parts = {{m ? m->data() : nullptr, 5000}, {m ? m->data() + 70001 : nullptr, total - 70001}};
+        bool in = false, same = m.has_value();
+        for (int k = 0; m && !in && k < 20; ++k) {   // again when the system took a page back in between
+            basalt::platform::bring_in(parts);
+            in = basalt::platform::in_memory(parts[0].p, parts[0].bytes) && basalt::platform::in_memory(parts[1].p, parts[1].bytes);
+        }
+        for (uint64_t i = 0; same && i < total; ++i) same = m->data()[i] == byte_at(i);
+        check(in, "bring_in: the ranges are in memory");
+        check(same, "bring_in: bytes intact");
+        basalt::platform::bring_in({});
+    }
     {
         auto m = MappedFile::open_ro(path, &err);
         check(m.has_value() && m->size() == total && m->file_size() == total, "whole file: size");

@@ -636,6 +636,19 @@ bool GrammarState::fire(size_t from, bool by_token, int32_t token_id, std::strin
     return true;
 }
 
+bool GrammarState::start(std::string_view text) {
+    if (!g_ || active_) return false;
+    int32_t st = root_set();
+    Utf8 u;
+    if (!advance(st, u, text, -1)) return false;
+    set_id_ = st;
+    utf8_ = u;
+    active_ = true;
+    tail_.clear();
+    pieces_.clear();
+    return true;
+}
+
 bool GrammarState::accept(std::string_view bytes, int32_t token_id) {
     if (!g_) return true;
     if (active_) {

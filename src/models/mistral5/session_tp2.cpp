@@ -343,6 +343,7 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
 
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
+    cells_valid_ = std::min(cells_valid_, positions);
     if (positions >= backed_) return;
     m_.tp_worker().run_pair(
         [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
@@ -767,7 +768,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 }
 
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                          bool exact_logits, bool div) {
+                          bool exact_logits, bool div, const float* embeds) {
     TpExpertStore* ex = m_.tp_experts();
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
@@ -805,11 +806,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                               ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
     enum class Mode { Replay, Direct, Capture };
-    Mode mode = Mode::Capture;
-    if (graphs_.count(key) && r1_.graphs.count(key)) {
+    Mode mode = embeds ? Mode::Direct : Mode::Capture;
+    if (!embeds && graphs_.count(key) && r1_.graphs.count(key)) {
         mode = Mode::Replay;
         graph_lru_[key] = ++graph_use_;
-    } else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) {
+    } else if (!embeds && (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second))) {
         mode = Mode::Direct;
     }
 
@@ -911,7 +912,10 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 auto& gmap = rank == 0 ? graphs_ : r1_.graphs;
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
-                embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                if (embeds) {
+                    cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st);
+                    replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
+                } else embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }
@@ -958,15 +962,9 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
                 if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
                 else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
             }
-            bk::tp_wait_logits(m_.tp_dec(0), stream_);
-            // striped (r0 == r1, V == 2 r0): row t's stripe b of rank k is at 256 (t r0 / 128 + b) + 128 k in logits_
+            bk::tp_wait_logits(m_.tp_dec(0), stream_, m_.tp_link() == bk::TpLink::Host ? r1_logits_dev0_ : nullptr,
+                               logits_, T, r0, r1, hs);
             const size_t sb = 128 * 4;
-            if (m_.tp_link() == bk::TpLink::Host && hs)
-                cudaMemcpy2DAsync(logits_ + 128, 2 * sb, r1_logits_dev0_, sb, sb, (size_t) T * r1 / 128,
-                                  cudaMemcpyDeviceToDevice, stream_);
-            else if (m_.tp_link() == bk::TpLink::Host)
-                cudaMemcpy2DAsync(logits_ + r0, (size_t) V * 4, r1_logits_dev0_, (size_t) r1 * 4,
-                                  (size_t) r1 * 4, (size_t) T, cudaMemcpyDeviceToDevice, stream_);
             if (hs)
                 cudaMemcpy2DAsync(logits_, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
                                   stream_);

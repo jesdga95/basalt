@@ -192,10 +192,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 }
                 if ((raw || mixed_split) && value.empty()) {
                     if (mixed_split && !split_mids) {
-                        if (object_text_rule.empty()) object_text_rule = free_text_rule(c, form.text_end, form.param_close,
-                                                                                       form.param_open, form.fn_close, false, true);
+                        if (object_text_rule.empty()) object_text_rule = free_text_rule(c, form, false, true);
                     } else if (text_rule.empty()) {
-                        text_rule = free_text_rule(c, form.text_end, form.param_close, form.param_open, form.fn_close);
+                        text_rule = free_text_rule(c, form);
                     }
                     if (raw) value = text_rule;
                 }
@@ -228,8 +227,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     if ((raw && value == text_rule) || mixed_split) {
                         const bool reserve_object = mixed_split && !split_mids;
                         std::string& strict_rule = reserve_object ? object_text_rule_strict : text_rule_strict;
-                        if (strict_rule.empty()) strict_rule = free_text_rule(c, form.text_end, form.param_close,
-                                                                            form.param_open, form.fn_close, true, reserve_object);
+                        if (strict_rule.empty()) strict_rule = free_text_rule(c, form, true, reserve_object);
                         if (strict_rule.empty()) strict_rule = reserve_object ? object_text_rule : text_rule;
                         item_strict = mixed_split
                             ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(tclose) +
@@ -290,7 +288,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                         // json_schema.cpp, a "properties" key (even {}) keeps it closed
         }
         if (extra && (extra_raw || extra_split)) {
-            if (text_rule.empty()) text_rule = free_text_rule(c, form.text_end, form.param_close, form.param_open, form.fn_close);
+            if (text_rule.empty()) text_rule = free_text_rule(c, form);
             if (extra_raw) extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         auto make_extra_param = [&]() {
@@ -386,13 +384,16 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
     std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
     const bool with_head = opt.include_head && !form.call_head.empty();
+    const bool take_head = opt.take_head && !with_head && !form.call_head.empty();
     const bool multi_msg = opt.multiple_calls && !form.call_join.empty();
-    if (with_head || multi_msg) {
+    if (with_head || take_head || multi_msg) {
         // Each message-per-call tool names its recipient in the header; with_head enforces the first call's header too.
         std::vector<std::string> firsts, laters;
         for (size_t i = 0; i < fns.size(); ++i) {
             const std::string call_i = c.add_rule("call" + std::to_string(i), literal(form.call_open) + " " + fns[i] + " " + literal(form.call_close));
-            firsts.push_back(with_head ? c.add_rule("first" + std::to_string(i), literal(form.call_head + fn_names[i] + form.call_join_end) + " " + call_i) : call_i);
+            if (!with_head) firsts.push_back(call_i);
+            if (with_head || take_head)
+                firsts.push_back(c.add_rule("first" + std::to_string(i), literal(form.call_head + fn_names[i] + form.call_join_end) + " " + call_i));
             if (multi_msg) laters.push_back(c.add_rule("next" + std::to_string(i), literal(form.call_join + fn_names[i] + form.call_join_end) + " " + call_i));
         }
         root = "(" + join(firsts, " | ") + ")" + (multi_msg ? " (" + join(laters, " | ") + ")*" : "");

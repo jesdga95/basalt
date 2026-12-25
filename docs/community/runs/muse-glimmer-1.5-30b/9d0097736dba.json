@@ -1,0 +1,38 @@
+{
+  "submitter": "Robas-kiebel",
+  "date": "2026-12-24",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 53.3,
+      "sm_mhz": 2865,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 91.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 13090.2,
+  "prefill_64k_tps": 9814.5,
+  "decode_tps": 792.1,
+  "decode_conv_tps": 329.8,
+  "decode_struct_tps": 1771.0,
+  "decode_prose_tps": 245.8,
+  "accept_conv_pct": 20.7,
+  "accept_struct_pct": 91.9,
+  "accept_prose_pct": 13.8,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 30.3,
+  "draft_len_prose": 14.9,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

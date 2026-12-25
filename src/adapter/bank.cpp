@@ -27,6 +27,11 @@ bool Bank::read(Places places, const std::vector<Named>& named, std::string& err
     for (const Named& n : named) {
         Adapter a;
         if (!adapter::read(n.files, places_, std::numeric_limits<uint64_t>::max(), a, err)) return false;
+        a.decode_only = n.decode_only;
+        if (a.decode_only) {
+            if (!validate_decode_only(a, places_, n.name, err)) return false;
+            a.id = basalt::adapter::decode_only_id(a.id);
+        }
         for (const Factors& f : a.at) {
             ranks_[(size_t) f.place] = std::max(ranks_[(size_t) f.place], f.rank);
             if (!f.bias.empty()) biased_[(size_t) f.place] = true;

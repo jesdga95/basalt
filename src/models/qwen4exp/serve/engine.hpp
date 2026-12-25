@@ -221,6 +221,7 @@ private:
         cudaStream_t stream = nullptr;
         cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
         bool residency_pending = false;   // reload from the host table before the next consumer
+        std::string failed;   // a copy failure, kept observable: multi-slot barriers keep failing on it
         std::thread worker;
 
         bool reserves(size_t expert) const { return state.reserves(expert); }
@@ -750,9 +751,13 @@ private:
     basalt::core::SessionState& stage_state(size_t k, int b);   ///< slot b's state on stage k of a layer split (0: the main card)
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
-    bool privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail = false);
+    bool slot_kv_usable_all(int b, std::string& e);
+    int64_t slot_backed_cells(int b);
+    basalt::model::Result ensure_slot_backed(int b, int64_t end_pos);
+    basalt::model::Result privatize_slot(int b, int64_t pos, bool trim_tail = false);
     bool drop_shared_slot(int b, std::string& e);
-    bool zero_slot(int b, std::string& e, int64_t keep_cells = -1);
+    basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);
+    basalt::model::Result slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_cells);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
@@ -770,16 +775,16 @@ private:
     int slot_kv_fits_after(int b, int64_t positions, int freed_b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
-    bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);
+    basalt::model::Result slot_running_restored(int b, int64_t pos, const uint8_t* head);
     size_t slot_cells_bytes(int b, int64_t positions, size_t* full_segments = nullptr, std::vector<size_t>* segments = nullptr);
     bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
                          basalt::core::ConversationSegmentPool* pool,
                          basalt::core::ConversationKvReuse* reuse = nullptr, size_t* reused_bytes = nullptr);
-    bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
-    bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
+    basalt::model::Result slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions);
+    basalt::model::Result slot_copy_cells(int from, int to, int64_t positions);
     bool slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e);
-    bool slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
-                                 basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e);
+    basalt::model::Result slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
+                                                  basalt::core::ConversationKvRead& kv, int64_t positions);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self = nullptr);
