@@ -109,13 +109,16 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
-      # a release archive holds every model: the registrations the configure wrote are cmake/models.cmake's whole list
-      - name: Every model is in the build
+      - name: Check release registrations against the non-deprecated models
         run: |
-          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          want=$(awk -F '[ ()]+' '
+            $2 == "BASALT_BUILTIN_MODELS" { for (i = 3; i < NF; i++) known[$i] = 1 }
+            $2 == "BASALT_DEPRECATED_MODELS" { for (i = 3; i < NF; i++) deprecated[$i] = 1 }
+            END { for (m in known) if (!(m in deprecated)) print m }
+          ' cmake/models.cmake | sort)
           have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
           if [ -z "$want" ] || [ "$want" != "$have" ]; then
-            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            echo "the build registers [${have//$'\n'/ }], expected [${want//$'\n'/ }]" >&2
             exit 1
           fi
 

@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from serve.engine.errors import EngineDied  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -205,12 +206,13 @@ class EngineLines(unittest.TestCase):
                 eng._note_live("PL 1 4 10 100.0")
                 seen = []
 
-                def hold(ids, embeddings):
+                def hold(ids, embeddings, expected_gen=None):
+                    self.assertEqual(expected_gen, eng.gen)
                     seen.append(("hold", eng.progress, eng.prefill_tok_s_mean))
                     eng._note_live("PL 2 4 20 100.0")  # the previous reader advances before admission
-                    return 1, len(ids)
+                    return 1, len(ids), eng.gen
 
-                def send(cmd):
+                def send(cmd, target=None):
                     if cmd.startswith("PMATCH "):
                         eng.lines.put("PMATCH 1 0:0 0:0")
                     elif cmd.startswith(command + " "):
@@ -242,12 +244,13 @@ class EngineLines(unittest.TestCase):
         svc = Service(eng, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         held = []
 
-        def hold(ids, embeddings):
+        def hold(ids, embeddings, expected_gen=None):
+            self.assertEqual(expected_gen, eng.gen)
             row = svc.slot_table()[0][0]
             held.append((row["state"], row["prompt_tokens"], row["prefill_done"], svc._prefill_tok_s_mean()))
-            return 1, len(ids)
+            return 1, len(ids), eng.gen
 
-        def send(cmd):
+        def send(cmd, target=None):
             if cmd.startswith("PMATCH "):
                 eng.lines.put("PMATCH 1 0:0 0:0")
             elif cmd.startswith("BGEN "):
@@ -266,6 +269,40 @@ class EngineLines(unittest.TestCase):
             self.assertEqual(list(gen), [65])
             svc.live_reqs.clear()
         self.assertEqual(held, [("prefill", 6000, None, None), ("prefill", 5000, None, None)])
+
+    def test_stale_generation_during_prompt_hold_preserves_progress(self):
+        eng = _bare_process_engine(batch=2)
+        eng.prompt_q = queue.Queue()
+        eng.info["continuous"] = True
+        eng._note_live("PL 1 4 10 100.0")
+        sent = []
+        eng._send = lambda cmd, target=None: sent.append(cmd)
+        real_reserve = eng._reserve_prompt
+
+        def reserve_then_restart(cancel):
+            permit = yield from real_reserve(cancel)
+            eng.gen += 1
+            return permit
+
+        eng._reserve_prompt = reserve_then_restart
+        seen_expected = []
+        real_hold = eng._hold_prompt
+
+        def hold(ids, embeddings, expected_gen=None):
+            seen_expected.append(expected_gen)
+            return real_hold(ids, embeddings, expected_gen=expected_gen)
+
+        eng._hold_prompt = hold
+        gen = eng.generate_batched([1, 2, 3], 2, {}, threading.Event())
+        with self.assertRaises(EngineDied) as ctx:
+            next(gen)
+        self.assertIn("restarted", str(ctx.exception))
+        self.assertEqual(seen_expected, [1])
+        self.assertEqual(eng.gen, 2)
+        self.assertEqual(eng._sent, [])
+        self.assertEqual(sent, [])
+        self.assertEqual(eng.prompt_permits, {})
+        self.assertEqual((eng.progress, eng.prefill_tok_s_mean), ((1, 4), 100.0))
 
     def test_no_shared_progress_after_read_without_a_token(self):
         for end in ("BWAIT 0", "DONE 0", "BADM 0 2"):

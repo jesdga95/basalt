@@ -286,6 +286,23 @@ int main() {
         CHECK(dense.verdict == "fits");
     }
 
+    // A peer can hold copies of the main card's experts. A short profile leaves unranked experts on the CPU.
+    {
+        MemoryPlan p;
+        p.experts_total = 4;
+        p.cards.resize(2);
+        p.cards[0].experts = p.cards[0].experts_full = 3;
+        p.cards[1].experts = p.cards[1].experts_full = 2;
+        p.host.experts = 1;
+        settle(p);
+        CHECK(!p.fits_full());
+        CHECK(p.verdict == "ram");
+        p.host.experts = 0;   // one of the peer's slots now holds the fourth expert
+        settle(p);
+        CHECK(p.fits_full());
+        CHECK(p.verdict == "fits");
+    }
+
     const Planner planner;
     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
     {
@@ -529,6 +546,64 @@ int main() {
         TierFit f = plan_tier(t);
         CHECK(f.one_each == 40 * kMiB && f.one_each_ram == 40 * kMiB);
         CHECK(f.main == 64 && f.ram == 0 && f.file == 0 && f.base == 64 && f.start == 64);
+        // An explicit budget limits whole RAM slots. Copies need every expert the peers leave.
+        TierAsk limited = t;
+        limited.free = 4096 * kMiB;
+        const uint64_t unit = f.one_each_ram;
+        limited.resident_budget = unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 0 && f.file == 26);
+        limited.resident_budget = 3 * unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 2 && f.file == 24);
+        limited.resident_budget = 3 * unit;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 3 && f.file == 23);
+        limited.peer_slots = 4;
+        limited.resident_budget = 60 * unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 22 && f.file == 0);
+        limited.resident_budget = 60 * unit;
+        f = plan_tier(limited);
+        CHECK(f.main == 0 && f.peer == 4 && f.ram == 60 && f.file == 0);
+        // With 6 GiB above both reserves a 1 GiB tier leaves the cache enough room. A 3 GiB tier must
+        // yield to its 4 GiB floor, just as automatic sizing does.
+        TierAsk spill = limited;
+        spill.n_expert = 512;
+        spill.host_total = 32 * kGiB;
+        spill.host_available = 12 * kGiB;
+        spill.resident_budget = kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 25 && f.file == 445);
+        spill.resident_budget = 3 * kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 48 && f.file == 422);
+        spill.resident_budget = 0;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 48 && f.file == 422);
+        // The 2 GiB above the commit limit covers half the floor, leaving 4 GiB for the tier and pins.
+        spill.host_physical = 14 * kGiB;
+        spill.resident_budget = 4 * kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 98 && f.file == 372);
+        // The byte cap cannot reclaim the post-plan reserve, even with more physical than committable RAM.
+        limited.host_physical = t.host_available;
+        limited.host_available = limited.ram_reserve + 2 * kGiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 0 && f.file == 22);
+        // After pin tracking, nine places fit in another 400 MiB, one of them the spare.
+        limited.host_available += 400 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 8 && f.file == 14);
+        // The cache can use physical RAM beyond the commit limit, but not beyond the cgroup. With 800 MiB
+        // free above its reserves, keep only the shortfall on 23 places (about 142 MiB), not the full floor.
+        limited.host_available = t.host_available;
+        limited.cgroup_available = 4 * kGiB + 800 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 15 && f.file == 7);
+        limited.cgroup_available = 4 * kGiB + 400 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 0 && f.file == 22);
         t.free = 4096 * kMiB;   // 1536 MiB past the homes' reserve: 38 homes, the rest in RAM, copies beside them in the short prompt's room
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram == 26 && f.file == 0);

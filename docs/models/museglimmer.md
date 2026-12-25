@@ -111,6 +111,18 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
 in another order, so it is not used there and the prompt is read again.
 
+For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
+2,048-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least
+8,192 new tokens and lie at most 2,048 tokens behind the completed read. The extra save copies the window state
+and prefix IDs using spare checkpoint capacity. It adds no prompt stop. An edit can reuse it only when the
+whole saved prefix matches. The ordinary turn and root checkpoints have priority.
+
+This applies to single-slot text on one card with `--kv-resident host`, prompt caching enabled and no RAM or
+disk conversation tier. Automatic KV placement keeps the normal checkpoint schedule.
+A nonzero `--prompt-cache-every` takes precedence. At 2,048 that interval can stop the
+read up to four times and covers earlier edits, but skips boundaries within 1,024 tokens of the turn.
+For example, with a turn at position 66,558, the single late save can keep 65,536 and the interval ends at 63,488.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
@@ -119,20 +131,30 @@ while it holds a conversation, beside one conversation of the whole `--max-conte
 small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
 
+With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
+can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
+positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
+fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
+the full global KV, even when all global layers end up in host memory.
+
 The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
 log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
-its share of the window's rows, and the slots' drafter blocks run together in passes of four; from 16 slots a round takes
-one row a slot without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer
-slots run, a slot's drafter reads its context from its first drafted round on.
+its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A round's blocks
+have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot without drafts,
+which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads
+its context from its first drafted round on.
 
 ## Drafter
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
+so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
+single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
+These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
+leaves the choice between a repeated passage and the neural drafts to the usual policy.
+When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
 
@@ -156,6 +178,18 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
+For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
+split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
+eligible window copies the missing history for the second group. Later windows send only new cells and queries
+and return the attention output. A rewind invalidates the affected part of the copy.
+
+The split keeps its layer placement and the full KV reservation. A second copy of one group costs 288 bytes
+per position per shared layer. Only layers whose copies fit in spare memory use both cards. The rest run on the
+card that owns the layer. This applies from position 65,536 for 5–16 rows and 262,144 for 2–4 rows.
+Copying a full prefix needs at least 512 reply tokens left in the request budget. With half the prefix
+already present, 256 suffice. A current copy or one behind by at most 16 positions stays usable even
+at the end of a reply. Rewinding discards the copy from the first rewritten position onward.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
@@ -163,7 +197,11 @@ The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, i
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
+request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
+lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
+without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
+make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
