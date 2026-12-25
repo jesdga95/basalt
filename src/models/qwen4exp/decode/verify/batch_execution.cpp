@@ -261,7 +261,6 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         ++windows;
         ++tp_peer_->windows;
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
         progress_at("decode");
         progress_beat();
         return true;
@@ -376,7 +375,6 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     ++windows;
     if (le_ >= g.n_layers) {
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
         progress_at("decode");
         progress_beat();
     }
@@ -468,7 +466,7 @@ int Verifier::batch_head_keep(int S) const {
         if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
             (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
             return 0;
-        const bool greedy = phase_.active() ? (phase_.think_temperature <= 0.0f) : (sp.greedy || sp.temperature <= 0.0f);
+        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         if (greedy) {
             any_greedy = true;
         } else {
@@ -492,7 +490,6 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         exact = exact || needs_exact_head(sp, (int) n_vocab_, !sp.greedy && sp.temperature > 0.0f);
 
         bind_batch_drawn_row(sp, t, h_segb_[t].j, h_segb_[t].n, tok_);
-        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
 
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
