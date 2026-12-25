@@ -206,10 +206,39 @@ void test_wav_limits() {
     expect(!decode_wav_memory(slow.data(), slow.size(), 16000, out, err), "refuses a clip longer than 600 s");
     const auto fast = make_wav(1, 1, 1000000, 8, std::vector<uint8_t>(64, 128));
     expect(!decode_wav_memory(fast.data(), fast.size(), 16000, out, err), "refuses a sample rate above 768 kHz");
+    const auto mulaw = make_wav(7, 1, 8000, 8, std::vector<uint8_t>(800, 0xFF));
+    expect(!decode_wav_memory(mulaw.data(), mulaw.size(), 16000, out, err), "the WAV reader reads no mu-law");
     auto streamed = make_wav(1, 1, 16000, 8, {128, 192, 64, 128});
     std::memset(streamed.data() + streamed.size() - 8, 0xFF, 4);   // the data chunk's size, unknown to a streaming writer
     expect(decode_wav_memory(streamed.data(), streamed.size(), 16000, out, err) && out.samples.size() == 4,
            "reads what a data chunk of unknown size holds");
+}
+
+bool decode_bytes(const std::vector<uint8_t>& bytes, const std::string& name, AudioPcm& out, std::string& err) {
+    const std::string path = (std::filesystem::temp_directory_path() / name).string();
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    const bool wrote = f != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    if (f != nullptr) std::fclose(f);
+    const bool ok = wrote && decode_audio_file(path, 16000, out, err);
+    std::filesystem::remove(path);
+    return ok;
+}
+
+// What the WAV reader leaves to FFmpeg: a compressed WAV, and the sample rate limit on its own path.
+void test_ffmpeg_formats() {
+    std::string err;
+    if (ffmpeg_audio(err) == nullptr) return;
+    AudioPcm out;
+    expect(decode_bytes(make_wav(7, 1, 8000, 8, std::vector<uint8_t>(800, 0xFF)), "basalt_audio_mulaw.wav", out, err) &&
+               out.sample_rate == 16000 && out.samples.size() > 1500,
+           "mu-law WAV read through FFmpeg");
+    // a Sun .au header: magic, data offset, data size, format 2 (8-bit PCM), rate, channels
+    std::vector<uint8_t> au;
+    for (const uint32_t v : {0x2e736e64u, 24u, 64u, 2u, 50000000u, 1u})
+        for (int shift = 24; shift >= 0; shift -= 8) au.push_back((uint8_t) (v >> shift));
+    au.resize(au.size() + 64, 0);
+    expect(!decode_bytes(au, "basalt_audio_fast.au", out, err) && err.find("sample rate") != std::string::npos,
+           "FFmpeg refuses a sample rate above 768 kHz");
 }
 
 // FFmpeg reads WAV too, so its length limit is checked against the WAV reader's on the same clips.
@@ -312,6 +341,7 @@ int main(int argc, char** argv) {
     test_wav_decoding_and_resampling();
     test_wav_limits();
     test_ffmpeg_limit();
+    test_ffmpeg_formats();
     std::printf("%s\n", audio_ffmpeg_line().c_str());
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;

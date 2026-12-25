@@ -80,10 +80,11 @@ struct AudioDecodeState {
         if (r < 0) { err = "FFmpeg cannot open audio decoder: " + F.error_text(r); return false; }
 
         int64_t ar = 0;
-        if (F.av_opt_get_int(cc, "ar", 0, &ar) < 0 || ar <= 0) {
+        if (F.av_opt_get_int(cc, "ar", 0, &ar) < 0) {
             err = "FFmpeg audio stream has an unknown sample rate";
             return false;
         }
+        if (!rate_ok(ar, err)) return false;
         in_rate = (int) ar;
         out_rate = target_rate > 0 ? target_rate : in_rate;
         pkt = F.av_packet_alloc();
@@ -93,6 +94,12 @@ struct AudioDecodeState {
             return false;
         }
         return true;
+    }
+
+    static bool rate_ok(int64_t rate, std::string& err) {
+        if (rate > 0 && rate <= kMaxAudioRate) return true;
+        err = "the audio's sample rate is outside 1 to " + std::to_string(kMaxAudioRate);
+        return false;
     }
 
     bool init_resampler(int in_sample_fmt, std::string& err) {
@@ -156,7 +163,7 @@ struct AudioDecodeState {
         F.av_channel_layout_uninit(layout.data);
         if (swr == nullptr) {
             in_rate = (int) rate, in_format = format, in_channels = channels;
-            return rate > 0 && init_resampler(format, err);
+            return rate_ok(rate, err) && init_resampler(format, err);
         }
         if (rate == in_rate && format == in_format && channels == in_channels) return true;
         err = "the audio's format changes mid-stream";

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 
 namespace basalt::audio {
 
@@ -16,7 +17,6 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kSincHalfTaps = 16;
 constexpr size_t kMaxWavFileBytes = 512ULL * 1024ULL * 1024ULL;   // 512 MiB guard
-constexpr uint32_t kMaxWavRate = 768000;                          // the resampler's filter grows with the rate
 
 uint16_t read_u16(const uint8_t* p) {
     return (uint16_t) p[0] | ((uint16_t) p[1] << 8);
@@ -34,7 +34,8 @@ struct WavFmt {
     uint16_t bits_per_sample = 0;
 };
 
-bool parse_wav_fmt(const uint8_t* p, size_t len, WavFmt& fmt, std::string& err) {
+// `compressed`: the samples are in a codec's format (mu-law, ADPCM), which FFmpeg reads.
+bool parse_wav_fmt(const uint8_t* p, size_t len, WavFmt& fmt, bool& compressed, std::string& err) {
     if (len < 16) { err = "WAV fmt chunk is truncated"; return false; }
     fmt.format = read_u16(p + 0);
     fmt.channels = read_u16(p + 2);
@@ -45,12 +46,13 @@ bool parse_wav_fmt(const uint8_t* p, size_t len, WavFmt& fmt, std::string& err) 
         if (len < 40) { err = "WAVE_FORMAT_EXTENSIBLE fmt chunk is truncated"; return false; }
         fmt.format = read_u16(p + 24);   // first 2 bytes of SubFormat GUID (1=PCM, 3=IEEE float)
     }
-    if (fmt.format != 1 && fmt.format != 3) {
+    compressed = fmt.format != 1 && fmt.format != 3;
+    if (compressed) {
         err = "unsupported WAV format tag " + std::to_string(fmt.format) + " (expected PCM or IEEE float)";
         return false;
     }
-    if (fmt.channels == 0 || fmt.sample_rate == 0 || fmt.sample_rate > kMaxWavRate) {
-        err = "WAV has zero channels or a sample rate outside 1 to " + std::to_string(kMaxWavRate);
+    if (fmt.channels == 0 || fmt.sample_rate == 0 || fmt.sample_rate > (uint32_t) kMaxAudioRate) {
+        err = "WAV has zero channels or a sample rate outside 1 to " + std::to_string(kMaxAudioRate);
         return false;
     }
     const bool ok_bits = (fmt.format == 1 && (fmt.bits_per_sample == 8 || fmt.bits_per_sample == 16 ||
@@ -66,6 +68,13 @@ bool parse_wav_fmt(const uint8_t* p, size_t len, WavFmt& fmt, std::string& err) 
         return false;
     }
     return true;
+}
+
+double sinc_weight(double d, double half_width, double cutoff) {
+    if (std::abs(d) > half_width) return 0.0;
+    const double win = 0.5 * (1.0 + std::cos(kPi * d / half_width));
+    const double x = kPi * cutoff * d;
+    return cutoff * (std::abs(x) < 1e-12 ? 1.0 : std::sin(x) / x) * win;
 }
 
 double decode_sample(const uint8_t* p, uint16_t format, uint16_t bits) {
@@ -127,34 +136,38 @@ bool resample_pcm(const float* in, size_t in_len, int in_rate, int out_rate,
     }
     out.resize(out_len);
 
-    // Anti-aliased Hann-windowed sinc interpolation
+    // Anti-aliased Hann-windowed sinc interpolation. An output sample sits at one of `up` offsets between input samples, so
+    // each offset's weights are computed once.
     const double cutoff = std::min(1.0, ratio);
     const double half_width = (double) kSincHalfTaps / cutoff;
     const int radius = (int) std::ceil(half_width);
+    const int64_t div = std::gcd(in_rate, out_rate);
+    const int64_t up = out_rate / div, down = in_rate / div;
+    const int64_t taps = 2 * (int64_t) radius + 2;
+    const int64_t offsets = std::min<int64_t>(up, (int64_t) out_len);
+    std::vector<double> weights((size_t) (offsets * taps));
+    for (int64_t i = 0; i < offsets; ++i)
+        for (int64_t k = 0; k < taps; ++k)
+            weights[(size_t) (i * taps + k)] =
+                sinc_weight((double) (i * down % up) / (double) up - (double) (k - radius), half_width, cutoff);
 
     for (size_t i = 0; i < out_len; ++i) {
-        const double center = (double) i / ratio;
-        const int j0 = std::max(0, (int) std::floor(center) - radius);
-        const int j1 = std::min((int) in_len - 1, (int) std::ceil(center) + radius);
+        const int64_t first = (int64_t) i * down / up - radius;
+        const double* w = weights.data() + (int64_t) i % up * taps;
+        const int64_t k1 = std::min(taps, (int64_t) in_len - first);
         double acc = 0.0;
         double wsum = 0.0;
-        for (int j = j0; j <= j1; ++j) {
-            const double d = center - (double) j;
-            if (std::abs(d) > half_width) continue;
-            const double win = 0.5 * (1.0 + std::cos(kPi * d / half_width));
-            const double x = kPi * cutoff * d;
-            const double sinc = (std::abs(x) < 1e-12) ? 1.0 : std::sin(x) / x;
-            const double w = cutoff * sinc * win;
-            acc += (double) in[(size_t) j] * w;
-            wsum += w;
+        for (int64_t k = std::max<int64_t>(0, -first); k < k1; ++k) {
+            acc += (double) in[first + k] * w[k];
+            wsum += w[k];
         }
         out[i] = wsum > 1e-12 ? (float) (acc / wsum) : 0.0f;
     }
     return true;
 }
 
-bool decode_wav_memory(const uint8_t* data, size_t size, int target_sample_rate,
-                       AudioPcm& out, std::string& err) {
+static bool decode_wav(const uint8_t* data, size_t size, int target_sample_rate, AudioPcm& out, bool& compressed,
+                       std::string& err) {
     if (!is_wav_header(data, size)) {
         err = "not a RIFF/WAVE audio file";
         return false;
@@ -177,7 +190,7 @@ bool decode_wav_memory(const uint8_t* data, size_t size, int target_sample_rate,
             ck_size = (uint32_t) (size - pos);   // a streamed or cut file: the samples it has
         }
         if (std::memcmp(id, "fmt ", 4) == 0) {
-            if (!parse_wav_fmt(data + pos, ck_size, fmt, err)) return false;
+            if (!parse_wav_fmt(data + pos, ck_size, fmt, compressed, err)) return false;
             have_fmt = true;
         } else if (std::memcmp(id, "data", 4) == 0) {
             pcm_ptr = data + pos;
@@ -222,6 +235,12 @@ bool decode_wav_memory(const uint8_t* data, size_t size, int target_sample_rate,
     return true;
 }
 
+bool decode_wav_memory(const uint8_t* data, size_t size, int target_sample_rate,
+                       AudioPcm& out, std::string& err) {
+    bool compressed = false;
+    return decode_wav(data, size, target_sample_rate, out, compressed, err);
+}
+
 bool decode_audio_file(const std::string& path, int target_sample_rate,
                        AudioPcm& out, std::string& err) {
     std::FILE* f = platform::open_file_utf8(path, "rb");
@@ -245,9 +264,12 @@ bool decode_audio_file(const std::string& path, int target_sample_rate,
             buf.insert(buf.end(), chunk, chunk + n);
         }
         std::fclose(f);
-        return decode_wav_memory(buf.data(), buf.size(), target_sample_rate, out, err);
+        bool compressed = false;
+        if (decode_wav(buf.data(), buf.size(), target_sample_rate, out, compressed, err)) return true;
+        if (!compressed) return false;
+    } else {
+        std::fclose(f);
     }
-    std::fclose(f);
     return decode_audio_ffmpeg(path, target_sample_rate, out.samples, out.sample_rate, err);
 }
 
