@@ -459,12 +459,15 @@ void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& car
 
 std::string place_offload_cards(const std::vector<GpuCard>& visible, const std::vector<int>& chosen,
                                 const std::vector<std::pair<int, std::string>>& requested,
-                                std::vector<int>& applied, std::vector<int>& ordinals) {
+                                std::vector<int>& applied, std::vector<int>& ordinals,
+                                std::vector<OffloadPlacement>* placed) {
     applied = chosen;
     ordinals.assign(requested.size(), -1);
+    if (placed) placed->clear();
     for (size_t k = 0; k < requested.size(); ++k) {
         const int card = requested[k].first;
         const std::string& flag = requested[k].second;
+        const std::string role = flag == "--vision-gpu" ? "vision" : flag == "--drafter-gpu" ? "drafter" : flag;
         int vis = -1;
         for (size_t i = 0; i < visible.size(); ++i)
             if (visible[i].smi == card || visible[i].token == std::to_string(card)) {
@@ -472,12 +475,26 @@ std::string place_offload_cards(const std::vector<GpuCard>& visible, const std::
                 break;
             }
         if (vis < 0) return flag + " " + std::to_string(card) + ": GPU " + std::to_string(card) + " not visible in this process";
+        if (!gpu_main_supported(visible[(size_t) vis]))
+            return flag + " " + std::to_string(card) + ": " + gpu_label(visible, vis) + " is " + arch_name(visible[(size_t) vis]) +
+                   "; the " + role + " runs on " + core::cuda_cc_name() + " cards";
         auto it = std::find(applied.begin(), applied.end(), vis);
         if (it == applied.end()) {
             applied.push_back(vis);
             ordinals[k] = (int) applied.size() - 1;
         } else {
             ordinals[k] = (int) (it - applied.begin());
+        }
+        if (placed) {
+            OffloadPlacement p;
+            p.role = role;
+            p.flag = flag;
+            p.card = card;
+            p.visible = vis;
+            p.device = ordinals[k];
+            p.info = visible[(size_t) vis];
+            p.label = gpu_label(visible, vis);
+            placed->push_back(std::move(p));
         }
     }
     return {};
@@ -499,7 +516,7 @@ std::string gpu_identity(size_t n) {
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const std::string& arch,
                           const std::string& quality_flags, int quality_window, int spec, int64_t max_context,
                           const std::string& model_name, const std::string& lossy, const std::string& community_kv,
-                          const std::string& kv, const std::string& memory) {
+                          const std::string& kv, const std::string& memory, const std::vector<OffloadPlacement>& offloads) {
     std::string devices, cards;
     for (int i : c.cards) {
         const GpuCard g = (size_t) i < visible.size() ? visible[(size_t) i] : unknown_card(i);
@@ -514,11 +531,17 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
         std::snprintf(b, sizeof b, "%.6g", v);
         shares += (shares.empty() ? "" : ",") + std::string(b);
     }
+    std::string off;
+    for (const OffloadPlacement& p : offloads)
+        off += std::string(off.empty() ? "" : ",") + "{\"role\":" + json_str(p.role) + ",\"flag\":" + json_str(p.flag) +
+               ",\"card\":" + std::to_string(p.card) + ",\"visible\":" + std::to_string(p.visible) + ",\"device\":" +
+               std::to_string(p.device) + ",\"name\":" + json_str(p.info.name) + ",\"label\":" + json_str(p.label) + "}";
     return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
                                      ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + (kv.empty() ? std::string() : ",\"kv\":" + kv) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"mode\":" + json_str(gpu_mode_name(c.mode)) + ",\"shares\":[" + shares + "],\"notes\":[" + notes +
            "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) +
-           ",\"visible_count\":" + std::to_string(visible.size()) + (memory.empty() ? std::string() : ",\"memory\":" + memory) + "}";
+           ",\"visible_count\":" + std::to_string(visible.size()) + (memory.empty() ? std::string() : ",\"memory\":" + memory) +
+           (off.empty() ? std::string() : ",\"offload\":[" + off + "]") + "}";
 }
 
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,

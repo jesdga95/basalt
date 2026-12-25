@@ -524,6 +524,20 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         };
         const bool on_main = vision_device_ == device_;
         const bool resident_weights = !on_main;
+        if (resident_weights) {
+            // refuse before allocating: the resident encoder keeps its weights, widened fc1 cache and the largest
+            // picture's region on its own card for the life of the server
+            size_t free_b = 0, total_b = 0;
+            {
+                const core::OnDevice on(vision_device_);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
+            }
+            const uint64_t need = vision::resident_bytes(vg);
+            if (need > free_b)
+                return fail("--vision-gpu " + std::to_string(vision_device_) + " needs " + std::to_string(need >> 20) +
+                            " MiB for the image encoder, GPU " + std::to_string(vision_device_) + " has " +
+                            std::to_string(free_b >> 20) + " MiB free; use another card or free memory on it");
+        }
         size_t before = 0, after = 0, total = 0;
         {
             const core::OnDevice on(vision_device_);

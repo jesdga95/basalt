@@ -150,6 +150,10 @@ public:
     /// and eight 5-8% below it). A lone slot keeps its own window.
     bool full_draft_windows(int slots) const override { return slots >= 2 && slots <= kFullWindowSlots; }
     static constexpr int kFullWindowSlots = 3;
+    /// With the drafter on another card the batch rounds learn what its handoff costs: from four concurrent slots the
+    /// batch policy toggles drafting off for a class of rounds when plain rounds give more tokens a millisecond
+    /// (basalt/spec/draft_policy.hpp). The main-card drafter keeps the fixed rules.
+    bool measured_rounds() const override { return m_.drafter_offloaded(); }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)

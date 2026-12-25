@@ -220,7 +220,9 @@ Model-specific peer behaviour worth knowing when extending:
   selector and the head. Cross-card rows, positions and drafts cross in pinned host staging ordered by events, with no
   peer-access assumption, and the drafts stay bitwise the main-card run's. Batch windows keep their captured graph for the
   body; the cross-device context commit runs outside the graph after each window. Window products plan by the main card's
-  SM count on both cards.
+  SM count on both cards. Because its handoff makes drafting cost different, the offloaded drafter's batch rounds use the
+  measured round policy (`measured_rounds()`): from four concurrent slots the batch `SpecPolicy` compares drafting and
+  one-row rounds for each slot class and turns drafting off where plain rounds give more tokens a millisecond.
 - **Mistral 5** peer and `--vision-gpu N`: the in-engine encoder on card N keeps its weights, stream, cuBLAS handle and
   picture region resident there and runs on a worker, so the main-card decode slots keep running during an encode (the
   host-staged main-card path borrows tier slots and pins its weights in system memory). Its attention is a fused BF16 flash
@@ -231,6 +233,14 @@ Model-specific peer behaviour worth knowing when extending:
   host copy, while the main-card streaming path stays for vision on the main card. An encode runs on a worker beside the
   decode slots and checks its own card's room; cuBLAS picks device-specific algorithms, so the encoded rows are
   equivalent across cards, not bitwise.
+- **Offload placement and planning**: `place_offload_cards` resolves `--vision-gpu` / `--drafter-gpu` to CUDA ordinals
+  after the model's cards, rejects cards of another architecture, and returns `OffloadPlacement` records the start line,
+  `--gpu-plan` JSON (`"offload"`) and server environment use. `plan_memory` reads each offload card's free memory into
+  `MemoryAsk::offloads`; the models add the resident encoder/drafter weights, work region and scratch there
+  (`plan_offload`) and refuse with the numbers when they do not fit (`offload_cards` in the memory JSON). The runtime
+  makes the same check before staging the resident weights. The vision worker's job queue is bounded (twice
+  `max-running`, at least four in flight) and refuses with `ENC ERR ... retry` when saturated, so decode never waits on
+  a growing encode backlog.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

@@ -94,6 +94,9 @@ public:
     }
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;
+    /// The device bytes a resident (offloaded) encoder needs on its card: its weights, the largest picture's work
+    /// region, the rotary table and the encoder's runtime overhead.
+    static uint64_t resident_bytes(const Geometry& g);
 
     /// A picture file's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK] and
     /// [IMG_END] rows `brk` and `end` (those tokens' embeddings).

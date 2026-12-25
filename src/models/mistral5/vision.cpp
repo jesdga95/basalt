@@ -224,6 +224,47 @@ uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes 
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
+uint64_t ImageEncoder::resident_bytes(const Geometry& g) {
+    Impl m;
+    m.W = g.v_width;
+    m.F = g.v_ff;
+    m.heads = g.v_heads;
+    m.hd = g.v_width / g.v_heads;
+    m.patch = g.v_patch;
+    m.image = g.v_image;
+    m.layers = g.v_layers;
+    m.E = g.n_embd;
+    const int W = m.W, F = m.F, E = m.E, pp = 3 * m.patch * m.patch;
+    uint64_t o = 0;
+    auto add = [&](uint64_t b) { o += align(b); };
+    add((uint64_t) W * pp * 2 * 2);
+    add((uint64_t) W * 4);
+    add((uint64_t) W * 4);
+    add((uint64_t) W * W * 4 * 2);
+    add((uint64_t) E * W * 2);
+    add((uint64_t) E * E * 2);
+    m.g_bytes = o;
+    LayerSlices& ls = m.ls;
+    o = 0;
+    auto slice = [&](uint64_t b) {
+        const uint64_t at = o;
+        o += align(b);
+        return at;
+    };
+    ls.qkv = slice((uint64_t) 3 * W * W * 2);
+    ls.out = slice((uint64_t) W * W * 2);
+    ls.gate_up = slice((uint64_t) 2 * F * W * 2);
+    ls.down = slice((uint64_t) W * F * 2);
+    ls.attn_norm = slice((uint64_t) W * 4);
+    ls.ffn_norm = slice((uint64_t) W * 4);
+    ls.bytes = o;
+    const uint64_t weights = m.g_bytes + (uint64_t) g.v_layers * ls.bytes;
+    const uint64_t region = m.carve(nullptr, m.max_patches()).bytes;
+    const int rope_positions = 2 * ((g.v_image - 1) / kCell + 1), rope_half = m.hd / 2;
+    const uint64_t rope = (uint64_t) rope_positions * (uint64_t) rope_half * 2 * 4;
+    return weights + region + rope + (4ull << 20);
+}
+
 uint64_t ImageEncoder::staged_bytes(const Geometry& g) { return staged_bytes_ring(g); }
 
 bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, int device, bool resident, uint64_t ram_reserve,

@@ -351,6 +351,23 @@ int main() {
         const std::string j = memory_json(planner, ask("fp16", 131072));
         CHECK(has(j, "\"verdict\":\"no\",\"why\":\"needs 17408 MiB\""));
     }
+    // offload cards: each component's bytes accumulate on its card, the room is the ask's reading and overfilling it
+    // refuses in the flag's name with the numbers
+    {
+        MemoryPlan op;
+        MemoryAsk oa = ask("fp16", 32768);
+        oa.offloads = {{"vision", 1, 1, 8 * kGiB, 8 * kGiB}};
+        CHECK(plan_offload(op, oa, "vision", 1, 1 * kGiB, 1 * kGiB, 128 * kMiB));
+        CHECK(op.why.empty() && op.offload_cards.size() == 1 && op.offload_cards[0].role == "vision" &&
+              op.offload_cards[0].used() == 2 * kGiB && op.offload_cards[0].reserve == 128 * kMiB);
+        CHECK(plan_offload(op, oa, "drafter", 1, 1 * kGiB, 1 * kGiB));
+        CHECK(op.offload_cards.size() == 1 && op.offload_cards[0].role == "vision+drafter" &&
+              op.offload_cards[0].used() == 4 * kGiB);
+        CHECK(!plan_offload(op, oa, "drafter", 1, 4 * kGiB, 0) && has(op.why, "--drafter-gpu 1 needs"));
+        MemoryPlan missing;
+        MemoryAsk no_room = ask("fp16", 32768);
+        CHECK(!plan_offload(missing, no_room, "vision", 1, 0, 0) && has(missing.why, "--vision-gpu"));
+    }
     // no plan: null and the reason beside it
     {
         MemoryAsk a = ask("fp16", 4096);

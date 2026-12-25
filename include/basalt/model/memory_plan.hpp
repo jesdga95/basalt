@@ -34,6 +34,16 @@ struct CardRoom {
     uint64_t reclaimed = 0;  ///< of `free`: what processes the start replaces hold now (--plan-reclaim-mib)
 };
 
+/// A card an offload flag placed beside the model's cards (--vision-gpu, --drafter-gpu), as the dry run sees it.
+struct OffloadRoom {
+    std::string role;      ///< "vision" or "drafter"
+    int device = 0;        ///< CUDA ordinal in the start's view
+    int visible = 0;       ///< its place in the visible table
+    uint64_t free = 0;     ///< cudaMemGetInfo once a context exists on it, with `reclaimed`
+    uint64_t total = 0;
+    uint64_t reclaimed = 0;
+};
+
 /// `bytes` more of the card counted free, up to its total.
 void reclaim(CardRoom& r, uint64_t bytes);
 
@@ -65,6 +75,7 @@ struct MemoryAsk {
     LoadRequest req;
     const core::ModelFile* file = nullptr;
     std::vector<CardRoom> cards;
+    std::vector<OffloadRoom> offloads;      ///< the offload cards of --vision-gpu / --drafter-gpu, one per flag
     uint64_t host_available = 0;            ///< RAM available now (platform::available_memory)
     std::optional<uint64_t> host_pinnable;  ///< page-locked RAM available now (platform::known_pinnable_memory); nullopt: unknown
     std::string kv;
@@ -115,6 +126,7 @@ struct MemoryPlan {
     int64_t experts_total = 0;     ///< the model's routed experts (0: a dense model)
     uint64_t experts_total_bytes = 0;
     std::vector<CardMemory> cards;
+    std::vector<CardMemory> offload_cards;  ///< cards holding the offloaded image encoder and/or drafter (roles "vision", "drafter")
     HostMemory host;
     /// "fits": it starts and all routed experts stay on the cards through the whole context.
     /// "ram": it starts with experts off the cards at start or at full context. "no": the start refuses.
@@ -190,6 +202,13 @@ struct TierPeers {
 /// beyond what the reserve keeps for it, takes the tier's slots past its homes), and the experts the host computes. A tier
 /// that cannot open sets p.why to `refusal`.
 void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers = nullptr);
+
+/// Adds a component to an offload card in the dry run: `weights` and `workspace` bytes and `reserve` kept free on
+/// `device` for `role` ("vision" or "drafter"). The room is the ask's offload entry for that device; a flag whose card
+/// has no room reading is refused, as is a component that does not fit past what the card already holds. On refusal
+/// `p.why` is set (when empty) with the role, card and numbers; true when it fits.
+bool plan_offload(MemoryPlan& p, const MemoryAsk& ask, const std::string& role, int device, uint64_t weights,
+                  uint64_t workspace, uint64_t reserve = 0);
 
 /// One card's KV floor (--kv-pool full|N) in a dry run: its shape, the family's own function the start holds it by
 /// (core::KvFloorShape), beside the plan's figures where the start holds it: `free` the card's free memory then, `budget`

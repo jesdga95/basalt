@@ -201,7 +201,10 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 page-locked RAM and a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded, giving them back
 when the answer starts. With `--vision-gpu N` (another card) the encoder is resident there instead: its weights, stream,
 cuBLAS handle and picture region stay on card N for the life of the server, and an image request encodes on a worker so the
-decode slots on the main card keep running. The tower's attention is one fused BF16 flash pass (fp32 scores and softmax state
+decode slots on the main card keep running. Its bytes are checked against card N's free memory before loading (the start
+refuses with the numbers when they do not fit, and `--gpu-plan` lists them under `offload_cards`; on a peer card they come
+out of that card's expert room); the worker's queue is bounded at twice `max-running` jobs (at least four in flight) and
+answers `ENC ERR` when full instead of stalling decode. The tower's attention is one fused BF16 flash pass (fp32 scores and softmax state
 in registers, BF16 probabilities on tensor cores, token-major rows written straight out), its 2D rotary tables are built once
 at load, and the resident card's kernels and cuBLAS are warmed with one picture at load. `--vision cpu` and a GPU number as
 the sidecar are refused; without `--vision` a request with an image gets a 400. A picture is read at its own aspect ratio, up

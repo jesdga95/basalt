@@ -56,6 +56,7 @@ bool open_pack(const std::string&, Pack& p, std::string&) {
     p.geo.n_expert = experts;
     p.geo.n_used = 10;
     p.geo.context_length = 262144;
+    p.geo.vision = true;
     p.experts.assign(layers, ExpertLayer{39, 39, 0, blob});
     for (const char* name : {"output", "output_norm", "readout"}) p.tensors[name].bytes = 4096;
     return true;
@@ -82,6 +83,7 @@ core::ExpertTier::Reserve tier_reserve(const Sizing&) {
 uint64_t cell_bytes(const Geometry&, KvFmt, bool) { return 0; }
 uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
+uint64_t ImageEncoder::resident_bytes(const Geometry&) { return 4 * GiB; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
 std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
 }  // namespace basalt::models::mistral5
@@ -143,6 +145,36 @@ int main() {
     check(GiB, 11, 86, 0, 86);
     check(4 * GiB, 43, 86, 0, 86);
 
+    // --vision-gpu on another card: the resident encoder's bytes are checked against that card's room and listed as
+    // an offload card, and no pinned host staging is counted for it.
+    {
+        basalt::model::MemoryAsk v_ask;
+        v_ask.req.paths = {"metadata"};
+        v_ask.req.vram_reserve_given = true;
+        v_ask.req.vram_reserve_mib = 512;
+        v_ask.req.vision = true;
+        v_ask.req.vision_device = 1;
+        v_ask.cards = {{0, 0, 14 * GiB, 16 * GiB}};
+        v_ask.context = 32768;
+        v_ask.kv = "fp8";
+        v_ask.host_available = 64 * GiB;
+        v_ask.offloads = {{"vision", 1, 1, 2 * GiB, 8 * GiB}};
+        basalt::model::MemoryPlan tight;
+        basalt::models::mistral5::plan_memory(v_ask, tight);
+        if (tight.why.find("--vision-gpu 1 needs 4096 MiB") == std::string::npos || tight.offload_cards.empty())
+            std::fprintf(stderr, "vision offload refusal: %s\n", tight.why.c_str()), ++failures;
+        v_ask.offloads[0].free = v_ask.offloads[0].total = 8 * GiB;
+        basalt::model::MemoryPlan fits, plain;
+        basalt::models::mistral5::plan_memory(v_ask, fits);
+        v_ask.req.vision = false;
+        basalt::models::mistral5::plan_memory(v_ask, plain);
+        if (!fits.why.empty() || fits.offload_cards.size() != 1 || fits.offload_cards[0].role != "vision" ||
+            fits.offload_cards[0].used() != 4 * GiB || fits.host.pinned != plain.host.pinned)
+            std::fprintf(stderr, "vision offload plan: why=%s cards=%zu pinned=%llu vs %llu\n", fits.why.c_str(),
+                         fits.offload_cards.size(), (unsigned long long) fits.host.pinned,
+                         (unsigned long long) plain.host.pinned),
+            ++failures;
+    }
     // Host KV reports indexer-only device bytes per token and counts host-VMM KV bytes in host.pinned.
     {
         basalt::model::MemoryAsk h_ask;

@@ -438,6 +438,11 @@ class GpuChoice(unittest.TestCase):
         # The last occurrence wins, as the engine parser decides.
         last = {"gpu": "0", "args": ["--vision-gpu", "1", "--vision-gpu", "2"]}
         self.assertEqual(child_env(last)["CUDA_VISIBLE_DEVICES"], "0,2")
+        # /metrics watches the model's cards and the offload cards beside them, without repeating one.
+        from serve.engine.vision import gpus_in_play
+        self.assertEqual(gpus_in_play(both), [0, 1, 3])
+        self.assertEqual(gpus_in_play(same), [0, 1])
+        self.assertEqual(gpus_in_play({"gpu": "0", "gpu_smi": [0], "args": both["args"]}), [0, 1, 3])
 
     def test_inherited_flag_probe_stops_before_gpu_planning(self):
         from serve.engine.vision import flag_refused

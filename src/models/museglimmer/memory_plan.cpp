@@ -66,6 +66,27 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
+    // the offloaded components live on their own cards, each with its own room check
+    if (req.vision && req.vision_device >= 0 && req.vision_device != ask.cards[0].device) {
+        vision::Geometry vg;
+        std::string verr;
+        const core::Json* kvmeta = pack.file.meta().get("gguf_kv");
+        if (!kvmeta || !vision::read_geometry(*kvmeta, g.n_embd, g.rms_eps, vg, verr)) {
+            p.why = "museglimmer: --vision: the pack has no image encoder: " + verr;
+        } else {
+            const uint64_t weights = vision::weights_bytes(vg);
+            const uint64_t need = vision::resident_bytes(vg);
+            plan_offload(p, ask, "vision", req.vision_device, weights, need > weights ? need - weights : 0);
+        }
+    }
+    if (drafter_off && p.why.empty()) {
+        const int ns = std::max(req.sessions, 1);
+        const int off_rows = std::max({rows, museglimmer::window_rows(ns), kRows});
+        const uint64_t need = drafter_offload_device_bytes(pack, ns, off_rows);
+        const uint64_t all = drafter_card_bytes(pack), main_part = drafter_main_card_bytes(pack);
+        const uint64_t weights = all > main_part ? all - main_part : 0;
+        plan_offload(p, ask, "drafter", req.drafter_gpu, weights, need > weights ? need - weights : 0);
+    }
     const std::optional<uint64_t> host_pinnable =
         ask.host_pinnable.has_value()
             ? ask.host_pinnable
@@ -91,7 +112,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t need = shared + c.reserve + c.kv_full;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += 2 * cell_bytes(g, kv, false);
-    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+    if (!p.why.empty()) {
+    } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
         p.why = "museglimmer: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +

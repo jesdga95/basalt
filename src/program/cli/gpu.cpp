@@ -38,16 +38,19 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     // offload flags name nvidia-smi cards; keep each visible after the model's cards and turn it into the CUDA ordinal
     // its consumer sees (the model's cards stay the load's only cards)
     std::vector<int> applied = choice.cards;
+    std::vector<bp::OffloadPlacement> offloads;
     if (choice.error.empty()) {
         std::vector<std::pair<int, std::string>> requested;
         if (o.vision && o.vision_device >= 0) requested.push_back({o.vision_device, "--vision-gpu"});
         if (o.drafter_gpu >= 0) requested.push_back({o.drafter_gpu, "--drafter-gpu"});
         std::vector<int> ordinals;
-        choice.error = bp::place_offload_cards(visible, choice.cards, requested, applied, ordinals);
+        choice.error = bp::place_offload_cards(visible, choice.cards, requested, applied, ordinals, &offloads);
         if (choice.error.empty()) {
             size_t k = 0;
             if (o.vision && o.vision_device >= 0) o.vision_device = ordinals[k++];
             if (o.drafter_gpu >= 0) o.drafter_gpu = ordinals[k];
+        } else {
+            offloads.clear();
         }
     }
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
@@ -64,6 +67,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         basalt::model::GpuCards& gc = o.gpus;
         gc = {};
         gc.mode = choice.mode;
+        gc.offloads = offloads;
         gc.given = choice.shares;
         gc.diag_cut = o.diag_gpu_cut;
         gc.diag_same = o.diag_gpu_same;
@@ -104,7 +108,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         std::printf("%s\n", bp::gpu_plan_json(visible, choice, o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context,
                                              o.model_name, lossy, o.community_kv,
                                              adapter != nullptr ? model::kv_formats_json(adapter->kv_formats()) : std::string(),
-                                             memory).c_str());
+                                             memory, offloads).c_str());
         return choice.error.empty() ? 0 : 2;
     }
     if (!choice.error.empty()) { basalt::log::error("basalt", "%s", choice.error.c_str()); return 2; }

@@ -69,4 +69,11 @@ private:
 /// The device bytes of the region for a picture of `cells` cells (0: the largest picture), from the geometry alone.
 uint64_t region_bytes(const Geometry& g, int cells = 0);
 
+/// The device bytes of the tower's staged weights for this geometry.
+uint64_t weights_bytes(const Geometry& g);
+
+/// The device bytes an offloaded resident encoder needs on its card: its weights, the first MLP's widened BF16 cache,
+/// the largest picture's region and the encoder's runtime overhead (streams, cuBLAS handle, kernel modules).
+uint64_t resident_bytes(const Geometry& g);
+
 }  // namespace basalt::models::museglimmer::vision

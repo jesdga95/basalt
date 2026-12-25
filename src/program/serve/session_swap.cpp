@@ -475,10 +475,21 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     // An offloaded encoder owns its card and buffers: while decode windows run, ENC goes to the encoder worker instead
     // of holding the serving thread. Video and retained rows (media_cache) stay synchronous.
     if (!video && !retain && o.batch > 0 && batch_on() && sessions_[0]->encode_on_worker()) {
+        const size_t cap = std::max<size_t>(4, (size_t) o.batch * 2);
+        size_t pending = 0;
+        bool full = false;
         {
             std::lock_guard<std::mutex> lk(enc_mu_);
             if (!enc_thread_.joinable()) enc_thread_ = std::thread([this] { enc_worker_loop(); });
-            enc_queue_.push_back({cmd, std::move(holds)});
+            pending = enc_queue_.size() + (enc_busy_ ? 1u : 0u);
+            if (pending >= cap) full = true;
+            else enc_queue_.push_back({cmd, std::move(holds)});
+        }
+        if (full) {
+            basalt::log::info("basalt serve", "image encoder queue full: %zu jobs in flight (cap %zu)", pending, cap);
+            std::printf("ENC ERR image encoder queue full (%zu pending); retry\n", pending);
+            std::fflush(stdout);
+            return;
         }
         enc_cv_.notify_one();
         return;

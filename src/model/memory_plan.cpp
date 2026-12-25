@@ -62,6 +62,51 @@ void settle(MemoryPlan& p) {
     p.verdict = held >= p.experts_total && p.fits_full() ? "fits" : "ram";
 }
 
+bool plan_offload(MemoryPlan& p, const MemoryAsk& ask, const std::string& role, int device, uint64_t weights,
+                  uint64_t workspace, uint64_t reserve) {
+    const OffloadRoom* room = nullptr;
+    for (const OffloadRoom& r : ask.offloads)
+        if (r.device == device) {
+            room = &r;
+            break;
+        }
+    if (room == nullptr) {
+        if (p.why.empty())
+            p.why = "--" + role + "-gpu: GPU " + std::to_string(device) + " has no offload room in this plan";
+        return false;
+    }
+    CardMemory* c = nullptr;
+    for (CardMemory& m : p.offload_cards)
+        if (m.device == device) {
+            c = &m;
+            break;
+        }
+    if (c == nullptr) {
+        CardMemory m;
+        m.device = device;
+        m.visible = room->visible;
+        m.role = role;
+        m.free = room->free;
+        m.total = room->total;
+        m.reclaimed = room->reclaimed;
+        p.offload_cards.push_back(m);
+        c = &p.offload_cards.back();
+    } else if (c->role.find(role) == std::string::npos) {
+        c->role += "+" + role;
+    }
+    c->weights += weights;
+    c->workspace += workspace;
+    c->reserve = std::max(c->reserve, reserve);
+    if (c->used() + c->reserve > c->free) {
+        if (p.why.empty())
+            p.why = "--" + role + "-gpu " + std::to_string(device) + " needs " +
+                    std::to_string((c->used() + c->reserve) >> 20) + " MiB, " + std::to_string(c->free >> 20) +
+                    " MiB are free on GPU " + std::to_string(device);
+        return false;
+    }
+    return true;
+}
+
 TierFit plan_tier(const TierAsk& a) {
     TierFit f;
     for (uint64_t b : a.blob) {
@@ -215,12 +260,14 @@ std::string card_json(const CardMemory& c, int64_t experts_total) {
 }
 
 std::string plan_json(const MemoryPlan& p) {
-    std::string cards;
+    std::string cards, offload;
     for (const CardMemory& c : p.cards) cards += (cards.empty() ? "" : ",") + card_json(c, p.experts_total);
+    for (const CardMemory& c : p.offload_cards) offload += (offload.empty() ? "" : ",") + card_json(c, 0);
     const HostMemory& h = p.host;
     return "\"kv\":" + quote(p.kv) + ",\"context\":" + inum(p.context) + ",\"verdict\":" + quote(p.verdict) + ",\"why\":" + quote(p.why) +
            ",\"experts\":{\"total\":" + inum(p.experts_total) + ",\"bytes\":" + num(p.experts_total_bytes) + "},\"cards\":[" + cards +
-           "],\"host\":{\"experts\":" + inum(h.experts) + ",\"expert_bytes\":" + num(h.expert_bytes) + ",\"ple_mode\":" +
+           "]" + (offload.empty() ? std::string() : ",\"offload_cards\":[" + offload + "]") +
+           ",\"host\":{\"experts\":" + inum(h.experts) + ",\"expert_bytes\":" + num(h.expert_bytes) + ",\"ple_mode\":" +
            quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"pageable\":" + num(h.pageable) + ",\"total\":" + num(h.total()) +
            ",\"available\":" + num(h.available) + "}";
 }

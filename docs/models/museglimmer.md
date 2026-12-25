@@ -168,8 +168,15 @@ beside the caches. The tower holds no weights in VRAM between requests. What sta
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. With
 `--vision-gpu N` (one card, no split) the encoder instead runs on card N: its weights, streams, cuBLAS handle, picture
 region and first MLP's BF16 cache stay resident in that card's VRAM, it checks its own room before opening the region,
-and encodes run on a worker beside the decode slots; the main card keeps no room for the encoder. cuBLAS picks
-device-specific algorithms, so rows from another card are equivalent to the main card's, not bitwise. Pictures
+and encodes run on a worker beside the decode slots; the main card keeps no room for the encoder. Its queue is bounded
+at twice `max-running` jobs (at least four in flight) and answers `ENC ERR` when full, so decode never waits on a growing
+backlog. cuBLAS picks
+device-specific algorithms, so rows from another card are equivalent to the main card's, not bitwise.
+`--drafter-gpu N` (one card, no split) moves the DFlash 2 drafter's layers, rings and commits to card N; its bytes are
+checked against that card's free memory at start and in `--gpu-plan` (`offload_cards`), refused with the numbers when
+short. Offloaded drafter batch rounds use the measured round policy: from four concurrent slots, a slot class whose
+rounds give more tokens a millisecond without drafting turns drafting off for that class; two to three slots and the solo
+window keep drafting. Pictures
 are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).

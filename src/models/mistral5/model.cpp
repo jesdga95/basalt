@@ -14,6 +14,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -540,6 +541,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         const int vdev = req.vision_device >= 0 ? req.vision_device : device_;
         const bool on_main = vdev == device_;
         const bool resident = !on_main;
+        if (resident) {
+            size_t free_b = 0, total_b = 0;
+            {
+                const core::OnDevice on(vdev);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
+            }
+            const uint64_t need = ImageEncoder::resident_bytes(g);
+            if (need > free_b)
+                return fail("--vision-gpu " + std::to_string(vdev) + " needs " + std::to_string(need >> 20) +
+                            " MiB for the image encoder, GPU " + std::to_string(vdev) + " has " +
+                            std::to_string(free_b >> 20) + " MiB free; use another card or free memory on it");
+        }
         if (!vis_.stage(pack_, fd_, err, vdev, resident, platform::ram_reserve())) return fail("vision: " + err);
         if (on_main) {
             basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
