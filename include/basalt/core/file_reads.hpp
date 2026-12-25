@@ -54,6 +54,10 @@ public:
     bool wait(std::string& err);
     /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
     bool wait_one(const ReadState& state, std::string& err);
+    /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
+    /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
+    /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
+    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
 
 private:
     struct Piece {
