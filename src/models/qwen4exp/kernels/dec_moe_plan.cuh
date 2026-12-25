@@ -195,13 +195,13 @@ __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
 
 // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
 __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                              uint32_t ring, unsigned long long* S) {
+                              uint32_t ring, unsigned long long* S, unsigned long long* abort) {
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
-    while (!pd || !cd) {
+    host_wait([&] {
         if (!pd && doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) >= ring) { pd = true; S[2] = dm_clock(); }
         if (!cd && *host_flag >= ring) { cd = true; S[4] = dm_clock(); }
-        if (!pd || !cd) __nanosleep(32);
-    }
+        return pd && cd;
+    }, abort, 5u, 32u);
     __threadfence_system();
     S[3] = dm_clock();
 }
