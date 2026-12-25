@@ -244,6 +244,8 @@ void PrefillFfnImpl::detach() {
     pf_stop_ = false;
     issued_ = 0;
     consumed_ = 0;
+    ahead_blob_issued_ = 0;
+    std::fill(std::begin(ahead_slot_owner_), std::end(ahead_slot_owner_), int64_t{-1});
     ops_ = nullptr;
     tier_ = nullptr;
     tier_tried_ = false;
