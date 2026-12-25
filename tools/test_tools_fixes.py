@@ -504,6 +504,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
             Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/expert.cpp.obj"),
             Path("build/kernels_cpu.dir/Release/expert.obj"),
             Path("build/kernels_cpu.dir/Debug/expert.obj"),
+            Path("build/clang/expert.obj"),
             Path("build/kernels_cpu.dir/Release/iq_avx512.obj"),
             Path("build/ggml_dots_avx512.dir/Release/ggml_cpu_dots.obj"),
             Path("build/tools/vision/vision_core.dir/Release/gemm_cpu_avx512.obj"),
@@ -513,6 +514,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
             Path("build/kernels_cpu.dir/Release/native_expert.obj"),
             Path("build/model_qwen4exp_prefill.dir/Release/shared_expert.obj"),
             Path("build/other.dir/Release/expert.obj"),
+            Path("build/clang/native_expert.obj"),
             Path("build/CMakeFiles/kernels_cpu.dir/src/kernels/cpu/pool.cpp.o"),
         ):
             self.assertFalse(isa.is_dedicated_avx512(bad), str(bad))
