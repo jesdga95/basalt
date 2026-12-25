@@ -5,6 +5,7 @@
 //     with fused output Hadamard-128 * svh epilogue reusing dead K-loop SMEM (zero extra global round-trip)
 //   - Fused FP32 RMS norm + gate/up input Hadamard-128 + MXFP8 quantization (zero [M][E] normed FP32 write/read)
 //   - SwiGLU + fused down input Hadamard-128 + MXFP8 quantization
+#include "basalt/log.hpp"
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 
