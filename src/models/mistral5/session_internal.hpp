@@ -199,6 +199,7 @@ public:
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     std::string info_words() const override;
+    bool disk_identity_extra(std::string& out) const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
@@ -239,6 +240,10 @@ public:
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_trim(int64_t positions) override;
+    bool idle_kept() const { return idle_kept_; }
+    void clear_idle_kept() { idle_kept_ = false; }
+    uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }
+    uint64_t release_idle_kv_locked();
     void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
@@ -277,6 +282,11 @@ public:
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    /// With no slot decoding: up to a pass of grid chunks at once, so the experts off the card are copied in once for all of them.
+    /// Every chunk still ends on the grid (prefill_chunk).
+    int prefill_alone_rows() const override;
+    /// A last piece that can ride in a pass comes in the call of the pass before it.
+    int prefill_alone_min_rows() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
@@ -478,6 +488,7 @@ private:
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
+    bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
     int64_t cs_ = 0;                          // the KV cell stride (single-array path)
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
