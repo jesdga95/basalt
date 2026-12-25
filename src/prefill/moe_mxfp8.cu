@@ -70,6 +70,10 @@ __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
 }
+// The same with the hint that the rest of the 128-byte line is wanted too: by this stage, or for weight rows the next.
+__device__ __forceinline__ void cp_async16_line(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
@@ -339,6 +343,10 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     constexpr int AStage = W4 ? kAStage4 : kAStage;
     constexpr int NS = W4 ? kNS4 : kNS;
     constexpr int BStage = W4 ? kB4Stage : kBStage;
+    const auto cp16 = [](void* dst, const void* src) {
+        if constexpr (W4 && BASALT_CUDA_CC < 100) cp_async16_line(dst, src);
+        else cp_async16(dst, src);
+    };
     uint8_t* as = smem + stage * AStage;
     uint8_t* bs = smem + NS * AStage + stage * BStage;
     const int n_rows = ntiles * Tile;
@@ -349,7 +357,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         if (i >= n_rows * 8) break;
         const int r = i >> 3, q = i & 7;
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
-        cp_async16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
+        cp16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
     }
     if ((int) threadIdx.x < n_rows) {
         const int r = threadIdx.x;
@@ -372,12 +380,12 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
                              + (i & 32) * 4 + (i & 16) * 16 + (i & 12) * 8 + (i & 1) * 16;
             // Consecutive 16-byte stores alternate between two 32-row tiles.
             // Swap 64-byte halves for the second tile to cover all 32 banks.
-            cp_async16(bs + (offset ^ ((i & 2) * 32)), src + 4096 + 1024 * b + 16 * (i & 63));
+            cp16(bs + (offset ^ ((i & 2) * 32)), src + 4096 + 1024 * b + 16 * (i & 63));
         }
         if (threadIdx.x < 32) {
             const int i = threadIdx.x, tile = i >> 3, ks = (i >> 1) & 3;
             const uint8_t* src = w_src + (2 * rb + (tile >> 1)) * 139264 + (ks & 1) * 69632;
-            cp_async16(bs + 8192 + 16 * i, src + 64 * (2 * kt + (ks >> 1)) + 32 * (tile & 1) + 16 * (i & 1));
+            cp16(bs + 8192 + 16 * i, src + 64 * (2 * kt + (ks >> 1)) + 32 * (tile & 1) + 16 * (i & 1));
         }
         return;
     }
@@ -390,7 +398,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes +
                              (size_t) kt * (W4 ? kB4Row : kBlockBytes);
         const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
-        cp_async16(bs + row * stride + part * 16, src_al + part * 16);
+        cp16(bs + row * stride + part * 16, src_al + part * 16);
     }
 }
 
