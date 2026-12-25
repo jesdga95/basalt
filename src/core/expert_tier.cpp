@@ -164,9 +164,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     {
         platform::HostMemory hm0;
         if (s_.diag_tier_ram != 0 && platform::host_available_memory(hm0)) {
-            uint64_t room = core::ram_tier_room(hm0, ram_reserve, true, plan_extra);
-            if (s_.resident_budget > 0) room = std::min(room, s_.resident_budget);
-            pin_map_reserve = core::pin_mapping_bytes(std::min(room, compact_ram_total));
+            const uint64_t room = core::ram_tier_room(hm0, ram_reserve, true, plan_extra);
+            pin_map_reserve = core::pin_map_reserve_bytes(room, s_.resident_budget, compact_ram_total);
         }
     }
     auto main_room = [&](uint64_t room) { return room > pin_map_reserve ? room - pin_map_reserve : 0; };
