@@ -18,6 +18,7 @@ std::string shorthand_members(char c) {
 
 bool is_shorthand(char c) { return c == 'd' || c == 'w' || c == 's'; }
 bool is_negated_shorthand(char c) { return c == 'D' || c == 'W' || c == 'S'; }
+bool is_any_shorthand(char c) { return is_shorthand(c) || is_negated_shorthand(c); }
 
 // The code point of a class/literal escape (\xNN, \uNNNN, \UNNNNNNNN, \t, \r, \n, \\, \", \[, \], \-);
 // gbnf_escape_length has already validated the form.
@@ -41,6 +42,46 @@ uint32_t class_escape_cp(const std::string& s, size_t pos) {
     return cp;
 }
 
+// Parse a supported backslash escape into its length and code point. Extends GBNF's native escapes with
+// ECMA-262 escapes (\/, \f, \v, lone \0, plus \b and escaped regex metacharacters inside a character class).
+// Sets `non_gbnf` when the raw slice must be rendered through CharSet instead of copied into GBNF class text.
+bool pattern_escape_cp(const std::string& s, size_t pos, bool in_class, size_t& len, uint32_t& cp, bool& non_gbnf) {
+    non_gbnf = false;
+    if (size_t el = gbnf_escape_length(s, pos); el > 0) {
+        len = el;
+        cp = class_escape_cp(s, pos);
+        return true;
+    }
+    if (pos + 1 >= s.size() || s[pos] != '\\') return false;
+    const char next = s[pos + 1];
+    switch (next) {
+        case '/': cp = '/'; len = 2; non_gbnf = true; return true;
+        case 'f': cp = 0x0C; len = 2; non_gbnf = true; return true;
+        case 'v': cp = 0x0B; len = 2; non_gbnf = true; return true;
+        case '0':
+            if (pos + 2 < s.size() && s[pos + 2] >= '0' && s[pos + 2] <= '9') return false;
+            cp = 0x00;
+            len = 2;
+            non_gbnf = true;
+            return true;
+        case 'b':
+            if (!in_class) return false;
+            cp = 0x08;
+            len = 2;
+            non_gbnf = true;
+            return true;
+        default:
+            break;
+    }
+    if (in_class && escaped_in_regexps_but_not_in_literals(next)) {
+        cp = (unsigned char) next;
+        len = 2;
+        non_gbnf = true;
+        return true;
+    }
+    return false;
+}
+
 // One raw UTF-8 code point of the pattern at i; advances i past it.
 uint32_t pattern_cp(const std::string& s, size_t& i) {
     unsigned char uc = (unsigned char) s[i];
@@ -62,24 +103,65 @@ uint32_t pattern_cp(const std::string& s, size_t& i) {
 
 }  // namespace
 
-std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
-    if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
-        throw unsupported_pattern("not anchored with '^' and '$'");
+// Scan top-level '|' bars and unescaped '^'/'$' anchors outside character classes and groups.
+// Returns false if quotes/brackets/escapes are unbalanced so the main parser reports invalid_pattern.
+static bool scan_top_level(const std::string& pattern, std::vector<size_t>& bars, std::vector<size_t>& anchors) {
+    int depth = 0;
+    bool in_class = false, escaped = false;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (c == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+            continue;
+        }
+        if (c == '[') {
+            in_class = true;
+            continue;
+        }
+        if (c == '(') {
+            ++depth;
+            continue;
+        }
+        if (c == ')') {
+            if (depth == 0) return false;
+            --depth;
+            continue;
+        }
+        if (c == '^' || c == '$') anchors.push_back(i);
+        else if (c == '|' && depth == 0) bars.push_back(i);
     }
-    std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
+    return !escaped && !in_class && depth == 0;
+}
+
+std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
+    std::vector<size_t> bars, anchors;
+    const bool scanned = scan_top_level(pattern, bars, anchors);
+    auto has_anchor = [&](size_t idx) { return std::binary_search(anchors.begin(), anchors.end(), idx); };
+    const bool outer_both = scanned && pattern.size() >= 2 && has_anchor(0) && has_anchor(pattern.size() - 1);
+    const bool has_internal_anchor =
+        scanned && std::any_of(anchors.begin(), anchors.end(), [&](size_t a) { return a > 0 && a + 1 < pattern.size(); });
+
     std::unordered_map<std::string, std::string> sub_rule_ids;
-
-    size_t i = 0;
-    size_t length = sub_pattern.length();
-    int paren_depth = 0;
-
     using literal_or_rule = std::pair<std::string, bool>;
     auto to_rule = [&](const literal_or_rule& ls) {
         auto is_literal = ls.second;
         auto s = ls.first;
         return is_literal ? "\"" + s + "\"" : s;
     };
-    std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
+
+    auto parse_sub = [&](const std::string& sub_pattern) -> std::string {
+        size_t i = 0;
+        size_t length = sub_pattern.length();
+        int paren_depth = 0;
+        std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
         std::vector<literal_or_rule> seq;
 
         auto get_dot = [&]() {
@@ -153,11 +235,12 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         i += 2;   // skip "?:" for non-capturing group, treat as regular group
                     } else {
                         // lookaround, named group, inline flags, ...
-                        throw unsupported_pattern("unsupported group syntax");
+                        throw unsupported_pattern("unsupported group syntax", "unsupported group syntax");
                     }
                 }
                 paren_depth++;
-                if (paren_depth > kMaxPatternDepth) throw unsupported_pattern("pattern nesting too deep");
+                if (paren_depth > kMaxPatternDepth)
+                    throw unsupported_pattern("pattern nesting too deep", "nesting too deep");
                 seq.emplace_back("(" + to_rule(transform()) + ")", false);
                 last_quantified = false;
             } else if (c == ')') {
@@ -166,7 +249,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 paren_depth--;
                 return join_seq();
             } else if (c == '^' || c == '$') {
-                throw unsupported_pattern("anchor inside the pattern");
+                throw unsupported_pattern("anchor inside the pattern", "internal anchor");
             } else if (c == '[') {
                 std::string square_brackets = std::string(1, c);
                 CharSet cs;
@@ -181,24 +264,31 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 // neighbouring member into an unintended range.
                 bool prev_was_shorthand = false;
                 bool prev_single = false;
+                bool has_non_gbnf = false;
                 uint32_t prev_cp = 0;
                 while (i < length && sub_pattern[i] != ']') {
                     if (sub_pattern[i] == '\\') {
                         const char next = i + 1 < length ? sub_pattern[i + 1] : '\0';
-                        if (is_shorthand(next)) {
-                            square_brackets += shorthand_members(next);
-                            cs.unite(shorthand_set(next, false));
+                        const bool negated_shorthand = is_negated_shorthand(next);
+                        if (is_any_shorthand(next)) {
+                            const char base = negated_shorthand ? static_cast<char>(next + 32) : next;
+                            square_brackets += shorthand_members(base);
+                            cs.unite(shorthand_set(base, negated_shorthand));
+                            if (negated_shorthand) has_non_gbnf = true;
                             i += 2;
                             prev_was_shorthand = true;
                             prev_single = false;
                             continue;
                         }
-                        auto escape_length = gbnf_escape_length(sub_pattern, i);
-                        if (escape_length == 0) {
-                            throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
+                        size_t escape_length = 0;
+                        uint32_t cp = 0;
+                        bool non_gbnf = false;
+                        if (!pattern_escape_cp(sub_pattern, i, true, escape_length, cp, non_gbnf)) {
+                            throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2),
+                                                      "unsupported class escape");
                         }
-                        uint32_t cp = class_escape_cp(sub_pattern, i);
-                        square_brackets += sub_pattern.substr(i, escape_length);
+                        if (non_gbnf) has_non_gbnf = true;
+                        else square_brackets += sub_pattern.substr(i, escape_length);
                         cs.add(cp, cp);
                         i += escape_length;
                         prev_was_shorthand = false;
@@ -206,7 +296,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         prev_cp = cp;
                     } else {
                         const bool next_is_shorthand =
-                            i + 2 < length && sub_pattern[i + 1] == '\\' && is_shorthand(sub_pattern[i + 2]);
+                            i + 2 < length && sub_pattern[i + 1] == '\\' && is_any_shorthand(sub_pattern[i + 2]);
                         if (sub_pattern[i] == '-' && (prev_was_shorthand || next_is_shorthand)) {
                             square_brackets += "\\-";
                             cs.add('-', '-');
@@ -219,12 +309,14 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                             uint32_t hi;
                             std::string hi_text;
                             if (sub_pattern[j] == '\\') {
-                                auto el = gbnf_escape_length(sub_pattern, j);
-                                if (el == 0) {
-                                    throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(j, 2));
+                                size_t el = 0;
+                                bool non_gbnf = false;
+                                if (!pattern_escape_cp(sub_pattern, j, true, el, hi, non_gbnf)) {
+                                    throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(j, 2),
+                                                              "unsupported class escape");
                                 }
-                                hi = class_escape_cp(sub_pattern, j);
-                                hi_text = sub_pattern.substr(j, el);
+                                if (non_gbnf) has_non_gbnf = true;
+                                else hi_text = sub_pattern.substr(j, el);
                                 j += el;
                             } else {
                                 size_t start = j;
@@ -253,7 +345,9 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 if (negated) cs.negate();
                 // A class without JSON specials keeps its plain text; one with them needs the escape-aware form
                 // so its string rule cannot cross the closing quote or admit a raw control byte.
-                seq.emplace_back(cs.has_json_specials() ? charset_to_gbnf(cs) : square_brackets, false);
+                // A negated shorthand or ECMA-262-only escape is rendered through CharSet rather than raw class text.
+                const bool use_charset = has_non_gbnf || cs.has_json_specials();
+                seq.emplace_back(use_charset ? charset_to_gbnf(cs) : square_brackets, false);
                 last_quantified = false;
             } else if (c == '|') {
                 seq.emplace_back("|", false);
@@ -275,26 +369,26 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                     curly_brackets += sub_pattern[i];
                     i++;
                 }
-                if (i >= length) throw unsupported_pattern("unterminated curly brackets");
+                if (i >= length) throw unsupported_pattern("unterminated curly brackets", "unsupported quantifier");
                 curly_brackets += '}';
                 i++;
                 auto nums = split(curly_brackets.substr(1, curly_brackets.length() - 2), ",");
                 int min_times = 0;
                 int max_times = (std::numeric_limits<int>::max)();
                 if (nums.size() != 1 && nums.size() != 2) {
-                    throw unsupported_pattern("wrong number of values in curly brackets");
+                    throw unsupported_pattern("wrong number of values in curly brackets", "unsupported quantifier");
                 }
                 if (nums.size() == 1) {
                     if (!parse_nonneg_int(nums[0], min_times)) {
-                        throw unsupported_pattern("invalid number in curly brackets");
+                        throw unsupported_pattern("invalid number in curly brackets", "unsupported quantifier");
                     }
                     max_times = min_times;
                 } else {
                     if (!parse_nonneg_int(nums[0], min_times)) {
-                        throw unsupported_pattern("invalid number in curly brackets");
+                        throw unsupported_pattern("invalid number in curly brackets", "unsupported quantifier");
                     }
                     if (!nums[1].empty() && !parse_nonneg_int(nums[1], max_times)) {
-                        throw unsupported_pattern("invalid number in curly brackets");
+                        throw unsupported_pattern("invalid number in curly brackets", "unsupported quantifier");
                     }
                 }
                 if (min_times > max_times) {
@@ -339,21 +433,23 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         atom = json_encode_literal((unsigned char) next);
                         i += 2;
                     } else {
-                        auto escape_length = gbnf_escape_length(sub_pattern, i);
-                        if (escape_length == 0) {
-                            throw unsupported_pattern("unsupported escape: " + sub_pattern.substr(i, 2));
+                        size_t escape_length = 0;
+                        uint32_t cp = 0;
+                        bool non_gbnf = false;
+                        if (!pattern_escape_cp(sub_pattern, i, false, escape_length, cp, non_gbnf)) {
+                            throw unsupported_pattern("unsupported escape: " + sub_pattern.substr(i, 2),
+                                                      "unsupported escape");
                         }
-                        uint32_t cp = class_escape_cp(sub_pattern, i);
-                        // JSON specials must match as their JSON escape; other escapes keep their text
-                        atom = (cp == '"' || cp == '\\' || cp < 0x20) ? json_encode_literal(cp)
-                                                                       : sub_pattern.substr(i, escape_length);
+                        // JSON specials and ECMA-262-only escapes must match as their JSON encoding; other escapes keep their text
+                        atom = (non_gbnf || cp == '"' || cp == '\\' || cp < 0x20) ? json_encode_literal(cp)
+                                                                                   : sub_pattern.substr(i, escape_length);
                         i += escape_length;
                     }
                 } else if (c == '"') {
                     atom = json_encode_literal('"');
                     i++;
                 } else if (non_literal(c)) {
-                    throw unsupported_pattern(std::string("unsupported character: ") + c);
+                    throw unsupported_pattern(std::string("unsupported character: ") + c, "unsupported character");
                 } else {
                     atom = json_encode_literal(pattern_cp(sub_pattern, i));
                 }
@@ -362,10 +458,52 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
             }
         }
         return join_seq();
+        };
+
+        auto out = to_rule(transform());
+        if (paren_depth != 0) throw invalid_pattern("unbalanced parentheses");
+        return out;
     };
 
-    auto rule = to_rule(transform());
-    if (paren_depth != 0) throw invalid_pattern("unbalanced parentheses");
+    std::string rule;
+    if (!scanned) {
+        // Malformed escapes/classes/parens: run on the inner body when outer-anchored to preserve existing diagnostics.
+        rule = parse_sub(pattern.size() >= 2 && pattern.front() == '^' && pattern.back() == '$'
+                             ? pattern.substr(1, pattern.size() - 2)
+                             : pattern);
+    } else if (outer_both && !has_internal_anchor) {
+        // Both outer endpoints anchored with no internal anchors (preserves ^A|B|C|D$ as full-string alternation).
+        rule = parse_sub(pattern.substr(1, pattern.size() - 2));
+    } else if (anchors.empty()) {
+        // Fully unanchored: wrap once with JSON-safe char* on both sides per ECMA-262 / JSON Schema.
+        const std::string any = prim("char") + "*";
+        const std::string body = parse_sub(pattern);
+        rule = body.empty() ? any : any + " (" + body + ") " + any;
+    } else {
+        // Partially anchored or per-alternative anchors: apply ^/$ per top-level branch.
+        const std::string any = prim("char") + "*";
+        std::vector<size_t> begins{0};
+        for (size_t bar : bars) begins.push_back(bar + 1);
+        std::vector<std::string> parts;
+        parts.reserve(begins.size());
+        for (size_t n = 0; n < begins.size(); ++n) {
+            const size_t begin = begins[n];
+            const size_t end = n < bars.size() ? bars[n] : pattern.size();
+            const bool b_start = begin < end && has_anchor(begin);
+            const bool b_end = end > begin + (b_start ? 1u : 0u) && has_anchor(end - 1);
+            const size_t body_begin = begin + (b_start ? 1u : 0u);
+            const size_t body_end = end - (b_end ? 1u : 0u);
+            const std::string body = parse_sub(pattern.substr(body_begin, body_end - body_begin));
+            if (body.empty()) {
+                parts.push_back(b_start && b_end ? "" : any);
+            } else if (b_start && b_end) {
+                parts.push_back(body);
+            } else {
+                parts.push_back((b_start ? "" : any + " ") + "(" + body + ")" + (b_end ? "" : " " + any));
+            }
+        }
+        rule = join(parts, " | ");
+    }
 
     return add_rule(name, "\"\\\"\" (" + rule + ") \"\\\"\"");
 }

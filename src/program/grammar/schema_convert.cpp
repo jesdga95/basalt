@@ -137,9 +137,9 @@ std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, con
     auto rules_snapshot = rules;
     try {
         return pattern_to_rule(pattern, name);
-    } catch (const unsupported_pattern&) {
+    } catch (const unsupported_pattern& err) {
         rules = std::move(rules_snapshot);
-        skipped_pattern = true;
+        skipped_pattern_reasons.insert(err.category);
         return add_rule(name, prim("string"));
     } catch (const invalid_pattern& err) {
         rules = std::move(rules_snapshot);
@@ -223,9 +223,12 @@ void SchemaConverter::check_errors() {
     if (!impl_->errors.empty()) {
         throw std::invalid_argument("JSON schema conversion failed:\n" + join(impl_->errors, "\n"));
     }
-    // Warn once for the whole grammar without logging request text.
-    if (impl_->skipped_pattern) {
-        basalt::log::warn("basalt grammar", "unsupported JSON Schema pattern, accepting any string for affected fields");
+    // Warn once for the whole grammar using only static failure categories (no request text).
+    if (!impl_->skipped_pattern_reasons.empty()) {
+        std::vector<std::string> reasons(impl_->skipped_pattern_reasons.begin(), impl_->skipped_pattern_reasons.end());
+        basalt::log::warn("basalt grammar",
+                          "unsupported JSON Schema pattern (%s), accepting any string for affected fields",
+                          join(reasons, ", ").c_str());
     }
 }
 
