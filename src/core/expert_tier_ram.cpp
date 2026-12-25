@@ -464,11 +464,9 @@ bool ExpertTier::init_sparse_down(std::string& err) {
     return true;
 }
 
-// Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
-// are placed so it never evicts a permanent slot per layer. Before the first prompt loads prefill/cuBLAS modules,
-// keeps free_floor_ + 192 MiB untouched; after reclaim() (modules already resident), keeps free_floor_ + 64 MiB.
-// Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
-// rather than activating a tiny bank that would starve wide-window fetches.
+// Non-evicting flat byte-packed PCIe fetch scratch from headroom left after base/ext VRAM slots. Before the first
+// prompt loads prefill/cuBLAS modules keeps free_floor_ + 192 MiB untouched; after reclaim() keeps + 64 MiB.
+// Double-buffered (2 banks + 2 events) when each bank holds at least 4 max-size blobs; else 1 bank or off.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr ||
         direct_vram_ssd_ || s_.diag_tier_frozen || cover_ <= 0 || (reads_.is_open() && !s_.fetch_spill_hits))
@@ -727,8 +725,7 @@ void ExpertTier::plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>
     std::vector<int64_t> cnt(M, 0);
     int64_t cum_used = 0;
     // Walk largest-to-smallest capacity classes using cumulative upper tails (> szs[i - 1]) so Hall's condition holds
-    // for both the top-N profile prefix and the top-100 density (with +1 slack, floor 2 on the largest class when
-    // N < n_expert_ for domain shift).
+    // for the top-N profile prefix and top-100 density (+1 slack, floor 2 on the largest class when N < n_expert_).
     for (size_t i = M - 1; i >= 1; --i) {
         const uint64_t prev_cap = szs[i - 1];
         int64_t c_raw = 0, c_dom_cnt = 0;
