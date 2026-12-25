@@ -35,6 +35,34 @@ and 1,107 for NVFP4. The conversion changed only routed expert precision.
 The reference PPL from the saved rows is 31.7396. The original BF16 run reported 32.7118 before
 the dump clipped logits more than 16 below each row maximum and encoded them as 16-bit integers.
 
+### Hy4.1 Q6_K placement check
+
+This is a shorter WikiText-2 check of [one card versus peer mode](../models/hy41-flash.md#port-checks)
+on `86b32e230f`. Both runs scored the same 5,100 predictions in the first 20 chunks
+against the Hy4.1 BF16 reference above. FP16 KV, 15 workers and 3,444 main expert copies
+were fixed. Peer mode added 861 copies on the RTX 5060 Ti. Power limits were 475 W
+on the RTX 5090 and 180 W on the RTX 5060 Ti. Neither run spilled experts to disk.
+
+| Placement | Top-1 matches | Top-1 | Mean KLD | PPL / BF16 |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 5090 | 4,535 | 88.92% | 0.16228 | 1.02466 |
+| RTX 5090 + RTX 5060 Ti | 4,553 | 89.27% | 0.14744 | 1.03889 |
+| Peer minus one card ± paired SE | +18 | +0.35 ± 0.42 pp | −0.01483 ± 0.01083 | +0.01424 ± 0.01685 |
+
+Errors use 2,000 paired bootstrap draws of whole chunks. The peer run agreed more
+often with the BF16 top pick and reduced mean KLD, while its PPL ratio rose.
+The top-1 and PPL differences are smaller than one standard error. These numbers
+do not replace the 100-chunk comparison above or the BF16 conversation suite.
+
+```sh
+for mode in solo peer; do
+    if [ "$mode" = solo ]; then set -- --gpu 0; else set -- --gpu 0,1 --gpu-mode peer; fi
+    bin/basalt-bench --model models/Hy4.1-flash-Q6_K.basalt "$@" --kld 20 --kld-t 1 \
+        --kld-base hy41flash-bf16-base.kld --logs "wiki-$mode" -o json -- \
+        --pool-workers 15 --kv fp16 --diag-tier-frozen --expert-cache 3444 || exit 1
+done
+```
+
 ### Hy4.1 Q6_K cache precision
 
 FP16 remains the default. INT8 saves 448 bytes per sparse row and lost 84 top-1 matches
