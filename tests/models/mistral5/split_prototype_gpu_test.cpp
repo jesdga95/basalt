@@ -1,7 +1,15 @@
 // tests/models/mistral5/split_prototype_gpu_test.cpp - GPU prototype tests for Mistral 5 split optimizations.
 // Needs two sm_120 GPUs; exits 77 without them.
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/card_link.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/model/multi_gpu.hpp"
+#include "basalt/program/gpu_select.hpp"
+#include "models/mistral5/experts.hpp"
+#include "models/mistral5/model.hpp"
+#include "models/mistral5/session_internal.hpp"
 #include "models/mistral5/split_prototype.hpp"
+#include "models/mistral5/split_run.hpp"
 
 #include <cuda_runtime.h>
 
@@ -9,7 +17,10 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
-
+#include <filesystem>
+#include <memory>
+#include <system_error>
+#include <utility>
 namespace {
 
 using basalt::models::mistral5::split_prototype::TransportRingEvent;
@@ -196,13 +207,332 @@ void test_transport_ring_probe(const std::vector<int>& devs) {
 
 }  // namespace
 
-int main() {
+namespace basalt::models::mistral5 {
+std::unique_ptr<model::ModelAdapter> make_adapter();
+}
+
+namespace {
+
+bool file_nonempty(const std::string& p) {
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long n = std::ftell(f);
+    std::fclose(f);
+    return n > 0;
+}
+
+std::string resolve_pack(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (file_nonempty(argv[i])) return argv[i];
+    if (const char* e = std::getenv("BASALT_MISTRAL5_PACK"); e && *e && file_nonempty(e)) return e;
+#ifdef MISTRAL5_SRC_DIR
+    const std::string out = (std::filesystem::temp_directory_path() / "mistral5_tiny.basalt").string();
+    for (const std::string& py : {std::string("python3"), std::string(MISTRAL5_SRC_DIR) + "/.venv/bin/python", std::string("python")}) {
+        const std::string cmd = "'" + py + "' '" + std::string(MISTRAL5_SRC_DIR) + "/tools/convert/mistral5_tiny_pack.py' '" + out + "' >/dev/null 2>&1";
+        if (std::system(cmd.c_str()) == 0 && file_nonempty(out)) return out;
+    }
+#endif
+    return "";
+}
+
+uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* b = (const uint8_t*) p;
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+[[noreturn]] void die(const char* what, const std::string& msg) {
+    std::fprintf(stderr, "%s: %s\n", what, msg.c_str());
+    std::exit(1);
+}
+
+std::vector<int32_t> make_prompt(int n, uint32_t seed = 12345) {
+    std::vector<int32_t> out((size_t) n);
+    uint32_t x = seed;
+    for (int32_t& t : out) {
+        x = x * 1664525u + 1013904223u;
+        t = 1000 + (int32_t) ((x >> 8) % 256);
+    }
+    return out;
+}
+
+struct Saved {
+    basalt::core::RunningState rs;
+    std::vector<uint8_t> bytes;
+};
+
+Saved save_state(basalt::model::ModelSession& s, int64_t pos) {
+    Saved sv;
+    if (const basalt::model::Result e = s.running_state(pos, true, sv.rs); !e.ok()) die("running_state", e.message);
+    sv.bytes.resize(sv.rs.bytes());
+    std::memcpy(sv.bytes.data(), sv.rs.head.data(), sv.rs.head.size());
+    std::string err;
+    if (!basalt::core::running_copy_out(sv.rs, sv.bytes.data(), err)) die("running_copy_out", err);
+    return sv;
+}
+
+void restore_state(basalt::model::ModelSession& s, int64_t pos, const Saved& sv) {
+    basalt::core::RunningState rs;
+    if (!s.running_state(pos, false, rs).ok()) die("running_state", "restore description failed");
+    if (rs.bytes() != sv.bytes.size()) die("restore_state", "state bytes differ");
+    std::string err;
+    if (!basalt::core::running_copy_in(rs, sv.bytes.data(), err)) die("running_copy_in", err);
+    if (const basalt::model::Result e = s.running_restored(pos, sv.bytes.data()); !e.ok()) die("running_restored", e.message);
+}
+
+uint64_t state_hash(basalt::model::ModelSession& s, int64_t pos) {
+    const Saved sv = save_state(s, pos);
+    return fnv(sv.bytes.data(), sv.bytes.size());
+}
+
+int32_t window(basalt::model::ModelSession& s, const int32_t* tok, int T, int64_t pos, int V,
+               std::vector<int32_t>& picks, std::vector<uint64_t>& logits) {
+    std::vector<int32_t> rows((size_t) T, -1);
+    std::vector<float> lg((size_t) V, 0.f);
+    basalt::model::DecodeRequest r;
+    r.tokens = tok;
+    r.n_tokens = T;
+    r.pos = pos;
+    r.row_tokens = rows.data();
+    r.logits = lg.data();
+    if (const basalt::model::Result e = s.decode_window(r); !e.ok()) die("decode", e.message);
+    picks.insert(picks.end(), rows.begin(), rows.end());
+    logits.push_back(fnv(lg.data(), (size_t) V * sizeof(float)));
+    return rows.back();
+}
+
+void capture_drafts(basalt::model::ModelSession& s, int32_t anchor, int64_t pos, std::vector<int32_t>& ids_out) {
+    constexpr int kCap = 8;
+    if (const basalt::model::Result e = s.draft_begin(anchor, pos, 3); !e.ok()) die("draft_begin", e.message);
+    int32_t ids[kCap] = {};
+    float conf[kCap] = {};
+    int n = 0;
+    if (const basalt::model::Result e = s.draft_end(ids, conf, 3, n, {}); !e.ok()) die("draft_end", e.message);
+    if (n < 1) die("draft_end", "the drafter returned no tokens");
+    ids_out.insert(ids_out.end(), ids, ids + n);
+}
+
+basalt::model::Started start_proto_model(const std::string& pack, const std::vector<int>& devs, bool prototype) {
+    cudaSetDevice(devs[0]);
+    const auto a = basalt::models::mistral5::make_adapter();
+    basalt::model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = 1024;
+    req.sessions = 2;
+    req.draft = true;
+    req.spec = 4;
+    basalt::model::GpuCards cards;
+    cards.mode = basalt::program::GpuMode::Split;
+    cards.diag_cut = 2;
+    for (int i = 0; i < 2; ++i) {
+        basalt::model::GpuCards::Card k;
+        k.device = devs[(size_t) i];
+        k.index = devs[(size_t) i];
+        k.label = "GPU " + std::to_string(devs[(size_t) i]);
+        cards.cards.push_back(k);
+    }
+    req.gpus = cards;
+    basalt::model::Started started;
+    if (const basalt::model::Result e = a->start(req, started); !e.ok()) die("start", e.message);
+    if ((int) started.sessions.size() < 2) die("start", "fewer than two sessions");
+    if (prototype) {
+        if (const auto* mm = dynamic_cast<const basalt::models::mistral5::Mistral5Model*>(started.model.get()))
+            if (mm->split_shared()) mm->split_shared()->set_prototype_mode(true);
+    }
+    for (auto& s : started.sessions)
+        if (const basalt::model::Result e = s->prepare(); !e.ok()) die("prepare", e.message);
+    return started;
+}
+
+struct ProtoOut {
+    std::vector<int32_t> batch_picks, decode_picks, verify_picks, verify_picks2;
+    std::vector<uint64_t> batch_logits, decode_logits, verify_logits, verify_logits2, states;
+};
+
+ProtoOut run_proto_case(const std::string& pack, const std::vector<int>& devs, bool prototype) {
+    basalt::model::Started started = start_proto_model(pack, devs, prototype);
+    const int V = (int) started.model->desc().n_vocab;
+    const std::vector<int32_t> prompt = make_prompt(32);
+    const int64_t pos0 = (int64_t) prompt.size() - 1;  // 31
+    for (auto& s : started.sessions) {
+        basalt::model::PrefillRequest p;
+        p.tokens = prompt.data();
+        p.n_tokens = (int) prompt.size() - 1;
+        p.total_tokens = p.n_tokens;
+        if (const basalt::model::Result e = s->prefill_chunk(p); !e.ok()) die("prefill", e.message);
+    }
+    ProtoOut out;
+    // Batch twice, restoring both sessions between runs so the second run replays the
+    // per-card batch graphs captured by the first.
+    const auto run_batch = [&]() {
+        std::vector<int32_t> t0 = make_prompt(4, 777), t1 = make_prompt(4, 778);
+        std::vector<int32_t> rows0(t0.size(), -1), rows1(t1.size(), -1);
+        std::vector<float> l0((size_t) V, 0.f), l1((size_t) V, 0.f);
+        basalt::model::DecodeRequest r[2];
+        r[0].tokens = t0.data(); r[0].n_tokens = (int) t0.size(); r[0].pos = pos0;
+        r[0].row_tokens = rows0.data(); r[0].logits = l0.data();
+        r[1].tokens = t1.data(); r[1].n_tokens = (int) t1.size(); r[1].pos = pos0;
+        r[1].row_tokens = rows1.data(); r[1].logits = l1.data();
+        basalt::model::ModelSession* peers[2] = {started.sessions[0].get(), started.sessions[1].get()};
+        if (const basalt::model::Result e = started.sessions[0]->decode_batch(peers, r, 2); !e.ok())
+            die("decode_batch", e.message);
+        out.batch_picks.insert(out.batch_picks.end(), rows0.begin(), rows0.end());
+        out.batch_picks.insert(out.batch_picks.end(), rows1.begin(), rows1.end());
+        out.batch_logits.push_back(fnv(l0.data(), (size_t) V * sizeof(float)));
+        out.batch_logits.push_back(fnv(l1.data(), (size_t) V * sizeof(float)));
+        out.states.push_back(state_hash(*started.sessions[0], pos0 + 4));
+        out.states.push_back(state_hash(*started.sessions[1], pos0 + 4));
+    };
+    const Saved before0 = save_state(*started.sessions[0], pos0);
+    const Saved before1 = save_state(*started.sessions[1], pos0);
+    run_batch();
+    restore_state(*started.sessions[0], pos0, before0);
+    restore_state(*started.sessions[1], pos0, before1);
+    run_batch();
+    // Decode three one-row windows: same keys bucket (64), so the second and third replay.
+    basalt::model::ModelSession& s = *started.sessions[0];
+    int32_t tok = prompt.back();
+    int64_t pos = pos0 + 4;  // the batch windows advanced the session past pos0
+    for (int i = 0; i < 3; ++i) tok = window(s, &tok, 1, pos++, V, out.decode_picks, out.decode_logits);
+    out.states.push_back(state_hash(s, pos));
+    // Speculative verify twice, restoring between runs so the second replays.
+    const Saved before_v = save_state(s, pos);
+    const auto run_verify = [&](std::vector<int32_t>& picks, std::vector<uint64_t>& logits) {
+        std::vector<int32_t> drafts;
+        capture_drafts(s, tok, pos, drafts);
+        std::vector<int32_t> tokens = {tok};
+        tokens.insert(tokens.end(), drafts.begin(), drafts.end());
+        std::vector<int32_t> rows(tokens.size(), -1);
+        std::vector<float> lg((size_t) V, 0.f);
+        basalt::model::DecodeRequest r;
+        r.tokens = tokens.data(); r.n_tokens = (int) tokens.size(); r.pos = pos;
+        r.row_tokens = rows.data(); r.logits = lg.data();
+        if (const basalt::model::Result e = s.decode_window(r); !e.ok()) die("verify", e.message);
+        picks.insert(picks.end(), rows.begin(), rows.end());
+        logits.push_back(fnv(lg.data(), (size_t) V * sizeof(float)));
+        int keep = (int) tokens.size();
+        for (size_t i = 0; i + 1 < tokens.size(); ++i)
+            if (rows[i] != tokens[i + 1]) { keep = (int) i + 1; break; }
+        out.states.push_back(state_hash(s, pos + keep));
+    };
+    run_verify(out.verify_picks, out.verify_logits);
+    restore_state(s, pos, before_v);
+    run_verify(out.verify_picks2, out.verify_logits2);
+    return out;
+}
+
+void check_graph_caches(const std::vector<int>& devs, const std::string& pack);
+
+void test_graph_prototype_per_card_capture(const std::vector<int>& devs, const std::string& pack) {
+    using namespace basalt::models::mistral5;
+    const ProtoOut direct = run_proto_case(pack, devs, false);
+    split_prototype::graph_capture_observer_for_test() = split_prototype::GraphCaptureObserver{};
+    const ProtoOut proto = run_proto_case(pack, devs, true);
+    check(proto.batch_picks == direct.batch_picks && proto.batch_logits == direct.batch_logits,
+          "graph prototype batch picks/logits bitwise match direct execution (two runs each)");
+    check(proto.decode_picks == direct.decode_picks && proto.decode_logits == direct.decode_logits,
+          "graph prototype decode picks/logits bitwise match direct execution (capture + replay)");
+    check(proto.verify_picks == direct.verify_picks && proto.verify_logits == direct.verify_logits &&
+          proto.verify_picks2 == direct.verify_picks && proto.verify_logits2 == direct.verify_logits,
+          "graph prototype speculative verify bitwise matches direct execution (capture + replay)");
+    check(proto.states == direct.states,
+          "graph prototype running-state hashes bitwise match direct execution");
+    check_graph_caches(devs, pack);
+    const auto& obs = split_prototype::graph_capture_observer_for_test();
+    check(obs.captures_started > 0 && obs.captures_started == obs.captures_completed,
+          "graph prototype opened and closed per-card captures");
+    check(obs.captured_waits == 0 && obs.captured_records == 0 && obs.captured_peer_copy_outs == 0,
+          "graph prototype captured no destination wait, cross-card record, or peer copy-out");
+    check(obs.outside_waits > 0 && obs.outside_records > 0,
+          "graph prototype hops were observed outside capture");
+    check(!obs.capturing, "graph prototype left no capture open");
+}
+
+void check_graph_caches(const std::vector<int>& devs, const std::string& pack) {
+    using namespace basalt::models::mistral5;
+    basalt::model::Started started = start_proto_model(pack, devs, true);
+    const int V = (int) started.model->desc().n_vocab;
+    const std::vector<int32_t> prompt = make_prompt(32);
+    const int64_t pos0 = (int64_t) prompt.size() - 1;
+    for (auto& s : started.sessions) {
+        basalt::model::PrefillRequest p;
+        p.tokens = prompt.data();
+        p.n_tokens = (int) prompt.size() - 1;
+        p.total_tokens = p.n_tokens;
+        if (const basalt::model::Result e = s->prefill_chunk(p); !e.ok()) die("prefill", e.message);
+    }
+    const auto* mm = dynamic_cast<const Mistral5Model*>(started.model.get());
+    if (!mm || !mm->split_shared()) { check(false, "graph cache check needs a split model"); return; }
+    SplitShared* sp = mm->split_shared();
+    // One batch window (captures per-card batch graphs), then two decode windows (capture + replay).
+    {
+        std::vector<int32_t> t0 = make_prompt(4, 777), t1 = make_prompt(4, 778);
+        std::vector<int32_t> rows0(t0.size(), -1), rows1(t1.size(), -1);
+        std::vector<float> l0((size_t) V, 0.f), l1((size_t) V, 0.f);
+        basalt::model::DecodeRequest r[2];
+        r[0].tokens = t0.data(); r[0].n_tokens = (int) t0.size(); r[0].pos = pos0;
+        r[0].row_tokens = rows0.data(); r[0].logits = l0.data();
+        r[1].tokens = t1.data(); r[1].n_tokens = (int) t1.size(); r[1].pos = pos0;
+        r[1].row_tokens = rows1.data(); r[1].logits = l1.data();
+        basalt::model::ModelSession* peers[2] = {started.sessions[0].get(), started.sessions[1].get()};
+        if (const basalt::model::Result e = started.sessions[0]->decode_batch(peers, r, 2); !e.ok())
+            die("decode_batch", e.message);
+    }
+    Session* leader = dynamic_cast<Session*>(started.sessions[0].get());
+    if (!leader) { check(false, "graph cache check needs a Session"); return; }
+    int32_t tok = prompt.back();
+    int64_t pos = pos0 + 4;  // the batch window advanced the session past pos0
+    std::vector<int32_t> picks;
+    std::vector<uint64_t> logits;
+    for (int i = 0; i < 2; ++i) tok = window(*leader, &tok, 1, pos++, V, picks, logits);
+    const auto& decode_caches = leader->split_decode_graph_caches();
+    const auto& batch_caches = leader->split_serial_batch_graph_caches();
+    check(decode_caches.size() == 2 && batch_caches.size() == 2,
+          "graph prototype keeps one decode and one batch cache per card");
+    bool all_on_card = true, off_card = false;
+    for (int c = 0; c < 2; ++c)
+        if (TierExperts* ex = mm->experts(c)) {
+            all_on_card = all_on_card && ex->all_on_card();
+            off_card = off_card || ex->off_card();
+        }
+    for (int c = 0; c < 2; ++c) {
+        const SplitGraphKey key = split_decode_graph_key(c, 1024, all_on_card, off_card, 1, 1, 0, false,
+                                                         sp->window_hop_transport(c));
+        const SplitGraphSet* set = decode_caches[(size_t) c] ? decode_caches[(size_t) c]->find(key) : nullptr;
+        check(set && set->body.valid(),
+              "graph prototype has a valid decode body graph on card " + std::to_string(c));
+        if (c == 0)
+            check(set && set->finish_head && set->finish_head->valid(),
+                  "graph prototype has a valid card-0 decode finish_head graph");
+        else
+            check(set && !set->finish_head.has_value(),
+                  "graph prototype leaves finish_head empty on card " + std::to_string(c));
+    }
+    for (int c = 0; c < 2; ++c) {
+        const auto& cache = batch_caches[(size_t) c];
+        check(cache && cache->valid_bodies() >= 1,
+              "graph prototype has a valid batch body graph on card " + std::to_string(c));
+        if (c == 0)
+            check(cache && cache->any_finish_head_valid(), "graph prototype has a valid card-0 batch finish_head graph");
+        else
+            check(cache && !cache->any_finish_head(), "graph prototype leaves batch finish_head empty on card " + std::to_string(c));
+    }
+    check(leader->batch_captured() == false, "graph prototype keeps Session::batch_captured() == false");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
     const std::vector<int> devs = sm120_devices();
+    const std::string pack = resolve_pack(argc, argv);
     if (devs.size() < 2) {
         std::printf("skip mistral5_split_prototype_gpu_test: need 2 sm_120 GPUs, found %zu\n", devs.size());
         return 77;
     }
     test_transport_ring_probe(devs);
+    if (!pack.empty()) test_graph_prototype_per_card_capture(devs, pack);
+    else std::printf("skip test_graph_prototype_per_card_capture: no Mistral 5 tiny pack\n");
     std::printf("\nmistral5_split_prototype_gpu_test: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

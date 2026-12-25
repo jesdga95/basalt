@@ -20,7 +20,7 @@
 #include "basalt/adapter/apply.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
-
+#include "models/mistral5/split_graph.hpp"
 #include <cuda_runtime.h>
 
 #include <functional>
@@ -205,6 +205,18 @@ public:
     ~Session() override;
     bool init(std::string& err);
 
+    // Test-only per-card graph-capture prototype (split_prototype): decode and serial batch
+    // windows captured per card when SplitShared::prototype_mode() is on. Shipped paths are
+    // unchanged while it is off.
+    bool split_forward_prototype(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
+                                 std::string& err);
+    bool batch_forward_prototype(const model::BatchView& v, std::string& err);
+    const std::vector<std::unique_ptr<SplitGraphCache>>& split_decode_graph_caches() const {
+        return split_decode_graphs_;
+    }
+    const std::vector<std::unique_ptr<SplitGraphCache>>& split_serial_batch_graph_caches() const {
+        return split_serial_batch_graphs_;
+    }
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result set_logit_bias(const float* bias) override;
@@ -551,6 +563,8 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    std::vector<std::unique_ptr<SplitGraphCache>> split_decode_graphs_;        ///< [card] prototype decode graphs
+    std::vector<std::unique_ptr<SplitGraphCache>> split_serial_batch_graphs_; ///< [card] prototype serial batch graphs
 };
 
 }  // namespace basalt::models::mistral5

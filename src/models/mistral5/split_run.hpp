@@ -106,10 +106,15 @@ struct SplitShared {
     std::vector<bool> prompt_optional_fits_;  ///< [card]: planned prompt_transport > 0
     std::vector<uint64_t> prompt_transport_budget_; ///< [card]: planned prompt_transport bytes (0: shed)
     std::vector<uint64_t> prompt_attempted_bytes_; ///< [card]: desired hop bytes last attempted (avoids re-syncing on shed)
-
+    bool prototype_mode_ = false;                  ///< test-only: per-card graph capture prototype (Session dispatch)
     ~SplitShared();
     bool init(const Mistral5Model& m, cudaStream_t main_stream, std::string& err);
     bool init_optional_hops(const Mistral5Model& m, std::string& err);
+    /// Test-only prototype switch: when on, Session runs decode/batch windows through the
+    /// per-card graph-capture prototype instead of the serial direct path (never under
+    /// --diag-gpu-same). Off by default; shipped behaviour is unchanged.
+    void set_prototype_mode(bool on) { prototype_mode_ = on; }
+    bool prototype_mode() const { return prototype_mode_; }
     bool sync() const;
     Card& card(int card) { return cards[(size_t) card]; }
     const Card& card(int card) const { return cards[(size_t) card]; }

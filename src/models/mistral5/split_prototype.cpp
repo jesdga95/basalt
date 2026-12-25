@@ -304,5 +304,20 @@ bool transport_ring_probe(int src_dev, int dst_dev, int rows, int n_embd, bool p
     }
     return true;
 }
+GraphCaptureObserver& graph_capture_observer_for_test() {
+    static GraphCaptureObserver observer;
+    return observer;
+}
 
+void graph_capture_observe_begin() {
+    auto& observer = graph_capture_observer_for_test();
+    observer.capturing = true;
+    ++observer.captures_started;
+}
+
+void graph_capture_observe_end() {
+    auto& observer = graph_capture_observer_for_test();
+    observer.capturing = false;
+    ++observer.captures_completed;
+}
 }  // namespace basalt::models::mistral5::split_prototype
