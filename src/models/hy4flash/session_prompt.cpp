@@ -54,13 +54,16 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
     }
     lent_ = true;
+    const bool all_stq = all_card_layers_exl3();
     int want = kMaxWindow;
     if (total < kRingRows) {
         want = std::max(kMaxWindow, total);
     } else {
         // 32k chunks at up to 128k tokens; above that the attention inside a chunk is the cost, and above
         // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (8k there).
-        const int cap = m_.context() > 262144 ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
+        // STQ/EXL3 layers do not use the NVFP4 moe-down launch, so keep the 16k/32k ladder even when
+        // --max-context exceeds 262,144 (bounded partial-lend below falls back cleanly when VRAM is tight).
+        const int cap = (!all_stq && m_.context() > 262144) ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
         while (want < total && want < cap) want *= 2;
         want = std::min(want, cap);
     }
@@ -69,7 +72,6 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     // When every expert is already on the main card and the prompt reads them zero-copy (MMQ without read-past padding,
     // or STQ which never uses the uniform-stride ring), keep the expert tier intact and skip the ring: zero D2D copies,
     // zero lending, and zero post-prompt restore.
-    const bool all_stq = all_card_layers_exl3();
     if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
         for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
             std::string e;
@@ -208,6 +210,7 @@ void Session::open_stq_peers(int rows) {
         dims.max_rows = (int64_t) rows * g_.n_used;
         dims.max_blob_bytes = max_blob;
         dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
+        dims.tune = !m_.flags().reproducible;
         auto sp = std::make_unique<StqPeerPrefill>();
         std::string pe;
         if (!sp->open(dims, pe)) {

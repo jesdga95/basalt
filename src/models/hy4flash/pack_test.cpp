@@ -205,6 +205,34 @@ int main() {
             plan_stq_peer_split(0.0, link, rows, rows, 4096, 1536, 24, false, 2000.0, 0.0, peer_light, ram_heavy);
         check(s_zero.pull_from_peer == 0 && s_zero.give_from_ram == 0 && !s_zero.peer_f16_ok,
               "split: a zero rate returns a safe empty split");
+
+        // non-P2P host-staged PHB conservatively assigns fewer RAM experts than direct P2P
+        const StqPeerSplit s_f16_p2p =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0, peer_light, ram_heavy,
+                                /*out_f16=*/true, /*has_p2p=*/true);
+        const StqPeerSplit s_f16_phb =
+            plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0, peer_light, ram_heavy,
+                                /*out_f16=*/true, /*has_p2p=*/false);
+        check(s_f16_phb.give_from_ram > 0 && s_f16_phb.give_from_ram < s_f16_p2p.give_from_ram,
+              "split: non-P2P PHB assigns fewer RAM experts than direct P2P");
+
+        // online StqPeerTuner: converges up when main is slower, down when peer is slower, respects deadband & freeze
+        StqPeerTuner tuner(true);
+        check(tuner.scale() == 1.0, "tuner: starts at 1.0");
+        check(!tuner.observe(50.0, 49.0), "tuner: ignores imbalance inside +-6% deadband");
+        check(!tuner.observe(0.8, 0.4), "tuner: ignores tiny layers (< 1.5 ms)");
+        for (int i = 0; i < 8; ++i) tuner.observe(60.0, 40.0);
+        const double s_up = tuner.scale();
+        check(s_up > 1.25 && s_up <= 2.50, "tuner: scales up when main is slower than peer");
+        const StqPeerSplit sp_lo = plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0,
+                                                       peer_light, ram_heavy, true, false, 0.6);
+        const StqPeerSplit sp_hi = plan_stq_peer_split(link, link, rows, rows, 4096, 1536, 24, true, 2000.0, 0.0,
+                                                       peer_light, ram_heavy, true, false, 1.5);
+        check(sp_hi.give_from_ram > sp_lo.give_from_ram, "split: higher peer_scale hands more RAM experts to peer");
+        for (int i = 0; i < 20; ++i) tuner.observe(30.0, 60.0);
+        check(tuner.scale() < 0.80 && tuner.scale() >= 0.25, "tuner: scales down when peer is slower than main");
+        StqPeerTuner frozen(false);
+        check(!frozen.observe(80.0, 20.0) && frozen.scale() == 1.0, "tuner: frozen under --reproducible");
     }
     return failures ? 1 : 0;
 }

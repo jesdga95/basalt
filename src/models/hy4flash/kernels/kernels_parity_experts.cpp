@@ -685,7 +685,56 @@ void test_stq_prompt_helpers() {
         cudaFree(dtok);
         cudaFree(ddst);
     }
-    // Microbench the 4 STQ prompt helpers at Hy4-flash prompt geometry (2048 x 1536, matching bench_fused above).
+    // 5. weighted_sum_tokens_mixed: bit-exact vs weighted_sum_tokens on FP16-widened peer rows, fp64 ref, and T invariance
+    {
+        const int T = 13, K = 16, N = 3072, R = T * K;
+        std::vector<float> hrows = randn((size_t) R * N, 1.0f);
+        std::vector<float> hw = randn((size_t) T * K, 0.25f);
+        std::vector<int32_t> hmap((size_t) R);
+        for (int i = 0; i < R; ++i) hmap[(size_t) i] = i;
+        std::shuffle(hmap.begin(), hmap.end(), grng);
+        for (int peer_start : {R, R / 2, 0}) {
+            const int n_peer = R - peer_start;
+            std::vector<uint16_t> hpeer((size_t) std::max(n_peer, 1) * N, 0);
+            std::vector<float> hwide = hrows;
+            for (int r = 0; r < n_peer; ++r) {
+                for (int c = 0; c < N; ++c) {
+                    const uint16_t h = __half_as_ushort(__float2half_rn(hrows[(size_t) (peer_start + r) * N + c]));
+                    hpeer[(size_t) r * N + c] = h;
+                    hwide[(size_t) (peer_start + r) * N + c] = __half2float(__ushort_as_half(h));
+                }
+            }
+            float *drows = dev(hrows), *dwide = dev(hwide), *dw = dev(hw);
+            float *dout_mix = devf((size_t) T * N), *dout_ref = devf((size_t) T * N), *dout_one = devf((size_t) N);
+            uint16_t* dpeer = dev(hpeer);
+            int32_t* dmap = dev(hmap);
+            weighted_sum_tokens_mixed(drows, dpeer, peer_start, dmap, dw, T, K, N, dout_mix, nullptr);
+            weighted_sum_tokens(dwide, dmap, dw, T, K, N, dout_ref, nullptr);
+            weighted_sum_tokens_mixed(drows, dpeer, peer_start, dmap + 5 * K, dw + 5 * K, 1, K, N, dout_one, nullptr);
+            const std::vector<float> hmix = host(dout_mix, (size_t) T * N);
+            const std::vector<float> href = host(dout_ref, (size_t) T * N);
+            const std::vector<float> hone = host(dout_one, (size_t) N);
+            const bool bit_same = std::memcmp(hmix.data(), href.data(), hmix.size() * 4) == 0;
+            const bool tok_same = std::memcmp(hone.data(), hmix.data() + (size_t) 5 * N, (size_t) N * 4) == 0;
+            std::vector<double> ref_d((size_t) T * N, 0.0);
+            for (int t = 0; t < T; ++t)
+                for (int k = 0; k < K; ++k) {
+                    const int r = hmap[(size_t) t * K + k];
+                    const double wk = (double) hw[(size_t) t * K + k];
+                    for (int c = 0; c < N; ++c) ref_d[(size_t) t * N + c] += wk * (double) hwide[(size_t) r * N + c];
+                }
+            const char* tag = peer_start == R ? "wsum_mixed (all f32)"
+                                              : (peer_start == 0 ? "wsum_mixed (all f16)" : "wsum_mixed (50/50)");
+            report(tag, hmix, ref_d, 1e-5);
+            std::printf("%-30s bitwise_vs_wsum=%s  T_inv=%s\n", tag, bit_same ? "ok" : "FAIL",
+                        tok_same ? "ok" : "FAIL");
+            failures += (!bit_same || !tok_same);
+            cudaFree(drows); cudaFree(dwide); cudaFree(dw);
+            cudaFree(dout_mix); cudaFree(dout_ref); cudaFree(dout_one);
+            cudaFree(dpeer); cudaFree(dmap);
+        }
+    }
+    // Microbench the STQ prompt helpers at Hy4-flash prompt geometry.
     {
         const int R = 2048, N = 1536, iters = 40;
         const std::vector<float> hx_f = randn((size_t) R * N, 1.0f);
@@ -721,6 +770,37 @@ void test_stq_prompt_helpers() {
                   [&] { gather_f16_to_f16(dx_h, dtok, ddst, R, N, st); });
         run_bench("swiglu_interleaved_clamped_f16", (double) R * N * 10.0,
                   [&] { swiglu_interleaved_clamped_f16(dgu, ddst, R, N, 10.0f, st); });
+        // wsum_tokens vs wsum_tokens_mixed (50% FP16 peer rows) at n_tok=1024, K=16, n_embd=3072
+        {
+            const int T = 1024, K = 16, E = 3072, P = T * K, ps = P / 2;
+            std::vector<int32_t> hmap((size_t) P);
+            for (int i = 0; i < P; ++i) hmap[(size_t) i] = i;
+            std::vector<float> hw((size_t) P, 0.0625f);
+            float *drows = devf((size_t) P * E), *dw = dev(hw), *dout = devf((size_t) T * E);
+            uint16_t* dpeer = nullptr;
+            cudaMalloc(&dpeer, (size_t) (P - ps) * E * sizeof(uint16_t));
+            cudaMemset(drows, 0, (size_t) P * E * 4);
+            cudaMemset(dpeer, 0, (size_t) (P - ps) * E * 2);
+            int32_t* dmap = dev(hmap);
+            auto run_wsum = [&](const char* label, double bytes, auto fn) {
+                for (int i = 0; i < 5; ++i) fn();
+                cudaStreamSynchronize(st);
+                cudaEventRecord(t0, st);
+                for (int i = 0; i < iters; ++i) fn();
+                cudaEventRecord(t1, st);
+                cudaEventSynchronize(t1);
+                float ms = 0.f;
+                cudaEventElapsedTime(&ms, t0, t1);
+                const double us = (double) ms * 1e3 / iters;
+                std::printf("bench: %-30s %dx%dx%d: %.1f us (%.1f GB/s)\n", label, T, K, E, us, bytes / (us * 1e3));
+            };
+            const double meta = (double) P * 8.0 + (double) T * E * 4.0;
+            run_wsum("weighted_sum_tokens (f32)", (double) P * E * 4.0 + meta,
+                     [&] { weighted_sum_tokens(drows, dmap, dw, T, K, E, dout, st); });
+            run_wsum("weighted_sum_tokens_mixed", (double) ps * E * 4.0 + (double) (P - ps) * E * 2.0 + meta,
+                     [&] { weighted_sum_tokens_mixed(drows, dpeer, ps, dmap, dw, T, K, E, dout, st); });
+            cudaFree(drows); cudaFree(dw); cudaFree(dout); cudaFree(dpeer); cudaFree(dmap);
+        }
         cudaEventDestroy(t0); cudaEventDestroy(t1); cudaStreamDestroy(st);
         cudaFree(dx_f); cudaFree(dgu); cudaFree(dx_h); cudaFree(ddst); cudaFree(dtok);
     }

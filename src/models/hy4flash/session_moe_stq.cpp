@@ -117,7 +117,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
-                if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                // Never stage tiny fused RAM experts (<= kStqFusedRows) to the peer: transferring a full ~3.6 MB blob
+                // for a few rows plus serialized single-expert fused launch and return copy is slower than running on main.
+                if (ae.ne <= kStqFusedRows) {
                     main_bytes += (double) ae.ebytes;
                     other.push_back(ae);
                 } else {
@@ -141,7 +143,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             for (const ActiveExp& ae : ram_elig) r_items.push_back({ae.ne, ae.ebytes});
             const StqPeerSplit split = plan_stq_peer_split(rates->link0, rates->link1, rates->rows0, rates->rows1, R,
                                                            L, kStqFusedRows, peer_f16_ok, main_work, main_bytes,
-                                                           p_items, r_items);
+                                                           p_items, r_items, /*out_f16=*/true, sp->has_p2p(),
+                                                           sp->peer_scale());
             if (split.pull_from_peer > 0) {
                 other.insert(other.end(), peer_list.begin(),
                              peer_list.begin() + (std::ptrdiff_t) split.pull_from_peer);
@@ -181,6 +184,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     };
     assign_rows(res_small);
     assign_rows(other);
+    const int64_t peer_row_start = pos;
     if (sp) assign_rows(peer_list);
 
     if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
@@ -207,6 +211,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             }
         }
     } pj;
+    uint16_t* peer_dst_f16 = nullptr;
     if (sp && !peer_list.empty()) {
         std::vector<StqPeerPrefill::Expert> peer_ex;
         peer_ex.reserve(peer_list.size());
@@ -223,7 +228,12 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             peer_ex.push_back(pe);
             prows += ae.ne;
         }
-        if (!sp->run(xlat_, R, limit, peer_ex, pair_rows_, st, err, peer_f16_ok ? stq_x_f16_ : nullptr)) return false;
+        // Peer rows occupy the contiguous tail of pair_rows_ [peer_row_start .. peer_row_start + prows), so FP16
+        // return rows fit in half of that tail with zero extra device memory and no overlap with main's FP32 rows.
+        peer_dst_f16 = reinterpret_cast<uint16_t*>(pair_rows_ + (size_t) peer_row_start * (size_t) L);
+        if (!sp->run(xlat_, R, limit, peer_ex, pair_rows_, st, err, peer_f16_ok ? stq_x_f16_ : nullptr,
+                     peer_dst_f16, peer_row_start))
+            return false;
         pj.sp = sp;
         pj.st = st;
         pj.armed = true;
@@ -466,7 +476,11 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     else
         put_i32(pair_map_, map_h, n_pairs);
     cudaEventRecord(h_done_[buf], st);   // fences this parity's staging for the next layer of it
-    weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
+    if (peer_dst_f16 != nullptr)
+        weighted_sum_tokens_mixed(pair_rows_, peer_dst_f16, (int32_t) peer_row_start, pair_map_, rw_, R, K, L,
+                                  lat_out_, st);
+    else
+        weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
     t_moe_ms_ += now_ms() - t1;
     return true;
 }
