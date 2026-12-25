@@ -88,18 +88,8 @@ namespace {
 const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
     if (pack.mx8) return "--adapter: this pack's 8-bit projections take no adapter, the NVFP4 or STQ pack does";
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) return "--adapter: this model's layer split takes no adapter";
-    // an adapted MLP runs gate, up and down as one format's products
-    for (int l = 0; l < pack.geo.n_layers; ++l) {
-        const std::string b = "blk." + std::to_string(l) + ".ffn_";
-        int stq = 0;
-        for (const char* s : {"gate.weight", "up.weight", "down.weight"}) {
-            const TensorRef* t = pack.find(b + s);
-            int rate_n = 0;
-            if (t && stq_pair_type(t->type, rate_n)) ++stq;
-        }
-        if (stq != 0 && stq != 3)
-            return "--adapter: this pack mixes STQ and NVFP4 within one layer's MLP (ffn_gate, ffn_up, ffn_down), which takes no adapter";
-    }
+    if (mlp_formats_mixed(pack))
+        return "--adapter: this pack mixes STQ and NVFP4 within one layer's MLP (ffn_gate, ffn_up, ffn_down), which takes no adapter";
     return nullptr;
 }
 uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
