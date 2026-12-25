@@ -92,6 +92,21 @@ ASK = [{"role": "user", "content": "weather?"}]
 
 
 class QuotedMarkersServed(Base):
+    def test_private_use_text_is_not_a_call(self):
+        text = "\U000F2700time\U000F2701{}"
+        self.serve(text)
+        body = {"messages": ASK, "tools": TOOLS}
+        self.assertEqual(self.streamed(body), ("", text, [], "stop"))
+        message = self.post(body)["choices"][0]["message"]
+        self.assertFalse(message.get("tool_calls"))
+        self.assertEqual(message["content"], text)
+
+    def test_private_use_text_survives_inside_a_real_call(self):
+        raw = '{"city":"\U000F2700time\U000F2701{}"}'
+        self.serve(CALL + "get_weather" + ARGS + raw)
+        self.assertEqual(self.streamed({"messages": ASK, "tools": TOOLS}),
+                         ("", "", [("get_weather", raw)], "tool_calls"))
+
     def test_control_tokens_swallowed_by_an_unclosed_string_do_not_make_a_call(self):
         for end in ('{"}', '{" }'):
             text = CALL + 'get_weather[ARGS]{"wait":"300}' + CALL + 'get_weather[ARGS]' + end
