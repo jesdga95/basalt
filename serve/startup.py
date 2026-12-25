@@ -40,6 +40,7 @@ class Shared:
         self.config_entries: list[dict] = []          # the --config file's "models", as written, for the models page
         self.config_dir: str = ""                     # the --config file's directory: the models page resolves packs against it
         self.pack_downloads = None                    # the models page's pack downloads (serve.pack_download.Manager)
+        self.pack_downloads_lock = threading.Lock()   # guards first use of pack_downloads across handler threads
         self.model_dir = None                         # the folder the models page chose for packs (serve.model_catalog)
         self.settings_file: str = ""                  # the models page's settings file (tests point it elsewhere)
 
