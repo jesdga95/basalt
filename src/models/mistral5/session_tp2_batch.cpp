@@ -612,7 +612,6 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
         window_cold_ = true;
     }
 
-    for (const Seg& sg : segs_) sg.s->lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     bool ok0 = false, ok1 = false;
     std::string e0, e1;
     const int32_t* io = io_h_ + (size_t) batch_slot_ * 2 * w_.R;
