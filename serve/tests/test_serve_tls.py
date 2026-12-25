@@ -19,13 +19,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve.config import settings_view
+from serve.config import build_parser, model_settings, settings_view
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
 from serve.tests.test_cert import generate_self_signed_cert
-from serve.tls import load_tls_context
+from serve.tls import load_tls_context, tls_mode
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -62,12 +62,11 @@ def strict_client(cert_path: Path) -> ssl.SSLContext:
 
 
 def https_call(port: int, path: str, ctx: ssl.SSLContext, method: str = "GET", body=None, headers=None):
-    """-> (status, headers, body bytes) over TLS the client verifies; an error answer's body comes along."""
+    """-> (status, headers, body bytes) over TLS the client verifies."""
     conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=20)
-    data = None
+    data = json.dumps(body).encode() if body is not None else None
     hdrs = dict(headers or {})
-    if body is not None:
-        data = json.dumps(body).encode()
+    if data is not None:
         hdrs.setdefault("Content-Type", "application/json")
     try:
         conn.request(method, path, data, hdrs)
@@ -78,8 +77,7 @@ def https_call(port: int, path: str, ctx: ssl.SSLContext, method: str = "GET", b
 
 
 def health(port: int, ctx: ssl.SSLContext | None = None) -> tuple[int, dict]:
-    """GET /health over TLS (ctx) or plain HTTP until the server says it is up: it listens before its models are
-    registered, so the first answers can be its starting 503."""
+    """GET /health over TLS (ctx) or plain HTTP until the server returns 200 (past starting 503)."""
     for _ in range(100):
         if ctx is None:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -98,12 +96,10 @@ def health(port: int, ctx: ssl.SSLContext | None = None) -> tuple[int, dict]:
 
 
 class TlsServer(unittest.TestCase):
-    """A live server on 127.0.0.1 with a TLS context loaded from a fresh self-signed pair."""
+    """A live server on 127.0.0.1 with a TLS context loaded from a self-signed pair."""
 
     def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-        self.here = Path(self.dir.name)
+        self.here = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.cert_path, self.key_path = write_pair(self.here)
         self.tls = load_tls_context(self.cert_path, self.key_path)
         self.client = strict_client(self.cert_path)
@@ -135,12 +131,12 @@ class TlsServer(unittest.TestCase):
     def test_chat_completions_json_and_stream(self):
         status, _, raw = https_call(self.port, "/v1/chat/completions", self.client, "POST", CHAT)
         answer = json.loads(raw)
-        self.assertEqual((status, answer["object"]), (200, "chat.completion"))
-        self.assertEqual(answer["choices"][0]["message"]["content"], "Hello.")
+        self.assertEqual((status, answer["object"], answer["choices"][0]["message"]["content"]),
+                         (200, "chat.completion", "Hello."))
         status, headers, raw = https_call(self.port, "/v1/chat/completions", self.client, "POST", {**CHAT, "stream": True})
         self.assertEqual(status, 200)
         self.assertIn("event-stream", headers.get("Content-Type", ""))
-        events = [line[len("data: "):] for line in raw.decode().splitlines() if line.startswith("data: ")]
+        events = [line[6:] for line in raw.decode().splitlines() if line.startswith("data: ")]
         self.assertEqual(events[-1], "[DONE]")
         chunks = [json.loads(e) for e in events[:-1]]
         self.assertTrue(chunks and all(c["object"] == "chat.completion.chunk" for c in chunks))
@@ -179,8 +175,8 @@ class TlsServer(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"window.BT_API_ORIGIN = location.protocol", raw)
         self.assertIn(f":{api_port}/".encode(), raw)
-        self.assertEqual(https_call(api_port, "/", self.client)[0], 404)          # no page through the API port
-        self.assertEqual(https_call(web_port, "/v1/models", self.client)[0], 404)  # no API through the page's
+        self.assertEqual(https_call(api_port, "/", self.client)[0], 404)
+        self.assertEqual(https_call(web_port, "/v1/models", self.client)[0], 404)
         origin = f"https://127.0.0.1:{web_port}"
         status, headers, _ = https_call(api_port, "/v1/models", self.client, headers={"Origin": origin})
         self.assertEqual((status, headers.get("Access-Control-Allow-Origin")), (200, origin))
@@ -204,42 +200,39 @@ class TlsServer(unittest.TestCase):
             finally:
                 conn.close()
             self.assertNotIn("Traceback", err.getvalue())
-            self.assertEqual(self.get("/health")[0], 200)                        # the server went on serving
+            self.assertEqual(self.get("/health")[0], 200)
 
     def test_a_stalled_handshake_does_not_block_the_server(self):
         with mock.patch("serve.tls.TLS_HANDSHAKE_S", 0.5):
-            stalled = socket.create_connection(("127.0.0.1", self.port), timeout=10)
-            try:
-                time.sleep(0.05)                               # the worker thread enters finish_request under 0.5 s
-                self.assertEqual(self.get("/health")[0], 200)  # the other worker threads serve on
+            with socket.create_connection(("127.0.0.1", self.port), timeout=10) as stalled:
+                time.sleep(0.05)                               # worker enters finish_request under 0.5 s
+                self.assertEqual(self.get("/health")[0], 200)  # other workers serve on
                 stalled.settimeout(10)
                 t0 = time.monotonic()
-                self.assertEqual(stalled.recv(16), b"")        # the deadline closed it
+                self.assertEqual(stalled.recv(16), b"")        # deadline closed it
                 self.assertLess(time.monotonic() - t0, 8)
                 self.assertEqual(self.get("/health")[0], 200)
-            finally:
-                stalled.close()
 
 
 class SettingsView(unittest.TestCase):
-    """What the console's /api/salty/config sees of a TLS start: the key's value hidden, the cert's path readable."""
+    """What /api/salty/config sees of a TLS start: tls-key hidden, tls-cert readable."""
 
     def test_the_key_value_is_hidden_and_the_cert_stays_readable(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "basalt_config.json"
-            cfg.write_text(json.dumps({"version": 2,
-                                       "server": {"tls": "on", "tls-cert": "c.pem", "tls-key": "k.pem"},
-                                       "models": [{"model": "m.basalt"}]}), encoding="utf-8")
-            for cli in (["--tls", "on", "--tls-cert", "c.pem", "--tls-key", "s3cret"],
-                        ["--tls", "on", "--tls-cert=c.pem", "--tls-key=s3cret"]):
-                view = settings_view(str(cfg), cli)
-                text = json.dumps(view)
-                self.assertNotIn("s3cret", text)
-                self.assertNotIn("k.pem", text)
-                self.assertEqual(view["config"]["server"]["tls-key"], "(hidden)")
-                self.assertEqual(view["config"]["server"]["tls-cert"], "c.pem")
-                self.assertTrue(any(w.startswith("--tls-key") for w in view["command_line"]))
-                self.assertTrue(any("tls-cert" in w for w in view["command_line"]))
+        here = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = here / "basalt_config.json"
+        cfg.write_text(json.dumps({"version": 2,
+                                   "server": {"tls": "on", "tls-cert": "c.pem", "tls-key": "k.pem"},
+                                   "models": [{"model": "m.basalt"}]}), encoding="utf-8")
+        for cli in (["--tls", "on", "--tls-cert", "c.pem", "--tls-key", "s3cret"],
+                    ["--tls", "on", "--tls-cert=c.pem", "--tls-key=s3cret"]):
+            view = settings_view(str(cfg), cli)
+            text = json.dumps(view)
+            self.assertNotIn("s3cret", text)
+            self.assertNotIn("k.pem", text)
+            self.assertEqual(view["config"]["server"]["tls-key"], "(hidden)")
+            self.assertEqual(view["config"]["server"]["tls-cert"], "c.pem")
+            self.assertTrue(any(w.startswith("--tls-key") for w in view["command_line"]))
+            self.assertTrue(any("tls-cert" in w for w in view["command_line"]))
 
 
 class StallEngine(MockEngine):
@@ -255,16 +248,14 @@ class StallEngine(MockEngine):
         if cancel.wait(5.0):
             self.cancelled_at = time.monotonic()
         return
-        yield                                          # a generator, so the request can close it mid-flight
+        yield                                          # generator so the request can close it mid-flight
 
 
 class MidRequestDisconnect(unittest.TestCase):
-    """A client that leaves mid-request over ssl.SSLSocket: abrupt FIN and graceful TLS close_notify both cancel."""
+    """A client leaving mid-request over TLS: abrupt FIN and graceful close_notify both cancel."""
 
     def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-        self.cert_path, self.key_path = write_pair(Path(self.dir.name))
+        self.cert_path, self.key_path = write_pair(Path(self.enterContext(tempfile.TemporaryDirectory())))
         self.client = strict_client(self.cert_path)
         tok = ByteTokenizer()
         self.engine = StallEngine(tok)
@@ -280,7 +271,7 @@ class MidRequestDisconnect(unittest.TestCase):
         conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=ctx, timeout=20)
         conn.request("POST", "/v1/chat/completions", json.dumps(CHAT).encode(), {"Content-Type": "application/json"})
         self.assertTrue(self.engine.started.wait(10))
-        time.sleep(0.05)                               # the disconnect watcher is on this connection now
+        time.sleep(0.05)                               # disconnect watcher is active on this connection now
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             closed_at = time.monotonic()
@@ -299,10 +290,8 @@ class MidRequestDisconnect(unittest.TestCase):
 
     def test_graceful_tls_close_notify_cancels_the_request(self):
         def graceful_unwrap(sock):
-            try:
+            with contextlib.suppress(ssl.SSLError, OSError):
                 sock.unwrap()
-            except (ssl.SSLError, OSError):
-                pass
             sock.close()
 
         self._assert_disconnect_cancels(self.client, graceful_unwrap)
@@ -311,72 +300,37 @@ class MidRequestDisconnect(unittest.TestCase):
         self._assert_disconnect_cancels(tls12, graceful_unwrap)
 
 
-def start_process(*argv, env=None):
-    """`python -m serve.server --mock-engine ...` as a subprocess, its output on one pipe."""
-    e = dict(os.environ)
-    e.update(env or {})
-    return subprocess.Popen([sys.executable, "-m", "serve.server", "--mock-engine", *argv], cwd=str(ROOT),
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                            errors="replace", env=e)
-
-
-def read_until(p, marker, timeout=60):
-    """Every output line up to the one holding `marker`; the process is killed when the timeout passes first."""
-    killer = threading.Timer(timeout, p.kill)
+def _run_server(*argv):
+    p = subprocess.Popen([sys.executable, "-m", "serve.server", "--mock-engine", *argv], cwd=str(ROOT),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                         errors="replace")
+    killer = threading.Timer(60, p.kill)
     killer.daemon = True
     killer.start()
     lines = []
     try:
         for line in p.stdout:
             lines.append(line)
-            if marker in line:
-                return lines
-        return lines                                   # the process ended before the marker
+            if "[server] ready" in line:
+                break
     finally:
         killer.cancel()
+    return p, lines
 
 
-def ready_line(lines):
-    """The ready line, or the failure with everything the process wrote."""
-    for line in lines:
-        if "[server] ready" in line:
-            return line
-    raise AssertionError("no ready line; the server wrote:\n" + "".join(lines))
-
-
-def stop_server(p) -> tuple[int, str]:
-    """End the server and hand back its exit status and remaining output. POSIX gets the server's Ctrl+C
-    path; Windows has no signal a Python subprocess answers, so the process is terminated."""
-    if os.name == "nt":
-        p.terminate()
-    else:
-        p.send_signal(signal.SIGTERM)
+def _stop_server(p) -> tuple[int, str]:
+    p.terminate() if os.name == "nt" else p.send_signal(signal.SIGTERM)
     out = p.stdout.read()
     p.stdout.close()
     return p.wait(timeout=60), out
 
 
-class ServerStarts(unittest.TestCase):
-    """A started server process: it answered, and it ended without a crash (and cleanly where signals exist)."""
-
-    def stopped(self, p):
-        rc, out = stop_server(p)
-        self.assertNotIn("Traceback", out)
-        if os.name != "nt":
-            self.assertEqual(rc, 0, out)
-            self.assertIn("[server] stopped", out)
-        return out
-
-
-class ConfigStart(ServerStarts):
-    """A --config file's relative --tls-cert/--tls-key, and the command line's --tls off or cert/key pair over the
-    file's settings."""
+class ConfigStart(unittest.TestCase):
+    """A --config file's relative --tls-cert/--tls-key, and CLI overrides over the file's settings."""
 
     def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-        self.here = Path(self.dir.name)
-        tls_dir = self.here / "tls"                           # a subdirectory: the config's relative paths name it
+        self.here = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tls_dir = self.here / "tls"
         tls_dir.mkdir()
         self.cert_path, self.key_path = write_pair(tls_dir)
         self.port = free_port()
@@ -386,54 +340,51 @@ class ConfigStart(ServerStarts):
                                                    "tls-cert": "tls/cert.pem", "tls-key": "tls/key.pem"},
                                         "models": [{"model": "m.basalt"}]}), encoding="utf-8")
 
+    def _stopped(self, p):
+        rc, out = _stop_server(p)
+        self.assertNotIn("Traceback", out)
+        if os.name != "nt":
+            self.assertEqual(rc, 0, out)
+            self.assertIn("[server] stopped", out)
+
+    def _ready(self, lines):
+        for line in lines:
+            if "[server] ready" in line:
+                return line
+        self.fail("no ready line; the server wrote:\n" + "".join(lines))
+
     def test_the_file_serves_https_and_the_command_line_turns_it_off(self):
-        p = start_process("--config", str(self.cfg))
-        lines = read_until(p, "[server] ready")
-        out = "".join(lines)
-        self.assertRegex(out, r"\[server\] tls\s+cert=\S+ sha256=[0-9a-f]{64}")    # the file's pair
-        self.assertRegex(ready_line(lines), rf"https://127\.0\.0\.1:{self.port}/v1")
-        status, body = health(self.port, strict_client(self.cert_path))
-        self.assertEqual((status, body["service"]), (200, "basalt"))
-        self.stopped(p)
+        p, lines = _run_server("--config", str(self.cfg))
+        self.assertRegex("".join(lines), r"\[server\] tls\s+cert=\S+ sha256=[0-9a-f]{64}")
+        self.assertRegex(self._ready(lines), rf"https://127\.0\.0\.1:{self.port}/v1")
+        self.assertEqual(health(self.port, strict_client(self.cert_path))[1]["service"], "basalt")
+        self._stopped(p)
 
         other = free_port()
-        p = start_process("--config", str(self.cfg), "--tls", "off", "--port", str(other))
-        lines = read_until(p, "[server] ready")
-        out = "".join(lines)
-        self.assertRegex(ready_line(lines), rf"http://127\.0\.0\.1:{other}/v1")
-        self.assertNotIn("sha256=", out)
-        status, body = health(other)
-        self.assertEqual((status, body["service"]), (200, "basalt"))
-        self.stopped(p)
+        p, lines = _run_server("--config", str(self.cfg), "--tls", "off", "--port", str(other))
+        self.assertRegex(self._ready(lines), rf"http://127\.0\.0\.1:{other}/v1")
+        self.assertNotIn("sha256=", "".join(lines))
+        self.assertEqual(health(other)[1]["service"], "basalt")
+        self._stopped(p)
 
-    def test_a_command_line_pair_turns_a_config_tls_off_on(self):
+    def test_command_line_pair_overrides_tls_off_in_config(self):
         off_cfg = self.here / "off_config.json"
         off_cfg.write_text(json.dumps({"version": 2,
                                        "server": {"port": self.port, "tls": "off",
                                                   "tls-cert": "old.pem", "tls-key": "old.key"},
                                        "models": [{"model": "m.basalt"}]}), encoding="utf-8")
-        p = start_process("--config", str(off_cfg), "--tls-cert", str(self.cert_path),
-                          "--tls-key", str(self.key_path))
-        lines = read_until(p, "[server] ready")
-        self.assertRegex(ready_line(lines), rf"https://127\.0\.0\.1:{self.port}/v1")
-        status, body = health(self.port, strict_client(self.cert_path))
-        self.assertEqual((status, body["service"]), (200, "basalt"))
-        self.stopped(p)
-
-    def test_command_line_pair_overrides_tls_off_in_config(self):
-        from serve.config import build_parser, model_settings
-        from serve.tls import tls_mode
-        off_cfg = self.here / "off_config.json"
-        off_cfg.write_text(json.dumps({"version": 2,
-                                       "server": {"tls": "off", "tls-cert": "old.pem", "tls-key": "old.key"},
-                                       "models": [{"model": "m.basalt"}]}), encoding="utf-8")
         ap = build_parser()
         a = model_settings(ap, ["--config", str(off_cfg), "--tls-cert", "c.pem", "--tls-key", "k.pem"])[0][0]
-        self.assertEqual(tls_mode(a.tls, a.tls_cert, a.tls_key), "on")
-        self.assertEqual((a.tls_cert, a.tls_key), ("c.pem", "k.pem"))
+        self.assertEqual((tls_mode(a.tls, a.tls_cert, a.tls_key), a.tls_cert, a.tls_key), ("on", "c.pem", "k.pem"))
         a_half = model_settings(ap, ["--config", str(off_cfg), "--tls-cert", "c.pem"])[0][0]
         with self.assertRaisesRegex(ValueError, "--tls-cert needs --tls-key FILE"):
             tls_mode(a_half.tls, a_half.tls_cert, a_half.tls_key)
+
+        p, lines = _run_server("--config", str(off_cfg), "--tls-cert", str(self.cert_path),
+                               "--tls-key", str(self.key_path))
+        self.assertRegex(self._ready(lines), rf"https://127\.0\.0\.1:{self.port}/v1")
+        self.assertEqual(health(self.port, strict_client(self.cert_path))[1]["service"], "basalt")
+        self._stopped(p)
 
 
 class RefusedStarts(unittest.TestCase):

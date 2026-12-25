@@ -3,6 +3,7 @@ bounded TLS handshake for accepted sockets."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import hashlib
 import os
@@ -74,6 +75,16 @@ def _pem_block_count(path: Path) -> int:
         return 0
 
 
+def _wait_socket(sock: socket.socket, event: int, deadline: float | None) -> bool:
+    """Wait until sock is ready for event before deadline (or forever when None). False on timeout."""
+    left = None if deadline is None else deadline - time.monotonic()
+    if left is not None and left <= 0:
+        return False
+    with selectors.DefaultSelector() as sel:
+        sel.register(sock, event)
+        return bool(sel.select(left))
+
+
 class _ServerSSLSocket(ssl.SSLSocket):
     """Server TLS socket whose post-body writes, close_notify probe and shutdown share a lock around _sslobj."""
 
@@ -82,6 +93,24 @@ class _ServerSSLSocket(ssl.SSLSocket):
         self = super()._create(*args, **kwargs)
         self._io_lock = threading.Lock()
         return self
+
+    @contextlib.contextmanager
+    def _nonblocking(self):
+        """Hold _io_lock with the socket temporarily non-blocking, yielding (sslobj, saved_timeout)."""
+        with self._io_lock:
+            sslobj = self._sslobj
+            if sslobj is None:
+                yield None, None
+                return
+            prev = self.gettimeout()
+            self.setblocking(False)
+            try:
+                yield sslobj, prev
+            finally:
+                try:
+                    self.settimeout(prev)
+                except OSError:
+                    pass
 
     def shutdown(self, how: int) -> None:
         with self._io_lock:
@@ -94,107 +123,63 @@ class _ServerSSLSocket(ssl.SSLSocket):
     def send(self, data, flags: int = 0) -> int:
         if flags != 0:
             raise ValueError(f"non-zero flags not allowed in calls to send() on {self.__class__}")
-        timeout = None
-        deadline = None
+        timeout = deadline = None
         first = True
         while True:
-            with self._io_lock:
-                sslobj = self._sslobj
+            with self._nonblocking() as (sslobj, prev):
                 if sslobj is None:
                     raise OSError(errno.EBADF, "Bad file descriptor")
-                prev = self.gettimeout()
                 if first:
-                    first = False
-                    timeout = prev
+                    first, timeout = False, prev
                     if timeout is not None and timeout > 0:
                         deadline = time.monotonic() + timeout
-                self.setblocking(False)
                 try:
                     return sslobj.write(data)
                 except ssl.SSLWantReadError:
                     want = selectors.EVENT_READ
                 except ssl.SSLWantWriteError:
                     want = selectors.EVENT_WRITE
-                finally:
-                    try:
-                        self.settimeout(prev)
-                    except OSError:
-                        pass
             if timeout == 0.0:
                 raise (ssl.SSLWantReadError if want == selectors.EVENT_READ else ssl.SSLWantWriteError)()
-            left = None if deadline is None else deadline - time.monotonic()
-            if left is not None and left <= 0:
+            if not _wait_socket(self, want, deadline):
                 raise TimeoutError("timed out")
-            with selectors.DefaultSelector() as sel:
-                sel.register(self, want)
-                if not sel.select(left):
-                    raise TimeoutError("timed out")
 
     def peer_closed(self) -> bool:
         """True when unread TLS bytes on an already-read HTTP/1.0 connection decode to close_notify or a TLS error.
         Trailing bytes are drained, within a bound, so a close_notify queued behind them is seen in this call."""
-        with self._io_lock:
-            sslobj = self._sslobj
-            if sslobj is None:
-                return True
-            prev = self.gettimeout()
-            try:
-                self.setblocking(False)
-            except OSError:
-                return True
-            drained = 0
-            try:
+        try:
+            with self._nonblocking() as (sslobj, _):
+                if sslobj is None:
+                    return True
+                drained = 0
                 while drained < _PEER_DRAIN_BYTES:
                     chunk = sslobj.read(65536)
                     if not chunk:
                         return True
                     drained += len(chunk)
-            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                 return False
-            except (ssl.SSLError, OSError):
-                return True
-            finally:
-                try:
-                    self.settimeout(prev)
-                except OSError:
-                    pass
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return False
+        except (ssl.SSLError, OSError):
+            return True
 
     def close_notify(self, timeout_s: float = 0.05) -> None:
         """Send the server's TLS close_notify alert without waiting for the peer's reply."""
         deadline = time.monotonic() + timeout_s
         while True:
-            with self._io_lock:
-                sslobj = self._sslobj
-                if sslobj is None:
-                    return
-                prev = self.gettimeout()
-                try:
-                    self.setblocking(False)
-                except OSError:
-                    return
-                try:
+            try:
+                with self._nonblocking() as (sslobj, _):
+                    if sslobj is None:
+                        return
                     sslobj.shutdown()
                     return
-                except ssl.SSLWantReadError:
-                    return
-                except ssl.SSLWantWriteError:
-                    pass
-                except (ssl.SSLError, OSError):
-                    return
-                finally:
-                    try:
-                        self.settimeout(prev)
-                    except OSError:
-                        pass
-            left = deadline - time.monotonic()
-            if left <= 0:
+            except ssl.SSLWantWriteError:
+                pass
+            except (ssl.SSLWantReadError, ssl.SSLError, OSError):
                 return
             try:
-                with selectors.DefaultSelector() as sel:
-                    sel.register(self, selectors.EVENT_WRITE)
-                    if not sel.select(left):
-                        return
+                if not _wait_socket(self, selectors.EVENT_WRITE, deadline):
+                    return
             except OSError:
                 return
 
@@ -249,8 +234,7 @@ def tls_mode(tls: str | None, tls_cert: str | None, tls_key: str | None) -> str:
 
 def check_tls_settings(a) -> tuple[str, str] | None:
     """Read-only check of the TLS flags for basalt doctor: what the server would use, or why it cannot."""
-    mode = tls_mode(getattr(a, "tls", None), getattr(a, "tls_cert", ""), getattr(a, "tls_key", ""))
-    if mode == "off":
+    if tls_mode(getattr(a, "tls", None), getattr(a, "tls_cert", ""), getattr(a, "tls_key", "")) == "off":
         return None
     load_tls_context(a.tls_cert, a.tls_key)
     return ("tls", f"tls: {a.tls_cert}")
@@ -262,21 +246,16 @@ def handshake_server_socket(ctx: ssl.SSLContext, sock: socket.socket, timeout_s:
     deadline = time.monotonic() + timeout_s
     try:
         tls_sock.setblocking(False)
-        with selectors.DefaultSelector() as sel:
-            while True:
-                try:
-                    tls_sock.do_handshake()
-                    break
-                except ssl.SSLWantReadError:
-                    want = selectors.EVENT_READ
-                except ssl.SSLWantWriteError:
-                    want = selectors.EVENT_WRITE
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError(f"TLS handshake timed out after {timeout_s:g} s")
-                sel.register(tls_sock, want)
-                sel.select(left)
-                sel.unregister(tls_sock)
+        while True:
+            try:
+                tls_sock.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                want = selectors.EVENT_READ
+            except ssl.SSLWantWriteError:
+                want = selectors.EVENT_WRITE
+            if not _wait_socket(tls_sock, want, deadline):
+                raise TimeoutError(f"TLS handshake timed out after {timeout_s:g} s")
         tls_sock.setblocking(True)
         return tls_sock
     except BaseException:
