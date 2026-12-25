@@ -32,6 +32,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
     }
     prepare_row0(anchor, pos);
+    ask_before(anchor, pos);   // lab
     return {};
 }
 
@@ -113,6 +114,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
     std::string err;
     DsparkDraft d;
+    take_before();   // lab: its names are here long before the drafts
     if (holding_) {
         d = held_;
         holding_ = false;

@@ -272,10 +272,62 @@ void Session::teach_maps(int64_t pos) {
     see->rows = 0;
 }
 
+// lab: asked while the drafter runs on the other card: the drive has its time and that of the step's first layers for what they will need.
+void Session::ask_before(int32_t token, int64_t pos) {
+    SeeShared* const see = m_.see();
+    if (see == nullptr || see->before == nullptr || !lossy_ || (int64_t) hist_.size() < pos) return;
+    const size_t n = (size_t) g_.n_embd;
+    const int64_t row = see->asked_by == this ? pos - 1 - see->pos : -1;   // the last token's row in the last window
+    std::string e;
+    for (size_t i = 0; i < see->before->reads().size(); ++i) {
+        const int32_t r = see->before->reads()[i];
+        float* const to = see->before->input((int) i);
+        const auto kept = std::find_if(see->kept.begin(), see->kept.end(), [&](const SeeShared::Rows& k) { return k.layer == r - 1000; });
+        if (r >= 1000 && row >= 0 && row < see->rows && kept != see->kept.end()) std::copy_n(kept->at + (size_t) row * n, n, to);
+        else if (r >= 1000 || r > pos || !m_.embedding_row(r == 0 ? token : hist_[(size_t) (pos - r)], to, e)) std::fill_n(to, n, 0.0f);
+    }
+    ToCard there(*this, 0);
+    see->before->ask_before(stream_);
+    before_token_ = token, before_pos_ = pos, before_out_ = true, ++before_n_[0];
+}
+
+void Session::take_before() {
+    if (!before_out_) return;
+    static const int most = [] { const char* v = std::getenv("LAB_BEFORE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
+    static const float from = [] { const char* v = std::getenv("LAB_BEFORE_FROM"); return v != nullptr ? (float) std::atof(v) : -100.0f; }();
+    const Foresee::Name* names = nullptr;
+    const int n = m_.see()->before->take(names);
+    if (n < 0) return;
+    before_out_ = false, before_n_[1] += n;
+    std::string err;
+    core::ExpertTier* const tier[2] = {op_[0]->expert_tier(err), nc_ > 1 ? op_[1]->expert_tier(err) : nullptr};
+    int32_t pick[32];
+    int k = 0;
+    for (int i = 0; i < n && names[i].score >= from; ++i) {
+        const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
+        if (tier[c] == nullptr) continue;
+        if (tier[c]->at_hand_or_coming(l - m_.tier_lo(c), e)) tier[c]->keep_for_now(l - m_.tier_lo(c), e, true);
+        else if (k < most) pick[k++] = names[i].id;
+    }
+    before_n_[2] += k;
+    std::sort(pick, pick + k);
+    for (int i = 0; i < k; ++i) {
+        const int l = pick[i] / g_.n_expert, e = pick[i] % g_.n_expert, c = m_.card_of(l);
+        ToCard there(*this, c);
+        before_n_[3] += tier[c]->early(l - m_.tier_lo(c), e, nullptr, 0, c != 0 ? 1 : 2);
+        tier[c]->keep_for_now(l - m_.tier_lo(c), e, true);
+    }
+    if (before_n_[0] % 200 == 0)
+        basalt::log::info("basalt deepseek41", "lab before the step: asked %ld times; %.1f names, %.2f of them not at hand, %.2f reads begun a time", before_n_[0], (double) before_n_[1] / before_n_[0], (double) before_n_[2] / before_n_[0], (double) before_n_[3] / before_n_[0]);
+}
+
 // lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most LAB_FORESEE_MOST (8) a window,
 // the best scored ones, the nearest layer first. They come behind every read a layer waits for (LabQueueReads::Job::patient).
 bool Session::foresee(int il, int T, void* stream) {
     if (m_.see() == nullptr || !lossy_ || T > kMaxT) return true;
+    take_before();
+    for (const SeeShared::Rows& r : m_.see()->kept)
+        if (il == r.layer && T <= SeeShared::kRows) DS_CUDA(cudaMemcpyAsync(r.at, normed_, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream));
     std::string err;
     core::ExpertTier* tier[2] = {nullptr, nullptr};
     static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
@@ -471,6 +523,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     if (SeeShared* const see = m_.see()) {   // lab
+        if (see->before && (before_token_ != tokens[0] || before_pos_ != pos)) ask_before(tokens[0], pos);   // no drafter ran ahead of this step
+        before_token_ = -1;
+        take_before();
         teach_maps(pos);
         for (const auto& map : see->maps) map->forget();
         see->asked_by = this, see->pos = pos, see->rows = T;
@@ -500,6 +555,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c)
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
     }
+    if (lossy_ && m_.see() != nullptr) lossy_->land_reads();   // lab: what was read ahead of the step counts
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy && m_.see() == nullptr) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);   // (with LAB_FORESEE at the cut: what was read for it meanwhile counts)
     const bool graphs =

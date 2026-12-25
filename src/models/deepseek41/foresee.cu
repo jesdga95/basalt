@@ -119,6 +119,16 @@ const char* Foresee::paths() {
 // The file: int32 {kind, layer, hidden, n_embd, first layer named, layers named}, then fp32 A [n_embd][hidden], with kind 2 the shift [hidden], bias [names], B [hidden][names].
 static bool head_of(std::FILE* f, int32_t (&head)[6]) { return f != nullptr && std::fread(head, 4, 6, f) == 6 && (head[0] == 0x4d415041 || head[0] == 0x4d415042); }
 
+static constexpr int32_t kBefore = 0x4d415045;   // {kind, inputs, hidden, n_embd, 0, layers named}, int32 what each input is, then as kind 2 with A [inputs * n_embd][hidden]
+
+bool Foresee::before_step(const std::string& path) {
+    std::FILE* const f = std::fopen(path.c_str(), "rb");
+    int32_t kind = 0;
+    const bool ok = f != nullptr && std::fread(&kind, 4, 1, f) == 1 && kind == kBefore;
+    if (f != nullptr) std::fclose(f);
+    return ok;
+}
+
 int Foresee::layer_of(const std::string& path) {
     std::FILE* const f = std::fopen(path.c_str(), "rb");
     int32_t head[6] = {};
@@ -130,7 +140,14 @@ int Foresee::layer_of(const std::string& path) {
 bool Foresee::open(const std::string& path, int n_embd, int n_expert, int n_layers, std::string& err) {
     std::FILE* const f = std::fopen(path.c_str(), "rb");
     int32_t head[6] = {};
-    if (!head_of(f, head) || head[3] != n_embd || head[4] <= head[1] || head[5] < 1 || head[4] + head[5] > n_layers || head[2] < 1 || head[2] > kMaxRank) {
+    if (f != nullptr && std::fread(head, 4, 6, f) == 6 && head[0] == kBefore && head[1] >= 1 && head[1] <= 6 && head[3] == n_embd) {
+        reads_.resize((size_t) head[1]);
+        if (std::fread(reads_.data(), 4, reads_.size(), f) != reads_.size()) reads_.clear();
+        for (const int32_t r : reads_)
+            if (r < 0 || (r >= 8 && r < 1000) || r >= 1000 + n_layers) return std::fclose(f), err = "LAB_FORESEE: not a map for this model: " + path, false;
+        n_embd *= head[1], head[1] = -1, head[3] = n_embd, head[0] = 0x4d415042;
+    } else if (f != nullptr) std::rewind(f);
+    if ((reads_.empty() && !head_of(f, head)) || head[3] != n_embd || head[4] <= head[1] || head[5] < 1 || head[4] + head[5] > n_layers || head[2] < 1 || head[2] > kMaxRank) {
         if (f != nullptr) std::fclose(f);
         err = "LAB_FORESEE: not a map for this model: " + path;
         return false;
@@ -158,12 +175,17 @@ bool Foresee::open(const std::string& path, int n_embd, int n_expert, int n_laye
         return false;
     }
     out_->seq = 0;
+    if (!reads_.empty() && (!put(in_dev_, nullptr, (size_t) n_embd_ * 4) || cudaHostAlloc((void**) &in_, (size_t) n_embd_ * 4, cudaHostAllocDefault) != cudaSuccess)) {
+        err = "LAB_FORESEE: no room for the map";
+        return false;
+    }
     basalt::log::info("basalt deepseek41", "lab: a learned map names the heavy experts of layers %d to %d at layer %d (%d hidden, %.0f MiB)", head[4], head[4] + head[5] - 1, k_, rank_, (double) (ha.size() + hb.size()) * 2 / 1048576.0);
     return true;
 }
 
 Foresee::~Foresee() {
-    for (void* p : {(void*) a_, (void*) b_, (void*) bias_, (void*) shift_, (void*) z_, (void*) count_}) cudaFree(p);
+    for (void* p : {(void*) a_, (void*) b_, (void*) bias_, (void*) shift_, (void*) z_, (void*) count_, (void*) in_dev_}) cudaFree(p);
+    if (in_ != nullptr) cudaFreeHost(in_);
     if (out_ != nullptr) cudaFreeHost(out_);
     if (lesson_ != nullptr) cudaFreeHost(lesson_);
 }
@@ -175,6 +197,10 @@ void Foresee::ask(const float* x, int n_tokens, void* stream) {
     k_see_up<<<(n_ + 255) / 256, 256, 0, st>>>(z_, b_, bias_, n_, from_, T, rank_, least_score(), count_, out_->name);
     k_see_end<<<1, 1, 0, st>>>(count_, &out_->n, &out_->seq, ++seq_);
     asked_ = true, named_ = 0;
+}
+
+void Foresee::ask_before(void* stream) {
+    if (cudaMemcpyAsync(in_dev_, in_, (size_t) n_embd_ * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream) == cudaSuccess) ask(in_dev_, 1, stream);
 }
 
 void Foresee::learn(int kept, const std::vector<const std::vector<int32_t>*>& truth, float rate, void* stream) {
@@ -242,6 +268,17 @@ bool SeeShared::open(const std::function<int(int)>& device_of, int n_embd, int n
         const char* const end = std::strchr(p, ':');
         const std::string file = end != nullptr ? std::string(p, end) : std::string(p);
         p = end != nullptr ? end + 1 : p + file.size();
+        if (Foresee::before_step(file)) {
+            core::OnDevice here(device_of(0));
+            before = std::make_unique<Foresee>();
+            if (!before->open(file, n_embd, n_expert, n_layers, err)) return false;
+            for (const int32_t r : before->reads())
+                if (r >= 1000) {
+                    kept.push_back({r - 1000, nullptr});
+                    if (cudaHostAlloc((void**) &kept.back().at, (size_t) kRows * n_embd * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return err = "LAB_FORESEE: no page-locked memory", false;
+                }
+            continue;
+        }
         const int k = Foresee::layer_of(file);
         if (k < 0 || k >= n_layers) {
             err = "LAB_FORESEE: cannot read " + file;
@@ -257,6 +294,8 @@ bool SeeShared::open(const std::function<int(int)>& device_of, int n_embd, int n
 }
 
 SeeShared::~SeeShared() {
+    for (const Rows& r : kept)
+        if (r.at != nullptr) cudaFreeHost(r.at);
     for (size_t i = 0; i < maps.size(); ++i) {
         core::OnDevice here(device_[i]);
         if (const std::string own = learned_file(maps[i]->layer()); !own.empty() && !maps[i]->save(own)) basalt::log::warn("basalt deepseek41", "lab: what the map at layer %d learned could not be written", maps[i]->layer());
@@ -267,7 +306,7 @@ SeeShared::~SeeShared() {
 uint64_t SeeShared::bytes() const {
     uint64_t n = 0;
     for (const auto& m : maps) n += m->bytes();
-    return n;
+    return n + (before ? before->bytes() : 0);
 }
 
 }  // namespace basalt::models::deepseek41

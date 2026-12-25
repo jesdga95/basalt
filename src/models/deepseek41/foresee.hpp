@@ -22,6 +22,13 @@ public:
         uint32_t rows;    ///< the rows that leaned on it
     };
 
+    /// A map that is asked before a step begins, while the drafter runs (research-moe/topic/fit7.py): it reads the next token's row of the token table and what some layers read for the token before.
+    static bool before_step(const std::string& path);
+    /// ... what it reads: 0, 1, 2: the row of the next token, of the one before it, ...; 1000 + K: what layer K's experts read for the last token.
+    const std::vector<int32_t>& reads() const { return reads_; }
+    float* input(int i) { return in_ + (size_t) i * (n_embd_ / (int) reads_.size()); }   ///< page-locked, to be filled before ask_before()
+    void ask_before(void* stream);
+
     static const char* paths();   ///< LAB_FORESEE: one file, or several with a colon between them; null: off
     /// The layer whose experts' input the map in this file reads, or -1.
     static int layer_of(const std::string& path);
@@ -46,6 +53,8 @@ public:
 
 private:
     int k_ = -1, rank_ = 0, n_embd_ = 0, n_ = 0, from_ = 0;   ///< n_: the experts it names, all of the layers from `from_ / n_expert` on
+    std::vector<int32_t> reads_;
+    float *in_ = nullptr, *in_dev_ = nullptr;
     uint16_t *a_ = nullptr, *b_ = nullptr;   ///< fp16 [rank][n_embd], [rank][n]
     float *bias_ = nullptr, *shift_ = nullptr, *z_ = nullptr;   ///< [n], [rank] (null: a plain product), [rows][rank]
     int* count_ = nullptr;
@@ -75,6 +84,13 @@ public:
     uint64_t bytes() const;
 
     std::vector<std::unique_ptr<Foresee>> maps;
+    std::unique_ptr<Foresee> before;   ///< the one that is asked before the step, on the first card
+    struct Rows {
+        int layer;
+        float* at;   ///< page-locked [kRows][n_embd]: what the layer's experts read in the last window
+    };
+    static constexpr int kRows = 8;
+    std::vector<Rows> kept;
     const void* asked_by = nullptr;   ///< the session of the last window, that window's first position and its rows
     int64_t pos = -1;
     int rows = 0;

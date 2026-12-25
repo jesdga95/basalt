@@ -307,6 +307,12 @@ private:
     void lend_tiers(uint64_t need_bytes = 0, uint64_t less_second = 0);   // lab: LAB_NARROW: the second card needs that much less
     uint64_t narrow_less(int tokens) const;
     bool quick_ = false;    // lab: LAB_AUTO
+    void ask_before(int32_t token, int64_t pos);   ///< lab: the map that is asked before a step (SeeShared::before): for the token at `pos`, known since the last step ended
+    void take_before();                            ///< ... its names, if they are here: what nobody holds is read
+    int32_t before_token_ = -1;
+    int64_t before_pos_ = -1;
+    bool before_out_ = false;                      ///< asked, not taken yet
+    long before_n_[4] = {};                        ///< asked, names, not at hand, reads begun
     void teach_maps(int64_t pos);   ///< lab: LAB_SEE_LEARN: at a window's start: what the last window's rows that stayed really chose
     std::vector<int32_t> to_invite_[2];   // lab: LAB_SEE_GUESTS: named experts that RAM holds, for each card's guest places
     long invited_ = 0;
