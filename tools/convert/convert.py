@@ -679,9 +679,8 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="PATH", help="Muse Glimmer IQ3 --gguf takes a DFlash 2 Q4_K GGUF. "
-                    "For --checkpoint, use a DFlash2DraftModel directory (qwen35) or Google's assistant (gemma4). "
-                    "For qwen4exp, --into adds a Q8_0 DFlash 2 section and --splice PACK --out replaces it.")
+    ap.add_argument("--drafter", metavar="PATH", help="Muse Glimmer --gguf: Q4_K DFlash 2 GGUF. --checkpoint: qwen35 DFlash2DraftModel or "
+                    "gemma4 assistant directory. qwen4exp: --into adds a Q8_0 DFlash 2 section, --splice PACK --out replaces it.")
     ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
     ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
                     "vision tower the 8-bit pack carries, byte for byte")
