@@ -675,8 +675,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     floor_extras_ = {0};
     std::string mix_err;
     assign_host_vmm_layers(pack_, want, kv_, has_drafter(), verify_rows(), gran, (int) n_sess, free_b, one_conv,
-                           req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto, host_vmm_layer_, floor_shape_,
-                           floor_shapes_, floor_extras_[0], mix_err);
+                           least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
+                           host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
     const char* fmt = pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4";
     const int globals = global_layers(g), spilled = host_vmm_layers();
@@ -914,7 +914,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         std::vector<core::KvFloorShape> shapes;
         uint64_t extra = 0;
         const uint64_t base = shape.plan.conv(want);
-        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, free_b, need, req.kv_floor, kv_host_vmm, kv_auto,
+        const uint64_t room = kv_host_vmm ? vision_room(pack, req.vision, drafter, want) : 0;   // in c.reserve
+        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, free_b, need,
+                                          least_spare(c.reserve - room, req.vision, room), req.kv_floor, kv_host_vmm, kv_auto,
                                           host_layer, shape, shapes, extra, p.why);
         c.kv = req.kv_floor != 0 ? shape.plan.bytes(req.kv_floor) : 0;
         c.kv_full = std::max(c.kv_full + shape.plan.conv(want) - base, c.kv);   // with the global layers that stay in VRAM

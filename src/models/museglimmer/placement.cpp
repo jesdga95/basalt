@@ -267,7 +267,7 @@ bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t wo
 }
 
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
-                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
+                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, uint64_t spare, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
                            core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
                            uint64_t& floor_extra, std::string& err) {
@@ -280,20 +280,23 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
     floor_extra = first[0].extra;
     if (!kv_host_vmm) return 0;
     const int total_globals = global_layers(g);
-    // attach()'s own check of a KV floor: every slot's cells and window graphs in what the first conversation leaves
+    // What the prompt path wants free beside the spare to prefetch the spilled layers over the whole context.
+    const uint64_t prefetch = prefetch_room(g, kv, want, spare);
+    // attach()'s own check of a KV floor: every slot's cells and window graphs in what the first conversation leaves, here
+    // with the prefetch planes' room beside them
     const auto attach_takes = [&](const core::KvFloorShape& s) {
-        const uint64_t held = one_conv - std::min(one_conv, base_conv) + kAutoUncounted;
+        const uint64_t held = one_conv - std::min(one_conv, base_conv) + kAutoUncounted + prefetch;
         const uint64_t room = free_b > held ? free_b - held : 0;
         std::vector<model::KvFloorLaid> laid;
         return model::plan_kv_floor(kv_floor, {{s, room, room, (uint64_t) s.plan.slots * kSessionGraphs, 0}}, laid).empty();
     };
     int vram_globals = 0;
     if (kv_host_vmm_auto) {
-        // The card's spare is already in one_conv. This margin is for what the start does not count: the slots' window
-        // graphs, page rounding, and the prompt path's prefetch planes (prompt.cpp), which take what is left and give
-        // way to direct staging when they do not fit.
-        constexpr uint64_t kKeepMargin = 256ull << 20;
-        const uint64_t budget = free_b > one_conv + kKeepMargin ? free_b - one_conv - kKeepMargin : 0;
+        // The card's spare is already in one_conv. 256 MiB more are for what the start does not count (the slots' window
+        // graphs, page rounding), or the prefetch's room where that is larger. That holds for one running slot: the pool of
+        // several can grow into it, and the prompt path then reads the host cells directly.
+        const uint64_t margin = std::max<uint64_t>(256ull << 20, prefetch);
+        const uint64_t budget = free_b > one_conv + margin ? free_b - one_conv - margin : 0;
         const uint64_t sess = (uint64_t) std::max(n_sess, 1);
         for (int k = 1; k <= total_globals; ++k) {
             const core::KvFloorShape cand = kv_floor_shape(pack, kv, want, n_sess, has_drafter, verify_rows,

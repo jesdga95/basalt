@@ -155,9 +155,9 @@ bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t wo
 /// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
 /// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes
 /// `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout. `err`: why the start refuses, for plan() and for
-/// --gpu-plan alike; empty: it does not.
+/// --gpu-plan alike; empty: it does not. `spare`: least_spare, part of `one_conv`.
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
-                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
+                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, uint64_t spare, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
                            core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
                            uint64_t& floor_extra, std::string& err);
@@ -326,6 +326,19 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
 inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+/// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
+/// over `cells` positions. It makes them only while they leave kPrefetchKeep (or the card's spare, if larger) free, and
+/// otherwise reads the host cells directly, which is slower.
+inline constexpr uint64_t kPrefetchKeep = 256ull << 20;
+inline uint64_t prefetch_bytes(const Geometry& g, KvType kv, int64_t cells) { return 2 * cell_bytes(g, kv, false) * (uint64_t) cells; }
+/// What that takes free beside the card's spare: the planes, and as much of kPrefetchKeep as `spare` does not already hold.
+inline uint64_t prefetch_room(const Geometry& g, KvType kv, int64_t cells, uint64_t spare) {
+    return prefetch_bytes(g, kv, cells) + (spare < kPrefetchKeep ? kPrefetchKeep - spare : 0);
+}
+/// The least the card's spare is once `asked` bytes are to stay free, known before an image encoder is staged: its kernels take
+/// at most half of them (plan() holds them to it), and `room` (vision_room) comes on top. plan() and --gpu-plan size the
+/// layers they keep with it, so that both keep the same ones.
+inline uint64_t least_spare(uint64_t asked, bool vision, uint64_t room) { return asked - (vision ? asked / 2 : 0) + room; }
 /// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
     if (kv != KvType::I8 || context <= 0) return 0;
