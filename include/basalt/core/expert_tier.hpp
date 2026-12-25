@@ -341,6 +341,9 @@ public:
     /// lab: LAB_LOOK: from which part of its token's weight on a missing expert is waited for (as LAB_WAIT), from now on: `slow` for the
     /// window's rows whose bit is set in `rows`, `fast` for the others.
     void set_care(uint32_t rows, float fast, float slow) { care_rows_ = rows, care_fast_ = fast, care_slow_ = slow; }
+    /// LAB_ROW_WAIT=1: the limit of each of the window's first 8 rows, times this (null: 1)
+    void set_row_waits(const float* f) { for (int i = 0; i < 8; ++i) row_waits_[i] = f != nullptr ? f[i] : 1.0f; }
+    static bool by_row();
     bool careful() const { return care_fast_ >= 0.0f && care_rows_ != 0; }   ///< does a row of this window wait longer?
     static int plan_care();   ///< lab: LAB_PLAN_CARE
     uint32_t in_time() const { return plan_care() == 2 && careful() ? care_rows_ : 0u; }   ///< lab: rows of a planned window none of whose experts comes a layer late
@@ -360,6 +363,9 @@ public:
     bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0, int patient = 0);
     /// lab: LAB_FORESEE: the same for a layer further on (`patient` 1; 2: for the layers that run first): the read makes way for every read a layer waits for.
     bool at_hand_or_coming(int layer, int e) const;
+    int guests_moving() const;    ///< lab: LAB_SEE_GUESTS: copies to guest places on their way
+    int64_t guests_in() const { return guests_in_; }
+    bool in_ram_only(int layer, int e) const { return res_[(size_t) layer * n_expert_ + e] < 0 && pinned(layer, e); }
     void land_reads() { later_land(false); }   ///< what was read ahead and has landed counts from now on
     /// ... and one that is at hand and will likely be asked for in this window: nothing takes its place before that.
     /// `ahead`: this store's part of the window has not begun (begin_token), its lookups are still to come.
@@ -962,7 +968,7 @@ public:
 
 private:
     uint32_t care_rows_ = 0;
-    float care_fast_ = -1.0f, care_slow_ = -1.0f;
+    float care_fast_ = -1.0f, care_slow_ = -1.0f, row_waits_[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     int64_t learned_ = 0, unlearned_ = 0;
     Later* early_[kMaxK] = {};               ///< [read of the last lookup] the early read it waits for (their entries are the last ones)
     int n_early_ = 0;

@@ -39,8 +39,8 @@ __global__ void k_see_down(const float* __restrict__ x, const uint16_t* __restri
 }
 
 // an expert a thread: its best score among the rows; those from `least` on are named
-__global__ void k_see_up(const float* __restrict__ z, const uint16_t* __restrict__ b, const float* __restrict__ bias, int n, int first, int T, int rank, float least, int* count, Foresee::Name* names) {
-    const int e = first + blockIdx.x * 256 + threadIdx.x;
+__global__ void k_see_up(const float* __restrict__ z, const uint16_t* __restrict__ b, const float* __restrict__ bias, int n, int from, int T, int rank, float least, int* count, Foresee::Name* names) {
+    const int e = blockIdx.x * 256 + threadIdx.x;
     if (e >= n) return;
     float s[kRows];
     for (int t = 0; t < T; ++t) s[t] = bias[e];
@@ -53,7 +53,7 @@ __global__ void k_see_up(const float* __restrict__ z, const uint16_t* __restrict
     for (int t = 1; t < T; ++t) m = fmaxf(m, s[t]);
     if (!(m >= least)) return;
     const int at = atomicAdd(count, 1);
-    if (at < Foresee::kMost) names[at] = {e, m};
+    if (at < Foresee::kMost) names[at] = {from + e, m};
 }
 
 __global__ void k_see_end(int* count, int* n, volatile uint32_t* seq, uint32_t value) {
@@ -78,21 +78,32 @@ float least_score() {
 
 }  // namespace
 
-const char* Foresee::path() {
+const char* Foresee::paths() {
     static const char* const p = std::getenv("LAB_FORESEE");
     return p != nullptr && *p != 0 ? p : nullptr;
 }
 
-bool Foresee::open(int n_embd, int n_total, std::string& err) {
-    std::FILE* const f = std::fopen(path(), "rb");
-    int32_t head[5] = {};
-    if (f == nullptr || std::fread(head, 4, 5, f) != 5 || (head[0] != 0x4d415031 && head[0] != 0x4d415032) || head[3] != n_embd || head[4] != n_total || head[2] < 1 || head[2] > kMaxRank) {
+// The file: int32 {kind, layer, hidden, n_embd, first layer named, layers named}, then fp32 A [n_embd][hidden], with kind 2 the shift [hidden], bias [names], B [hidden][names]
+static bool head_of(std::FILE* f, int32_t (&head)[6]) { return f != nullptr && std::fread(head, 4, 6, f) == 6 && (head[0] == 0x4d415041 || head[0] == 0x4d415042); }
+
+int Foresee::layer_of(const std::string& path) {
+    std::FILE* const f = std::fopen(path.c_str(), "rb");
+    int32_t head[6] = {};
+    const bool ok = head_of(f, head);
+    if (f != nullptr) std::fclose(f);
+    return ok ? head[1] : -1;
+}
+
+bool Foresee::open(const std::string& path, int n_embd, int n_expert, int n_layers, std::string& err) {
+    std::FILE* const f = std::fopen(path.c_str(), "rb");
+    int32_t head[6] = {};
+    if (!head_of(f, head) || head[3] != n_embd || head[4] <= head[1] || head[5] < 1 || head[4] + head[5] > n_layers || head[2] < 1 || head[2] > kMaxRank) {
         if (f != nullptr) std::fclose(f);
-        err = std::string("LAB_FORESEE: not a map for this model: ") + path();
+        err = "LAB_FORESEE: not a map for this model: " + path;
         return false;
     }
-    k_ = head[1], rank_ = head[2], n_embd_ = n_embd, n_ = n_total;
-    std::vector<float> a((size_t) n_embd * rank_), bias((size_t) n_), b((size_t) rank_ * n_), shift(head[0] == 0x4d415032 ? (size_t) rank_ : 0);   // the second kind has one hidden layer with a shift and max(0, .)
+    k_ = head[1], rank_ = head[2], n_embd_ = n_embd, from_ = head[4] * n_expert, n_ = head[5] * n_expert;
+    std::vector<float> a((size_t) n_embd * rank_), bias((size_t) n_), b((size_t) rank_ * n_), shift(head[0] == 0x4d415042 ? (size_t) rank_ : 0);
     const bool read = std::fread(a.data(), 4, a.size(), f) == a.size() && std::fread(shift.data(), 4, shift.size(), f) == shift.size() && std::fread(bias.data(), 4, bias.size(), f) == bias.size() && std::fread(b.data(), 4, b.size(), f) == b.size();
     std::fclose(f);
     std::vector<uint16_t> ha(a.size()), hb(b.size());
@@ -107,7 +118,7 @@ bool Foresee::open(int n_embd, int n_total, std::string& err) {
         return false;
     }
     out_->seq = 0;
-    basalt::log::info("basalt deepseek41", "lab: a learned map names the later layers' heavy experts at layer %d (rank %d, %.0f MiB)", k_, rank_, (double) (ha.size() + hb.size()) * 2 / 1048576.0);
+    basalt::log::info("basalt deepseek41", "lab: a learned map names the heavy experts of layers %d to %d at layer %d (%d hidden, %.0f MiB)", head[4], head[4] + head[5] - 1, k_, rank_, (double) (ha.size() + hb.size()) * 2 / 1048576.0);
     return true;
 }
 
@@ -117,10 +128,10 @@ Foresee::~Foresee() {
 }
 
 void Foresee::ask(const float* x, int n_tokens, void* stream) {
-    const int T = std::min(n_tokens, kRows), per = n_ / 40, first = (k_ + 1) * per;   // (the model's 40 layers: only what lies behind this one)
+    const int T = std::min(n_tokens, kRows);
     const cudaStream_t st = (cudaStream_t) stream;
     k_see_down<<<rank_, 256, 0, st>>>(x, a_, shift_, n_embd_, T, rank_, z_);
-    k_see_up<<<(n_ - first + 255) / 256, 256, 0, st>>>(z_, b_, bias_, n_, first, T, rank_, least_score(), count_, out_->name);
+    k_see_up<<<(n_ + 255) / 256, 256, 0, st>>>(z_, b_, bias_, n_, from_, T, rank_, least_score(), count_, out_->name);
     k_see_end<<<1, 1, 0, st>>>(count_, &out_->n, &out_->seq, ++seq_);
     asked_ = true;
 }

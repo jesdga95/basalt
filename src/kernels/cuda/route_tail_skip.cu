@@ -30,7 +30,8 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
         if (held.wait > 0.f || draft) {
             const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
             const bool careful = held.live != nullptr && k > 0 && tid / k < 32 && (((uint32_t) held.live[2] >> (tid / k)) & 1u);
-            const float usual = held.live != nullptr ? __int_as_float(held.live[careful ? 1 : 0]) : draft ? held.wait_draft : held.wait;
+            float usual = held.live != nullptr ? __int_as_float(held.live[careful ? 1 : 0]) : draft ? held.wait_draft : held.wait;
+            if (held.by_row && held.live != nullptr && k > 0) usual *= __int_as_float(held.live[4 + min(tid / k, 7)]);
             const float from = at == 0 ? (careful || usual < 0.4f ? 0.f : held.card_under) : at == 1 ? (careful ? fmaxf(held.wait_ram, held.care_ram) : held.wait_ram) : usual;
             float sum = 0.f;
             for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];

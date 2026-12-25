@@ -262,6 +262,26 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             reach *= d.conf[i];
         }
     }
+    // LAB_ROW_WAIT=1: what is lost by an expert left out grows with the third power of its part of the row (the KLD with the fourth), with how open the row's next token is (one the drafter is sure of can hardly
+    // change) and with the chance that the row counts at all: the limit of a row is LAB_WAIT times the inverse cube root of the last two (research-moe/math/README.md, section 1, point 4)
+    if (lossy_ && core::ExpertTier::by_row()) {
+        float f[8], reach = 1.0f;
+        const bool told = d.n > 0 && d.pos == r.pos && d.anchor == r.tokens[0];
+        bool same = told;
+        for (int i = 0; i < 8; ++i) {
+            same = same && i < r.n_tokens && (i == 0 || (i <= d.n && d.token[i - 1] == r.tokens[i]));
+            const float c = same && i < d.n ? std::clamp(d.conf[i], 0.0f, 1.0f) : -1.0f;
+            const float open = c >= 0.0f ? (1.0f - c) * (0.47f + 0.90f * c) : 0.195f;
+            f[i] = std::clamp(std::pow(reach * (0.3f + 0.7f * open / 0.2f), -1.0f / 3.0f), 0.75f, 1.6f);
+            reach *= c >= 0.0f ? std::max(c, 0.2f) : 1.0f;
+        }
+        const int was = card_;
+        for (int i = 0; i < nc_; ++i) {
+            set_card(i);
+            if (lossy_) lossy_->set_row_waits(r.most_accepted != nullptr || r.n_tokens == 1 ? f : nullptr);   // (a prompt's tail: every row counts)
+        }
+        set_card(was);
+    }
     const auto noted = [&](int rows, int64_t pos, std::chrono::steady_clock::time_point t0) {
         if (log == nullptr || limit <= 0.0f) return;
         std::fprintf(log, "%lld %d %x %.2f", (long long) pos, rows, care, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());

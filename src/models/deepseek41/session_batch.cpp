@@ -96,7 +96,7 @@ void Session::batch_care(const model::BatchView& v) {
     const int was = card_;
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
-        if (lossy_) lossy_->set_care(rows, usual, std::min(slow, usual));
+        if (lossy_) lossy_->set_row_waits(nullptr), lossy_->set_care(rows, usual, std::min(slow, usual));
     }
     set_card(was);
 }

@@ -749,6 +749,7 @@ int ExpertTier::lab_guests() {
 }
 
 void ExpertTier::guests_open() {
+    if (std::getenv("LAB_SEE_GUESTS") != nullptr && s_.profile_layer_lo <= 0) return;   // they are the second card's: it is idle while the first one runs
     if (lab_guests() == 0 || !guests_.empty() || !lab_ghost() || homes_.main > 0 || !peers_.empty() || any_per_expert()) return;
     for (const ExpertTierSpec::Layer& l : s_.layers) guest_stride_ = std::max<uint64_t>(guest_stride_, (l.blob_bytes + 255) / 256 * 256);
     guests_.resize((size_t) lab_guests());
@@ -770,6 +771,12 @@ void ExpertTier::guests_close() {
     if (guest_mem_) cudaFree(guest_mem_);
     if (guest_stream_) cudaStreamDestroy(guest_stream_);
     guest_mem_ = nullptr, guest_stream_ = nullptr;
+}
+
+int ExpertTier::guests_moving() const {
+    int n = 0;
+    for (const Guest& g : guests_) n += g.layer >= 0 && cudaEventQuery(g.in) != cudaSuccess;
+    return n;
 }
 
 const uint8_t* ExpertTier::guest_at(int layer, int e, bool keep) {

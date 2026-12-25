@@ -15,9 +15,11 @@ public:
         float score;
     };
 
-    static const char* path();   ///< LAB_FORESEE, or null
+    static const char* paths();   ///< LAB_FORESEE: one file, or several with a colon between them; null: off
+    /// The layer whose experts' input the map in this file reads, or -1.
+    static int layer_of(const std::string& path);
     /// Reads the file and puts the map on the current card.
-    bool open(int n_embd, int n_total, std::string& err);
+    bool open(const std::string& path, int n_embd, int n_expert, int n_layers, std::string& err);
     ~Foresee();
 
     int layer() const { return k_; }
@@ -28,7 +30,7 @@ public:
     void forget() { asked_ = false; }
 
 private:
-    int k_ = -1, rank_ = 0, n_embd_ = 0, n_ = 0;
+    int k_ = -1, rank_ = 0, n_embd_ = 0, n_ = 0, from_ = 0;   ///< n_: the experts it names, all of the layers from `from_ / n_expert` on
     uint16_t *a_ = nullptr, *b_ = nullptr;   ///< fp16 [rank][n_embd], [rank][n]
     float *bias_ = nullptr, *shift_ = nullptr, *z_ = nullptr;   ///< [n], [rank] (null: a plain product), [rows][rank]
     int* count_ = nullptr;
