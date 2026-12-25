@@ -184,6 +184,56 @@ class GiveWayCancel(unittest.TestCase):
         self.assertIsNone(e._yielded, "the cancelled read's yield was left for the next admission")
         self.assertEqual([x.split()[:2] for x in self.sent if x.startswith("BGEN ")], [["BGEN", "1"]], self.sent)
 
+    def test_cancel_after_yield_counts_the_furthest_prompt_position(self):
+        from serve.service_core import prompt_tokens_seen, request_timings
+
+        # A read reaches 500. It can resume there or at an earlier checkpoint and read some tokens twice.
+        for resume, read, seen, waiting in ((500, 150, 650, None), (450, 150, 600, None),
+                                            (450, 20, 500, None), (500, 150, 650, "control"),
+                                            (450, 150, 600, "kv"), (450, 150, 600, "close")):
+            with self.subTest(resume=resume, read=read, waiting=waiting):
+                e = self.engine([waiting == "kv", False], 1, None)
+                e.info["continuous"] = 1
+                runs = iter(((100, 400, (1, 500)), (resume, read, (1, seen) if waiting else None), (0, 0, None)))
+                take = e._take_control
+
+                def take_control(cancel, plen, after_epoch=None):
+                    if waiting == "close" and e.slot_held[1] == seen:
+                        yield None  # the client leaves during a queue heartbeat
+                    if waiting == "control" and e.slot_held[1] == seen:
+                        cancel.set()
+                        return False
+                    return (yield from take(cancel, plen, after_epoch))
+
+                def control(cancel, on_tok, **kw):
+                    cached, fresh, e._yielded = next(runs)
+                    if waiting == "kv" and not e._yielded:
+                        e._ctl_result = ("wait",)  # BWAIT has no DONE of its own
+                        cancel.set()
+                        return iter(())
+                    e._parse_done(f"DONE 0 800 120.0 0.0 cancel 0 0 {cached} 0 0 0 0 0.0 {fresh} 0 0 100.0")
+                    e._ctl_result = ("badm", False)
+                    if e._yielded is None:
+                        cancel.set()
+                    return iter(())
+
+                e._control = control
+                e._take_control = take_control
+                stream = e._generate_batched(list(range(800)), {"handle": 1, "gen": 1}, 800, 4, {},
+                                             threading.Event(), None, None, None)
+                if waiting == "close":
+                    self.assertIsNone(next(stream))
+                    stream.close()
+                else:
+                    list(stream)
+                self.assertEqual(e.last["reused"], 100)
+                self.assertEqual(e.last["prompt_ms"], 240.0)
+                self.assertEqual(prompt_tokens_seen(800, e.last), seen)
+                timing = request_timings(seen, 0, e.last)
+                self.assertEqual(timing["prompt_n"], seen - 100)
+                self.assertEqual(timing["read_ms"], 200.0)
+                self.assertEqual(timing["read_per_second"], (400 + read) / 0.2)
+
     def test_a_request_sent_back_to_wait_holds_its_prompt_again_before_freeing_the_old_one(self):
         """BWAIT, then room: the engine holds the prompt under a new handle before the old one is freed, so a read of it
         that gave way in a slot passes to the new handle instead of being let go."""
@@ -216,7 +266,7 @@ class ParallelCase(unittest.TestCase):
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False, prefix=False, prefill_gate=False):
+              continuous=False, share_head=False, prefix=False, prefill_gate=False, left=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -224,6 +274,7 @@ class ParallelCase(unittest.TestCase):
         real = subprocess.Popen
         extra = ["--max-running", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
+        extra += ["--left"] if left else []
         extra += ["--fail-window"] if fail else []
         extra += ["--bdone-drafts"] if drafts else []
         extra += ["--draft-counts"] if counts else []
@@ -436,7 +487,7 @@ class ParallelService(ParallelCase):
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_long_read_gives_way_a_bounded_number_of_times(self):
-        """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
+        """Short requests keep arriving: the read gives way a bounded number of times (PASS_MIN), then runs to the end."""
         self.start(3, nopp=True)
         long_q = "long " * 700
         out, errors = {}, []
@@ -461,7 +512,7 @@ class ParallelService(ParallelCase):
         self.assertEqual([out[f"short {i}"] for i in range(8)], ["ok, done."] * 8)
         yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
         self.assertGreaterEqual(len(yields), 1)
-        self.assertLessEqual(len(yields), ProcessEngine.YIELDS_MAX, yields)
+        self.assertLessEqual(len(yields), max(1, len(long_q) // ProcessEngine.PASS_MIN), yields)
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_read_that_gave_way_finishes_before_another_long_one_starts(self):

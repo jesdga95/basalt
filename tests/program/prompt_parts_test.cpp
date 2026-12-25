@@ -29,6 +29,23 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 
 int run_prompt_parts_test() {
     {
+        using basalt::program::serve::late_edit_boundary;
+        using basalt::program::serve::stride_stops;
+        check(late_edit_boundary(0, 66559, 66558, 2048, 2048) == 65536 &&
+                  stride_stops(0, 66558, -1, 2048, 4) == std::vector<int64_t>({57344, 59392, 61440, 63488}),
+              "the last complete chunk is inside the interval's half-stride exclusion");
+        check(late_edit_boundary(57344, 67584, 67584, 2048, 2048) == 65536 &&
+                  late_edit_boundary(57345, 67584, 67584, 2048, 2048) < 0,
+              "a distinct save must cover at least 8192 new tokens even after a restore");
+        check(late_edit_boundary(0, 67585, 67584, 2048, 2048) < 0 &&
+                  late_edit_boundary(0, 66559, 66558, 2048, 1022) < 0,
+              "reading through the turn can overwrite the last distinct boundary by one row");
+        check(late_edit_boundary(0, 66559, 66558, 0, 2048) < 0 &&
+                  late_edit_boundary(0, 66559, 66558, 2048, 0) < 0 &&
+                  late_edit_boundary(0, 65536, 66558, 2048, 2048) < 0,
+              "no grid, no retained window or an incomplete read means no extra checkpoint");
+    }
+    {
         using basalt::program::serve::fold_turn_prefix;
         using basalt::program::serve::folded_prompt_rows;
         std::vector<int64_t> ids;
@@ -131,6 +148,16 @@ int run_prompt_parts_test() {
     }
     {
         using basalt::program::serve::document_question;
+        using basalt::program::serve::document_pass;
+        using basalt::program::serve::document_pass_room;
+        check(document_pass_room(7, 6, false, false) && !document_pass_room(6, 6, false, false) &&
+              !document_pass_room(5, 6, false, false), "a spare checkpoint beyond the regular slots is required");
+        check(!document_pass_room(9, 6, true, false) && !document_pass_room(9, 6, false, true) &&
+              !document_pass_room(9, 6, true, true), "a parked pass must not compete with other conversations");
+        check(document_pass(98304, 131072) && document_pass(32768, 81920) && document_pass(32768, 40960),
+              "an interior pass can cover a late edit");
+        check(!document_pass(32767, 65536) && !document_pass(32768, 81921) && !document_pass(32768, 40959) &&
+              !document_pass(131072, 131072), "skip early passes and the document tail");
         const auto bytes = [](int32_t token) -> std::string_view {
             switch (token) {
                 case 10: return ".\r\n";
@@ -145,6 +172,9 @@ int run_prompt_parts_test() {
         ids[396] = 10;
         ids[400] = 11;
         const auto cut = [&] { return document_question(ids, (int64_t) ids.size() - 1, kTurn, bytes); };
+        check(document_question(ids, 401, kTurn, bytes, 392) == 397 &&
+              document_question(ids, 401, kTurn, bytes, 397) < 0 && document_question(ids, 401, kTurn, bytes, 399) < 0,
+              "checkpoint the revised document only beyond the restored prefix");
         check(cut() == 397, "save through the newline after 384 tokens including the unique user marker");
         check(document_question(ids, 400, kTurn, bytes) < 0 && document_question(ids, 401, -1, bytes) < 0,
               "a partial turn or disabled marker adds no document checkpoint");
@@ -176,13 +206,18 @@ int run_prompt_parts_test() {
         std::vector<int32_t> ids(384, kText);
         ids.front() = kTurn;
         ids.insert(ids.end(), {0, 1, 2, 3, kText});
-        const auto cut = [&](std::string_view a, std::string_view b, std::string_view c, std::string_view d) {
+        const auto cut = [&](std::string_view a, std::string_view b,
+                             std::string_view c, std::string_view d, int64_t from = 0) {
             const std::string_view line[]{a, b, c, d};
             return document_question(ids, 388, kTurn, [&](int32_t id) -> std::string_view {
                 return id >= 0 && id < 4 ? line[id] : "\n";
-            });
+            }, from);
         };
         check(cut("Task: Return", " the", " code", ".") == 384, "a labeled task needs no question mark");
+        check(cut("Task: Return", " the", " code", ".", 383) == 384 &&
+              cut("Task: Return", " the", " code", ".", 384) < 0 &&
+              cut("Task: Return", " the", " code", ".", 385) < 0,
+              "a labeled request can only create a document checkpoint beyond the restored prefix");
         check(cut("Query", ":", " code", ".") == 384, "a query can split before the colon and space");
         check(cut("Re", "quest", ":", " code") == 384, "a request label can span several tokens");
         check(cut("Re", "quest", ":", " ") < 0, "a label alone does not qualify");
@@ -836,6 +871,12 @@ int run_prompt_parts_test() {
         const std::vector<Ck> source{ck(40, P), ck(50, P), ck(90, T)};
         check(slot_root_checkpoint(source, &source[1], source[1].ids, no_imgs, below, same) == source.size(),
               "a conversation resumed in another slot takes no stride for its root");
+
+        kept.clear();
+        std::vector<Ck> many{ck(10, R), ck(20, T), ck(30, T), ck(40, T), ck(50, T), ck(60, T)};
+        select_slot_checkpoints(many, std::vector<int32_t>(70, 1), same, kept, -1, -1, 5);
+        check(lens(kept) == L({10, 30, 40, 50, 60}) && lens(many) == L({20}),
+              "slot_limit keeps the root and the latest turn ends up to that limit");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

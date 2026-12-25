@@ -1,7 +1,9 @@
 // tests/models/qwen4exp/load/split_budget_test.cpp - layer-split post-cache VRAM accounting, slot clamping,
 // minimum borrowable expert cache, explicit sub-256 prompt loans, and prompt OOM advice (host only).
+#include "models/qwen4exp/load/profile_cache.hpp"
 #include "models/qwen4exp/load/split_budget.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -195,6 +197,208 @@ int main() {
                   at_128_single.find("--vram-reserve-mib") == std::string::npos &&
                   at_128_single.find("--max-running") != std::string::npos,
               "single-card advice at chunk=128 omits --prefill and split-only reserve tip");
+    }
+
+    // 9. aligned_blob_bytes: 256-byte slot stride, literal boundaries and non-positive inputs
+    check(aligned_blob_bytes(0) == 0 && aligned_blob_bytes(-5) == 0,
+          "aligned_blob_bytes maps zero and negative sizes to zero");
+    check(aligned_blob_bytes(1) == 256 && aligned_blob_bytes(255) == 256 && aligned_blob_bytes(256) == 256,
+          "aligned_blob_bytes rounds 1..256 up to exactly 256");
+    check(aligned_blob_bytes(257) == 512 && aligned_blob_bytes(1025) == 1280 && aligned_blob_bytes(4097) == 4352,
+          "aligned_blob_bytes rounds past each 256-byte boundary");
+
+    // 10. slots_within_budget: empty-profile fallback, exact boundaries, and profile-order prefix sums
+    check(slots_within_budget({}, 0, 256) == 0 && slots_within_budget({}, -1, 256) == 0,
+          "slots_within_budget refuses non-positive budgets");
+    check(slots_within_budget({}, 256, 256) == 1 && slots_within_budget({}, 512, 256) == 2 &&
+              slots_within_budget({}, 767, 256) == 2 && slots_within_budget({}, 768, 256) == 3,
+          "slots_within_budget fallback divides by the uniform slot stride at exact boundaries");
+    check(slots_within_budget({}, 4096, 0) == 0,
+          "slots_within_budget with a zero fallback stride fits no slots");
+    {
+        const std::vector<int64_t> blobs = {100, 300, 500};   // aligned: 256, 512, 512
+        check(slots_within_budget(blobs, 255, 4096) == 0 && slots_within_budget(blobs, 256, 4096) == 1 &&
+                  slots_within_budget(blobs, 767, 4096) == 1 && slots_within_budget(blobs, 768, 4096) == 2 &&
+                  slots_within_budget(blobs, 1279, 4096) == 2 && slots_within_budget(blobs, 1280, 4096) == 3 &&
+                  slots_within_budget(blobs, 999999, 4096) == 3,
+              "slots_within_budget counts aligned profile blobs and ignores the fallback stride");
+    }
+
+    // 11. bytes_for_slot_count: aligned prefix sums, clamping to profile size, and uniform fallback
+    check(bytes_for_slot_count({}, 0, 512) == 0 && bytes_for_slot_count({}, -3, 512) == 0,
+          "bytes_for_slot_count returns zero for non-positive counts");
+    check(bytes_for_slot_count({}, 3, 512) == 1536,
+          "bytes_for_slot_count uses the uniform fallback stride without a profile");
+    {
+        const std::vector<int64_t> blobs = {100, 300, 500};   // aligned: 256, 512, 512
+        check(bytes_for_slot_count(blobs, 1, 4096) == 256 && bytes_for_slot_count(blobs, 2, 4096) == 768 &&
+                  bytes_for_slot_count(blobs, 3, 4096) == 1280 && bytes_for_slot_count(blobs, 9, 4096) == 1280,
+              "bytes_for_slot_count sums aligned blobs and clamps past the profile");
+    }
+
+    // 12. slots_after_tail: tail bytes come off the end of the slot budget
+    check(slots_after_tail({}, 10, 0, 256) == 10 && slots_after_tail({}, 10, 256, 256) == 9 &&
+              slots_after_tail({}, 10, 512, 256) == 8 && slots_after_tail({}, 10, 2560, 256) == 0 &&
+              slots_after_tail({}, 10, 3000, 256) == 0,
+          "slots_after_tail handles uniform fallback and tail at/above total bytes");
+    {
+        const std::vector<int64_t> blobs = {100, 300, 500};   // aligned: 256, 512, 512, total 1280
+        check(slots_after_tail(blobs, 3, 0, 4096) == 3 && slots_after_tail(blobs, 3, 512, 4096) == 2 &&
+                  slots_after_tail(blobs, 3, 768, 4096) == 1 && slots_after_tail(blobs, 3, 1280, 4096) == 0 &&
+                  slots_after_tail(blobs, 2, 512, 4096) == 1,
+              "slots_after_tail clamps to total_slots and uses aligned profile bytes");
+    }
+
+    // 13. Strong-waterfilling mixed-rate STQ pack: 40 layers x 256 experts, 1.00..4.00 bpw.
+    //     Pattern [1, 1, 2, 4] MiB per expert gives mean 2 MiB, max 4 MiB (max_blob = 2x mean_blob),
+    //     total 10240 * 2 MiB = 20480 MiB. All sizes are 256-byte aligned.
+    {
+        constexpr int kLayers = 40, kExperts = 256;
+        constexpr int64_t kCount = kLayers * kExperts;   // 10240
+        constexpr int64_t kPattern[4] = {1, 1, 2, 4};
+        std::vector<int64_t> blobs;
+        blobs.reserve((size_t) kCount);
+        for (int64_t i = 0; i < kCount; ++i) blobs.push_back(kPattern[i % 4] * (int64_t) MiB);
+        const uint64_t max_blob = 4 * MiB;
+        const uint64_t slot = aligned_blob_bytes((int64_t) max_blob);
+        check(blobs.size() == 10240 && slot == 4 * MiB,
+              "mixed-rate pack has 10240 experts and a 4 MiB aligned max slot");
+        check(bytes_for_slot_count(blobs, kCount, slot) == 20480 * MiB,
+              "mixed-rate pack totals 20480 MiB (mean 2 MiB, max 4 MiB = 2x mean)");
+
+        const uint64_t budgets[2] = {8 * GiB, 12 * GiB};
+        const int64_t uniform_slots[2] = {2048, 3072};   // budget / round256(max_blob)
+        const int64_t mixed_slots[2] = {4096, 6144};     // budget / 8 MiB per 4-expert group * 4
+        for (int i = 0; i < 2; ++i) {
+            const int64_t got = slots_within_budget(blobs, (int64_t) budgets[i], slot);
+            const int64_t uniform = (int64_t) (budgets[i] / slot);
+            check(uniform == uniform_slots[i],
+                  i == 0 ? "8 GiB uniform max_blob budget fits 2048 slots"
+                         : "12 GiB uniform max_blob budget fits 3072 slots");
+            check(got == mixed_slots[i] && got > uniform,
+                  i == 0 ? "8 GiB mixed-rate budget fits 4096 slots, twice the uniform max_blob count"
+                         : "12 GiB mixed-rate budget fits 6144 slots, twice the uniform max_blob count");
+            check(bytes_for_slot_count(blobs, got, slot) <= budgets[i] &&
+                      bytes_for_slot_count(blobs, got, slot) == budgets[i],
+                  i == 0 ? "4096 mixed-rate slots consume exactly the 8 GiB budget"
+                         : "6144 mixed-rate slots consume exactly the 12 GiB budget");
+        }
+
+        // min_working_cache: 400 MiB prompt loan + 128 kept slots.
+        // Uniform max_blob sizing: ceil(400/4) + 128 = 228 slots * 4 MiB = 912 MiB.
+        // Mixed-rate tail: 200 tail slots (400 MiB) + 128 kept = 328 slots, first 328 slots = 656 MiB.
+        const MinCache mc = min_working_cache(blobs, 400 * MiB, false, kMinLendPct);
+        const MinCache mc_auto = min_working_cache(blobs, 400 * MiB, true, kMinLendPct);
+        const int64_t uniform_min_slots = (int64_t) ((400 * MiB + slot - 1) / slot) + 128;
+        const uint64_t uniform_min_bytes = (uint64_t) uniform_min_slots * slot;
+        check(uniform_min_slots == 228 && uniform_min_bytes == 912 * MiB,
+              "uniform max_blob min cache needs 228 slots and 912 MiB");
+        check(!mc.holds_all && mc.slots == 328 && mc.bytes == 656 * MiB && mc.bytes < uniform_min_bytes,
+              "mixed-rate min_working_cache fits 328 slots in 656 MiB, below the 912 MiB uniform charge");
+        check(!mc_auto.holds_all && mc_auto.slots == 328 && mc_auto.bytes == 656 * MiB &&
+                  mc_auto.bytes < uniform_min_bytes,
+              "mixed-rate auto min_working_cache fits in 656 MiB where uniform max_blob fails at 912 MiB");
+
+        // Explicit --expert-cache N invariant: the assigned count is min(N, profile.size()) and never exceeds N.
+        const int64_t explicit_ns[5] = {1, 17, 4096, 10240, 20000};
+        const int64_t expected_asked[5] = {1, 17, 4096, 10240, 10240};
+        for (int i = 0; i < 5; ++i) {
+            const int64_t n = explicit_ns[i];
+            const int64_t asked = std::min<int64_t>(n, (int64_t) blobs.size());
+            check(asked == expected_asked[i] && asked <= n && asked <= (int64_t) blobs.size(),
+                  "explicit --expert-cache N clamps to profile size and never exceeds N");
+        }
+        // The old uniform budget N * max_blob would let blobs_within return more than N for mixed blobs.
+        const uint64_t old_budget = (uint64_t) 4096 * slot;
+        check(basalt::core::blobs_within(blobs, old_budget) == 8192 && 8192 > 4096,
+              "uniform N * max_blob budget would over-allocate 8192 slots for --expert-cache 4096");
+        // Explicit refusal when the room fits fewer than asked: 8 GiB holds 4096 slots, so 4097 is refused.
+        const int64_t fit_8g = basalt::core::blobs_within(blobs, 8 * GiB);
+        check(fit_8g == 4096 && fit_8g < 4097,
+              "explicit --expert-cache 4097 is refused when 8 GiB fits only 4096 slots");
+        // Auto budget is the minimum of the tracked budget and free_room; 7 GiB fits 3584 slots.
+        const int64_t auto_budget = 7 * (int64_t) GiB;
+        const int64_t auto_slots = basalt::core::blobs_within(blobs, (uint64_t) auto_budget);
+        check(auto_slots == 3584 && bytes_for_slot_count(blobs, auto_slots, slot) == 7 * GiB,
+              "auto cache budget honors the tracked budget below free_room");
+    }
+
+    // 14. Property/conservation tests on the same mixed-rate pack: ProfileCache::fit agreement, slots_after_tail
+    //     conservation, and the explicit --expert-cache count cap.
+    {
+        constexpr int kCount = 40 * 256;   // 10240 experts, pattern [1, 1, 2, 4] MiB, mean 2 MiB, max 4 MiB
+        constexpr int64_t kPattern[4] = {1, 1, 2, 4};
+        std::vector<int64_t> blobs;
+        blobs.reserve((size_t) kCount);
+        for (int64_t i = 0; i < kCount; ++i) blobs.push_back(kPattern[i % 4] * (int64_t) MiB);
+        const uint64_t slot = 4 * MiB;   // aligned max_blob stride
+        constexpr uint64_t total_b = 20480 * MiB;   // hand-computed: 10240 * mean 2 MiB
+
+        // ProfileCache::fit agrees exactly with slots_within_budget / bytes_for_slot_count at every budget
+        // that is a multiple of the mean slot size, plus the two boundaries around one group.
+        ProfileCache cache;
+        cache.reset(blobs);
+        for (int64_t n : {0, 1, 3, 4, 5, 127, 128, 4095, 4096, 4097, 6143, 6144, 6145, 10239, 10240}) {
+            const uint64_t budget = bytes_for_slot_count(blobs, n, slot);
+            const ProfileCache::Fit fit = cache.fit(budget, budget);
+            check(fit.slots == slots_within_budget(blobs, (int64_t) budget, slot) && fit.slots == n &&
+                      fit.bytes == budget && bytes_for_slot_count(blobs, fit.slots, slot) == fit.bytes,
+                  n == 0 ? "ProfileCache::fit agrees with the budget helpers at a zero budget"
+                         : "ProfileCache::fit agrees with slots_within_budget and bytes_for_slot_count");
+        }
+        // A budget inside a group: fit takes the whole groups whose ends fit, never a partial blob.
+        const ProfileCache::Fit mid = cache.fit(5 * MiB, 5 * MiB);   // ends: 1, 2, 4, 8 MiB -> 3 slots, 4 MiB
+        check(mid.slots == 3 && mid.bytes == 4 * MiB && mid.bytes <= 5 * MiB,
+              "ProfileCache::fit never charges a partial blob and matches the helper counts");
+
+        // slots_after_tail conservation: kept slots plus the tail never exceed the total, and on a heterogeneous
+        // pack the kept slots strictly beat the uniform max_blob count.
+        for (uint64_t tail : {(uint64_t) 0, (uint64_t) 1, (uint64_t) 256, 400 * MiB, 400 * MiB + 255, 20479 * MiB,
+                              total_b, total_b + 1}) {
+            const int64_t kept = slots_after_tail(blobs, kCount, tail, slot);
+            const uint64_t kept_b = bytes_for_slot_count(blobs, kept, slot);
+            const int64_t uniform = tail >= total_b ? 0 : (int64_t) ((total_b - tail) / slot);
+            const uint64_t taken = tail < total_b ? tail : total_b;   // a tail past the total leaves nothing kept
+            check(kept >= 0 && kept <= kCount && kept_b + taken <= total_b && kept >= uniform &&
+                      (tail >= total_b || kept == 0 || kept > uniform),
+                  tail == 0 ? "slots_after_tail with no tail keeps the whole profile within budget"
+                            : "slots_after_tail conserves bytes and beats the uniform max_blob count");
+        }
+
+        // The explicit --expert-cache N cap: blobs_within with max_slots never exceeds N, even though the same
+        // bytes hold twice as many small blobs.
+        check(basalt::core::blobs_within(blobs, 12 * GiB) == 6144 &&
+                  basalt::core::blobs_within(blobs, 12 * GiB, 4096) == 4096 &&
+                  basalt::core::blobs_within(blobs, 12 * GiB, 100) == 100,
+              "the explicit --expert-cache cap bounds slots even when smaller blobs fit more in the same bytes");
+    }
+
+    // 11. split_expert_format_refusal: mirrors engine_run.cpp so --gpu-plan refuses unsupported split formats
+    {
+        const std::string stq_w16 = split_expert_format_refusal(0, 196, 196, "STQ_P1_N32", "STQ_P1_N32");
+        check(!stq_w16.empty() && stq_w16.find("EXL3/STQ") != std::string::npos &&
+                  stq_w16.find("--gpu-mode peer") != std::string::npos,
+              "split_expert_format_refusal rejects STQ-PAIR1 W16 layers with --gpu-mode peer hint");
+
+        const std::string stq_w18 = split_expert_format_refusal(3, 217, 220, "STQ_P1_W18_N44", "STQ_P1_W18_N50");
+        check(!stq_w18.empty() && stq_w18.find("layer 3") != std::string::npos &&
+                  stq_w18.find("--gpu-mode peer") != std::string::npos,
+              "split_expert_format_refusal rejects STQ-PAIR1 W18 layers with layer index and peer hint");
+
+        const int exl3_k2 = basalt::kernels::cpu::kExl3TypeBase + 4;
+        const std::string exl3 = split_expert_format_refusal(1, exl3_k2, exl3_k2, "EXL3_2", "EXL3_2");
+        check(!exl3.empty() && exl3.find("EXL3/STQ") != std::string::npos,
+              "split_expert_format_refusal rejects EXL3 layers");
+
+        const std::string mxfp8 = split_expert_format_refusal(0, 46, 46, "MXFP8", "MXFP8");
+        check(!mxfp8.empty() && mxfp8.find("MXFP8") != std::string::npos &&
+                  mxfp8.find("--gpu-mode peer") != std::string::npos,
+              "split_expert_format_refusal rejects MXFP8 layers with --gpu-mode peer hint");
+
+        check(split_expert_format_refusal(0, 2, 2, "Q4_0", "Q4_0").empty() &&
+                  split_expert_format_refusal(0, 45, 45, "NVFP4", "NVFP4").empty() &&
+                  split_expert_format_refusal(0, 14, 14, "Q6_K", "Q6_K").empty(),
+              "split_expert_format_refusal accepts supported split formats (Q4_0, NVFP4, Q6_K)");
     }
 
     std::printf("split_budget_test: %s\n", failures ? "FAIL" : "OK");

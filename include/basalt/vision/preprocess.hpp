@@ -41,6 +41,10 @@ inline constexpr int64_t kMaxImagePixels = 64ll << 20;
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
                   int64_t max_pixels = kMaxImagePixels, std::vector<uint8_t>* alpha = nullptr);
 
+/// The picture over white where `alpha` (as decode_image gives it) is below 255, with the arithmetic of Pillow's paste
+/// under a mask.  An empty `alpha` leaves it as it is.
+void over_white(Image& img, const std::vector<uint8_t>& alpha);
+
 /// `src` resampled to w x h (Pillow-style bicubic).
 Image resize_bicubic_to(const Image& src, int w, int h);
 

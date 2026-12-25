@@ -54,7 +54,6 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
-    lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
@@ -273,7 +272,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             // QKV, followed by a whole score panel for retries, then the packed keys and queries.
             const int64_t width = g_.gdp.conv_cols() + g_.gdp.out_cols();
             const int64_t spare = (int64_t) w.R * (width - ld - qd) - 32 * kb;
-            screen = kb == (1 << 20) && prompt_end <= pos_end && prompt_end - nrows >= kb / 2 &&
+            screen = (kb == (1 << 20) || (kb == (1 << 19) && w.pass >= 128)) &&
+                     prompt_end <= pos_end && prompt_end - nrows >= kb / 2 &&
                      nrows >= 2048 && nrows % 32 == 0 && w.pass >= 32 && H == 4 && g_.idx_dim == kIdxDim &&
                      g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer() && spare > 0 &&
                      (size_t) spare * sizeof(float) >= idx_panel_key_bytes((int) prompt_end) + idx_panel_query_bytes(nrows);
@@ -288,6 +288,15 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             }
         }
         const int nr_panel = (nrows / 32) * 32;
+        SdsaCache att_sc = sc;
+        if (!use_q8 && m_.kv_host_vmm() && kb > 0) {
+            const int64_t stage_kb = prompt_->kv_chunk_end() > 0 ? std::min(kb, prompt_->kv_chunk_end()) : kb;
+            const int64_t pass_kb = prompt_->kv_pass_end() > 0 ? std::max(stage_kb, prompt_->kv_pass_end()) : stage_kb;
+            if (uint8_t* stg = prompt_->stage_kv_begin(state, sc.kv, stage_kb, pass_kb, kv_row_bytes(sc.fmt), stream_)) {
+                att_sc.kv = stg;
+                att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
+            }
+        }
         const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
         const int pass = screen ? 32 : !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
@@ -295,13 +304,20 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
         for (int g0 = row0; g0 < row0 + nrows; g0 += group) {
             const int gn = std::min(group, row0 + nrows - g0);
-            for (int r0 = g0; r0 < g0 + gn; r0 += pass) {   // the scores' scratch holds a pass
-                const int n = std::min(pass, g0 + gn - r0);
+            for (int r0 = g0, n = 0; r0 < g0 + gn; r0 += n) {
+                n = std::min(pass, g0 + gn - r0);
                 int32_t* selected = w.sel + (size_t) (r0 - g0) * g_.top_k;
-                if (screen && idx_panel_select(q_panels + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H,
-                                               pos + r0, k_panels, (int) (prompt_end - nrows + r0 + n),
-                                               scores, (int) kb, selected, w.top_scr, stream_))
-                    continue;
+                if (screen) {
+                    // Group complete panels inside one attention launch. A declined group
+                    // falls back to one ordinary pass, which always fits the score buffer.
+                    const int take = g0 + gn - r0 >= 128 ? 128 : n;
+                    if (idx_panel_select(q_panels + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H,
+                                         pos + r0, k_panels, take, (int) (prompt_end - nrows + r0 + take),
+                                         scores, (int) kb, selected, w.top_scr, stream_)) {
+                        n = take;
+                        continue;
+                    }
+                }
                 const int lead = (k_panels && q_panels) ? std::min(n, (32 - (r0 & 31)) & 31) : n;
                 const int p_off = r0 + lead;
                 const int n_panel = (k_panels && q_panels && p_off < nr_panel)
@@ -325,9 +341,11 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                 idx_topk(scores, kb, pos + r0, n, g_.top_k, kb, selected, w.top_scr, stream_);
                 if (use_q8) window_attend(r0, n, sc, kb, nullptr);
             }
-            if (!use_q8)   // a prompt chunk: a block per row, no chunk scratch
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
+            if (!use_q8) {   // a prompt chunk: a block per row, no chunk scratch
+                prompt_->stage_kv_wait(stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
                                  att + (size_t) g0 * qd, stream_);
+            }
         }
     };
     if (segs_.empty() || state == -1) {

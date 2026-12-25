@@ -438,9 +438,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
+    const uint64_t ram_extra = (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) ? 0 : 1;
     uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
-                        : (uint64_t) (homes_.ram + 1) * one_each_ram;
+                        : ((uint64_t) homes_.ram + ram_extra) * one_each_ram;
     uint64_t ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
                          (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
@@ -570,6 +571,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
@@ -851,7 +853,7 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     const prefill::PeerShare* sh = share_for(layer);
     const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
     const double blob = (double) s_.layers[(size_t) layer].blob_bytes;
-    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity() * blob / r.link1 : 0.0;
+    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity(tokens) * blob / r.link1 : 0.0;
     const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, -1.0,
                               act_bytes, out_cap, peer_lead);
@@ -894,6 +896,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     d.max_tokens = s_.share_max_tokens;
     d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
     d.n_expert = n_expert_;
+    d.peer_reserve_bytes = (size_t) ((uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20);
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots

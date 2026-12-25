@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -92,6 +93,14 @@ public:
     static constexpr int kTailRides = 4096;
     void ride(int rows) { ride_ = std::min(rows, kTailRides); }
     int tail_ride() const { return ride_; }
+    /// The rows a read still brings, this call's and later ones': begin() opens buffers and a pass for those too, so that a first
+    /// call of few chunks does not leave the read with a pass of as few. 0: only the rows begin() is given.
+    void expect(int rows) { expect_ = rows; }
+    /// The rows worth handing over in one call: a pass of full chunks, as many as the last read found room for. One chunk when every
+    /// expert is on the card.
+    int pass_rows() const;
+    /// Decode windows ran while the path was open: they can move the tier's copies the open tables point at, so begin() opens anew.
+    void windows_ran() { aged_ = began_; }
     /// The chunks a pass takes: pass_cap() of the full width and, when begin() had room for it, the short one.
     int pass_slots() const { return pass_cap() + (tail_streams_ ? 1 : 0); }
     /// The most rows the short last chunk of a pass holds (0: there is no stream for it).
@@ -138,6 +147,22 @@ public:
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
+    void set_kv_pass(int64_t end_pos) {
+        kv_pass_end_ = end_pos;
+        kv_pass_layer_ = -1;
+        kv_pass_staged_ = 0;
+    }
+    void set_kv_chunk(int64_t end_pos) { kv_chunk_end_ = end_pos; }
+    int64_t kv_pass_end() const { return kv_pass_end_; }
+    int64_t kv_chunk_end() const { return kv_chunk_end_; }
+
+    /// Begin staging `[0, chunk_rows)` of a contiguous host-VMM KV layer asynchronously on `kv_copy_` after `st`
+    /// finishes writing new rows; across chunks of one layer's pass, extends `[kv_pass_staged_, chunk_rows)` into a
+    /// `pass_rows`-sized buffer. Returns null if VRAM cannot spare `pass_rows` above `free_floor()`.
+    uint8_t* stage_kv_begin(int layer, const uint8_t* src, int64_t chunk_rows, int64_t pass_rows, size_t row_bytes,
+                            cudaStream_t st);
+    /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
+    void stage_kv_wait(cudaStream_t st);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
@@ -145,7 +170,7 @@ private:
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    void issue(int l, int rows);
+    bool issue(int l, int rows, std::string& err);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
@@ -175,6 +200,13 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    cudaStream_t kv_copy_ = nullptr;
+    cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
+    uint8_t* kv_stage_ = nullptr;
+    size_t kv_stage_cap_ = 0;
+    int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
+    int kv_pass_layer_ = -1;
+    bool kv_copy_pending_ = false;
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
@@ -205,6 +237,11 @@ private:
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;
     int ride_ = 0;                      // the rows of the read's short last piece (ride())
+    int expect_ = 0;                    // the rows the read still brings (expect())
+    int asked_ = 1;                     // the chunks the open pass was asked to hold; it holds pass_cap()
+    bool rode_ = false;                 // whether the open pass was asked for the short last piece's stream too
+    bool aged_ = false;                 // windows_ran()
+    int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
     bool hold_ = false, first_pending_ = false;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
@@ -212,6 +249,9 @@ private:
     std::vector<size_t> batch_len_;
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
+    std::vector<void*> peer_ping_;                   // 4-byte per-direct-peer device word keeping peer memory clocks awake
+    std::chrono::steady_clock::time_point last_peer_ping_{};
+    bool ping_direct_peers(std::string& err);
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 

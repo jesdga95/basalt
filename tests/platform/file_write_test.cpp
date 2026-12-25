@@ -13,6 +13,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -167,6 +169,44 @@ int main() {
         check(first.handle == -1, "a lock let go twice is left alone");
         FileLock none;
         check(!lock_file(dir + "/missing/held.lock", none) && none.handle == -1, "a lock in a missing directory fails");
+        remove_file(path);
+    }
+    static_assert(!std::is_copy_constructible_v<FileLock> && !std::is_copy_assignable_v<FileLock> &&
+                  std::is_move_constructible_v<FileLock> && std::is_move_assignable_v<FileLock>,
+                  "FileLock is move-only");
+    {   // bounded wait: contention waits out the bound and says so; a permanent error returns at once
+        const std::string path = dir + "/bounded.lock";
+        FileLock holder;
+        check(lock_file(path, holder), "a holder takes the lock for the bounded-wait checks");
+        FileLock waited;
+        std::atomic<int> beats{0};
+        const auto t0 = std::chrono::steady_clock::now();
+        check(!lock_file_within(path, 200, waited, [&] { beats.fetch_add(1); }),
+              "contention gives up at the bound");
+        const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0).count();
+        check(waited_ms >= 180 && waited_ms < 1500 && lock_waited_ms() >= 150 && lock_waited_ms() < 1500 &&
+              beats.load() >= 1 && lock_errno() != 0 && waited.handle == -1,
+              "the wait reports the actual elapsed time and beats while it waits");
+#if !defined(_WIN32)
+        check(lock_errno() == EWOULDBLOCK || lock_errno() == EAGAIN, "contention names EWOULDBLOCK");
+#endif
+        unlock_file(holder);
+        FileLock quick;
+        check(lock_file_within(path, 200, quick) && lock_waited_ms() < 200, "an uncontended take is instant");
+        unlock_file(quick);
+        FileLock missing;
+        const auto t1 = std::chrono::steady_clock::now();
+        check(!lock_file_within(dir + "/missing/bounded.lock", 2000, missing), "a missing directory is not waited out");
+        check(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t1).count() < 200 && missing.handle == -1,
+              "a permanent error returns promptly");
+#if !defined(_WIN32)
+        check(lock_errno() == ENOENT, "a missing directory names ENOENT");
+        FileLock isdir;
+        check(!lock_file_within(dir, 2000, isdir) && lock_errno() == EISDIR && isdir.handle == -1,
+              "a directory in the lock's place names EISDIR at once");
+#endif
         remove_file(path);
     }
     remove_file(dir);

@@ -63,21 +63,25 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 runs in chunks
   of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A final tail of up to 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+  With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
+  hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
-- **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
+- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
+  in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
-  rows beside it: drafting gives plain decoding's tokens.
+  rows beside it: drafting gives plain decoding's tokens. Where the fused greedy pick cannot run (a device
+  without thread-block clusters), the drafter takes the same pick unfused instead of failing the window.
 
 ## Memory
 
@@ -88,7 +92,11 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
-- **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
+- **Decode:** the card computes its resident experts from a table of their weights. When all experts are on the main
+  card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
+  subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
+  expert per verification row, including rejected rows. The host path counts each distinct expert once
+  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with a single slot and automatic placement, spare VRAM can
@@ -97,7 +105,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   Fixed expert placement, file-backed experts and `--reproducible` disable these copies.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+  otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
+  the borrowed arena when free memory above the tier floor allows it, falling back to the borrowed arena when memory is tight.
+  The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
@@ -121,6 +131,13 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   at least 256 tokens, the server saves a repeated prefix of at least 256 more tokens when the changed suffix is
   1 to 128 tokens long. A later question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
+- **Edits near the end of a document** can reuse an earlier pass with `--late-edit-checkpoint` (off by default).
+  This requires the repeated-document settings above, a spare checkpoint block, no separate system checkpoint
+  and no RAM or disk conversation tier. On a first read from the start, the server can save one completed pass
+  covering at least 32,768 tokens with 8,192 to 49,152 tokens left before the question. This adds a synchronous
+  copy of the running state to host memory even if the document is never edited. The server also keeps the
+  prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
+  reused for another question. With the option off, ordinary document checkpoints work as before.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
@@ -128,6 +145,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
   needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
   full amount.
+- **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
+  RAM mapped via NVIDIA host NUMA VMM, staging them incrementally during prompt prefill. At `--max-context 1048576` with
+  `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
+  (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
+  and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
+  more VRAM for experts or longer contexts rather than peak single-slot speed.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -159,11 +182,13 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
   thinking or answer as text. In a stream, each call is sent when the next call
-  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
-  header, the server keeps any preceding prose and asks the model to try again once in place of the rejected
-  calls. Neither fragment runs. A valid call anywhere in the reply prevents the retry. The retry needs room
-  for the note and at least 64 more tokens, with no forced call or stop strings.
+  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
+  rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
+  header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
+  and asks the model to try again once. Neither fragment runs. A valid call anywhere in the reply prevents the retry.
+  The retry needs room for the note and at least 64 more tokens, with no forced call or stop strings.
+  If the retry stops or hits the token limit without an answer or a call, the original rejected text appears once.
   If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
@@ -228,7 +253,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 ## Flags
 
-- `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
+- `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in

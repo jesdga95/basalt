@@ -1,9 +1,11 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/profile_learning.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/region_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -202,6 +204,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
+            } else if (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) {
+                // Pure copies-only with no file spill: no GPU home is ever evicted to RAM and no file refill occurs.
+                spare_[(size_t) l] = -1;
             } else {
                 spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
             }
@@ -209,14 +214,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
+    // the layout: one span per layer, each with its swap spare (or exact bytes when spare_ is unused)
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
+        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * ((uint64_t) cover_ + extra_slot);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
@@ -232,7 +238,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * ((uint64_t) cover_ + extra_slot);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -356,7 +363,7 @@ bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
     if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
-    init_sparse_down();
+    if (!init_sparse_down(err)) return false;
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -364,48 +371,106 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
     return true;
 }
 
-// Permute every RAM expert's MXFP4 down matrix column-major once before seeding card copies so CPU, GPU decode, and
-// prompt staging share one layout with no per-transfer unpermute.
-void ExpertTier::init_sparse_down() {
+// Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
+// so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
+bool ExpertTier::init_sparse_down(std::string& err) {
     namespace kc = kernels::cpu;
-    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
-    if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
-    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
+    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
+    if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
+    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
-        if (f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
+        if (f.down_sectors || f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
             f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
             s_.layers[(size_t) l].blob_bytes != f.bytes)
-            return;
+            return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
-    std::atomic<int> next{0};
-    std::vector<std::thread> workers;
-    for (int t = 0; t < n_threads; ++t)
-        workers.emplace_back([&] {
-            for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
-                for (int e = 0; e < n_expert_; ++e)
-                    kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
-        });
-    for (std::thread& w : workers) w.join();
+    if (homes_.main > 0) {
+        std::vector<uint8_t*> dev_downs;
+        dev_downs.reserve((size_t) n_layers_ * (size_t) homes_.main);
+        for (int l = 0; l < n_layers_; ++l) {
+            const size_t down_off = fmt_[(size_t) l].down_off;
+            for (int64_t s = base_lo_[(size_t) l]; s < base_lo_[(size_t) l] + base_n(l); ++s) {
+                if (owner_[(size_t) s] < 0) continue;
+                dev_downs.push_back(const_cast<uint8_t*>(slot_ptr((int32_t) s)) + down_off);
+            }
+        }
+        if (!dev_downs.empty()) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!core::device_memory(-1, free_b, total_b, why) || free_b <= down_bytes) {
+                basalt::log::warn(s_.area.c_str(),
+                                  "sparse column-major W_down disabled: insufficient free VRAM (%llu bytes for %zu)",
+                                  (unsigned long long) free_b, down_bytes);
+                return true;
+            }
+            size_t max_slots = std::min<size_t>(64, dev_downs.size());
+            max_slots = std::min(max_slots, std::max<size_t>(1, (size_t) ((free_b / 4) / down_bytes)));
+            uint8_t* vram_scratch = nullptr;
+            size_t scratch_bytes = 0;
+            for (size_t slots = max_slots; slots >= 1; slots /= 2) {
+                const size_t bytes = slots * down_bytes;
+                if (cudaMalloc(&vram_scratch, bytes) == cudaSuccess) {
+                    scratch_bytes = bytes;
+                    break;
+                }
+                (void) cudaGetLastError();
+            }
+            if (!vram_scratch) {
+                basalt::log::warn(s_.area.c_str(),
+                                  "sparse column-major W_down disabled: no VRAM scratch for %zu bytes", down_bytes);
+                return true;
+            }
+            cudaError_t ce = core::permute_mxfp4_down_colmajor_batch(dev_downs.data(), (int) dev_downs.size(), s_.n_embd,
+                                                                     s_.n_ff, vram_scratch, scratch_bytes, nullptr);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(nullptr);
+            cudaFree(vram_scratch);
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = s_.name + ": sparse column-major W_down GPU permute failed (" + cudaGetErrorString(ce) + ")";
+                return false;
+            }
+        }
+    }
+    if (cover_ > 0) {
+        const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
+        std::atomic<int> next{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < n_threads; ++t)
+            workers.emplace_back([&] {
+                for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
+                    for (int e = 0; e < n_expert_; ++e)
+                        if (ram_idx_[(size_t) l * n_expert_ + e] >= 0)
+                            kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd,
+                                                            s_.n_ff);
+            });
+        for (std::thread& w : workers) w.join();
+    }
     sparse_down_ = true;
     for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
-    basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s", n_layers_,
-                      n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (homes_.main > 0)
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
+                          n_layers_, homes_.main, cover_, dt);
+    else
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
+                          n_layers_, n_expert_, dt);
+    return true;
 }
 
-// Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
-// are placed so it never evicts a permanent slot per layer. Before the first prompt loads prefill/cuBLAS modules,
-// keeps free_floor_ + 192 MiB untouched; after reclaim() (modules already resident), keeps free_floor_ + 64 MiB.
-// Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
-// rather than activating a tiny bank that would starve wide-window fetches.
+// Non-evicting flat byte-packed PCIe fetch scratch from headroom left after base/ext VRAM slots. Before the first
+// prompt loads prefill/cuBLAS modules keeps free_floor_ + 192 MiB untouched; after reclaim() keeps + 64 MiB.
+// Double-buffered (2 banks + 2 events) when each bank holds at least 4 max-size blobs; else 1 bank or off.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
-    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || reads_.is_open()) return;
+    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr ||
+        direct_vram_ssd_ || s_.diag_tier_frozen || cover_ <= 0 || (reads_.is_open() && !s_.fetch_spill_hits))
+        return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
@@ -593,9 +658,17 @@ int ExpertTier::ranked(int layer, int r) const {
     return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r];
 }
 
-// The routing order from the profile file: per layer, the order its pairs come in.  A tier that owns a SLICE of the
-// model's layers (ExpertTierSpec::profile_*, a gpu-mode split card) reads the full profile and keeps the ranking of
-// its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.
+void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const {
+    if (profile_looks_.empty()) return;
+    std::vector<int32_t> order((size_t) n_expert_);
+    for (int l = 0; l < n_layers_; ++l) {
+        for (int r = 0; r < n_expert_; ++r) order[(size_t) r] = ranked(l, r);
+        rank_by_lookups(order, profile_looks_.data() + (size_t) l * n_expert_, [this, l](int e) { return blob_bytes_at(l, e); });
+        for (int e : order) pairs.emplace_back(s_.profile_layer_lo + l, e);
+    }
+}
+
+// Read the full profile, keeping experts in file order within each layer owned by this tier.
 bool ExpertTier::load_rank(std::string& err) {
     const std::string& path = s_.expert_profile;
     if (path.empty()) return true;
@@ -652,8 +725,7 @@ void ExpertTier::plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>
     std::vector<int64_t> cnt(M, 0);
     int64_t cum_used = 0;
     // Walk largest-to-smallest capacity classes using cumulative upper tails (> szs[i - 1]) so Hall's condition holds
-    // for both the top-N profile prefix and the top-100 density (with +1 slack, floor 2 on the largest class when
-    // N < n_expert_ for domain shift).
+    // for the top-N profile prefix and top-100 density (+1 slack, floor 2 on the largest class when N < n_expert_).
     for (size_t i = M - 1; i >= 1; --i) {
         const uint64_t prev_cap = szs[i - 1];
         int64_t c_raw = 0, c_dom_cnt = 0;

@@ -4,11 +4,16 @@
 #include "models/mistral5/pass_plan.hpp"
 
 #include <cstdio>
+#include <vector>
 
 namespace {
+using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
+using basalt::models::mistral5::pass_serves;
+using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::staging_need;
+using basalt::models::mistral5::whole_rest;
 
 int failures = 0;
 void expect(int got, int want, const char* what) {
@@ -33,9 +38,52 @@ int main_chunks(int rows, int chunk, int cap, int window_rows) {
     if (chunks > 1 && rows - (chunks - 1) * chunk <= window_rows) --chunks;
     return chunks;
 }
+
+// Where the chunks of a read [from, to) end when it comes in calls that end at multiples of `call` rows. On the grid they are the same however
+// many chunks a call brings, and wherever the read starts.
+std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
+    std::vector<int64_t> ends;
+    while (from < to) {
+        const int64_t stop = std::min(to, (from / call + 1) * call);
+        for (int64_t at = from + grid_lead(from, (int) (stop - from), R); at < stop; at += R)
+            if (at > from) ends.push_back(at);
+        ends.push_back(from = stop);
+    }
+    return ends;
+}
 }  // namespace
 
 int main() {
+    for (const int64_t from : {0, 1, 200, 12768, R - 200, R, R + 200, 20000, 2 * R, 3 * R - 1, 3 * R, 3 * R + 5000, 7 * R + 9})
+        for (const int64_t rows : {1, 300, 5000, R, R + 1, 40000, 3 * R, 100000, 9 * R + 77})
+            for (const int pass : {2, 3})
+                if (chunk_ends(from, from + rows, pass * R) != chunk_ends(from, from + rows, R)) {
+                    std::printf("FAIL: a read of %lld rows at %lld: other chunks with %d a call\n", (long long) rows, (long long) from, pass);
+                    ++failures;
+                }
+    // open buffers serve the read's next rows, or are opened anew
+    expect(pass_serves(R, R, 1, 1, 0, false), 1, "one chunk more in a pass of one");
+    expect(pass_serves(3 * R, R, 1, 1, 0, false), 0, "three chunks: the pass was asked for one");
+    expect(pass_serves(3 * R, R, 1, 3, 0, false), 1, "three chunks, but there was room for one only");
+    expect(pass_serves(2 * R, R, 3, 3, 0, false), 1, "fewer chunks than the pass holds");
+    expect(pass_serves(R + 2000, R, 1, 1, 2000, false), 0, "a short last piece the pass was not asked for");
+    expect(pass_serves(R + 2000, R, 1, 1, 2000, true), 1, "asked for with it, given or not");
+    expect(pass_serves(R + 5000, R, 1, 1, 0, false), 0, "a longer last piece is a chunk of its own");
+    // the rows a call brings follow the room the passes find, down and up again
+    expect(room_after(3 * R, R, 3 * R, R, 3 * R), R, "room for one chunk only: one a call");
+    expect(room_after(3 * R, 2 * R, 3 * R, R, 3 * R), 2 * R, "room for two");
+    expect(room_after(R, 2 * R, 2 * R, R, 3 * R), 3 * R, "as many as asked for again: the next call tries a whole pass");
+    expect(room_after(3 * R, R, R, R, 3 * R), 3 * R, "a short read says nothing about the room");
+    expect(room_after(3 * R, R / 2, R, R, 3 * R), R, "half a chunk of room: a call still brings one");
+    expect(room_after(3 * R, 7 * R / 2, 7 * R / 2, R, 3 * R), 3 * R, "a short last piece in narrow buffers of its own: never more than a pass");
+    expect(room_after(2 * R, 7 * R / 2, 7 * R / 2, R, 3 * R), 3 * R, "nor on the way up");
+    expect(room_after(3 * R, 3 * R, 7 * R / 2, R, 3 * R), 3 * R, "room for a pass, not for the piece past it: a pass still");
+    expect(room_after(3 * R, 5 * R / 2, 7 * R / 2, R, 3 * R), 2 * R, "room for less than a pass");
+    // a rest that narrow buffers leave
+    expect(whole_rest(3 * 8192 + 74, 8192, 3, 320), 2, "74 rows past a pass of narrow chunks go with the last one of them");
+    expect(whole_rest(3 * 8192 + 400, 8192, 3, 320), 3, "a longer rest is a chunk anyway");
+    expect(whole_rest(3 * 8192, 8192, 3, 320), 3, "nothing left");
+    expect(whole_rest(8192 + 74, 8192, 1, 320), 1, "a pass of one chunk has none to give up");
     // no stream for a short chunk
     expect(pass_chunks(R, R, 1, 0, W), 1, "one chunk");
     expect(pass_chunks(2 * R + 3000, R, 1, 0, W), 1, "one slot, more rows: the next pass takes the rest");

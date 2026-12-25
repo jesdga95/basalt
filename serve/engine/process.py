@@ -35,7 +35,8 @@ Protocol (one line each):
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
-    With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
+    With `INFO left=1`, `LEFT <handle>` -> `LEFT <handle> <tokens of it held>` between two chunks of a read too, no one waits
+    for it. With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
     exact token starts of held prompts, independent of slots and control lines.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
@@ -73,7 +74,7 @@ import signal
 import subprocess
 import threading
 import time
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
@@ -245,12 +246,26 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
-        return dict(getattr(self._tl, "state", None) or {})
+        state = dict(getattr(self._tl, "state", None) or {})
+        prior = state.pop("yielded", None)
+        if prior is not None:
+            # RESUME and PP/PL describe this run. A checkpoint can put it behind what the stream already saw.
+            cache, reached, elapsed = prior
+            state["read"] = max(reached, state.get("cache", 0), state.get("read", 0))
+            state["cache"] = cache
+            state["ms"] = elapsed + state.get("ms", 0)
+        return state
+
+    @property
+    def owns_progress(self) -> bool:
+        """Only the current reader can show the shared figures on its slot's console line."""
+        return getattr(self._tl, "reading", False)
 
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
         tl = self._tl
+        tl.reading = True
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
         try:
@@ -290,14 +305,18 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
 
     def _reset_read(self) -> None:
         self._tl.state = None
+        self._tl.reading = False
 
-    def _start_read(self) -> None:
+    def _start_read(self, yielded: tuple[int, int, float] | None = None) -> None:
         """Reset shared progress only once this request owns the prompt read."""
         self._end_read()
         self._reset_read()
+        if yielded is not None:
+            self._tl.state = {"yielded": yielded}
 
     def _end_read(self) -> None:
         """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
+        self._tl.reading = False
         self.progress = None
         self.prefill_tok_s_mean = None
 
@@ -316,7 +335,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         self.starting = self.loading = False
         self.waiting = 0                            # requests waiting for ctl
         self.admitting = 0
-        self.wait_lens: list[list[int]] = []        # their prompt lengths
+        self.wait_lens: list[list[int]] = []        # the tokens each has left to read
         self.ctl_epoch = 0                          # times ctl was taken
         self.ctl = threading.Lock()                 # one admission or solo request at a time
         self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -506,6 +525,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         self._ctl_erred = False                         # the control lines ended on an ERR
         with self.slot_cv:
             self.ended = False
+            self._run.on_left = partial(self._note_left, self.gen + 1)
             self.pump = self._run.start_reader(self._run.read_output, proc, self.slot_cv)
             self.gen += 1
         with self.wlock:                                # the console's figures from now on
