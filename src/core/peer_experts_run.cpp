@@ -69,13 +69,16 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
     // the same as rescanning for each expert: groups in first-occurrence order, entries
     // within a group in pair order.
     if (kind && n > 0) {
-        if ((int64_t) grp_of_.size() != n_expert_) {
+        if ((int64_t) grp_of_.size() != n_expert_ || (int64_t) slot_of_.size() != n_expert_) {
             grp_of_.assign((size_t) n_expert_, -1);
             grp_stamp_.assign((size_t) n_expert_, 0);
+            slot_of_.assign((size_t) n_expert_, -1);
+            slot_stamp_.assign((size_t) n_expert_, 0);
             grp_cur_ = 0;
         }
         if (grp_cur_ == std::numeric_limits<int32_t>::max()) {
             std::fill(grp_stamp_.begin(), grp_stamp_.end(), 0);
+            std::fill(slot_stamp_.begin(), slot_stamp_.end(), 0);
             grp_cur_ = 0;
         }
         const int32_t cur = ++grp_cur_;
@@ -507,29 +510,67 @@ bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kin
     const Meta m(h_fplan_, n);
     fplan_experts_.clear();
     int groups = 0, rows = 0;
-    for (int64_t i = 0; kind && i < n; ++i) {
-        if (kind[i] != 3) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i && !seen; ++j) seen = kind[j] == 3 && ids[j] == ids[i];
-        if (seen) continue;
-        int s = 0;
-        while (s < scratch_used_ && scratch_[(size_t) s] != ids[i]) ++s;
-        if (s == scratch_used_) {
-            err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
-            fplan_experts_.clear();
-            return false;
+    // Same linear grouping as plan(): stamp distinct fetched experts in routing order,
+    // resolve each one's scratch slot through a per-call expert->slot map, count, prefix-sum,
+    // scatter. Output matches the rescanning version (first matching scratch slot wins).
+    if (kind && n > 0) {
+        if ((int64_t) grp_of_.size() != n_expert_ || (int64_t) slot_of_.size() != n_expert_) {
+            grp_of_.assign((size_t) n_expert_, -1);
+            grp_stamp_.assign((size_t) n_expert_, 0);
+            slot_of_.assign((size_t) n_expert_, -1);
+            slot_stamp_.assign((size_t) n_expert_, 0);
+            grp_cur_ = 0;
         }
-        m.ptr[groups] = (unsigned long long) scratch_ptr_[(size_t) s];
-        m.start[groups] = rows;
-        fplan_experts_.push_back(ids[i]);
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 3 && ids[j] == ids[i]) {
-                m.dst[rows] = rows;
-                m.tok[rows] = (int32_t) (j / armed_k_);
-                m.out_row[rows] = (int32_t) j;
-                ++rows;
+        if (grp_cur_ == std::numeric_limits<int32_t>::max()) {
+            std::fill(grp_stamp_.begin(), grp_stamp_.end(), 0);
+            std::fill(slot_stamp_.begin(), slot_stamp_.end(), 0);
+            grp_cur_ = 0;
+        }
+        const int32_t cur = ++grp_cur_;
+        for (int s = 0; s < scratch_used_; ++s) {
+            const int64_t e64 = scratch_[(size_t) s];
+            if (e64 < 0 || e64 >= n_expert_) continue;
+            const int32_t e = (int32_t) e64;
+            if (slot_stamp_[(size_t) e] == cur) continue;
+            slot_stamp_[(size_t) e] = cur;
+            slot_of_[(size_t) e] = s;
+        }
+        grp_counts_.clear();
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] != 3) continue;
+            const int32_t e = ids[i];
+            if (e < 0 || e >= n_expert_ || slot_stamp_[(size_t) e] != cur) {
+                err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
+                fplan_experts_.clear();
+                return false;
             }
-        ++groups;
+            int32_t g = grp_stamp_[(size_t) e] == cur ? grp_of_[(size_t) e] : -1;
+            if (g < 0) {
+                grp_stamp_[(size_t) e] = cur;
+                g = (int32_t) grp_counts_.size();
+                grp_of_[(size_t) e] = g;
+                grp_counts_.push_back(0);
+                m.ptr[g] = (unsigned long long) scratch_ptr_[(size_t) slot_of_[(size_t) e]];
+                fplan_experts_.push_back(e);
+            }
+            ++grp_counts_[(size_t) g];
+        }
+        groups = (int) grp_counts_.size();
+        int run = 0;
+        for (int g = 0; g < groups; ++g) {
+            m.start[g] = run;
+            run += grp_counts_[(size_t) g];
+        }
+        rows = run;
+        for (int g = 0; g < groups; ++g) grp_counts_[(size_t) g] = m.start[g];  // counts spent; reuse as cursors
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] != 3) continue;
+            const int32_t g = grp_of_[(size_t) ids[i]];
+            const int r = grp_counts_[(size_t) g]++;
+            m.dst[r] = r;
+            m.tok[r] = (int32_t) (i / armed_k_);
+            m.out_row[r] = (int32_t) i;
+        }
     }
     m.start[groups] = rows;
     m.count[0] = groups;

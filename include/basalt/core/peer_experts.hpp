@@ -314,6 +314,8 @@ private:
     std::vector<int32_t> grp_stamp_;
     std::vector<int32_t> grp_counts_;
     int32_t grp_cur_ = 0;
+    std::vector<int32_t> slot_of_;                    ///< plan_fetched() scratch: expert -> scratch slot
+    std::vector<int32_t> slot_stamp_;
     std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
     std::vector<std::vector<int>> stq_gu_types_;      ///< [layer][expert] per-expert STQ gate/up type (empty = uniform)
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
