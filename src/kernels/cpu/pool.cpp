@@ -639,9 +639,9 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
     // chunks and E-core stragglers do not stall the per-layer barrier.
-    // Q5_K and Q6_K also benefit from shorter tails on hybrid CPUs when both projections use the K-quant kernel.
+    // Q5_K and Q6_K also benefit from shorter tails on hybrid CPUs when both projections use the AVX2 K-quant kernel.
     const auto fine_kq = [](int type) { return type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; };
-    const bool hybrid_kq = topo_.is_hybrid && fine_kq(f.gu_type) && fine_kq(f.d_type);
+    const bool hybrid_kq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() && fine_kq(f.gu_type) && fine_kq(f.d_type);
     const int tpt = any_exl3 || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.

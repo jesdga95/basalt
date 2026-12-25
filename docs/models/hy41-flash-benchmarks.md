@@ -124,8 +124,8 @@ most closely, which did not show up as better acceptance here.
 
 On a Core Ultra 9 285K the shared CPU expert kernels use AVX-VNNI for a single Q6_K token.
 For multiple tokens on the same expert, CPUs with AVX-VNNI-INT8 can reuse centered weights
-across signed dot products. Hybrid CPUs split Q6_K batches into smaller pieces so faster cores
-can take more work. The pack and its activation format stay the same.
+across signed dot products. Hybrid CPUs with AVX2 and no AVX-512 split Q6_K batches into smaller
+pieces so faster cores can take more work. The pack and its activation format stay the same.
 
 In `kq_cpu_rows_test --bench` (one thread, 1,024 × 5,120 weights, median of five),
 two tokens took 158.2 µs at 27.19 GB/s with AVX-VNNI and 148.0 µs at 29.05 GB/s
@@ -154,8 +154,8 @@ In a separate greedy check with frozen placement, all 128 output IDs matched on 
 
 ### Q5_K CPU scheduling with DFly2.1
 
-Hybrid CPUs now split Q5_K batches as finely as Q6_K ones: 16 tasks per thread, where Q5_K had 8 on AVX2. In the
-Q6_K/Q5_K pack this covers the 24 Q5_K layers. The table compares `3cb5bd4e9` (A) with the same commit plus this change (B)
+The same CPUs split Q5_K batches as finely as Q6_K ones, 16 tasks per thread instead of 8. In the
+standard pack this covers the 24 Q5_K layers. The table compares 8 (A, `3cb5bd4e9`) with 16 (B, the same commit plus the split)
 on the PC above (Core Ultra 9 285K, RTX 5090 and RTX 5060 Ti) with the Q4_0 and Q8_0 drafter, 15 workers and 768 MiB
 reserved on each GPU. There were four runs per build in the order ABBABAAB, given as mean ± standard deviation in tok/s.
 
