@@ -1,5 +1,5 @@
-// src/kernels/cuda/window_gemm_f8.cu - the decode window products against FP8 E4M3 (window_gemm_sliced.cuh), BF16 and Q8
-// matrices (window_gemm.cuh).
+// src/kernels/cuda/window_gemm_f8.cu - the decode window products against FP8 E4M3 (window_gemm_sliced.cuh), BF16, Q8 and
+// MXFP8 matrices (window_gemm.cuh).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
 #include "window_gemm_sliced.cuh"
@@ -41,6 +41,27 @@ const Kernel& q8(int nt) {
     static const Kernel k1 = make_kernel<Q, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<Q, RS, 1, CH, ST, 2, MW>(),
                         k4 = make_kernel<Q, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<Q, RS, 1, CH, ST, 2, MW, 4>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
+const Kernel& mxfp8(int nt) {
+    constexpr int M = (int) Format::Mxfp8;
+    static const Kernel k1 = make_kernel<M, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<M, RS, 1, CH, ST, 2, MW>(),
+                        k4 = make_kernel<M, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<M, RS, 1, CH, ST, 2, MW, 4>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
+// 17 to 32 columns of a large MXFP8 matrix: a warp decodes its weights once for all of them
+const Kernel& mxfp8_mid(int nt) {
+    constexpr int M = (int) Format::Mxfp8;
+    static const Kernel k3 = make_kernel<M, RS, 1, CH, ST, 3, MW, 1>(), k4 = make_kernel<M, RS, 1, CH, ST, 4, MW, 1>();
+    return nt > 3 ? k4 : k3;
+}
+
+// the wide windows' MXFP8 instance (T >= 64): the planning kernel's rows and slices, the same sums in each column
+const Kernel& mxfp8_wide() {
+    constexpr int M = (int) Format::Mxfp8;
+    static const Kernel k = make_kernel<M, RS, 1, CH, ST, 4, 2, 2>();
+    return k;
 }
 
 }  // namespace basalt::kernels::wgemm::detail

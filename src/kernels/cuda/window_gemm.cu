@@ -276,6 +276,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
+    if (c.fmt == Format::Mxfp8) return detail::mxfp8(nt);
     return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4();
 }
 
@@ -308,7 +309,9 @@ Plan plan_for(const Call& c, int groups = 1) {
         return p;
     }
     const int64_t R = resident(*p.k);
-    const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
+    const int cb = c.fmt == Format::Q8 || c.fmt == Format::Mxfp8 ? p.k->ch
+                 : c.fmt == Format::Bf16                       ? 2 * p.k->ch
+                                                               : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
     if (groups > 1) {   // one group's slices: a row's sums do not depend on the rows beside it
         Plan one = plan_for(c);
@@ -394,6 +397,30 @@ __global__ void q8_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, 
     sc[1] = blk[1];
 }
 
+// one thread per (row, 32-value block): its bf16 scale (d << 7) to the scale plane, its 32 codes to the code plane; the
+// nonzero codes of a block whose d is outside 10..246 count as inexact; a block with d 255 (scale inf) counts all 32
+__global__ void mxfp8_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K, uint8_t* __restrict__ dst,
+                                    int32_t* __restrict__ inexact) {
+    const int64_t nb = K / 32, i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * nb) return;
+    const int64_t r = i / nb, j = i - r * nb;
+    const uint8_t* blk = src + (r * (K / 128) + j / 4) * 132;   // 4 exponent bytes, then 128 codes
+    const uint8_t d = blk[j % 4];
+    const uint8_t* codes = blk + 4 + (j % 4) * 32;
+    uint8_t* out = dst + r * K + j * 32;
+    for (int k = 0; k < 32; ++k) out[k] = codes[k];
+    uint8_t* sc = dst + rows * K + i * 2;
+    sc[0] = (uint8_t) (d << 7);
+    sc[1] = (uint8_t) (d >> 1);
+    if (d == 255) {   // scale inf: even zero codes give NaN
+        atomicAdd(inexact, 32);
+    } else if (d < 10 || d > 246) {
+        int32_t n = 0;
+        for (int k = 0; k < 32; ++k) n += (codes[k] & 0x7f) != 0;
+        if (n) atomicAdd(inexact, n);
+    }
+}
+
 }  // namespace
 
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
@@ -401,6 +428,14 @@ void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* 
     const int64_t n = rows * (K / 32);
     q8_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) blocks, rows, K, (uint8_t*) planes);
     check("window gemm: q8 planes");
+}
+
+void mxfp8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, int32_t* inexact, void* stream) {
+    if (K % 128 != 0) refuse("MXFP8 planes of K not a multiple of 128", Call{});
+    const int64_t n = rows * (K / 32);
+    mxfp8_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        (const uint8_t*) blocks, rows, K, (uint8_t*) planes, inexact);
+    check("window gemm: mxfp8 planes");
 }
 
 std::size_t act_bytes(int64_t K) { return (size_t) kRows * K * sizeof(uint16_t); }
@@ -452,6 +487,10 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
     tickets = p.ks > 1 ? (size_t) p.tiles : 0;
 }
 
+// MXFP8's wide instance pays only on the largest products (small ones are slower on it): a call takes it when its
+// matrices hold at least this many weights (sum of rows * K).
+constexpr int64_t kWideWork = int64_t{8} << 20;
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
     const int groups = (T + kRows - 1) / kRows;
@@ -482,7 +521,14 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
     const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt)
+    // MXFP8 windows of 64 rows or more with large weights take the wide instance; the plan (mxfp8(1)) sets the grid and slices
+    int64_t work = 0;
+    for (int i = 0; i < c.n; ++i) work += (int64_t) c.m[i].rows * c.K;
+    // 17 to 32 rows: one decode a warp wins from 1,024 rows of weights on
+    const bool mid = c.fmt == Format::Mxfp8 && (nt == 3 || nt == 4) && work >= 1024 * (int64_t) c.K;
+    const Kernel& k = !wide ? (c.fmt == Format::Mxfp8 && T >= 64 && work >= kWideWork ? detail::mxfp8_wide()
+                              : mid                                                    ? detail::mxfp8_mid(nt)
+                                                                                       : kernel_for(c, nt))
                       : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K)
                                                   : detail::nvfp4_wide(nt);
     const int64_t R = resident(k);   // (also its smem allowance)
@@ -499,7 +545,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     int64_t off = 0;
     for (int i = 0; i < c.n; ++i) {
         a.w[i] = c.m[i].w;
-        a.sp[i] = c.m[i].scales ? c.m[i].scales : c.m[i].w + c.m[i].rows * (c.fmt == Format::Q8 ? c.K : c.K / 2);
+        a.sp[i] = c.m[i].scales ? c.m[i].scales
+                                : c.m[i].w + c.m[i].rows * (c.fmt == Format::Q8 || c.fmt == Format::Mxfp8 ? c.K : c.K / 2);
         a.rows[i] = c.m[i].rows;
         a.scale[i] = c.m[i].scale;
         a.row_scales[i] = c.m[i].row_scales;
