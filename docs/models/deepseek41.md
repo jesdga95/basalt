@@ -200,12 +200,8 @@ and conversation without changing the output distribution; seeded and greedy run
 window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
-`--spec N` caps the verification window. The default is 8 rows, or 6 with `--suffix-draft 0` (the last accepted token
-and the whole block). `--spec 0` turns drafting off.
-
-Each stage keeps its 32 most routed experts by default. Use `--draft-experts 64` or `--draft-experts 96` to keep more.
-Both `--draft-experts 128` and `--draft-experts 0` keep all 128.
-
+`--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
+`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all).
 Keep `data/profiles/deepseek41-dspark-3x128.prof` beside the installation's other profiles. If this file is missing or
 empty, startup and `--gpu-plan` report the missing profile. If you request fewer than 128 experts and the ranking
 cannot be parsed, both warn and use all 128 experts per stage. This can take several GiB more VRAM. The startup
@@ -225,7 +221,7 @@ If the drafter declares its attention window, expert weight scale or SwiGLU limi
 The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
 all use IQ2_XXS within that stage. The [pack guide](../model-file/deepseek.md#deepseek-pack) explains how to attach a drafter.
 If the pack already has a drafter, the converter refuses the attachment before reading the new weights.
-To remove the drafter later, keep the [undo directory](../model-file.md#updating-a-pack) from that attachment.
+To remove the drafter later with `--roll-back`, keep the `--undo-dir` from that attachment.
 
 ### What it costs
 

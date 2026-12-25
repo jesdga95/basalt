@@ -14,7 +14,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
-import dflash2_attach  # noqa: E402
 import dmtp_attach as D  # noqa: E402
 from model_file import ModelFile, ModelWriter, undo_append  # noqa: E402
 
@@ -71,21 +70,18 @@ class DmtpAttachTest(unittest.TestCase):
         self.pack = self.t / "p.basalt"
         self.make_pack()
 
-    def make_pack(self, name="Qwen4-35B-A3B", *, dflash2=True):
+    def make_pack(self, name="Qwen4-35B-A3B"):
         if self.pack.exists():
             self.pack.unlink()
         w = ModelWriter(str(self.pack))
         w.add_bytes("dense", b"d" * 100)
-        meta = {
+        w.add_bytes("dflash2", b"f" * 64)
+        w.add_bytes("meta", json.dumps({
             "gguf_kv": {"general.architecture": "qwen4exp", "general.name": name,
                         "qwen4exp.embedding_length": HIDDEN,
                         "qwen4exp.block_count": N_LAYERS, "qwen4exp.vocab_size": VOCAB},
-            "sources": [],
-        }
-        if dflash2:
-            w.add_bytes("dflash2", b"f" * 64)
-            meta["dflash2"] = {"section": "dflash2"}
-        w.add_bytes("meta", json.dumps(meta).encode())
+            "dflash2": {"section": "dflash2"}, "sources": [],
+        }).encode())
         w.close()
 
     def tearDown(self):
@@ -286,48 +282,6 @@ class DmtpAttachTest(unittest.TestCase):
                 D.add_dmtp(self.args())
         undo_append(str(self.pack), str(self.t / "undo"))
         self.assertEqual(self.pack.read_bytes(), before)
-
-    def test_interleaved_dflash2_and_dmtp_refuse_stale_metadata(self):
-        def run(drafter, undo):
-            args = ["convert.py", "--into", str(self.pack), drafter, str(self.dir), "--undo-dir", str(undo)]
-            with mock.patch.object(sys, "argv", args), redirect_stdout(io.StringIO()):
-                convert.main()
-
-        def write_dflash(src, tensors, out):
-            out.write(b"synthetic dflash2 section")
-
-        for stale, winner in (("--dmtp", "--drafter"), ("--drafter", "--dmtp")):
-            with self.subTest(stale=stale):
-                self.make_pack(dflash2=False)
-                stale_undo = self.t / f"stale{stale}"
-                winner_undo = self.t / f"winner{winner}"
-                winner_bytes = None
-                df_record = {"section": "dflash2", "tensors": {}}
-                with mock.patch.object(dflash2_attach, "write_section", write_dflash), \
-                        mock.patch.object(dflash2_attach, "dflash2_record", return_value=df_record) as df, \
-                        mock.patch.object(D, "read_header", return_value=fake_header()) as dm:
-                    first = dm if stale == "--dmtp" else df
-
-                    def interleave(*args):
-                        nonlocal winner_bytes
-                        run(winner, winner_undo)
-                        winner_bytes = self.pack.read_bytes()
-                        return first.return_value
-
-                    first.side_effect = interleave
-                    with self.assertRaisesRegex(SystemExit, "pack metadata changed before append"):
-                        run(stale, stale_undo)
-                    self.assertFalse(stale_undo.exists())
-                    self.assertEqual(self.pack.read_bytes(), winner_bytes)
-                    first.side_effect = None
-                    run(stale, stale_undo)
-
-                current = ModelFile(str(self.pack))
-                meta = json.loads(current.read("meta"))
-                for section in ("dflash2", "dmtp"):
-                    self.assertEqual(meta[section]["section"], section)
-                    self.assertTrue(current.verify(section))
-                self.assertTrue(current.verify("meta"))
 
     def test_cli_routes_dmtp(self):
         with mock.patch.object(D, "read_header", return_value=fake_header()), redirect_stdout(io.StringIO()):

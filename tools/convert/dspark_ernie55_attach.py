@@ -27,6 +27,7 @@ No existing section moves or changes; `--roll-back` restores the pack bit for bi
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import multiprocessing
 import os
@@ -517,15 +518,19 @@ def attach_dspark(checkpoint_dir: str | pathlib.Path, pack_path: str | pathlib.P
         dspark_meta = plan.write_blob(tmp_blob, max(1, workers))
         meta["dspark"] = dspark_meta
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        committed = append_section(str(pack), SECTION, str(tmp_blob), new_meta, actual_undo,
-                                   expected_meta=m.sections["meta"][2])
+        append_section(str(pack), SECTION, str(tmp_blob), new_meta, actual_undo)
     finally:
         if tmp_blob.exists():
             tmp_blob.unlink()
-        try:
-            work_dir.rmdir()
-        except OSError:
-            pass
+        if not owned_undo and work_dir.exists():
+            try:
+                work_dir.rmdir()
+            except OSError:
+                pass
+
+    m2 = ModelFile(str(pack))
+    if not m2.verify(SECTION) or not m2.verify("meta"):
+        die(f"{pack}: verification failed after append; restore with --roll-back --undo-dir {actual_undo}")
     if owned_undo:
         if os.path.isdir(actual_undo):
             for fn in os.listdir(actual_undo):
@@ -533,7 +538,7 @@ def attach_dspark(checkpoint_dir: str | pathlib.Path, pack_path: str | pathlib.P
             os.rmdir(actual_undo)
         if work_dir.exists():
             work_dir.rmdir()
-    print(f"done: {pack} is {committed.total_bytes / (1 << 30):.3f} GiB, sections={committed.names()}", flush=True)
+    print(f"done: {pack} is {pack.stat().st_size / (1 << 30):.3f} GiB, sections={m2.names()}", flush=True)
     return dspark_meta
 
 
@@ -548,18 +553,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.roll_back:
         if not a.undo_dir:
             die("--roll-back requires --undo-dir")
-        try:
-            undo_append(a.into, a.undo_dir)
-        except (ValueError, OSError) as e:
-            die(str(e))
+        undo_append(a.into, a.undo_dir)
         print(f"rolled back: {a.into}", flush=True)
         return 0
     if not a.checkpoint:
         die("--checkpoint is required")
-    try:
-        attach_dspark(a.checkpoint, a.into, undo_dir=a.undo_dir, workers=a.workers)
-    except (ValueError, OSError) as e:
-        die(str(e))
+    attach_dspark(a.checkpoint, a.into, undo_dir=a.undo_dir, workers=a.workers)
     return 0
 
 

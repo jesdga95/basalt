@@ -151,9 +151,9 @@ def graft(mtp: Path, config: Path, pack: Path, undo_dir: Path) -> None:
         die(f"{mtp}: lacks {len(missing)} drafter tensors: " + ", ".join(missing[:8]))
 
     entries: dict[str, dict] = {}
+    digests: dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="basalt_dspark_graft_", dir=str(pack.parent)) as tmp:
         section = Path(tmp) / "dspark.section"
-        digest = hashlib.sha256()
         with section.open("wb") as out:
             for name, form, key, shape, trim in tensors:
                 info = head[key]
@@ -172,16 +172,13 @@ def graft(mtp: Path, config: Path, pack: Path, undo_dir: Path) -> None:
                 else:
                     data = x.astype("<u2", copy=False).tobytes()
                 pos = out.tell()
-                padding = b"\0" * ((-pos) % ALIGN)
-                out.write(padding)
+                out.write(b"\0" * ((-pos) % ALIGN))
                 off = out.tell()
                 out.write(data)
-                digest.update(padding)
-                digest.update(data)
                 entries[name] = {"type": form, "type_id": TYPE_IDS[form],
                                  "shape": [got[1], n_vocab] if trim else list(reversed(got)),
                                  "bytes": len(data), "offset": off, "section": SECTION}
-            section_size = out.tell()
+                digests[name] = hashlib.sha256(data).hexdigest()
         meta["tensors"].update(entries)
         kv.update(dspark_kv(mc))
         meta["dspark"] = {"source": mtp.name, "form": "BF16 as stored, F32 where the engine reads F32",
@@ -193,13 +190,20 @@ def graft(mtp: Path, config: Path, pack: Path, undo_dir: Path) -> None:
             meta.setdefault("sources", []).append(source_record(mtp))
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         try:
-            committed = append_section(str(pack), SECTION, str(section), new_meta, str(undo_dir),
-                                       expected_source=(section_size, digest.digest()),
-                                       expected_meta=m.sections["meta"][2])
-        except (ValueError, OSError) as e:
+            append_section(str(pack), SECTION, str(section), new_meta, str(undo_dir))
+        except (ValueError, OSError, FileExistsError) as e:
             die(str(e))
+
+    m = ModelFile(str(pack))
+    if not m.verify(SECTION) or not m.verify("meta"):
+        die(f"{pack}: the new section does not read back as written; --roll-back puts the file back")
+    blob = m.read(SECTION)
+    for name, entry in entries.items():
+        got = blob[entry["offset"]:entry["offset"] + entry["bytes"]]
+        if hashlib.sha256(got).hexdigest() != digests[name]:
+            die(f"{pack}: {name} reads back differently; --roll-back puts the file back")
     print(f"done: {pack} carries {len(entries)} dspark tensors in {SECTION}, "
-          f"{committed.total_bytes / (1 << 30):.2f} GiB")
+          f"{pack.stat().st_size / (1 << 30):.2f} GiB")
 
 
 def main() -> None:
@@ -218,10 +222,10 @@ def main() -> None:
         if not pack.is_file() or not undo.is_dir():
             ap.error("--roll-back needs the pack and its undo directory")
         try:
-            restored_bytes = undo_append(str(pack), str(undo))
+            undo_append(str(pack), str(undo))
         except (ValueError, OSError) as e:
             die(str(e))
-        print(f"done: {pack} is back to {restored_bytes} bytes")
+        print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
     if not a.mtp or not a.config:
         ap.error("--mtp and --config are required without --roll-back")

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 import re
 import struct
 import sys
@@ -17,7 +19,7 @@ import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 from arch import deepseek41  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_append  # noqa: E402
-from convert_job import Job, attachment_target, checked_source, die, source_record  # noqa: E402
+from convert_job import Job, die, source_record  # noqa: E402
 
 
 def add_dense_i8(a) -> None:
@@ -49,12 +51,14 @@ def add_dense_i8(a) -> None:
             die(f"the int8 copy is {sec.stat().st_size} bytes, its plan {di8.total}")
         meta["dense_i8"] = di8.record(False)
         try:
-            new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            committed = append_section(str(pack), di8.SECTION, str(sec), new_meta, a.undo_dir,
-                                       expected_meta=m.sections["meta"][2])
-        except (ValueError, OSError) as e:
+            append_section(str(pack), di8.SECTION, str(sec),
+                           json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+        except (ValueError, FileExistsError) as e:
             die(str(e))
-    print(f"done: {pack} is {committed.total_bytes} bytes, {len(committed.names())} sections")
+    m = ModelFile(str(pack))
+    if not m.verify(di8.SECTION) or not m.verify("meta"):
+        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
 
 
 def splice_dense_i8(a) -> None:
@@ -588,16 +592,25 @@ def splice_one_copy(a) -> None:
 
 def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[dict, bytes | None]:
     """Bind the source record and the digest used at write time to the drafter we inspected."""
-    def inspect(f):
-        deepseek41.check_dspark(path, target_kv, stream=f)
-        return source_record(path, stream=f)
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     if not path.is_file():
         raise S.ConvertError(f"missing input: {path}")
     try:
-        return checked_source(path, "DSpark", inspect, dry=dry)
-    except (OSError, ValueError) as e:
-        raise S.ConvertError(str(e)) from e
+        with path.open("rb") as f:
+            before = stamp(os.fstat(f.fileno()))
+            deepseek41.check_dspark(path, target_kv, stream=f)
+            record = source_record(path, stream=f)
+            digest = None
+            if not dry:
+                f.seek(0)
+                digest = hashlib.file_digest(f, "sha256").digest()
+            if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
+                raise S.ConvertError(f"{path}: DSpark input changed during preflight")
+    except OSError as e:
+        raise S.ConvertError(f"{path}: {e}") from e
+    return record, digest
 
 
 def dspark_record(size: int) -> dict:
@@ -607,18 +620,24 @@ def dspark_record(size: int) -> dict:
 def add_dspark(a) -> None:
     """--dspark with --into: the drafter joins a pack that exists, whose other sections stay where and as they are."""
     pack = Path(a.into)
+    if not pack.is_file():
+        die(f"missing input: {pack}")
     if a.roll_back:
-        if not pack.is_file():
-            die(f"missing input: {pack}")
         try:
-            restored_bytes = undo_append(str(pack), a.undo_dir)
+            undo_append(str(pack), a.undo_dir)
         except (ValueError, OSError) as e:
             die(str(e))
-        print(f"done: {pack} is back to {restored_bytes} bytes")
+        print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
     dspark = Path(a.dspark)
-    m, meta = attachment_target(pack)
     try:
+        m = ModelFile(str(pack), one_file=True)
+        raw = m.read("meta")
+        if hashlib.sha256(raw).digest() != m.sections["meta"][2]:
+            raise ValueError("section meta does not match its SHA-256")
+        meta = json.loads(raw)
+        if not isinstance(meta, dict):
+            raise ValueError("invalid pack metadata")
         if "dspark/gguf" in m.sections:
             raise ValueError("pack already has a dspark/gguf section")
         if meta.get("arch") != "deepseek41":
@@ -631,8 +650,11 @@ def add_dspark(a) -> None:
             sources.append(draft)
         meta["dspark"] = dspark_record(draft["size"])
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        committed = append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
-                                   expected_source=(draft["size"], digest), expected_meta=m.sections["meta"][2])
+        append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
+                       expected_source=(draft["size"], digest), expected_meta=m.sections["meta"][2])
     except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
-    print(f"done: {pack} is {committed.total_bytes} bytes, {len(committed.names())} sections")
+    m = ModelFile(str(pack))
+    if not m.verify("dspark/gguf") or not m.verify("meta"):
+        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")

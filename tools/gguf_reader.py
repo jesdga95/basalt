@@ -12,7 +12,6 @@ from contextlib import nullcontext
 from typing import Any, BinaryIO
 
 GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
-MAX_METADATA_ARRAY = 1 << 24  # match the C++ GGUF reader
 
 # ggml_type values; 42 = Q2_0, the routed-expert encoding, absent from gguf-py; 43 = llama.cpp's F8_E4M3 (one E4M3 code per value, no
 # scale: the Hy4 Engram table), named F8_E4M3_RAW here because 44 = F8_E4M3 (one E4M3 code per value,
@@ -91,6 +90,8 @@ class _GGUFSection:
 
 
 class GGUFFile:
+    max_metadata_array: int | None = None
+
     def __init__(self, path: pathlib.Path, *, stream: BinaryIO | None = None, section: tuple[int, int] | None = None):
         """Read the header from a path or stream, optionally restricted to an (offset, size) section."""
         self.path = pathlib.Path(path)
@@ -100,7 +101,7 @@ class GGUFFile:
         self.version = 0
         self.alignment = 32
         with (self.path.open("rb") if stream is None else nullcontext(stream)) as fh:
-            if section is None:
+            if stream is not None and section is None:
                 fh.seek(0)
             self._parse(fh if section is None else _GGUFSection(fh, *section))
         self.data_start = self._data_start
@@ -144,7 +145,7 @@ class GGUFFile:
         if name == "array":
             (et,) = struct.unpack("<I", fh.read(4))
             (count,) = struct.unpack("<Q", fh.read(8))
-            if count > MAX_METADATA_ARRAY:
+            if self.max_metadata_array is not None and count > self.max_metadata_array:
                 raise ValueError(f"{self.path.name}: implausible array length {count}")
             ename, esize = GGUF_META[et]
             if ename == "string":

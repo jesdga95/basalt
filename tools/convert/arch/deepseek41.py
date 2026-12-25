@@ -235,6 +235,8 @@ def check_dspark(path: Path, target_kv: dict | None = None, *, stream: BinaryIO 
     from model_sections import ConvertError
 
     class DSparkGGUF(GGUFFile):
+        max_metadata_array = 1 << 24  # Match the runtime GGUF reader.
+
         def _parse(self, fh):
             # A duplicate key would otherwise select a different value in the runtime reader.
             self.metadata = _UniqueMetadata()

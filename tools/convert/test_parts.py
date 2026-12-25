@@ -214,98 +214,6 @@ class Parts(unittest.TestCase):
         for a, b in zip(copy, files):
             self.assertEqual(Path(a).read_bytes(), Path(b).read_bytes())
 
-    def test_in_place_excludes_append_and_undo_during_snapshot_and_copy(self):
-        pack = str(self.one)
-        layer = self.dir / "draft.raw"
-        layer.write_bytes(b"draft")
-        undo = str(self.dir / "undo")
-        M.append_section(pack, "draft", str(layer), self.secs["meta"], undo)
-        M.undo_append(pack, undo)
-        original = self.one.read_bytes()
-        competing_undo = self.dir / "competing-undo"
-        read_at = M._read_at
-        attempted = []
-
-        def compete(f, offset, size):
-            phase = "copy" if self.one.with_suffix(".split").exists() else "snapshot"
-            if phase not in attempted:
-                attempted.append(phase)
-                with self.assertRaises(BlockingIOError):
-                    M.append_section(pack, "draft", str(layer), b"{}", str(competing_undo))
-                with self.assertRaises(BlockingIOError):
-                    M.undo_append(pack, undo)
-                self.assertFalse(competing_undo.exists())
-                self.assertEqual(self.one.read_bytes(), original)
-                self.assertEqual(M.verify_all(pack), [])
-            return read_at(f, offset, size)
-
-        with mock.patch.object(M, "_read_at", side_effect=compete):
-            files = M.split_in_place(pack, LIMIT)
-        self.assertEqual(attempted, ["snapshot", "copy"])
-        self.check_sections(files[0])
-
-    def test_append_and_undo_exclude_in_place_split(self):
-        pack = str(self.one)
-        layer = self.dir / "draft.raw"
-        layer.write_bytes(b"draft")
-        undo = str(self.dir / "undo")
-        original = self.one.read_bytes()
-        sync = M._sync
-        attempted = []
-
-        def compete(f):
-            if f.name == pack and not attempted:
-                attempted.append(True)
-                with self.assertRaises(BlockingIOError):
-                    M.split_in_place(pack, LIMIT)
-                self.assertEqual(set(self.one.parent.iterdir()), {self.one})
-            sync(f)
-
-        with mock.patch.object(M, "_sync", side_effect=compete):
-            M.append_section(pack, "draft", str(layer), self.secs["meta"], undo)
-            self.assertTrue(attempted)
-            self.assertEqual(M.verify_all(pack), [])
-            attempted.clear()
-            M.undo_append(pack, undo)
-            self.assertTrue(attempted)
-        self.assertEqual(self.one.read_bytes(), original)
-        self.assertEqual(M.verify_all(pack), [])
-
-    def test_in_place_resume_after_final_header_or_rename(self):
-        pack = str(self.one)
-        journal = self.one.with_suffix(".split")
-        first = self.one.with_name("T-01.basalt")
-        sync_dir = M._sync_dir
-
-        def interrupt_after_rename(folder):
-            if first.exists():
-                raise OSError("interrupted after rename")
-            sync_dir(folder)
-
-        with mock.patch.object(M.os, "rename", side_effect=OSError("interrupted before rename")):
-            with self.assertRaisesRegex(OSError, "before rename"):
-                M.split_in_place(pack, LIMIT)
-        self.assertTrue(self.one.exists())
-        self.assertTrue(journal.exists())
-        with mock.patch.object(M, "_sync_dir", side_effect=interrupt_after_rename):
-            with self.assertRaisesRegex(OSError, "after rename"):
-                M.split_in_place(pack, LIMIT)
-        self.assertFalse(self.one.exists())
-        self.assertTrue(journal.exists())
-        original_journal = journal.read_text()
-        other = self.dir / "other.basalt"
-        write_pack(other, sections(seed=1))
-        stale = json.loads(original_journal)
-        stale["header"] = M._read_head(str(other)).hex()
-        journal.write_text(json.dumps(stale))
-        with self.assertRaisesRegex(ValueError, "belongs to another split"):
-            M.split_in_place(pack, LIMIT)
-        self.assertEqual(json.loads(journal.read_text()), stale)
-        journal.write_text(original_journal)
-        files = M.split_in_place(pack, LIMIT)
-        self.assertFalse(journal.exists())
-        self.check_sections(files[0])
-
     def test_in_place_refuses_to_move_part_one_sections(self):
         mine = self.dir / "appended.basalt"
         meta = json.dumps({"padding": "x" * (6 * MIB)}).encode()
@@ -335,23 +243,10 @@ class Parts(unittest.TestCase):
         mine = self.dir / "w" / "T.basalt"
         mine.parent.mkdir()
         mine.write_bytes(self.one.read_bytes())
-        layer = self.dir / "draft.raw"
-        layer.write_bytes(b"draft")
-        undo = str(self.dir / "undo")
-        M.append_section(str(mine), "draft", str(layer), self.secs["meta"], undo)
-        M.undo_append(str(mine), undo)
         with mock.patch.object(M, "_chunk_read_back", lambda *a: b"x"):
             with self.assertRaisesRegex(IOError, "is not shortened"):
                 M.split_in_place(str(mine), LIMIT)
-        competing_undo = self.dir / "competing-undo"
-        with self.assertRaisesRegex(ValueError, "resume the in-place split"):
-            M.append_section(str(mine), "draft", str(layer), b"{}", str(competing_undo))
-        with self.assertRaisesRegex(ValueError, "resume the in-place split"):
-            M.undo_append(str(mine), undo)
-        self.assertFalse(competing_undo.exists())
-        self.assertEqual(mine.read_bytes(), self.one.read_bytes())
-        self.assertEqual(M.verify_all(str(mine)), [])
-        self.check_sections(M.split_in_place(str(mine), LIMIT)[0])
+        self.assertEqual(mine.stat().st_size, self.one.stat().st_size)
 
     def test_round_trip_is_byte_identical(self):
         files = self.cut()

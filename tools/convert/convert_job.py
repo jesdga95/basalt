@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import struct
 import sys
 import time
-from contextlib import nullcontext
 from pathlib import Path
 from typing import BinaryIO
 
@@ -16,7 +14,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, split_journal  # noqa: E402
+from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
 
 
 FINGERPRINT_BYTES = 64 << 20
@@ -25,29 +23,6 @@ MTP_LAYER_SECTIONS = ("mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/expert
 
 def die(msg: str):
     raise SystemExit(f"convert: {msg}")
-
-
-def attachment_target(pack: Path) -> tuple[ModelFile, dict]:
-    """Verify the single-file pack's metadata before staging a drafter. The writer rechecks it under lock."""
-    journal = Path(split_journal(str(pack)))
-    hint = (f"{pack}: finish the active split or rerun tools/resplit.py with --in-place "
-            "and the original arguments to resume it")
-    if journal.exists():
-        die(hint)
-    if not pack.is_file():
-        die(f"missing input: {pack}")
-    try:
-        model = ModelFile(str(pack), one_file=True)
-        raw = model.read("meta")
-        if hashlib.sha256(raw).digest() != model.sections["meta"][2]:
-            raise ValueError("section meta does not match its SHA-256")
-        meta = json.loads(raw)
-        if not isinstance(meta, dict):
-            die(f"{pack}: invalid pack metadata")
-        return model, meta
-    except (ValueError, KeyError, OSError, struct.error) as e:
-        # A splitter may have started moving sections since the journal check.
-        die(hint if journal.exists() else f"cannot read {pack}: {e}")
 
 
 # ------------------------------------------------------------------ helpers
@@ -62,32 +37,19 @@ def _fingerprint(stream: BinaryIO, size: int) -> str:
 
 
 def fingerprint(path: Path) -> str:
-    """SHA-256 over the first and last 64 MiB and the size."""
+    """sha256 over the first and last 64 MiB and the size: fast, and enough to tell two files apart."""
+    size = path.stat().st_size
     with path.open("rb") as f:
-        return _fingerprint(f, os.fstat(f.fileno()).st_size)
+        return _fingerprint(f, size)
 
 
 def source_record(path: Path, *, stream: BinaryIO | None = None) -> dict:
-    with (path.open("rb") if stream is None else nullcontext(stream)) as f:
-        size = os.fstat(f.fileno()).st_size
-        return {"path": path.name, "size": size, "fingerprint_sha256_first_last_64mib_and_size": _fingerprint(f, size)}
-
-
-def checked_source(path: Path, label: str, inspect, *, dry: bool = False) -> tuple[dict, bytes | None]:
-    """Read metadata and the copy digest from the same open file. Dry runs only need the metadata."""
-    def stamp(info):
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-    with path.open("rb") as f:
-        before = stamp(os.fstat(f.fileno()))
-        record = inspect(f)
-        digest = None
-        if not dry:
-            f.seek(0)
-            digest = hashlib.file_digest(f, "sha256").digest()
-        if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
-            raise ValueError(f"{path}: {label} input changed during preflight")
-    return record, digest
+    if stream is None:
+        size, digest = path.stat().st_size, fingerprint(path)
+    else:
+        size = os.fstat(stream.fileno()).st_size
+        digest = _fingerprint(stream, size)
+    return {"path": path.name, "size": size, "fingerprint_sha256_first_last_64mib_and_size": digest}
 
 
 # ------------------------------------------------------------------ the conversion

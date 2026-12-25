@@ -210,14 +210,16 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
 
 def add_dflash2(a, source_record=None) -> None:
     """--drafter with --into: the drafter joins a qwen4exp pack that exists, whose other sections stay where and as they are."""
-    from convert_job import attachment_target
-    from model_file import append_section
+    from model_file import ModelFile, append_section
     pack = Path(a.into)
-    m, meta = attachment_target(pack)
+    if not pack.is_file():
+        die(f"missing input: {pack}")
     d = Path(a.drafter)
     src, cfg_path = d / "model.safetensors", d / "config.json"
     if not src.is_file() or not cfg_path.is_file():
         die(f"{d}: expected model.safetensors and config.json")
+    m = ModelFile(str(pack))
+    meta = json.loads(m.read("meta"))
     kv = meta.get("gguf_kv") or {}
     if kv.get("general.architecture") != "qwen4exp":
         die(f"{pack} is no qwen4exp pack")
@@ -234,9 +236,10 @@ def add_dflash2(a, source_record=None) -> None:
         tmp.close()
         meta["dflash2"] = rec
         try:
-            new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            committed = append_section(str(pack), SECTION, tmp.name, new_meta, a.undo_dir,
-                                       expected_meta=m.sections["meta"][2])
-        except (ValueError, OSError) as e:
+            append_section(str(pack), SECTION, tmp.name, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+        except (ValueError, FileExistsError) as e:
             die(str(e))
-    print(f"done: {pack} is {committed.total_bytes} bytes, {len(committed.names())} sections")
+    m = ModelFile(str(pack))
+    if not m.verify(SECTION) or not m.verify("meta"):
+        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")

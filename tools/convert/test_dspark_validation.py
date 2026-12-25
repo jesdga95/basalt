@@ -1,6 +1,5 @@
 """DSpark GGUF header, projection, target compatibility and source checks."""
 import hashlib
-import io
 import struct
 import sys
 import tempfile
@@ -319,21 +318,17 @@ class DSparkValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ConvertError, "duplicate GGUF metadata key dflash.block_count"):
             check_dspark(self.draft)
 
-    def test_gguf_metadata_array_length_boundary(self):
+    def test_dspark_metadata_array_length_boundary(self):
         key = b"test.array"
         prefix = struct.pack("<4sIQQQ", b"GGUF", 3, 0, 1, len(key)) + key + struct.pack("<II", 9, 0)
         limit = 1 << 24
 
-        class ArrayHeader(io.BytesIO):
-            def read(self, size=-1):
-                if self.tell() == len(prefix) + 8:
-                    raise EOFError("reading array payload")
-                return super().read(size)
-
-        with self.assertRaisesRegex(EOFError, "reading array payload"):
-            GGUFFile(self.draft, stream=ArrayHeader(prefix + struct.pack("<Q", limit)))
-        with self.assertRaisesRegex(ValueError, "implausible array length"):
-            GGUFFile(self.draft, stream=ArrayHeader(prefix + struct.pack("<Q", limit + 1)))
+        self.draft.write_bytes(prefix + struct.pack("<Q", limit))
+        with self.assertRaisesRegex(ConvertError, "truncated GGUF header in section"):
+            check_dspark(self.draft)
+        self.draft.write_bytes(prefix + struct.pack("<Q", limit + 1))
+        with self.assertRaisesRegex(ConvertError, "implausible array length"):
+            check_dspark(self.draft)
 
 
 if __name__ == "__main__":

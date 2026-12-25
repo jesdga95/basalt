@@ -13,14 +13,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
-import convert_job  # noqa: E402
 import convert_splice  # noqa: E402
 import model_file  # noqa: E402
 import verify_pack  # noqa: E402
 from arch import deepseek41  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
-from model_sections import ConvertError  # noqa: E402
 from test_dspark_validation import TOKENS, write_fixture_header  # noqa: E402
 
 N_EXPERT, N_LAYERS, ROWS = 4, 2, 5
@@ -303,7 +301,7 @@ class DeepSeek41Test(unittest.TestCase):
         draft = self.drafter()
         before = set(self.t.iterdir())
         stdout = io.StringIO()
-        with (patch.object(convert_job.hashlib, "file_digest", side_effect=AssertionError("unexpected full digest")),
+        with (patch.object(convert_splice.hashlib, "file_digest", side_effect=AssertionError("unexpected full digest")),
               patch.object(convert.S, "stage_pack", side_effect=AssertionError("unexpected staging")),
               contextlib.redirect_stdout(stdout)):
             self._convert_with_tiny_dspark(self.args(dspark=str(draft), dry_run=True))
@@ -387,23 +385,6 @@ class DeepSeek41Test(unittest.TestCase):
             preflight.assert_not_called()
         self.assertFalse((self.t / "undo").exists())
 
-    def test_adding_reports_a_split_started_after_checking_the_journal(self):
-        convert.convert(self.args())
-        pack = self.t / "out.basalt"
-        journal = Path(model_file.split_journal(str(pack)))
-
-        def open_during_split(path, *, one_file):
-            self.assertFalse(journal.exists())
-            journal.touch()
-            with pack.open("r+b") as f:
-                f.truncate(SECTION_ALIGN)
-            return ModelFile(path, one_file=one_file)
-
-        with patch.object(convert_job, "ModelFile", side_effect=open_during_split):
-            with self.assertRaisesRegex(SystemExit, "finish the active split"):
-                convert.add_dspark(self.into_args(dspark=str(self.t / "draft.gguf")))
-        self.assertFalse((self.t / "undo").exists())
-
     def test_append_detects_changed_drafter_before_committing(self):
         draft = self.drafter()
         pack = self.t / "out.basalt"
@@ -447,34 +428,6 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(pack.read_bytes(), expected)
         self.assertFalse((self.t / "undo").exists())
 
-    def test_append_reports_its_own_commit_if_another_drafter_takes_its_place(self):
-        draft = self.drafter()
-        pack = self.t / "out.basalt"
-        convert.convert(self.args())
-        replacement = self.t / "replacement.gguf"
-        replacement.write_bytes(draft.read_bytes() + b"\0" * SECTION_ALIGN)
-        original_meta = json.loads(ModelFile(str(pack)).read("meta"))
-        output = io.StringIO()
-        attached_bytes = None
-
-        def append_then_replace(path, name, src, meta, undo, **kwargs):
-            nonlocal attached_bytes
-            committed = model_file.append_section(path, name, src, meta, undo, **kwargs)
-            attached_bytes = pack.stat().st_size
-            model_file.undo_append(path, undo)
-            original_meta["dspark"] = convert_splice.dspark_record(replacement.stat().st_size)
-            model_file.append_section(path, name, str(replacement), json.dumps(original_meta).encode(),
-                                      str(self.t / "other-undo"))
-            return committed
-
-        with self._tiny_dspark_preflight(), patch.object(convert_splice, "append_section", append_then_replace), \
-                contextlib.redirect_stdout(output):
-            convert_splice.add_dspark(self.into_args(dspark=str(draft)))
-        current = ModelFile(str(pack))
-        self.assertEqual(current.read("dspark/gguf"), replacement.read_bytes())
-        self.assertNotEqual(attached_bytes, current.total_bytes)
-        self.assertIn(f"is {attached_bytes} bytes, {len(current.names())} sections", output.getvalue())
-
     def test_append_handles_missing_and_duplicate_source_records(self):
         draft = self.drafter()
         record = convert_splice.source_record(draft)
@@ -496,25 +449,6 @@ class DeepSeek41Test(unittest.TestCase):
                         continue
                     convert_splice.add_dspark(options)
                 self.assertEqual(json.loads(ModelFile(str(path)).read("meta"))["sources"], [record])
-
-    def test_error_zeroing_the_old_meta_restores_the_original_pack(self):
-        draft = self.drafter()
-        pack = self.t / "out.basalt"
-        convert.convert(self.args())
-        before = pack.read_bytes()
-        old_meta = ModelFile(str(pack)).section("meta")
-        write_zeros = model_file._write_zeros
-
-        def fail_zeroing(f, n):
-            if (f.tell(), n) == old_meta:
-                f.write(b"\0")
-                raise OSError("old metadata write failed")
-            write_zeros(f, n)
-
-        with self._tiny_dspark_preflight(), patch.object(model_file, "_write_zeros", fail_zeroing):
-            with self.assertRaisesRegex(SystemExit, "old metadata write failed"):
-                convert_splice.add_dspark(self.into_args(dspark=str(draft)))
-        self.assertEqual(pack.read_bytes(), before)
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):
@@ -675,6 +609,7 @@ class DenseTypeValidationTest(unittest.TestCase):
         self.arch.check_tensors(tensors)
 
     def test_mismatched_native_tensors_raise(self):
+        from model_sections import ConvertError
         for name, tid, tname, want in (
             ("blk.0.hc_attn_fn.weight", 8, "Q8_0", "F32 (type 0)"),
             ("blk.1.hc_ffn_base.weight", 30, "BF16", "F32 (type 0)"),

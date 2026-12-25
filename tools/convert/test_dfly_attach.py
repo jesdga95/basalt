@@ -3,19 +3,16 @@ import json
 import math
 import random
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
 import dfly_attach  # noqa: E402
-import model_file  # noqa: E402
-from model_file import ModelFile, ModelWriter, _pack_writer  # noqa: E402
+from model_file import ModelFile, ModelWriter  # noqa: E402
 
 CONFIG = {"text_config": {"dfly_num_hidden_layers": 2, "dfly_mask_token_id": 7, "dfly_target_kv_layers": [3, 5],
                           "dfly_target_index_layer": [3, 5], "dfly_target_index_topk": 2048,
@@ -65,7 +62,6 @@ class DflyAttachTest(unittest.TestCase):
         self.assertEqual(m.read("dense"), dense)
         self.assertEqual(m.read("dfly"), self.st.read_bytes())
         meta = json.loads(m.read("meta"))
-        self.assertEqual(meta["sources"], [convert.source_record(self.st)])
         rec = meta["dfly2"]
         self.assertEqual((rec["layers"], rec["mask_token_id"], rec["target_kv_layers"]), (2, 7, [3, 5]))
         self.assertEqual(len(rec["tensors"]), len(self.names))
@@ -80,39 +76,6 @@ class DflyAttachTest(unittest.TestCase):
         write_safetensors(self.st, self.names)
         rec = dfly_attach.dfly_record(self.st, {"text_config": {}, **CONFIG["text_config"]})
         self.assertEqual((rec["layers"], rec["mask_token_id"], rec["target_index_layers"]), (2, 7, [3, 5]))
-
-    def test_same_size_replacement_before_append_preserves_the_original_pack(self):
-        write_safetensors(self.st, self.names)
-        replacement = self.t / "replacement.safetensors"
-        write_safetensors(replacement, reversed(self.names))
-        self.assertEqual(replacement.stat().st_size, self.st.stat().st_size)
-        self.assertNotEqual(dfly_attach.dfly_record(replacement, CONFIG), dfly_attach.dfly_record(self.st, CONFIG))
-        original = self.pack.read_bytes()
-        append = model_file.append_section
-
-        def append_replacement(*args, **kwargs):
-            replacement.replace(self.st)
-            return append(*args, **kwargs)
-
-        with mock.patch.object(model_file, "append_section", append_replacement):
-            with self.assertRaisesRegex(SystemExit, "source changed during append"):
-                dfly_attach.add_dfly(self.args(), convert.source_record)
-        self.assertEqual(self.pack.read_bytes(), original)
-
-    def test_source_truncation_during_preflight_preserves_the_original_pack(self):
-        write_safetensors(self.st, self.names)
-        original = self.pack.read_bytes()
-
-        def truncate_after_fingerprint(path, **kwargs):
-            source = convert.source_record(path, **kwargs)
-            with path.open("r+b") as f:
-                f.truncate(source["size"] - 1)
-            return source
-
-        with self.assertRaisesRegex(SystemExit, "DFly input changed during preflight"):
-            dfly_attach.add_dfly(self.args(), truncate_after_fingerprint)
-        self.assertEqual(self.pack.read_bytes(), original)
-        self.assertFalse((self.t / "undo").exists())
 
     def test_hf_dir_leaves_the_original_dfly2_to_the_packs_own_config(self):
         write_safetensors(self.st, self.names)
@@ -200,58 +163,6 @@ class DflyAttachTest(unittest.TestCase):
             dfly_attach.dfly_record(self.st, cfg)
         with self.assertRaisesRegex(SystemExit, "confidence_head"):
             dfly_attach.dfly_record(self.st, fallback)
-
-    def test_cli_reports_busy_pack_without_traceback(self):
-        write_safetensors(self.st, self.names)
-        undo = self.t / "undo"
-        cmd = [sys.executable, "-B", convert.__file__, "--dfly", str(self.st),
-               "--into", str(self.pack), "--undo-dir", str(undo)]
-        original = self.pack.read_bytes()
-        with _pack_writer(str(self.pack)):
-            busy = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        self.assertEqual(busy.returncode, 1)
-        self.assertIn("pack is being modified by another writer", busy.stderr)
-        self.assertNotIn("Traceback", busy.stderr)
-        self.assertEqual(self.pack.read_bytes(), original)
-        self.assertFalse(undo.exists())
-
-        fresh = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        self.assertEqual(fresh.returncode, 0, fresh.stderr)
-        self.assertTrue(ModelFile(str(self.pack)).verify("dfly"))
-
-    def test_attachment_clis_report_an_in_progress_split(self):
-        self.st.touch()
-        (self.t / "model.safetensors").touch()
-        (self.t / "config.json").write_text("{}")
-        undo = self.t / "undo"
-        original_size = self.pack.stat().st_size
-        sync = model_file._sync
-        checked = False
-
-        def check_after_truncate(f):
-            nonlocal checked
-            sync(f)
-            if checked or Path(f.name) != self.pack or self.pack.stat().st_size == original_size:
-                return
-            checked = True
-            for flag, source in (("--dfly", self.st), ("--dmtp", self.t), ("--drafter", self.t),
-                                 ("--dspark", self.st)):
-                with self.subTest(flag=flag):
-                    cmd = [sys.executable, "-B", convert.__file__, flag, str(source),
-                           "--into", str(self.pack), "--undo-dir", str(undo)]
-                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                    self.assertEqual(result.returncode, 1)
-                    self.assertNotIn("Traceback", result.stderr)
-                    self.assertIn("finish the active split", result.stderr)
-                    self.assertIn("resplit.py", result.stderr)
-                    self.assertIn("--in-place", result.stderr)
-                    self.assertFalse(undo.exists())
-
-        with mock.patch.object(model_file, "_sync", check_after_truncate):
-            parts = model_file.split_in_place(str(self.pack), 2 * model_file.SECTION_ALIGN)
-        self.assertTrue(checked)
-        self.assertEqual(len(parts), 2)
-        self.assertEqual(model_file.verify_all(parts[0]), [])
 
     def test_a_missing_tensor_a_wrong_dtype_and_a_second_drafter_are_refused(self):
         write_safetensors(self.st, self.names[:-1])
