@@ -100,9 +100,11 @@ A resumed image admission can yield again if the first turn went to the image en
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
 can pass through the server's stream parser too. A parked partition belongs to the exact
 prompt; a changed suffix can reuse its valid prefix but does not inherit the partition. The extra turn runs at most
-sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is
-best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
-existing prompt scheduling.
+sixty-four batch rounds and applies leading active-slot stops; a slot preempted for KV room does not hold it. Before a read that
+yields inside a chunk (single-GPU Inkling) the turn gives pending control commands their place. A read can also park at a
+chunk's end (BYIELD), on any adapter with a chunk grid, more than one slot and the prompt cache on. On a model without
+cooperative reads such a read gets the turn on the terms of a fresh read (slots running, a model that reads between rounds,
+at least `prefill_between_min_rows` or a window of rows left), and like a fresh read's turn it lets control commands wait.
 
 ## Restored conversation buffers
 

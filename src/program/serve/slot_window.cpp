@@ -118,6 +118,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.tokens = w.win.data();
     w.d.n_tokens = T;
     w.d.pos = sl.p;
+    w.d.output_remaining = sl.max_new - sl.produced;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
@@ -517,6 +518,9 @@ void Runtime::end_slot(int b, const char* fin) {
                           (double) (adapt.in_bytes - timing.adapt0.in_bytes) / 1048576.0,
                           (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
     }
+    if (sl.decode_timing && sl.decode_timing->kv_parks)
+        basalt::log::info("basalt decode timing", "slot %d: KV pool parks %d, %.1f ms of %.1f ms elapsed",
+                          b, sl.decode_timing->kv_parks, sl.decode_timing->kv_park_ms, ms);
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         if (sl.first_token_timing && sl.first_token_timing->emitted)
             basalt::log::info("basalt serve", "%s", sl.first_token_timing->line().c_str());

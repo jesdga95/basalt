@@ -37,18 +37,25 @@ struct Args {
 /// `run(factors, mask)` for each adapter among the block's rows row .. row + n - 1 that has factors at dest `d`.
 template <int R, class Run>
 __device__ __forceinline__ void by_adapter(const Args& p, const Dest& d, int row, int n, const Run& run) {
-    for (unsigned left = (1u << n) - 1u; left != 0;) {
-        int ad = 0;
-        unsigned mask = left;
-        if (!p.chunk) {
-            ad = p.map.adapter[(row + __ffs(left) - 1) / p.map.div];
-            for (int t = 0; t < n; ++t)
-                if (p.map.adapter[(row + t) / p.map.div] != ad) mask &= ~(1u << t);
-        }
-        left &= ~mask;
-        if (ad < 0) continue;
+    if constexpr (R == 1) {
+        const int ad = p.chunk ? 0 : p.map.adapter[row / p.map.div];
+        if (ad < 0) return;
         const Factors f = d.slots[(int64_t) ad * p.map.stride];
-        if (f.rank != 0 || f.bias != nullptr) run(f, mask);
+        if (f.rank != 0 || f.bias != nullptr) run(f, 1u);
+    } else {
+        for (unsigned left = (1u << n) - 1u; left != 0;) {
+            int ad = 0;
+            unsigned mask = left;
+            if (!p.chunk) {
+                ad = p.map.adapter[(row + __ffs(left) - 1) / p.map.div];
+                for (int t = 0; t < n; ++t)
+                    if (p.map.adapter[(row + t) / p.map.div] != ad) mask &= ~(1u << t);
+            }
+            left &= ~mask;
+            if (ad < 0) continue;
+            const Factors f = d.slots[(int64_t) ad * p.map.stride];
+            if (f.rank != 0 || f.bias != nullptr) run(f, mask);
+        }
     }
 }
 
@@ -69,15 +76,17 @@ __global__ void step_kernel(const __grid_constant__ Args p) {
     __shared__ float z[1][kMaxRank];
     __shared__ float part[kWarps][1][kRanks];
     by_adapter<1>(p, d, row, 1, [&](const Factors& f, unsigned mask) {
-        const float* a = (const float*) f.a;
-        if constexpr (std::is_same_v<X, int32_t>) {   // a one-hot x: A's column at the row's token
-            for (int r = threadIdx.x; r < f.rank; r += kThreads) z[0][r] = a[(int64_t) r * p.in + ((const int32_t*) p.x)[row]];
-            __syncthreads();
-        } else {
-            shrink<1, SamePos>(a, f.rank, p.in, (const X*) p.x + row * p.x_ld, 0, mask, z, part);
-            __syncthreads();
-        }
-        expand<1>((const float*) f.b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, 0, mask, z[0], 0);
+        with_type(f, [&](const auto* a, const auto* b) {
+            if constexpr (std::is_same_v<X, int32_t>) {   // a one-hot x: A's column at the row's token
+                for (int r = threadIdx.x; r < f.rank; r += kThreads)
+                    z[0][r] = rd(a[(int64_t) r * p.in + ((const int32_t*) p.x)[row]]);
+                __syncthreads();
+            } else {
+                shrink<1, SamePos>(a, f.rank, p.in, (const X*) p.x + row * p.x_ld, 0, mask, z, part);
+                __syncthreads();
+            }
+            expand<1>(b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, 0, mask, z[0], 0);
+        });
     });
 }
 
@@ -91,8 +100,10 @@ __global__ void z_kernel(const __grid_constant__ Args p) {
     __shared__ float part[kWarps][R][kRanks];
     by_adapter<R>(p, p.d[m], row, n, [&](const Factors& f, unsigned mask) {
         if (r0 >= f.rank) return;
-        shrink_pass<R, SamePos>((const float*) f.a, r0, f.rank, p.in, (const X*) p.x + row * p.x_ld, p.x_ld, mask, part,
-                                [&](int t, int r, float v) { if (mask >> t & 1) z[(int64_t) t * p.z_ld + r] = v; });
+        with_type(f, [&](const auto* a, const auto*) {
+            shrink_pass<R, SamePos>(a, r0, f.rank, p.in, (const X*) p.x + row * p.x_ld, p.x_ld, mask, part,
+                                    [&](int t, int r, float v) { if (mask >> t & 1) z[(int64_t) t * p.z_ld + r] = v; });
+        });
         __syncthreads();
     });
 }
@@ -106,7 +117,9 @@ __global__ void y_kernel(const __grid_constant__ Args p) {
     const int lo = ((int) blockIdx.x - p.first[m]) * Tile, hi = d.out - lo < Tile ? d.out : lo + Tile;
     const float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
     by_adapter<R>(p, d, row, n, [&](const Factors& f, unsigned mask) {
-        expand<R, Tile / kThreads>((const float*) f.b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+        with_type(f, [&](const auto*, const auto* b) {
+            expand<R, Tile / kThreads>(b, f.bias, f.scale, f.rank, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+        });
     });
 }
 

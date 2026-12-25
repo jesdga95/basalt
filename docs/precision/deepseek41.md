@@ -9,7 +9,8 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 ## Summary
 
 - **Placement decides rounding.** A GPU expert and a CPU expert differ by about 1% of a layer's routed output, so a different RAM
-  tier size or request history can change the text.
+  tier size or request history can change the text. For repeatable prompt routing across restarts, pin placement
+  and use `--reproducible`.
 - **Verification uses the target.** With identical expert placement, each row in the [verify window tests](#verify-windows)
   matched plain decode bit for bit.
 - **Against BF16:** the published pack scores KLD 0.2779 and top-1 83.88% ([table](#against-the-bf16-reference)).
@@ -93,6 +94,13 @@ noise:
 | Split across the cards | 3.0378 | 0.27709 | 83.88% |
 
 Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) and top-1 -0.05 points (-0.24 to +0.14).
+
+On a single discrete card without peers or STQ/EXL3 layers, prompt chunks of at least 128 tokens with fewer than
+50,000 routed pairs can assign RAM experts to a multi-worker CPU pool using measured costs. GPU MMQ uses q8_1
+activations, while CPU experts use the same native quantization as decode (for example Q8_K for IQ weights).
+Each distinct input is quantized once, even when several experts use it. The split depends on the measured rates,
+cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
+`--reproducible` skips calibration and retains the fixed limit of eight rows per CPU expert.
 
 ### Prompt skip
 
