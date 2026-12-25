@@ -45,8 +45,9 @@ with a longer reusable prefix than any already ready one. Compatibility includes
 control-vector and thinking keys, and the immutable media bytes. A request at most half its leader's length keeps the
 ordinary shorter-prompt yield priority. Waiting followers own no control lock, busy slot or admission ticket, emit
 keepalive heartbeats, and wake on cancellation, failure, readiness or a new engine generation. A yielded leader keeps
-its prefix claim while unrelated work runs. The first output token marks readiness; deferred prompt windows can still
-be pending at admission. Restarting registers fresh leaders before acquiring control again.
+its prefix claim while unrelated work runs. A shared start is ready once the leader's read has passed it, all of the
+prompt at the first output token; deferred prompt windows can still be pending at admission. Restarting registers fresh
+leaders before acquiring control again.
 
 Held-prompt permits use the engine's existing handle-table bound. They last until the owning process receives `PFREE`,
 including retries and restarts. A request waiting for a permit remains cancellable without holding control or a slot.
