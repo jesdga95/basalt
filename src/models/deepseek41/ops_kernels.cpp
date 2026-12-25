@@ -374,7 +374,7 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
     }
     if (!ensure_tier(err)) return false;
     commit_window(pos, stream);
-    if (T > 1) {
+    if (T > 1 || as_window_) {
         win_pos0_ = pos;
         win_n_ = T;
     }

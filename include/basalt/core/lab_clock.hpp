@@ -22,6 +22,35 @@ struct Sens {
     }
 };
 
+/// LAB_ALT=N: every N tokens of a reply the other of two ways (A, B) is at work, so that both meet the same moods of the drive; ms a token of each are counted (Session::decode_window). A switch that knows it: LAB_PIPE=1 is on in B alone.
+struct Alt {
+    long every = 0, windows = 0, tokens[2] = {};
+    double ms[2] = {};
+    int now = 0;   // 0: A, 1: B
+    long long last_pos = -1;
+    std::chrono::steady_clock::time_point last{};
+    static Alt& get() {
+        static Alt a = [] {
+            Alt o;
+            if (const char* v = std::getenv("LAB_ALT")) o.every = std::atol(v);
+            return o;
+        }();
+        return a;
+    }
+    /// A window begins at `pos`, `from` is where the reply did.
+    void window(long long pos, long long from) {
+        if (every <= 0) return;
+        const auto t = std::chrono::steady_clock::now();
+        if (last_pos >= 0 && pos > last_pos && pos - last_pos <= 32) {
+            ms[now] += std::chrono::duration<double, std::milli>(t - last).count(), tokens[now] += (long) (pos - last_pos);
+            if (++windows % 200 == 0)
+                std::fprintf(stderr, "lab alt: A %.2f ms a token (%ld), B %.2f (%ld)\n", ms[0] / (tokens[0] > 0 ? tokens[0] : 1), tokens[0], ms[1] / (tokens[1] > 0 ? tokens[1] : 1), tokens[1]);
+        }
+        last_pos = pos, last = t;
+        now = (int) ((pos - from) / every & 1);
+    }
+};
+
 enum Part { kIds, kLaunch, kCpu, kReadWait, kReadCpu, kRest, kParts };
 
 struct Clock {
@@ -35,7 +64,7 @@ struct Clock {
     long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0, late = 0;   // now_, late: the processor's experts in time and a layer late (LAB_LATE_RAM)
     C::time_point began = C::now(), first;           // first: when the window's first layer began
     double before = 0, after = 0;                    // ms from the window's start to there, and from its last layer to the picks (LAB_WLOG)
-    static Clock& get() { static Clock c; return c; }
+    static Clock& get() { thread_local Clock c; return c; }   // (LAB_PIPE: each half of a token has its own)
     /// Adds the time since `t` to a part and sets `t` to now.
     void lap(Part p, C::time_point& t) {
         if (!every && !wlog) return;

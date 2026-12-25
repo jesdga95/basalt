@@ -157,7 +157,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
              hc_ws_, coef_a_, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
     dump("hc_attn_pre", il, pos, cur_, n * sizeof(float));
-    if (T == 1 ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
+    if (T == 1 && !one_row_half(T) ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
                : !ops_->attention_window(il, T, normed_, attn_out_, st, err_))
         return false;
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
@@ -222,7 +222,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[0], 0));
         return true;
     }
-    if (T == 1 ? !ops_->shared_expert(il, normed_, sh_out_, st, err_) : !ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_)) return false;
+    if (T == 1 && !one_row_half(T) ? !ops_->shared_expert(il, normed_, sh_out_, st, err_) : !ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_)) return false;
     if (named) DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     return true;
 }
@@ -248,6 +248,7 @@ bool Session::names_next(int il) const {
 }
 
 cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
+    if (one_row_half(T)) return pipe_head_g_[((lossy_ ? (size_t) g_.n_layers : 0) + (size_t) il) * 2 + (with_prev_tail ? 1 : 0)];
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
     const size_t far = far_ ? (size_t) g_.n_layers * 4 * kMaxWindow : 0;   // lab
     return head_g_[far + lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
@@ -325,7 +326,9 @@ void Session::take_before() {
 // the best scored ones, the nearest layer first. They come behind every read a layer waits for (LabQueueReads::Job::patient).
 bool Session::foresee(int il, int T, void* stream) {
     if (m_.see() == nullptr || !lossy_ || T > kMaxT) return true;
-    take_before();
+    if (half_ == Half::Whole) take_before();
+    else if (half_ == Half::Second) take_sent(il);
+    std::vector<Foresee::Name> sent;   // LAB_PIPE: for the other card, whose store is the other thread's
     for (const SeeShared::Rows& r : m_.see()->kept)
         if (il == r.layer && T <= SeeShared::kRows) DS_CUDA(cudaMemcpyAsync(r.at, normed_, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream));
     std::string err;
@@ -350,6 +353,7 @@ bool Session::foresee(int il, int T, void* stream) {
         }
     }
     for (const auto& see : m_.see()->maps) {
+        if (half_ != Half::Whole && m_.card_of(see->layer()) != card_) continue;
         if (il == see->layer()) {
             see->ask(normed_, T, stream);
             seen_[0] += see == m_.see()->maps.front();
@@ -365,6 +369,10 @@ bool Session::foresee(int il, int T, void* stream) {
         std::vector<int32_t> ask[2];
         for (int i = 0; i < n && (k < most || guests[0] + guests[1] > 0); ++i) {
             const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
+            if (half_ == Half::First && c != card_) {
+                sent.push_back(names[i]);
+                continue;
+            }
             if (l <= il || tier[c] == nullptr) continue;
             if (tier[c]->at_hand_or_coming(l - m_.tier_lo(c), e)) {
                 tier[c]->keep_for_now(l - m_.tier_lo(c), e, c != card_);
@@ -387,6 +395,10 @@ bool Session::foresee(int il, int T, void* stream) {
             const bool begun = tier[c]->early(l - m_.tier_lo(c), pick[i] % g_.n_expert, nullptr, 0, c != 0 && card_ == 0 ? 1 : 2);   // 1: the second card's part of the window is still to come
             seen_[3] += begun, seen_[4] += begun && c == 0;
         }
+    }
+    if (!sent.empty()) {
+        const std::lock_guard<std::mutex> g(lead_->pipe_->mu);
+        lead_->pipe_->names = std::move(sent);
     }
     if (il == g_.n_layers - 1 && seen_[0] > 0 && seen_[0] % 200 == 0)
         basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.2f guests, %.0f%% of the answers late, %.0f experts in a lesson", seen_[0],
@@ -419,7 +431,8 @@ bool Session::ghost_run(int il) {
         }
         if (!run_head(g, ghost_pos_, ghost_token_, true, ghost_T_)) return false;
         bool on = false;
-        if (!ops_->ghost_layer(g, ghost_T_, g + 1 < end && !engram_at(g + 1), rw_, ffn_sum_, sh_out_, stream_, on, err_)) return false;
+        if (!(one_row_half(ghost_T_) ? ops_->ghost_window(g, ghost_T_, g + 1 < end && !engram_at(g + 1), rw_, ffn_sum_, sh_out_, stream_, on, err_)
+                                     : ops_->ghost_layer(g, ghost_T_, g + 1 < end && !engram_at(g + 1), rw_, ffn_sum_, sh_out_, stream_, on, err_))) return false;
         if (!on) break;
     }
     return true;
@@ -503,8 +516,10 @@ void Session::sync_rewind(int64_t pos) {
 }
 
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
-bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, Half half) {
     const size_t n = (size_t) g_.n_embd;
+    half_ = half;   // lab: LAB_PIPE: one card's layers alone
+    const int card_lo = half == Half::Second ? head_ : 0, card_hi = half == Half::First ? 1 : nc_;
     auto& lab = lab::Clock::get();
     const auto lab_in = lab::Clock::C::now();
     ++lab::windows_begun;
@@ -516,13 +531,16 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         Session& s;
         ~EndOnFirst() { s.set_card(0); }
     } end_on_first{*this};
-    set_card(0);
+    set_card(card_lo);
     void* st = stream_;
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
-    if (SeeShared* const see = m_.see()) {   // lab
+    if (SeeShared* const see = m_.see(); see != nullptr && half != Half::Whole) {
+        for (const auto& map : see->maps)
+            if (m_.card_of(map->layer()) == card_) map->forget();
+    } else if (see != nullptr) {   // lab
         if (see->before && (before_token_ != tokens[0] || before_pos_ != pos)) ask_before(tokens[0], pos);   // no drafter ran ahead of this step
         before_token_ = -1;
         take_before();
@@ -538,7 +556,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     // Issue the first Engram layer's SSD reads immediately at window entry (before stage_token and embedding upload)
     // so they overlap both window setup and layer 0; defer later Engram layers until after the first Engram layer's
     // head launches so they never contend with it on the SSD queue.
-    const int from = take_row0(tokens[0], pos) ? 1 : 0;
+    const int from = half == Half::Second ? T : take_row0(tokens[0], pos) ? 1 : 0;   // (the second card's layers have no Engram, and their rows come from the first)
     const EngramInfo& en = m_.pack().engram;
     const int n_cols = en.hash.n_cols();
     if (!en.layers.empty() && from < T) {
@@ -552,12 +570,12 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     {
         std::string se;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = card_lo; c < card_hi; ++c)
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
     }
     if (lossy_ && m_.see() != nullptr) lossy_->land_reads();   // lab: what was read ahead of the step counts
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
-    if (split_ && cs_[(size_t) head_].lossy && m_.see() == nullptr) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);   // (with LAB_FORESEE at the cut: what was read for it meanwhile counts)
+    if (split_ && half == Half::Whole && cs_[(size_t) head_].lossy && m_.see() == nullptr) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);   // (with LAB_FORESEE at the cut: what was read for it meanwhile counts)
     const bool graphs =
         dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
     fused_ = graphs;
@@ -568,8 +586,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         std::string e;
         if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
     }
-    DS_CUDA(cudaMemcpyAsync(cur_, h_emb_, n * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
-    if (need_x0()) broadcast_streams(cur_, x_, T, (int) n, stream_);
+    if (half != Half::Second) {
+        DS_CUDA(cudaMemcpyAsync(cur_, h_emb_, n * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        if (need_x0()) broadcast_streams(cur_, x_, T, (int) n, stream_);
+    }
     hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
     hist_.insert(hist_.end(), tokens, tokens + T);
     kv_valid_ = (int64_t) hist_.size();
@@ -600,9 +620,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         ops_->set_ghost(ghost || late ? &g : nullptr);
     };
     hand_ghost();
-    for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_late(graphs && T > 1);
+    for (int c = card_lo; c < card_hi; ++c) op_[(size_t) c]->set_late(graphs && T > 1);
     int planned = 0;
-    for (int c = 0; c < nc_; ++c) {   // lab: LAB_PLAN
+    for (int c = card_lo; c < card_hi; ++c) {   // lab: LAB_PLAN
         ToCard there(*this, c);
         const bool plan = core::ExpertTier::lab_plan() && graphs && T > 1 && T * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads();
         ops_->set_plan(plan ? ids_ : nullptr);
@@ -612,11 +632,18 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     lab.planned = planned;
     far_ = planned == 2 && m_.far() != nullptr && T <= FarShared::kRows;   // lab: LAB_FAR
-    for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_far(far_ ? m_.far() : nullptr);
+    for (int c = card_lo; c < card_hi; ++c) op_[(size_t) c]->set_far(far_ ? m_.far() : nullptr);
     if (far_ && !m_.far()->begin(0, T, stream_)) return fail("deepseek41: the other card's shared experts did not start");
-    for (int il = 0; il < g_.n_layers; ++il) {
+    if (half == Half::Second) {   // lab: the rows of the first card's half wait in a hand-off slot
+        if (!hand_off_in(T, {{this, pos, T}})) return false;
+        if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_);
+        if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
+    }
+    const int il_end = half == Half::First ? xcut_ : g_.n_layers;
+    for (int il = half == Half::Second ? xcut_ : 0; il < il_end; ++il) {
+        if (half == Half::First && !went && lead_->pipe_->stop.load(std::memory_order_relaxed)) return false;   // another token than the one guessed
         const int card_run = m_.card_of(il);   // the card current runs this layer
-        if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
+        if (split_ && il == xcut_ && half == Half::Whole) {   // the window crosses to the head card: its last tail, the rows, the taps
             if (tail_pending) {
                 if (!run_tail(il - 1, pos, T)) return false;
                 tail_pending = false;
@@ -694,7 +721,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 }
             }
             size_t deferred_eng = en.layers.size();
-            {
+            if (half == Half::Whole || il + 1 < il_end) {
                 ToCard ahead(*this, m_.card_of(il + 1));   // the projection's rows, scratch and wait stand on the card that runs the layer
                 for (size_t k = 0; k < en.layers.size(); ++k) {
                     if (en.layers[k] != il + 1 || !engram_ahead(il + 1)) continue;
@@ -749,7 +776,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 int32_t token;
                 bool* went;
             } next_layer{this, il + 1, T, pos, token, &went};
-            if (head_follows(il + 1, T))
+            if (head_follows(il + 1, T) && !(half == Half::First && lead_->pipe_->stop.load(std::memory_order_relaxed)))
                 ops_->set_next_head([](void* c) { auto* h = static_cast<Next*>(c); return *h->went = h->self->run_head(h->il, h->pos, h->token, true, h->T); }, &next_layer);
             if (names_next(il)) ops_->set_named();
             if (far_ && names_next(il)) {   // lab: the next layer's names, beside this layer's experts
@@ -766,13 +793,19 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
                 ops_->set_behind(row_ev_[1]);
             }
-            const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
+            const bool routed_ok = T == 1 && !one_row_half(T) ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);
             ops_->set_next_head(nullptr, nullptr);
             if (!routed_ok) return def_eng.failed ? fail(err) : false;
             if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
         }
+    }
+    if (half == Half::First) {
+        if (tail_pending && !run_tail(xcut_ - 1, pos, T)) return false;
+        if (!hand_off_out(T, {{this, pos, T}})) return false;
+        op_[0]->end_window();
+        return true;
     }
     const auto lab_out = lab::Clock::C::now();
     struct LabEnds {   // LAB_WLOG: the step before its first and behind its last layer
@@ -808,7 +841,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     // lab: ahead of end_window: the promotions it queues are megabytes on the same copy engine
     if (T > 1 && draw_kernel_ && sampling_.n_drawn > 0)
         DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
-    for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+    for (int c = card_lo; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     static const bool look_for_nan = std::getenv("LAB_NAN") != nullptr;   // lab
     if ((lossy_ && look_limit() > 0.0f) || look_for_nan) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
     if (T > 1) {

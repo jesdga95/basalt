@@ -145,6 +145,9 @@ public:
     }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }
+    /// lab: LAB_PIPE: a window of one row whose token is a guess: the compressor takes it in only once the next window shows that it stayed.
+    virtual void set_as_window(bool on) { (void) on; }
+    virtual int64_t backed_positions() const { return 0; }   ///< the positions the caches have memory for
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
     virtual void end_window() {}
@@ -227,6 +230,10 @@ public:
         (void) layer, (void) rows, (void) compute, (void) weights, (void) out, (void) shared_out, (void) stream, (void) err;
         on = false;
         return true;
+    }
+    /// The same for a window, also one of a single row.
+    virtual bool ghost_window(int layer, int rows, bool compute, const float* weights, float* out, float* shared_out, void* stream, bool& on, std::string& err) {
+        return ghost_layer(layer, rows, compute, weights, out, shared_out, stream, on, err);
     }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }

@@ -5,6 +5,31 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
+    if (lead_ != nullptr) {   // lab: LAB_PIPE: a twin has borrowed all but these
+        for (auto& reads : eread_)
+            for (ngram::PleReader::Ticket& t : reads) finish_read(t);
+        cudaSetDevice(cs_[0].dev);
+        for (const auto* graphs : {&head_g_, &tail_g_, &pipe_head_g_, &pipe_tail_g_})
+            for (cudaGraphExec_t e : *graphs)
+                if (e) cudaGraphExecDestroy(e);
+        for (float* h : erow_h_) cudaFreeHost(h);
+        if (h_emb_) cudaFreeHost(h_emb_);
+        for (auto& op : op_) (void) op.release();
+        return;
+    }
+    if (pipe_) {
+        pipe_settle();
+        pipe_->quit = true;
+        pipe_->given.fetch_add(1, std::memory_order_release);
+        pipe_->given.notify_all();
+        pipe_->thread.join();
+        pipe_.reset();
+        cudaSetDevice(cs_[(size_t) head_].dev);
+        for (const auto* graphs : {&pipe_head_g_, &pipe_tail_g_})
+            for (cudaGraphExec_t e : *graphs)
+                if (e) cudaGraphExecDestroy(e);
+        cudaSetDevice(cs_[(size_t) card_].dev);
+    }
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);

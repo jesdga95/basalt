@@ -279,7 +279,7 @@ public:
         drafter_after_ = false;
         if (max_window() < 2 || (ppl != nullptr && req_ppl_force == 0)) return true;   // lab: a fixed text is drafted on as well (ppl_force)
         if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
-        if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
+        if (!rt_.policy->draft_next() && !rt_.session().one_row_windows()) return true;   // drafting does not pay now: a plain round (lab: LAB_PIPE needs each token's guess)
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more
         // than max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)

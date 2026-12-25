@@ -371,7 +371,7 @@ public:
     void land_reads() { later_land(false); }   ///< what was read ahead and has landed counts from now on
     /// ... and one that is at hand and will likely be asked for in this window: nothing takes its place before that.
     /// `ahead`: this store's part of the window has not begun (begin_token), its lookups are still to come.
-    void keep_for_now(int layer, int e, bool ahead) { uint64_t& s = stamp_[(size_t) layer * n_expert_ + e]; s = std::max(s, tick_ + (ahead ? (uint64_t) n_layers_ : 0)); }
+    void keep_for_now(int layer, int e, bool ahead, int windows = 1) { uint64_t& s = stamp_[(size_t) layer * n_expert_ + e]; s = std::max(s, tick_ + (ahead ? (uint64_t) (n_layers_ * windows) : 0)); }
     /// lab: LAB_GUESTS=N: N places of the card beside its slots, for experts that RAM holds and a look ahead has named: they are copied
     /// there while a layer waits for the file, and the card computes them instead of the processor when their layer comes. An expert is the
     /// same bytes wherever it stands, so nothing else changes.

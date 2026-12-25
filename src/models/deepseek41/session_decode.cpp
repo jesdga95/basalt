@@ -22,17 +22,45 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         dm.min_p = sampling_.min_p;
     }
     std::string err;
+    // lab: LAB_PIPE: the token is known now: when the first card has guessed another one it begins anew, beside the drafter
+    const bool piped = pipe_ && pipe_->live && m_.piper() == this;
+    if (!piped) settle();
+    else if (pipe_->token == anchor && pipe_->pos == pos) ++pipe_->right, pipe_->was_right = true;
+    else {
+        pipe_stop();
+        ++(pipe_->token >= 0 ? pipe_->wrong : pipe_->none);
+        pipe_start(anchor, pos, nullptr);
+    }
+    if (piped) pipe_->drafts = std::chrono::steady_clock::now();
+    // lab: LAB_PIPE_CHAIN=c (0): the text went along with the drafter's last guess: the one behind it, if it has a chance of c or more, is the next, and the drafter rests
+    static const float chain = [] { const char* v = std::getenv("LAB_PIPE_CHAIN"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
+    if (piped && pipe_->was_right && pipe_->chained + 1 < last_block_.n && last_block_.pos + pipe_->chained + 1 == pos && last_block_.token[pipe_->chained] == anchor && last_block_.conf[pipe_->chained + 1] >= chain) {
+        ++pipe_->chained, ++pipe_->chains;
+        if (!flush_features(pos, err)) return {model::Status::Error, err};
+        DsparkDraft d = last_block_;
+        d.drawn = false;
+        d.pos = pos, d.anchor = anchor, d.n = last_block_.n - pipe_->chained;
+        for (int i = 0; i < d.n; ++i) d.token[i] = last_block_.token[i + pipe_->chained], d.conf[i] = last_block_.conf[i + pipe_->chained];
+        held_ = d, holding_ = true, chain_held_ = true;
+        for (int c = 1; c < nc_; ++c) {
+            ToCard there(*this, c);
+            op_[(size_t) c]->commit_window(pos, stream_);
+            op_[(size_t) c]->end_window();
+        }
+        return {};
+    }
+    if (pipe_) pipe_->chained = 0;
     if (!flush_features(pos, err) ||
         !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
         return {model::Status::Error, err};
     const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
-    for (int c = 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
+    for (int c = piped ? 1 : 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards; lab: the first card's caches are the other thread's)
         ToCard there(*this, c);
         op_[(size_t) c]->commit_window(pos, stream_);
         op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
     }
-    prepare_row0(anchor, pos);
-    ask_before(anchor, pos);   // lab
+    if (!piped) prepare_row0(anchor, pos);
+    if (!piped) ask_before(anchor, pos);   // lab
     return {};
 }
 
@@ -40,6 +68,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 // prefetch, and run the drafter in batched GPU passes. Each session's draft_end returns the drafts stored in held_.
 model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (count <= 0) return {};
+    settle();   // lab
     if (split_ && batch_stage0_capable()) core::LabQueueReads::quiet(2, true);   // lab: the next window's rows of the word table come right behind the drafts (batch_layers_range ends it)
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
     std::vector<Session*> ss((size_t) count);
@@ -122,7 +151,9 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {model::Status::Error, err};
     }
     last_drawn_ = d;
-    last_block_ = d;   // lab
+    if (!chain_held_) last_block_ = d;   // lab
+    chain_held_ = false;
+    if (pipe_ && pipe_->live) pipe_->draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pipe_->drafts).count();
     n = std::min(max_n, d.n);
     std::copy(d.token, d.token + n, ids);
     std::copy(d.conf, d.conf + n, conf);
@@ -201,7 +232,7 @@ uint32_t Session::careful_tokens(const int32_t* tokens, int n, int64_t pos) cons
     return rows;
 }
 
-void Session::set_care(uint32_t rows, int64_t pos) {
+void Session::set_care(uint32_t rows, int64_t pos, int lo, int hi) {
     static const float usual = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
     float fast = usual;
     // LAB_AUTO=on:off:x: LAB_WAIT and the quick rules for RAM's experts (LAB_RAM_MOST, LAB_PLAN, LAB_PLAN_LATE) hold as long as they leave out less than the part `on` of the routed weight; from `off` on
@@ -232,7 +263,7 @@ void Session::set_care(uint32_t rows, int64_t pos) {
         if (pos - reply_from_ < n) { fast = std::min(x, usual); break; }
     static const float slow = [] { const char* v = std::getenv("LAB_LOOK_WAIT"); return v != nullptr ? std::max(1e-6f, (float) std::atof(v)) : 1e-6f; }();
     const int was = card_;
-    for (int i = 0; i < nc_; ++i) {
+    for (int i = lo; i < std::min(hi, nc_); ++i) {
         set_card(i);
         if (lossy_) lossy_->set_care(rows, fast, slow);
     }
@@ -240,6 +271,9 @@ void Session::set_care(uint32_t rows, int64_t pos) {
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    lab::Alt::get().window(r.pos, reply_from_ < 0 || r.pos < reply_from_ ? r.pos : reply_from_);   // lab
+    if (r.n_tokens == 1 && r.pos > 0 && pipe_wanted()) return pipe_window(r);   // lab
+    settle();
     LossyWindow lossy(*this);
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};

@@ -4,6 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
+    settle();   // lab: LAB_PIPE
     if (!ops_) return {model::Status::NotImplemented, "no state yet"};
     if (save) {
         if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
@@ -20,6 +21,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    settle();   // lab: LAB_PIPE
     if (!ops_) return {model::Status::Error, "no state yet"};
     if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
@@ -33,6 +35,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    settle();   // lab: LAB_PIPE
     std::string e;
     core::ExpertTier* t[2] = {nullptr, nullptr};
     for (int c = 0; c < nc_; ++c) {
@@ -68,6 +71,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
 }
 
 model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
+    settle();   // lab: LAB_PIPE
     std::string e;
     core::ExpertTier* t[2] = {nullptr, nullptr};
     for (int c = 0; c < nc_; ++c) {
@@ -119,6 +123,7 @@ size_t Session::cells_bytes(int64_t positions) const {
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    settle();   // lab: LAB_PIPE
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     std::vector<core::ConversationKv> part;
@@ -132,6 +137,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    settle();   // lab: LAB_PIPE
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     if (!ensure_positions(positions, e)) return {model::Status::Error, e};
@@ -159,6 +165,7 @@ bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t posit
 }
 
 model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    settle();   // lab: LAB_PIPE
     if (!can_copy_cells_from(from, positions))
         return {model::Status::Error, "deepseek41: invalid source for slot checkpoint"};
     const auto& src = static_cast<const Session&>(from);
@@ -184,12 +191,14 @@ void Session::cells_restored(int64_t positions) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    settle();   // lab: LAB_PIPE
     if (prefill_) prefill_->cancel_ahead();
     hist_.assign(tokens, tokens + n);
     return {};
 }
 
 void Session::kv_trim(int64_t positions) {
+    settle();   // lab: LAB_PIPE
     const int64_t keep = std::max<int64_t>(0, positions);
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -247,6 +256,7 @@ uint64_t Session::kv_room_wanted(int64_t) {
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
 // open again.
 void Session::kv_room_take() {
+    settle();   // lab: LAB_PIPE
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

@@ -258,6 +258,8 @@ public:
     }
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
     void commit_window(int64_t next_pos, void* stream) override;
+    void set_as_window(bool on) override { as_window_ = on; }
+    int64_t backed_positions() const override { return backed_positions_; }
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
 
     bool shared_expert_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override {
@@ -450,6 +452,7 @@ private:
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;
     int win_n_ = 0;
+    bool as_window_ = false;   // lab: LAB_PIPE: the one row staged is a guess
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;

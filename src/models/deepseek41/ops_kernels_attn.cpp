@@ -119,7 +119,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         for (int i = 0; i < n_segs; ++i) {
             const CompressArgs ca = seg[i]->compress_args(il);
             const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-            if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
+            if (nr[i] > 1 || seg[i]->as_window_) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
             else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
         }
     }

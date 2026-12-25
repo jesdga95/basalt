@@ -47,7 +47,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "basalt/artifact/dequant.hpp"
@@ -162,12 +165,20 @@ public:
         }
     };
     model::Result decode_window(const model::DecodeRequest& r) override;
+    // session_pipe.cpp - lab: LAB_PIPE=1: a lone chat on both cards at once. While the second card runs its layers for a token, the first runs its own for the token the drafter expects next;
+    // if that is what the model says, half of the next window is done. A window holds one row: the text is the one that windows of one row give.
+    bool one_row_windows() const override { return pipe_wanted(); }
+    bool pipe_wanted() const;
+    model::Result pipe_window(const model::DecodeRequest& r);
+    void settle() {   ///< every way into a session but its windows and drafts: no half may be running
+        if (m_.piper() != nullptr) static_cast<Session*>(m_.piper())->pipe_settle();
+    }
     /// lab: LAB_LOOK=p: the lossy flags' second look. A row whose best token has less than the chance p is computed once more with its missing
     /// experts awaited (those from LAB_LOOK_WAIT of its weight on; all without it), before its pick counts: the window's first row at
     /// once, a later one as the next window's first row. The other rows wait from LAB_WAIT on.
     static float look_limit();
     void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share, on the cards whose rules are on
-    void set_care(uint32_t rows, int64_t pos);   ///< bit r: the window's row r is computed with care; `pos`: the window's first position
+    void set_care(uint32_t rows, int64_t pos, int lo = 0, int hi = 2);   ///< bit r: the window's row r is computed with care; `pos`: the window's first position
     static const std::vector<std::pair<float, int>>& wait_start();
     enum : uint8_t { kCareNone, kCare, kCareBehind, kCareEquals, kCareDigit };
     static const std::vector<uint8_t>& care_ids();   ///< [token] LAB_CARE_IDS=file: the rows of a token of this list are computed with care, one of kCareBehind only behind such a one
@@ -178,6 +189,7 @@ public:
     float* h_sure_ = nullptr;     ///< [kMaxWindow] mapped: the last window's rows' chances
     int64_t looks_[5] = {};       ///< windows, their rows, first rows computed again at once, as the next window's first row, rows with care by the drafter's doubt
     DsparkDraft last_block_;      ///< the drafter's last guesses with their chances
+    bool chain_held_ = false;     ///< LAB_PIPE: the drafts held are the rest of that block
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
@@ -320,6 +332,41 @@ private:
     bool foresee(int il, int T, void* stream);
     bool wide_ = false;   // lab: the read at work may take every row through all layers
     bool ensure_positions(int64_t positions, std::string& err);
+    // session_pipe.cpp
+    enum class Half { Whole, First, Second };   ///< the layers of both cards, of the first alone (the rows go into a hand-off slot), of the second alone (from there to the picks)
+    struct Pipe {
+        std::unique_ptr<Session> twin;   ///< stands for this conversation on the first card, on the pipe's thread
+        std::thread thread;
+        std::atomic<uint32_t> given{0}, ended{0};   ///< jobs
+        std::atomic<bool> stop{false};   ///< the job at work is not wanted any more
+        bool quit = false, ok = false, live = false, same = false;   ///< ok: the last job went through; live: the last window ran as two halves; same: the twin's history is this session's
+        int32_t token = -1;   ///< the last job's
+        int64_t pos = -1;
+        std::mutex mu;
+        std::vector<Foresee::Name> names;   ///< of the first card's map, for the second card's layers: their store is the other thread's
+        long n = 0, right = 0, wrong = 0, none = 0;   ///< windows; whose first half was there, was another's, was not begun
+        double first = 0, wait = 0, second = 0, between = 0;   ///< ms: the first card's halves, waited for one, the second card's halves, between two windows
+        double draft = 0, room = 0;                            ///< of `between`: from the drafter's start to its drafts; waited for a half because the caches had to grow
+        double hit[4] = {}, miss[4] = {};                      ///< the same windows by whether their first half was there: number, waited (both ways), the second half, between
+        bool was_right = false;
+        int chained = 0;               ///< how many of the drafter's last block the text has gone along with since: the next guess is the one behind them
+        long chains = 0;               ///< windows whose guess came without the drafter
+        std::chrono::steady_clock::time_point last{}, drafts{};
+    };
+    std::unique_ptr<Pipe> pipe_;
+    Session* lead_ = nullptr;   ///< the twin's: the session it works for
+    Half half_ = Half::Whole;   ///< what step_impl is at
+    /// A half of one row goes the way of a window of several (its kernels are the faster ones); its graphs are its own.
+    bool one_row_half(int T) const { return T == 1 && half_ != Half::Whole; }
+    std::vector<cudaGraphExec_t> pipe_head_g_, pipe_tail_g_;   ///< [lossy][layer][with previous tail], [layer]: of one card, the one whose half this session runs
+    bool pipe_open(std::string& err);
+    void pipe_loop();
+    void pipe_start(int32_t token, int64_t pos, const int32_t* before);
+    void pipe_wait();
+    void pipe_stop();
+    void pipe_settle();
+    bool first_half(int32_t token, int64_t pos);
+    void take_sent(int il);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
@@ -404,7 +451,7 @@ private:
     int32_t ghost_token_ = 0;
     int ghost_T_ = 1;
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(one_row_half(T) ? pipe_tail_g_[(size_t) il] : tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
@@ -418,7 +465,7 @@ private:
     bool batch_layers_stage0(const model::BatchView& v);
     bool batch_layers_stage1(const model::BatchView& v);
     // session_step.cpp
-    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, Half half = Half::Whole);
 
     // ---- gpu-mode split: the current card's state stands in the members, the other card's in its CardState (the
     // hy4flash session's pattern). cs_[c] holds card c's state while another card is current; while its own card is,
