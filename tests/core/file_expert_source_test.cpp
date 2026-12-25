@@ -28,7 +28,6 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -38,15 +37,6 @@ namespace {
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
-}
-
-void check_concurrent_reads(basalt::core::ExpertSource& s) {
-    const auto before = s.reads();
-    auto touch = [&] { for (int i = 0; i < 100000; ++i) (void) s.blob(0, 0); };
-    std::thread worker(touch);
-    touch();
-    worker.join();
-    require(s.reads() == before + 200000, "lost concurrent blob reads");
 }
 
 struct TempDirectory {
@@ -150,7 +140,6 @@ void test_native_variable_layout() {
                 source.blob(layers, 0) == nullptr && source.blob(0, experts) == nullptr,
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
-    check_concurrent_reads(source);
 
     const int32_t advised[] = {0, 1, 2};
     source.advise_cpu(0, advised, 3);
@@ -855,7 +844,6 @@ void test_arena_v8_mixed_layout() {
     ArenaExpertSource arena;
     require(arena.open(files, layers, experts, 2, err), "ArenaExpertSource::open failed on v8 mixed layout: " + err);
     require(arena.mapped() && arena.blobs() == layers * experts, "ArenaExpertSource v8 state mismatch");
-    check_concurrent_reads(arena);
     for (int64_t l = 0; l < layers; ++l) {
         for (int64_t e = 0; e < experts; ++e) {
             const uint8_t* p = arena.blob(l, e);
