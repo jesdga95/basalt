@@ -177,6 +177,41 @@ bool snapshot_checks(const Fixture& f) {
            differs("geometry", [&](Fixture& g) { g.layers = 1; g.experts = (int) g.usage.size(); });
 }
 
+// by_pool against its definition: inside each pool the most used experts out of VRAM take the slots of the least used in
+// it, one for one while the gain holds, and no swap crosses pools.
+bool pool_checks(const Fixture& f, int pools, size_t cap, size_t saturation) {
+    const auto input = f.input();
+    std::vector<int32_t> pool_of;
+    for (int l = 0; l < f.layers; ++l) pool_of.push_back((l * 7 + l / 3) % pools);
+    std::vector<Swap> got;
+    SwapRanker ranker;
+    const bool sat = ranker.by_pool(input, pool_of, pools, cap, saturation, got);
+    std::vector<float> gains;   // every pair that qualifies, by sorting whole pools
+    for (int p = 0; p < pools; ++p) {
+        std::vector<float> in, out;
+        for (size_t i = 0; i < f.usage.size(); ++i) {
+            if (pool_of[i / f.experts] != p || input.reserved(i)) continue;
+            if (f.res[i] >= 0) out.push_back(f.usage[i]);
+            else if (f.usage[i] >= SwapRanker::kPoolGain) in.push_back(f.usage[i]);
+        }
+        std::sort(in.rbegin(), in.rend());
+        std::sort(out.begin(), out.end());
+        for (size_t i = 0; i < std::min({in.size(), out.size(), std::max(cap, saturation)}) && in[i] >= out[i] + SwapRanker::kPoolGain; ++i)
+            gains.push_back(in[i] - out[i]);
+    }
+    std::sort(gains.rbegin(), gains.rend());
+    bool ok = sat == (gains.size() >= saturation) && got.size() == std::min(cap, gains.size());
+    std::vector<uint8_t> seen(f.usage.size(), 0);
+    for (size_t k = 0; ok && k < got.size(); ++k) {
+        const Swap& s = got[k];
+        const size_t in = (size_t) s.layer * f.experts + s.in, out = (size_t) s.lout * f.experts + s.out;
+        ok = s.gain == gains[k] && pool_of[(size_t) s.layer] == pool_of[(size_t) s.lout] && f.res[in] < 0 && f.res[out] >= 0 &&
+             !input.reserved(in) && !input.reserved(out) && !seen[in]++ && !seen[out]++;
+    }
+    if (!ok) std::printf("tier rank by pool: wrong (%d pools, cap %zu): %zu swaps of %zu, saturated %d\n", pools, cap, got.size(), gains.size(), (int) sat);
+    return ok;
+}
+
 void randomize(Fixture& f, std::mt19937& rng, unsigned kind, unsigned resident_percent, bool with_peer) {
     if (with_peer) f.peer.resize(f.res.size(), -1);
     for (size_t i = 0; i < f.usage.size(); ++i) {
@@ -273,6 +308,7 @@ int main() {
         constexpr size_t base[] = {0, 1, 6, 16, 27, 96, 129};
         randomize(f, rng, i % 3, residency[i % 6], i % 4 != 0);
         if (!compare.check(f, "random table", base[i % 7], i % 3 == 0 ? 1.0f : 0.0f)) return 1;
+        if (!pool_checks(f, 1 + (int) (i % 9), base[(i + 3) % 7] * (1 + i % 4), 2 * base[(i + 3) % 7])) return 1;
         if (i % 2 == 0 && bench_tables.size() < 16) {
             randomize(f, rng, 0, 45, false);
             f.peer.clear();

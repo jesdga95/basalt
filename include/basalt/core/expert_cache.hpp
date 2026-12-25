@@ -117,8 +117,8 @@ public:
     /// not have, which is the shape of error this project keeps paying for.
     bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
               void* zero_stream = nullptr);
-    /// slots of the given sizes, back to back (a native pack's blobs differ per layer, and a profile-filled tier never
-    /// moves an expert to another layer's slot, so each slot keeps its first size).
+    /// slots of the given sizes, back to back (a native pack's blobs differ per layer; a tier that moves an expert to
+    /// another layer's slot checks that it fits, so each slot keeps its first size).
     bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err,
                     void* zero_stream = nullptr);
     /// Byte offset of each slot in the arena (null for uniform slots).

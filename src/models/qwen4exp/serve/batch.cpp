@@ -114,14 +114,19 @@ bool Engine::round_begin(int running, std::string& e) {
                     ba_job = true;
                 }
             };
-            if (xq_stage != 0) {
+            const auto advance = [&] {
                 const int was = xq_stage;
                 ok = xq_advance(o.reproducible || running > 1, true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
                 // for them while the worker runs them
                 if (ok && was == 1 && xq_stage == 2) spawn_copies();
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+            };
+            const bool idle = xq_stage == 0;
+            if (!idle) advance();
+            // with shared slots (xq_pools) the next round starts where this one lands, and a round with no eviction to copy to
+            // RAM first has its experts copied beside this very window
+            if (ok && xq_stage == 0 && (idle || xq_pools > 0) && ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round(true);
                 ba_swaps += (int64_t) xq.size();
@@ -129,6 +134,7 @@ bool Engine::round_begin(int running, std::string& e) {
                 ++ba_rounds;
                 if (ok && xq_stage == 1) spawn_copies();
                 acted = true;
+                if (ok && xq_stage == 1 && xq_pools > 0 && std::none_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.xchg; })) advance();
             }
         }
         std::string perr;

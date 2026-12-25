@@ -158,8 +158,46 @@ public:
         return saturated;
     }
 
+    /// Pools of layers whose experts are one size (`pool_of` a layer, `pools` of them): a slot takes any expert of its pool, so
+    /// the VRAM follows the layers the text uses most. An expert comes in once it was used `kPoolGain` more than the one it
+    /// replaces.
+    static constexpr float kPoolGain = 1.0f;
+    bool by_pool(const SwapRankInput& input, std::span<const int32_t> pool_of, int pools, size_t cap, size_t saturation,
+                 std::vector<Swap>& swaps) {
+        swaps.clear();
+        pool_cand_.resize((size_t) pools);
+        pool_vict_.resize((size_t) pools);
+        for (int p = 0; p < pools; ++p) { pool_cand_[(size_t) p].clear(); pool_vict_[(size_t) p].clear(); }
+        for (int32_t l = 0; l < input.layers; ++l) {
+            const size_t off = (size_t) l * input.experts, p = (size_t) pool_of[(size_t) l];
+            for (int32_t e = 0; e < input.experts; ++e) {
+                const size_t i = off + e;
+                if (input.reserved(i)) continue;
+                const float u = input.usage[i];
+                if (input.res[i] >= 0) pool_vict_[p].push_back({u, input.profile[i], l, e});
+                else if (u >= kPoolGain) pool_cand_[p].push_back({u, input.profile[i], l, e});
+            }
+        }
+        for (int p = 0; p < pools; ++p) {
+            std::vector<Entry>& cand = pool_cand_[(size_t) p];
+            std::vector<Entry>& vict = pool_vict_[(size_t) p];
+            const size_t pairs = std::min({cand.size(), vict.size(), std::max(cap, saturation)});
+            sort_prefix(cand, pairs, better);
+            sort_prefix(vict, pairs, worse);
+            for (size_t i = 0; i < pairs && cand[i].usage >= vict[i].usage + kPoolGain; ++i)
+                swaps.push_back({cand[i].usage - vict[i].usage, cand[i].layer, cand[i].expert, vict[i].expert, vict[i].layer});
+        }
+        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) {
+            return a.gain != b.gain ? a.gain > b.gain : std::tie(a.layer, a.in) < std::tie(b.layer, b.in);
+        });
+        const bool saturated = swaps.size() >= saturation;
+        if (swaps.size() > cap) swaps.resize(cap);
+        return saturated;
+    }
+
 private:
     struct Entry { float usage; int32_t rank, layer, expert; };
+    std::vector<std::vector<Entry>> pool_cand_, pool_vict_;
     std::vector<Entry> cand_, vict_, once_;
     std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;
 
