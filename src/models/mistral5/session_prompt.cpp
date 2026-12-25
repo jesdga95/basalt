@@ -160,9 +160,9 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
 int Session::chunk_from() const { return m_.tp2() && !m_.experts_off() ? 2 * kRows : 320; }
 
-// The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
-// conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
-// beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
+// The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work
+// buffers and contiguous staging, before a read that runs as chunks: the server's idle conversations leave VRAM for
+// them first (pool_yield_read). 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (m_.tp2()) return 0;   // the tensor pair's prompt borrows from its expert store as it begins
     if (tokens <= chunk_from() || prompt_->began()) return 0;
@@ -171,7 +171,35 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
         cudaGetLastError();
         return 0;
     }
-    return m_.tier()->closed_wanted(free_b);
+    const uint64_t avail = (uint64_t) free_b + m_.experts()->copy_bytes() + m_.idle_kept_bytes(this);
+    return std::max(m_.tier()->closed_wanted(free_b), prompt_->room_shortfall(tokens, avail));
+}
+
+uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_t kv_grow_bytes) const {
+    if (began_ || m_.vram_loan() || tokens <= 0) return 0;
+    core::ExpertTier* const tier = m_.tier();
+    if (!tier) return 0;
+    const Geometry& g = m_.geo();
+    const int want = (int) std::min<int64_t>(
+        kHomeChunk, (std::max<int64_t>(tokens, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    const uint64_t own = work_bytes(want) + kMargin;
+    int most = 0;
+    for (int l = 0; l < g.n_moe; ++l) {
+        int off = 0;
+        for (int e = 0; e < g.n_expert; ++e) off += tier->locate(l, e).dev == nullptr;
+        most = std::max(most, off);
+    }
+    const uint64_t staging = 2ull * (uint64_t) most * m_.stage_slot();
+    const uint64_t floor = tier->free_floor();
+    const uint64_t lent_b = tier->lent_bytes();
+    const uint64_t free_total = free_bytes + lent_b;
+    const uint64_t free_above = free_total > floor ? free_total - floor : 0;
+    const auto card_slots = tier->slots_by_card();
+    const uint64_t base_b = (uint64_t) std::max<int64_t>(0, tier->mapped_base());
+    const uint64_t main_b = card_slots.empty() ? 0 : card_slots[0].bytes + lent_b;
+    const uint64_t ext_bytes = main_b > base_b ? main_b - base_b : 0;
+    const uint64_t arena_bytes = tier->partial_lend() ? base_b : 0;
+    return prompt_room_shortfall(own, staging, kStageRoom, free_above, floor, ext_bytes, arena_bytes, kv_grow_bytes);
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in

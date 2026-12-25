@@ -34,8 +34,6 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
-constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }

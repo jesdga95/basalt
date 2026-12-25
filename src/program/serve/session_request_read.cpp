@@ -14,8 +14,21 @@ Flow SessionRequest::admit_room() {
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
+    int64_t prompt_tokens = 0;
+    if (!rt_.pool_idle(b, b != 0).empty()) {
+        int64_t reused = admit_reused_;
+        if (reused < 0) {
+            if (ids32.size() != ids.size()) ids32.assign(ids.begin(), ids.end());
+            const int active = rt_.active_slot();
+            rt_.set_active(b);
+            reused = held_tokens(&runtime_.park_keep);
+            rt_.set_active(active);
+        }
+        prompt_tokens = std::max<int64_t>(0, n - reused);
+    }
     mark_first_phase(FirstTokenTiming::Other);
-    const basalt::model::Result r = batch ? rt_.pool_admit(b, want) : rt_.pool_back(b, want, b != 0);
+    const basalt::model::Result r =
+        batch ? rt_.pool_admit(b, want, prompt_tokens) : rt_.pool_back(b, want, b != 0, false, prompt_tokens);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
@@ -40,26 +53,36 @@ Flow SessionRequest::admit_room() {
 }
 
 // The most of this prompt that a conversation held here covers, as restore() will look for it: the session's own (or its
-// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones.
-int64_t SessionRequest::held_tokens() {
+// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones. `source`
+// gets the slot it would be copied from (-1: none).
+int64_t SessionRequest::held_tokens(int* source) {
+    if (source != nullptr) *source = -1;
     if (runtime_.o.prompt_cache <= 0) return 0;
     const uint64_t adapter = adapter_wanted();
     const int own = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
+    int from = -1;
     HeldMeet spelled;   // the one respell_prompt() will take: the longest held, the first of equals in its order
+    int spelled_from = -1;
     // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
     const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
         const int64_t len = (int64_t) held.size();
         if (len <= (respells ? spelled.held : most) || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
         if (!respells) {
-            if (starts_with(held, imgs)) most = len;
+            if (starts_with(held, imgs)) {
+                most = len;
+                from = copied_from;
+            }
             return;
         }
         int64_t shared;
         const HeldMeet m = meets(held, imgs, shared);
-        if (m.held > spelled.held) spelled = m;
+        if (m.held > spelled.held) {
+            spelled = m;
+            spelled_from = copied_from;
+        }
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
@@ -76,15 +99,29 @@ int64_t SessionRequest::held_tokens() {
         if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b, true);
         chain(sl.checks, mine ? -1 : b);
     }
-    most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens);
-    runtime_.conversations->each_live(adapter, offer_parked);
+    int64_t tiers = 0;
+    if (runtime_.conversations) {
+        tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens;
+        runtime_.conversations->each_live(adapter, offer_parked);
+    }
     if (runtime_.disk.enabled()) {
-        most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
+        tiers = std::max(tiers, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
         runtime_.disk.each_live(adapter, offer_parked);
     }
-    runtime_.conversations->each_checkpoint(adapter, offer_parked);
+    if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked);
     // The held ids replace the prompt's: what matched it by ids past them no longer does.
-    return spelled.respelled() ? spelled.resume : std::max(most, spelled.resume);
+    if (spelled.respelled()) {
+        if (source != nullptr) *source = spelled_from;
+        return spelled.resume;
+    }
+    int64_t live_best = most;
+    int live_from = from;
+    if (spelled.resume > live_best) {
+        live_best = spelled.resume;
+        live_from = spelled_from;
+    }
+    if (source != nullptr && tiers <= live_best) *source = live_from;   // restore() takes a slot's start before an equal parked one
+    return std::max(live_best, tiers);
 }
 
 // The refusal of a request that names pictures a read from `from` on needs the rows of: their places, for the server to

@@ -127,8 +127,12 @@ over the context: a 400. When every running slot waits, the newest ends with fin
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
-start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
-stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
+start also gives the pool the cells past its prompt and first window. For the experts a conversation leaves only after
+`kParkAfterBusy` seconds of work beside it, or earlier ahead of a cold prompt when keeping it would degrade that prompt
+(`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one
+no tier keeps stays, and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing
+parks between backs: an idle conversation stays in VRAM until a back asks for its room, as vLLM's cached blocks go only
+when a new block needs them.
 
 With `--kv-pool full|N` (the server's `kv-pool` entry key) a floor of the
 pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to

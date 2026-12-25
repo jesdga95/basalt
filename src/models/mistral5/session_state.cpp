@@ -184,6 +184,54 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
     return 0;
 }
 
+uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                        const ModelSession* const* idle, int n_idle) {
+    if (prompt_tokens <= 0 || m_.tp2() || prompt_->began() || m_.vram_loan()) return 0;
+    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
+    uint64_t idle_vram = 0, idle_pool = 0;
+    const bool have_idle = idle != nullptr && n_idle > 0;
+    if (have_idle) {
+        for (int i = 0; i < n_idle; ++i) {
+            const auto* other = dynamic_cast<const Session*>(idle[i]);
+            if (!other || &other->m_ != &m_ || other == this) continue;
+            idle_vram += other->pk_.device_backing();
+            idle_pool += other->pk_.pool_held();
+        }
+        if (idle_vram == 0 && idle_pool == 0) return 0;
+    }
+    // Park unripe idle slots losslessly before ensure() hits KV pool refusal.
+    if (grow > 0) {
+        core::SharedKvPool& pool = m_.kv_pool();
+        uint64_t pool_free = 0;
+        {
+            const std::lock_guard<std::mutex> lk(pool.mu);
+            pool_free = pool.pool.free();
+        }
+        const uint64_t avail_pool = pool_free + m_.idle_kept_bytes(this);
+        if (grow > avail_pool && (!have_idle || idle_pool > 0)) return grow - avail_pool;
+    }
+    // Short prompts run through decode windows rather than PromptPath::begin().
+    if (prompt_tokens <= chunk_from()) return 0;
+    if (have_idle && idle_vram == 0) return 0;
+    core::ExpertTier* const t = m_.tier();
+    if (!t) return 0;
+    const core::OnDevice on(m_.device());
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    const uint64_t res_free = m_.kv_pool().reservoir.free_bytes();
+    const uint64_t net_grow = grow > res_free ? grow - res_free : 0;
+    const uint64_t avail = (uint64_t) free_b + m_.experts()->copy_bytes() + m_.idle_kept_bytes(this);
+    const uint64_t shortfall = prompt_->room_shortfall(prompt_tokens, avail, net_grow);
+    if (shortfall == 0) return 0;
+    // With a held KV floor, parking idle KV frees driver VRAM only above the floor (or offsets net_grow via the floor).
+    const core::KvReservoir& r = m_.kv_pool().reservoir;
+    if (r.active() && r.floor_bytes() > 0 && r.owned_bytes() <= r.floor_bytes() && net_grow == 0) return 0;
+    return shortfall;
+}
+
 uint64_t Session::release_idle_kv_locked() {
     if (!idle_kept_) return 0;
     const uint64_t had = pk_.backing();
