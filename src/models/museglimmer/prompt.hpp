@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <utility>
 #include <string>
 #include <vector>
@@ -53,8 +54,8 @@ public:
                  int adapter = -1);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
     const int32_t* positions(int rows, int64_t pos0, cudaStream_t st);
-    /// [vision] The buffers go back to the driver while a request's pictures are encoded (park) and come back after
-    /// (unpark: false when the card no longer has their room). Nothing may run a chunk between the two.
+    /// [vision] The overwriteable prefix of the idle prompt allocation. Only a larger picture needs park/unpark.
+    std::span<uint8_t> vision_scratch() const;
     void park();
     bool unpark(std::string& err);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
@@ -105,6 +106,7 @@ private:
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
+    size_t base_bytes_ = 0;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same

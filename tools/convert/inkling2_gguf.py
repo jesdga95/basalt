@@ -177,6 +177,60 @@ def _expert_nvfp4_passthrough_job(args):
     return b"".join(out)
 
 
+FP16_MIN_NORMAL = 6.103515625e-05
+
+
+def _iq1_m_d(arr: np.ndarray) -> np.ndarray:
+    """IQ1_M blocks (qs[32] qh[16] scales[8]) keep no leading `d`: its 16 fp16 bits are the high nibbles of the four
+    little-endian uint16 sub-scale words at bytes 48..55, word k holding bits 4k..4k+3 (ggml's `iq1m_scale_t`)."""
+    w = arr[:, 48:56].copy().view("<u2")
+    bits = (w[:, 0] >> 12) | ((w[:, 1] >> 12) << 4) | ((w[:, 2] >> 12) << 8) | ((w[:, 3] >> 12) << 12)
+    return bits.astype("<u2").view("<f2")
+
+
+def _set_iq1_m_d(arr: np.ndarray, d16: np.ndarray) -> None:
+    """Write fp16 `d16` back into the four high nibbles, keeping each word's low 12 bits (the 3-bit sub-scales)."""
+    w = arr[:, 48:56].copy().view("<u2")
+    bits = d16.astype("<f2").view("<u2").astype(np.uint16)
+    for k in range(4):
+        w[:, k] = (w[:, k] & np.uint16(0x0FFF)) | (((bits >> np.uint16(4 * k)) & np.uint16(0xF)) << np.uint16(12))
+    arr[:, 48:56] = w.view(np.uint8).reshape(-1, 8)
+
+
+def _fold_scale(buf: bytes, type_name: str, s: float) -> tuple[bytes, int]:
+    """Multiply every block's fp16 `d` by the expert's FP32 scale `s` (the value is linear in d). Every stored expert
+    type here starts its block with `ggml_half d` except IQ1_M, whose d is split over its sub-scale words. Returns the
+    blocks and how many d fell below fp16's normal range (they keep fewer bits; reported, not refused)."""
+    bb = BLOCK_GEOMETRY[type_name][1]
+    arr = np.frombuffer(buf, dtype=np.uint8).reshape(-1, bb).copy()
+    iq1_m = type_name == "IQ1_M"
+    d0 = _iq1_m_d(arr) if iq1_m else arr[:, :2].copy().view("<f2").reshape(-1)
+    d16 = (d0.astype(np.float32) * np.float32(s)).astype("<f2")
+    if not np.isfinite(d16).all():
+        raise S.ConvertError(f"{type_name}: a block scale times {s} is not finite in fp16")
+    sub = int(np.count_nonzero((np.abs(d16) < FP16_MIN_NORMAL) & (d16 != 0)))
+    if iq1_m:
+        _set_iq1_m_d(arr, d16)
+    else:
+        arr[:, :2] = d16.view(np.uint8).reshape(-1, 2)
+    return arr.tobytes(), sub
+
+
+def _expert_scaled_job(args):
+    """Experts [e0, e1) of one UD layer whose stored blocks are in units of a per-expert FP32 scale (the `.scale`
+    tensors): [gate | up | down] with the scale folded into each block's d."""
+    (gu_path, gu_off, gu_type, gu_eb, dn_path, dn_off, dn_type, dn_eb, gu_sc, dn_sc, inter, hidden, e0, e1) = args
+    out, sub = [], 0
+    for e in range(e0, e1):
+        g, n = _fold_scale(bytes(H.pread(gu_path, gu_off + e * gu_eb, gu_eb)), gu_type, float(gu_sc[e]))
+        out.append(g)
+        sub += n
+        d, n = _fold_scale(bytes(H.pread(dn_path, dn_off + e * dn_eb, dn_eb)), dn_type, float(dn_sc[e]))
+        out.append(d)
+        sub += n
+    return (b"".join(out), sub)
+
+
 def _scalar(val):
     if isinstance(val, list):
         if not val:
@@ -307,10 +361,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    try:
-        paths = source_paths(a.gguf)
-    except S.ConvertError as e:
-        die(str(e))
+    paths = source_paths(a.gguf)
 
     shards = [GGUFFile(p) for p in paths]
     src_kv = shards[0].metadata
@@ -383,6 +434,28 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                 if ti.expected_bytes() != n_expert * eb:
                     die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
             layer_types.append((gt, dt, NVFP4, NVFP4, 0, 0, "quant"))
+        elif gt != "NVFP4" and l in expert_gu_scale and l in expert_dn_scale:
+            # Unsloth's UD i-quant builds: stored blocks in units of the per-expert scale (`.scale`), which the
+            # stored path would drop; the scale goes into each block's d
+            if dt == "NVFP4":
+                die(f"layer {l}: gate_up is {gt} and down is NVFP4; the engine runs an NVFP4 down only beside an "
+                    f"NVFP4 gate/up, and rewriting it in another type would quantize it a second time, so this layer "
+                    f"is not supported")
+            if gt not in STORED_GATE_UP_TYPES or dt not in STORED_DOWN_TYPES:
+                die(f"layer {l}: scaled experts gate_up {gt} / down {dt} are not types the engine runs")
+            for tbl, kind in ((expert_gu_scale, "ffn_gate_up_exps"), (expert_dn_scale, "ffn_down_exps")):
+                if tuple(tbl[l][1].shape) != (n_expert,):
+                    die(f"blk.{l}.{kind}.scale: expected one FP32 scale per expert")
+            try:
+                gu_eb = 2 * inter * _row_bytes(gt, hidden)
+                dn_eb = hidden * _row_bytes(dt, inter)
+            except S.ConvertError as e:
+                die(f"layer {l} experts: {e}")
+            for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
+                if ti.expected_bytes() != n_expert * eb:
+                    die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
+            layer_types.append((gt, dt, experts_gu[l][1].type_id, experts_dn[l][1].type_id, gu_eb, dn_eb, "scaled"))
+            continue
         elif gt == "NVFP4" or dt == "NVFP4":
             if gt != "NVFP4" or dt != "NVFP4":
                 die(f"layer {l}: gate_up is {gt} and down is {dt}; an NVFP4 layer needs both in NVFP4")
@@ -472,6 +545,13 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                             for e0 in range(0, n_expert, EXPERTS_PER_JOB):
                                 e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
                                 tasks.append((gu_p, gu_off, dn_p, dn_off, gu_sc, dn_sc, inter, hidden, e0, e1))
+                        elif mode == "scaled":
+                            gu_sc, dn_sc = _scales(expert_gu_scale, l), _scales(expert_dn_scale, l)
+                            fn = _expert_scaled_job
+                            for e0 in range(0, n_expert, EXPERTS_PER_JOB):
+                                e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
+                                tasks.append((gu_p, gu_off, src_gt, gu_eb, dn_p, dn_off, src_dt, dn_eb, gu_sc, dn_sc,
+                                              inter, hidden, e0, e1))
                         elif mode == "quant":
                             fn = _expert_nvfp4_job
                             for e0 in range(0, n_expert, EXPERTS_PER_JOB):
@@ -482,10 +562,17 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                             for e0 in range(0, n_expert, EXPERTS_PER_JOB):
                                 e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
                                 tasks.append((gu_p, gu_off, gu_eb, dn_p, dn_off, dn_eb, e0, e1))
+                        sub = 0
                         for chunk in pool.imap(fn, tasks):
                             if isinstance(chunk, str):
                                 die(f"layer {l}: {chunk}")
+                            if isinstance(chunk, tuple):
+                                chunk, n = chunk
+                                sub += n
                             yield chunk
+                        if mode == "scaled":
+                            print(f"layer {l}: scale folded ({src_gt} / {src_dt}), "
+                                  f"{sub} block scales below fp16 normal", flush=True)
 
             job.chunks("experts", expert_chunks(), total_exp_bytes)
 

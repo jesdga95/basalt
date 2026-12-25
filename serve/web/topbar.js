@@ -141,20 +141,23 @@ const BTBar = (function () {
 
   const startupFailed = () => (M && M.startup && M.startup.failed) || [];
 
-  // a model row's two icon buttons, each orange (on) while its state holds, its tooltip the action a click takes: power (loaded:
+  // a model row's icon buttons, each orange (on) while its state holds, its tooltip the action a click takes: power (loaded:
   // Unload, which asks for its check first; else Load) and sleep (asleep: Wake up; else Sleep, off while not loaded). While the
   // model serves, Unload and Sleep are off with the reason; while any load or control is in flight, every icon is off.
-  // A failed load can be tried again; a model the start-up checks refused can't, so its Load is off
+  // A failed load can be tried again; a model the start-up checks refused can't, so its Load is off. An adapter entry has
+  // no power or sleep icon: it shares its base model's engine, so load, unload, sleep and wake act on the whole model.
   function rowView(m, v) {
-    const st = m.status.value, loaded = st === "loaded", asleep = loaded && !!m.asleep;
+    const st = m.status.value, loaded = st === "loaded", asleep = loaded && !!m.asleep, adapter = !!m.parent;
     const pend = pending && pending.id === m.id ? pending.path : null, held = !!v.busy, busy = loaded && rowBusy(m, v.live || {});
     const why = busy ? t("models.requestRunningOrQueued") : "";
     const word = (path, label) => pend === path ? ACT()[path][0] : label;
-    const power = loaded ? { act: "unrow", on: true, off: held || busy, title: why || word("v1/unload", t("topbar.unload")) }
+    const power = adapter ? null
+      : loaded ? { act: "unrow", on: true, off: held || busy, title: why || word("v1/unload", t("topbar.unload")) }
       : { act: "rload", on: false, off: held || !(st === "unloaded" || (st === "failed" && !startupFailed().some(f => f.model === m.id))),
           title: st === "loading" ? t("ui.loading") : word("v1/load", t("ui.load")) };
     // a model parked in RAM wakes through a load, which swaps it in beside the others
-    const sleep = asleep ? { act: "rwake", on: true, off: held || busy, title: why || (pend === "v1/load" || pend === "wake" ? ACT().wake[0] : t("topbar.wakeModel")) }
+    const sleep = adapter ? null
+      : asleep ? { act: "rwake", on: true, off: held || busy, title: why || (pend === "v1/load" || pend === "wake" ? ACT().wake[0] : t("topbar.wakeModel")) }
       : { act: "rsleep", on: false, off: held || !loaded || busy, title: loaded ? why || word("sleep", t("topbar.sleepModel")) : t("topbar.sleepModel") };
     return { power, sleep };
   }
@@ -230,11 +233,12 @@ const BTBar = (function () {
       // "Copied" lies over the facts line, which keeps its place, so the row does not move
       const done = cp ? `<span class="fx cp">${esc(t("topbar.copied"))}</span>` : "";
       const line = facts ? `<span class="fxw"><span class="fx${cp ? " gone" : ""}">${facts}</span>${done}</span>` : done;
-      const power = ib(m.id, r.power, ICO.power);
+      const rowName = m.parent ? `${m.id} (adapter)` : m.id;
+      const tail = m.parent ? `<span class="ad${m.status.value === "loaded" ? " on" : ""}">adapter</span>` : `${r.power ? ib(m.id, r.power, ICO.power) : ""}${r.sleep ? ib(m.id, r.sleep, ICO.sleep) : ""}`;
       const copyLabel = esc(`${m.id}, ${t("topbar.copyModelTitle")}`);
-      return `<div class="mi md" role="group" title="${esc([m.id, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${m.id}, ${tip}`)}">`
+      return `<div class="mi md${m.parent ? " sub" : ""}" role="group" title="${esc([rowName, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${rowName}, ${tip}`)}">`
         + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${copyLabel}" aria-label="${copyLabel}">`
-        + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
+        + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${tail}</div>`;
     }).join("");
     return pp(" mdl r", rows, t("topbar.models"), "dialog");
   }
@@ -243,6 +247,7 @@ const BTBar = (function () {
       + `<span class="tx">${esc(BTI18N.names[c])}</span>${c === BTI18N.lang ? ICO.check : ""}</button>`).join("");
     return pp(" r", `<div class="lab">${esc(t("topbar.address"))}</div><div class="fld"><span>${esc(location.host)}</span>`
       + `<button type="button" data-k="copy" data-act="copy" class="${copied ? "ok" : ""}" aria-label="${esc(t("topbar.copyAddress"))}" title="${esc(t("topbar.copyAddress"))}">${copied ? ICO.check : ICO.copy}</button></div>`
+      + `<div class="hr"></div><button type="button" class="mi lng" role="menuitemcheckbox" aria-checked="${!BTBuddy.hidden()}" data-k="buddy" data-act="buddy"><span class="tx">${esc(t("topbar.buddy"))}</span>${BTBuddy.hidden() ? "" : ICO.check}</button>`
       + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}`, t("topbar.menu"));
   }
   function sharePop(v) {
@@ -321,6 +326,7 @@ const BTBar = (function () {
       const b = M && M.build;
       if (b && b.version) copyText(buildText(b)).then(ok => { if (!ok) return; copiedBuild = true; render(); clearTimeout(buildCopyTimer); buildCopyTimer = setTimeout(() => { copiedBuild = false; render(); }, 1500); });
     }
+    else if (a === "buddy") { BTBuddy.hide(!BTBuddy.hidden()); open = null; render(); }
     else if (a === "chat") { open = null; render(); BTChat.toggle(); }
     else if (a === "config") { open = null; render(); BTConfig.open(); }
     else if (a === "best") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }

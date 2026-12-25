@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -186,6 +187,8 @@ public:
         return t;
     }
     ExpertCounts expert_counts() const override;
+    void between_requests() override;
+    void end_serving() override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
@@ -267,6 +270,9 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 public:
 private:
+    void save_profile(const char* why);
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err);
     uint64_t prefill_lend_bytes(int tokens) const;

@@ -34,6 +34,14 @@ bool parse_dfly_meta(const Json& d, uint64_t section_offset, DflyPack& out, std:
     };
     DflyDims& m = out.dims;
     m.layers = (int) num("layers", 0);
+    if (d.get("logit_correction_rank")) {
+        if (num("logit_correction_rank", 0) != 128 || num("vocab_size", 0) != 120832 || m.layers != 5) {
+            err = "meta.dfly2: unsupported Hy4.1 logit correction dimensions";
+            return false;
+        }
+        m.lc_rank = 128;
+        m.vocab = 120832;
+    }
     m.mask_id = (int) num("mask_token_id", -1);
     m.topk = (int) num("target_index_topk", 2048);
     m.kv_layers = ints(d.get("target_kv_layers"));
@@ -102,12 +110,20 @@ std::vector<DflySpec> dfly_specs(const DflyDims& d) {
     add("mtp_fusion.enorm.weight", {E}, true);
     add("mtp_fusion.hnorm.weight", {E}, true);
     add("mtp_fusion.gate", {E}, true);
-    q8("hidden_correction.gate_proj.weight", {C, 2 * E});
-    q8("hidden_correction.up_proj.weight", {C, 2 * E});
-    q8("hidden_correction.down_proj.weight", {E, C});
-    add("hidden_correction.hidden_norm.weight", {E}, true);
-    add("hidden_correction.embed_norm.weight", {E}, true);
-    add("confidence_head.proj.weight", {1, E}, true);
+    const std::string c = d.correction_prefix();
+    const uint64_t rank = (uint64_t) d.lc_rank;
+    q8(c + "gate_proj.weight", {C, 2 * E});
+    q8(c + "up_proj.weight", {C, 2 * E});
+    q8(c + "down_proj.weight", {rank ? rank : E, C});
+    add(c + "hidden_norm.weight", {E}, true);
+    add(c + "embed_norm.weight", {E}, true);
+    if (rank) {
+        add("mtp_fusion.gate1", {E}, true);
+        add("mtp_fusion.gate2", {E}, true);
+        add(c + "slot_scale", {kDflyMaxDrafts}, true);
+        q8(c + "out_proj.weight", {(uint64_t) d.vocab, rank});
+    }
+    add("confidence_head.proj.weight", {1, E + rank}, true);
     add("confidence_head.proj.bias", {1}, true);
     return v;
 }
@@ -118,9 +134,9 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
         return it == tensors.end() ? nullptr : &it->second.shape;
     };
     const auto *fn = shape("final_norm.weight"), *gp = shape("0.mlp.gate_proj.weight"), *qa = shape("0.self_attn.q_a_proj.weight"),
-               *lg = shape("0.self_attn.linear_gate.weight"), *hg = shape("hidden_correction.gate_proj.weight");
+               *lg = shape("0.self_attn.linear_gate.weight"), *hg = shape((d.correction_prefix() + "gate_proj.weight").c_str());
     if (!fn || fn->size() != 1 || !gp || gp->size() != 2 || !qa || qa->size() != 2 || !lg || lg->size() != 2 || !hg || hg->size() != 2) {
-        err = "dfly: tensors final_norm, 0.mlp.gate_proj, 0.self_attn.q_a_proj, 0.self_attn.linear_gate or hidden_correction.gate_proj are missing";
+        err = "dfly: missing or malformed norm, MLP, attention or correction projection";
         return false;
     }
     if ((*fn)[0] == 0 || (*gp)[0] == 0 || (*qa)[0] == 0 || (*lg)[0] == 0 || (*lg)[0] % 256 != 0 || (*hg)[0] == 0) {
@@ -132,6 +148,10 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
     d.q_lora = (int) (*qa)[0];
     d.heads = (int) ((*lg)[0] / 256);
     d.hc_ffn = (int) (*hg)[0];
+    if (d.lc_rank && (d.E != 3072 || d.hc_ffn != 3072 || d.q_lora != 1024 || d.heads != 32 || d.ffn != 9216)) {
+        err = "dfly: unexpected Hy4.1 drafter geometry";
+        return false;
+    }
     for (const DflySpec& s : dfly_specs(d)) {
         auto it = tensors.find(s.name);
         if (it == tensors.end()) {
@@ -166,7 +186,11 @@ void dfly_finish_flags(program::CommonOptions& o) {
     // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
     // prompt lookup (suffix_draft) can fill up to kDflyMaxWindow rows even when the pack carries no drafter
     if (!o.spec_given) {
-        o.spec = drafter ? (o.suffix_draft > 0 ? kDflyMaxWindow : kDflyBlock) : (o.suffix_draft > 0 ? kDflyMaxWindow : 0);
+        o.spec = o.suffix_draft > 0 ? kDflyMaxWindow : 0;
+        if (drafter && o.suffix_draft <= 0) {
+            const Json* meta = file.load_meta(err) ? file.meta().get("dfly2") : nullptr;
+            o.spec = meta && meta->get("logit_correction_rank") ? kDflyMaxDrafts + 1 : kDflyBlock;
+        }
         if (opened && !drafter)
             basalt::log::info("basalt hy4flash", "no dfly section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
     }

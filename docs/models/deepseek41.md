@@ -97,10 +97,11 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
-- **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
-  expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
-  computes the experts already in RAM; the CPU then computes the ones read. A pinned expert the CPU keeps computing takes a VRAM
-  slot. `TIER final: N experts read into the RAM tier` counts the reads at exit.
+- **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
+  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS or IQ2_S experts,
+  ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split while preserving delayed
+  VRAM promotions. The CPU handles its share and waits for the read before computing each file miss. The final TIER report gives the
+  share of GPU bus copies and the count of experts read into RAM.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
@@ -156,6 +157,12 @@ modes it runs.
   bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
   and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
   concurrent expert streaming.
+- On one discrete card, prompt chunks of at least 128 tokens below the read-ahead threshold can split pinned RAM
+  experts between the GPU and CPU. The planner measures CPU costs once per format during model attach (and again only
+  if the active worker count changes), so the first eligible prompt incurs no calibration latency. It considers experts
+  with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
+  configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
+  small-row rule. Read-ahead and decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
