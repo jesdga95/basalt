@@ -374,6 +374,7 @@ int main(int argc, char** argv) {
     }
     // swiglu_f32: swiglu's values unrounded, so rounded to BF16 they are swiglu's rows bitwise
     bool f32_same = false, q_same = false;
+    std::vector<uint16_t> full_gate;
     {
         float* yf;
         ck(cudaMalloc(&yf, (size_t) T * R * 4), "malloc yf");
@@ -381,7 +382,8 @@ int main(int argc, char** argv) {
         fd::swiglu_f32(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, yf, R, nullptr);
         ck(cudaDeviceSynchronize(), "sync swiglu_f32");
         const auto hf = host_copy(yf, (size_t) T * R);
-        const auto hh = host_copy(yh, (size_t) T * R);
+        full_gate = host_copy(yh, (size_t) T * R);
+        const auto& hh = full_gate;
         f32_same = true;
         for (size_t i = 0; i < hf.size() && f32_same; ++i) {
             uint32_t b;
@@ -445,7 +447,6 @@ int main(int argc, char** argv) {
     }
     // Exercise every number of live 16-token fragments in a warp. Moving a row into a
     // different fragment or warp must preserve both its plain and its gated product.
-    const auto full_gate = host_copy(yh, (size_t) T * R);
     for (int n : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 255, 256, 257}) {
         const int start = 513 - n;
         fd::quantize(dx + start * K, n, K, K, act, gs, nullptr);
