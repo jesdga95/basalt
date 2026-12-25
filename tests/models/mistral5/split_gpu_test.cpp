@@ -28,6 +28,7 @@
 #include <vector>
 #include <system_error>
 
+#include <functional>
 namespace basalt::models::mistral5 {
 std::unique_ptr<model::ModelAdapter> make_adapter();
 }
@@ -299,7 +300,8 @@ model::Started start_model(const model::ModelAdapter& a, const std::string& pack
 }
 
 
-Out run(const model::ModelAdapter& a, const std::string& pack, const Setup& su, const std::vector<int>& devs) {
+Out run(const model::ModelAdapter& a, const std::string& pack, const Setup& su, const std::vector<int>& devs,
+        const std::function<void(const models::mistral5::Mistral5Model*)>& inspect = {}) {
     cudaSetDevice(devs[0]);
     model::LoadRequest req;
     req.paths = {pack};
@@ -334,6 +336,10 @@ Out run(const model::ModelAdapter& a, const std::string& pack, const Setup& su, 
         p.n_tokens = n;
         p.total_tokens = n;
         if (const model::Result e = ss->prefill_chunk(p); !e.ok()) die("prefill", e.message);
+    }
+    if (inspect) {
+        if (const auto* mm = dynamic_cast<const models::mistral5::Mistral5Model*>(started.model.get()))
+            if (mm->split_shared()) inspect(mm);
     }
     Out o;
     o.state = canonical_state(*s, n);
@@ -1033,7 +1039,46 @@ void test_split_mixed_hop_gpu_parity(const model::ModelAdapter& a, const std::st
             su.given = true;
             su.shares = {0.336, 0.332, 0.332};
         }
-        compare(ref, run(a, pack, su, devs), tag);
+        // Assert the production SplitShared transports, not just parity: window hops come from
+        // init_optional_hops and prompt hops from ensure_prompt_hops after the prefill above.
+        // A forced kPeer falls back to kAsyncMapped when peer access is not verified both ways,
+        // and a shed planned budget (window_transport / prompt_transport == 0) forces kLegacyMapped.
+        bool inspected = false;
+        std::vector<models::mistral5::SplitHopTransport> actual_window, actual_prompt;
+        const auto inspect = [&](const models::mistral5::Mistral5Model* mm) {
+            const models::mistral5::SplitShared* sp = mm->split_shared();
+            if (!sp) return;
+            const auto& plan = mm->split_optional_plan();
+            const auto expected = [&](bool prompt) {
+                std::vector<models::mistral5::SplitHopTransport> out;
+                for (int c = 0; c < cards; ++c) {
+                    const bool fits = plan.cards.size() == (size_t) cards &&
+                                     (prompt ? plan.cards[(size_t) c].prompt_transport > 0
+                                             : plan.cards[(size_t) c].window_transport > 0);
+                    if (!fits || c >= (int) hops.size()) {
+                        out.push_back(models::mistral5::SplitHopTransport::kLegacyMapped);
+                        continue;
+                    }
+                    auto want = hops[(size_t) c];
+                    const int dst = (c + 1) % cards;
+                    if (want == models::mistral5::SplitHopTransport::kPeer &&
+                        !(core::can_access_peer(devs[(size_t) c], devs[(size_t) dst]) &&
+                          core::can_access_peer(devs[(size_t) dst], devs[(size_t) c])))
+                        want = models::mistral5::SplitHopTransport::kAsyncMapped;
+                    out.push_back(want);
+                }
+                return out;
+            };
+            for (int c = 0; c < cards; ++c) {
+                actual_window.push_back(sp->window_hop_transport(c));
+                actual_prompt.push_back(sp->prompt_hop_transport(c));
+            }
+            check(actual_window == expected(false), "window_hop_transport selects the forced transports (" + tag + ")");
+            check(actual_prompt == expected(true), "prompt_hop_transport selects the forced transports (" + tag + ")");
+            inspected = true;
+        };
+        compare(ref, run(a, pack, su, devs, inspect), tag);
+        check(inspected, "mixed-hop run inspects the production split transports (" + tag + ")");
     };
 
     check_policy(2,

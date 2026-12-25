@@ -1727,6 +1727,127 @@ void test_split_hop_policy_partial_mesh() {
     }
 }
 
+void test_split_prompt_hop_budget_cap() {
+    // The cap is a pure function of the planned per-hop prompt_transport budget, not the runtime chunk size.
+    Geometry g = base_geometry();
+    const int planned_rows = 352;
+    const uint64_t budget = split_hop_bytes(planned_rows, g.n_embd, SplitHopTransport::kPeer);
+    check(budget == split_hop_bytes(planned_rows, g.n_embd, SplitHopTransport::kAsyncMapped) &&
+              split_prompt_hop_cap_rows(planned_rows, budget, g.n_embd) == planned_rows &&
+              split_prompt_hop_cap_rows(planned_rows - 1, budget, g.n_embd) == planned_rows - 1 &&
+              split_prompt_hop_cap_rows(16, budget, g.n_embd) == 16,
+          "prompt hop cap keeps rows at and below the planned budget unchanged");
+    check(split_prompt_hop_cap_rows(8192, budget, g.n_embd) == planned_rows &&
+              split_prompt_hop_cap_rows(16384, budget, g.n_embd) == planned_rows &&
+              split_hop_bytes(planned_rows, g.n_embd, SplitHopTransport::kPeer) <= budget &&
+              split_hop_bytes(8192, g.n_embd, SplitHopTransport::kPeer) > budget &&
+              split_handoff_streams_bytes(8192, g.n_embd) >
+                  split_handoff_streams_bytes(planned_rows, g.n_embd),
+          "prompt hop cap clamps rows above the planned budget, so oversized chunks use the legacy fallback");
+    const uint64_t small_budget = split_hop_bytes(100, g.n_embd, SplitHopTransport::kAsyncMapped);
+    check(split_prompt_hop_cap_rows(8192, small_budget, g.n_embd) == 100 &&
+              split_prompt_hop_cap_rows(50, small_budget, g.n_embd) == 50 &&
+              split_prompt_hop_cap_rows(planned_rows, budget, g.n_embd) == planned_rows,
+          "prompt hop caps are independent per hop budget");
+    check(split_prompt_hop_cap_rows(planned_rows, 0, g.n_embd) == 0 &&
+              split_prompt_hop_cap_rows(planned_rows, budget, 0) == 0 &&
+              split_prompt_hop_cap_rows(0, budget, g.n_embd) == 0 &&
+              split_prompt_hop_cap_rows(-1, budget, g.n_embd) == 0,
+          "prompt hop cap is zero for a shed budget or invalid rows/n_embd");
+    check(split_card_keep_bytes(true, 256) == (512ull << 20) + (256ull << 20) &&
+              split_card_keep_bytes(false, 256) == (512ull << 20) &&
+              split_card_keep_bytes(true, 0) == (512ull << 20) &&
+              split_card_keep_bytes(true, -1) == (512ull << 20) &&
+              split_card_keep_bytes(false, 0) == (512ull << 20),
+          "card keep adds reserve_mib only on card 0's device");
+
+    // Planned budgets from split_optional_plan_of: a runtime chunk above planned prompt_rows is capped per hop.
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, false);
+    add_block(g, Kind::Gdp, true);
+    Pack pack = make_pack(g, kBlockBytes);
+    const auto cards3 = make_cards(3, 64 * kGiB);
+    model::LoadRequest req3 = equal_request(3);
+    const std::vector<uint64_t> free3 = equal_free(3, 64 * kGiB);
+    const SplitPlan req_plan = split_spec_required_of(pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256);
+    check(req_plan.ok(), "prompt-hop budget fixture plans");
+    if (req_plan.ok()) {
+        SplitOptionalPlanInput in;
+        in.enabled = true;
+        in.window_rows = 16;
+        in.prompt_rows = planned_rows;
+        in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kAsyncMapped, SplitHopTransport::kAsyncMapped};
+        in.vram_resident.assign(3, true);
+        const SplitOptionalPlan opt = split_optional_plan_of(
+            req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &in);
+        check(opt.prefill_pipeline && opt.prompt_rows == planned_rows && opt.cards.size() == 3 &&
+                  opt.cards[0].prompt_transport == budget && opt.cards[1].prompt_transport == budget &&
+                  opt.cards[2].prompt_transport == budget &&
+                  split_prompt_hop_cap_rows(8192, opt.cards[1].prompt_transport, g.n_embd) == planned_rows &&
+                  split_prompt_hop_cap_rows(planned_rows, opt.cards[2].prompt_transport, g.n_embd) == planned_rows,
+              "planned prompt_transport budgets cap runtime prompt hops at planned prompt_rows");
+        // A legacy hop sheds the prefill prompt transport for every hop (prefill requires usable hops), so caps are zero.
+        SplitOptionalPlanInput shed_in = in;
+        shed_in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kLegacyMapped, SplitHopTransport::kAsyncMapped};
+        const SplitOptionalPlan shed = split_optional_plan_of(
+            req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &shed_in);
+        check(!shed.prefill_pipeline && shed.cards.size() == 3 &&
+                  shed.cards[0].prompt_transport == 0 && shed.cards[1].prompt_transport == 0 &&
+                  shed.cards[2].prompt_transport == 0 && shed.cards[0].window_transport > 0 &&
+                  shed.cards[1].window_transport == 0 &&
+                  split_prompt_hop_cap_rows(planned_rows, shed.cards[0].prompt_transport, g.n_embd) == 0,
+              "a legacy hop sheds planned prompt transport, so prompt hops cap to zero and fall back");
+    }
+
+    // Tight free on card 0 sheds batch then prefill (prompt transport) before window transport, preserving required state.
+    OptionalTestCase f = make_optional_test_case(true);
+    f.pack.experts[0].blob_bytes = 4096;
+    const int64_t ctx = 1024;
+    const int slots = 2, batch_rows = 64;
+    const uint64_t free_bytes = 64 * kGiB;
+    const std::vector<uint64_t> free = equal_free(2, free_bytes);
+    const SplitPlan required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, false, free,
+                                                      f.cards, false, 256);
+    check(required.ok(), "prompt-hop shed fixture has a valid required split");
+    if (required.ok()) {
+        SplitOptionalPlanInput input = optional_input(2);
+        const SplitOptionalPlan all = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, input);
+        check(all.batch_pipeline && all.prefill_pipeline && all.cards.size() == 2,
+              "prompt-hop shed fixture starts with batch and prefill enabled");
+        if (all.cards.size() == 2) {
+            SplitOptionalPlan after_batch = all;
+            after_batch.batch_pipeline = false;
+            for (SplitOptionalCardPlan& c : after_batch.cards) c.batch_scratch = 0;
+            after_batch.cards[0].vhead_scratch = basalt::kernels::mx_vhead_scratch_bytes();
+            SplitOptionalPlan after_prefill = after_batch;
+            after_prefill.prefill_pipeline = false;
+            after_prefill.prefill_pass_count = 1;
+            for (SplitOptionalCardPlan& c : after_prefill.cards) {
+                c.prefill_pass_bytes = 0;
+                c.prompt_transport = 0;
+            }
+            const uint64_t keep0 = free_bytes - required.room[0];
+            std::vector<uint64_t> at_free = free;
+            at_free[0] = required.cut.need[0] + keep0 + optional_card_bytes(after_batch.cards[0]) - 1;
+            const SplitPlan on_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, false,
+                                                                 at_free, f.cards, false, 256);
+            check(on_required.ok() && same_required_state(required, on_required),
+                  "prompt-hop shed threshold preserves the required plan");
+            if (on_required.ok()) {
+                const SplitPlan snapshot = on_required;
+                const SplitOptionalPlan got = optional_plan_for(f, on_required, at_free, ctx, slots, batch_rows, false, input);
+                check(same_required_plan(snapshot, on_required) && !got.batch_pipeline && !got.prefill_pipeline &&
+                          got.prefill_pass_count == 1 && got.cards.size() == 2 &&
+                          got.cards[0].prompt_transport == 0 && got.cards[1].prompt_transport == 0 &&
+                          got.cards[0].window_transport > 0 && got.cards[1].window_transport > 0 &&
+                          same_optional_bytes(got, after_prefill) &&
+                          split_prompt_hop_cap_rows(input.prompt_rows, got.cards[0].prompt_transport, f.g.n_embd) == 0,
+                      "tight free sheds prompt transport before window transport, so prompt hops fall back to legacy");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1754,5 +1875,6 @@ int main() {
     test_optional_plan_preserves_required_state();
     test_optional_plan_sheds_in_priority_order();
     test_split_hop_policy_partial_mesh();
+    test_split_prompt_hop_budget_cap();
     return fail ? 1 : 0;
 }

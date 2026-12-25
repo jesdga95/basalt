@@ -38,6 +38,12 @@ std::vector<SplitHopTransport> split_hop_policy(const std::vector<int>& devices,
                                                 const std::vector<bool>& optional_fits = {});
 /// Test-only hook: optional per-hop transport override applied by SplitShared::init (empty: topology-driven).
 std::vector<SplitHopTransport>& split_hop_transport_override_for_test();
+/// The largest rows a prompt hop may allocate from its planned `prompt_transport` budget: `rows` capped so
+/// `split_hop_bytes(capped, n_embd, transport)` fits the budget, and 0 when the budget is shed (0) or `n_embd` is
+/// invalid. Runtime rows above the cap keep the safe legacy-mapped fallback instead of allocating past the plan.
+int split_prompt_hop_cap_rows(int rows, uint64_t prompt_transport_bytes, int n_embd);
+/// Bytes a card must keep free past its planned state: the split margin, plus `reserve_mib` on card 0's device only.
+uint64_t split_card_keep_bytes(bool card0_device, int reserve_mib);
 struct SplitShared {
     struct Card {
         int dev = 0;
@@ -65,10 +71,12 @@ struct SplitShared {
     std::vector<SplitHop> window_hops;     ///< [card]: outgoing hop c -> (c+1)%n; [cards-1] is return hop
     std::vector<SplitHop> prompt_hops;     ///< [card]: outgoing prompt hop c -> (c+1)%n; [cards-1] is return hop
     int window_rows_ = 0;
-    int prompt_rows_ = 0;
     int n_embd_ = 0;
+    int reserve_mib_ = 0;                     ///< card 0's VRAM reserve, captured from the model for hop keep checks
     std::vector<const float*> prompt_legacy_src_;
-    std::vector<bool> prompt_optional_fits_;
+    std::vector<bool> prompt_optional_fits_;  ///< [card]: planned prompt_transport > 0
+    std::vector<uint64_t> prompt_transport_budget_; ///< [card]: planned prompt_transport bytes (0: shed)
+    std::vector<uint64_t> prompt_attempted_bytes_; ///< [card]: desired hop bytes last attempted (avoids re-syncing on shed)
 
     ~SplitShared();
     bool init(const Mistral5Model& m, cudaStream_t main_stream, std::string& err);
