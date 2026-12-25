@@ -720,11 +720,10 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 
 constexpr int64_t kMaxSliceChunks = 128;
 
-uint64_t gdn_work_bytes(int64_t T, int v_heads) {
+uint64_t gdn_work_bytes(int64_t T, int v_heads, int k_heads) {
     int64_t chunks = (T + CK - 1) / CK;
     if (chunks > kMaxSliceChunks) chunks = kMaxSliceChunks;
-    const uint64_t kh = (v_heads == 16) ? 8u : 16u;
-    return (uint64_t) chunks * (kh * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
+    return (uint64_t) chunks * ((uint64_t) k_heads * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
 }
 
 thread_local const GdnRowAmaxHook* g_amax_hook = nullptr;
@@ -830,13 +829,20 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
     check("gdn_recurrence");
 }
 
+void require_heads(int k_heads, int v_heads) {
+    if (gdn_prompt_supported(S, k_heads, v_heads, 4)) return;
+    basalt::log::error("basalt", "gdn_recurrence: no kernel for %d key and %d value heads", k_heads, v_heads);
+    std::exit(1);
+}
+
 }  // namespace
 
 void gdn_recurrence(float* state, float* history, const float* qkv, const float* conv_w, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, void* work, void* y, uint16_t* y16,
-                    int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale, int v_heads, int8_t* yq,
-                    float* yq_scale) {
-    if (v_heads == 16)
+                    int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale, int v_heads, int k_heads,
+                    int8_t* yq, float* yq_scale) {
+    require_heads(k_heads, v_heads);
+    if (k_heads == 8)
         recurrence_impl<float, 8, 16>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<__nv_bfloat16*>(y), y16, T, stream, act, yn, y8,
                                       y8_scale, nullptr, nullptr, yq, yq_scale);
     else if (v_heads == 32)
@@ -849,10 +855,11 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale, uint16_t* yh) {
+                         int k_heads, int8_t* yq, float* yq_scale, uint16_t* yh) {
+    require_heads(k_heads, v_heads);
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
-    if (v_heads == 16)
+    if (k_heads == 8)
         recurrence_impl<__nv_bfloat16, 8, 16>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else if (v_heads == 32)

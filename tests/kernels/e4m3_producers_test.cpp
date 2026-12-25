@@ -117,7 +117,7 @@ int main() {
             cudaMemcpy(s1, s2, st0.size() * 4, cudaMemcpyDeviceToDevice);
             cudaMemcpy(hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice);
             k::gdn_recurrence(s1, hist, qkv, cw, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, nullptr, nullptr, nullptr,
-                              (int) HV, (int8_t*) p2, i8::plane_scales(p2, T, VD));
+                              (int) HV, 16, (int8_t*) p2, i8::plane_scales(p2, T, VD));
             same = same && cudaDeviceSynchronize() == cudaSuccess && host(p1, pb) == host(p2, pb);
         }
         std::printf("gdn_recurrence yq: %s\n", same ? "bitwise y16 + i8 quantize (sigmoid and silu gates)" : "DIFFER");

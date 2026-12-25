@@ -52,7 +52,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
             basalt::kernels::gdn_row_amax_hook(&hook);
         }
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int) HK, (int8_t*) plane,
                             i8::plane_scales(plane, T, K), adapted(l, Proj::Out) ? m.yn : nullptr);
         if (m.tp_sync != nullptr) basalt::kernels::gdn_row_amax_hook(nullptr);
         if (!defer_output(wo) && !dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
@@ -60,7 +60,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     } else {
         // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, m.yn);
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int) HK, nullptr, nullptr, m.yn);
         if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
             return false;
     }

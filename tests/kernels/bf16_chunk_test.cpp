@@ -138,6 +138,15 @@ int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     bool ok = true;
+    // the head counts with kernels; any other pair is refused, never run as another geometry
+    const struct { int k_heads, v_heads; bool supported; } pairs[] = {{16, 48, true}, {16, 32, true}, {8, 16, true},
+                                                                      {8, 32, false}, {8, 48, false}, {16, 24, false}};
+    for (const auto& c : pairs) {
+        char name[64];
+        std::snprintf(name, sizeof name, "gdn_prompt_supported of %d key and %d value heads", c.k_heads, c.v_heads);
+        ok &= report(name, k::gdn_prompt_supported(128, c.k_heads, c.v_heads, 4) == c.supported);
+    }
+    ok &= report("gdn_work_bytes grows with the key heads", k::gdn_work_bytes(300, 16, 16) > k::gdn_work_bytes(300, 16, 8));
     const int64_t T = 300, H = 5120;
     std::vector<uint16_t> xb;
     std::vector<float> xf;
@@ -294,7 +303,7 @@ int main() {
         }
         for (int64_t rows : {T, T - 7}) {
             k::gdn_recurrence_bf16(dev(st0), dev(hist), q2, dcw, dg, db, z2, gm, 1e-6f, work, y, rows, nullptr,
-                                   k::GdnGate::Silu, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, yh);
+                                   k::GdnGate::Silu, nullptr, nullptr, nullptr, nullptr, (int) HV, 16, nullptr, nullptr, yh);
             const auto got = host(yh, (size_t) rows * VD * 2);
             ok &= report("gdn_recurrence_bf16 (BF16 rounded to FP16)",
                          std::memcmp(got.data(), expected.data(), got.size()) == 0);

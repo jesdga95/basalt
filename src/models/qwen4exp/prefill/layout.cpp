@@ -113,7 +113,7 @@ size_t adapter_floats(const core::ModelGeometry& g, size_t T) {
 uint64_t gdn_set_bytes(size_t T, bool norm_rows) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
-    a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
+    a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV, (int) HK), ok); a.take<uint16_t>(T * ZV, ok);
     if (norm_rows) a.take<uint16_t>(T * ZV, ok);
     return a.used;
 }
@@ -487,7 +487,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
         m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
-        m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
+        m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV, (int) HK), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
         if (norm_rows(*m.g)) m.yn = a.take<uint16_t>(T * ZV, ok);
         Alloc b;

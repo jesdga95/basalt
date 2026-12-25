@@ -314,7 +314,7 @@ int check_prefix(uint64_t seed) {
             ck(cudaMemcpy(b.hist, in.hist0, (size_t) channels * 3 * sizeof(float), cudaMemcpyDeviceToDevice), "history");
             basalt::kernels::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS,
                                             b.work, b.yb, nullptr, n, nullptr, basalt::kernels::GdnGate::Sigmoid,
-                                            nullptr, nullptr, nullptr, heads);
+                                            nullptr, nullptr, nullptr, heads, heads == 16 ? 8 : 16);
             return down(b.yb, (size_t) n * heads * S);
         };
         const auto full = run(rows);
@@ -526,7 +526,7 @@ int check_two_outputs(uint64_t seed) {
         ck(cudaMemset(b.y16, 0, n * 2), "clear");
         ck(cudaMemset(yq, 0, n), "clear");
         basalt::kernels::gdn_recurrence_bf16(b.state, b.hist, qkv, in.conv_w, in.gate, in.beta, z, in.gamma, EPS, b.work, b.yb, T, nullptr,
-                                             basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, nullptr, HV, q,
+                                             basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, nullptr, HV, HK, q,
                                              q ? scale : nullptr, y16);
         ck(cudaDeviceSynchronize(), "two outputs");
     };
