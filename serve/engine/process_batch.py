@@ -475,22 +475,28 @@ class EngineBatch:
                     return
                 going_solo = False
                 slot_lp: list = []                       # BP lines waiting for their BT line
-                proc, q = self.proc, self.slot_q[slot]
+                # Slot numbers are reused after a restart. Keep the queue and every BSTOP on the same child.
+                run = self._run
+                if self.gen != slot_gen or getattr(self, "starting", False):
+                    raise EngineDied("the engine restarted during the request")
+                target = run.proc, run.wlock
                 clock = ProgressDeadline(self.silence_s)
-                pump = ProgressPump(q, clock, lambda: getattr(self, "batch_progress", 0.0))
+                pump = ProgressPump(run.slot_q[slot], clock, lambda: run.batch_progress)
                 beat = time.monotonic()
                 while True:
                     if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
-                        self._send(f"BSTOP {slot}")             # the windows under way still come, then BDONE
+                        self._send(f"BSTOP {slot}", target=target)             # the windows under way still come, then BDONE
                         stop_sent = True
                     try:
                         line = pump.next()
                     except DeadlinePassed:
                         phase = "none"
-                        raise self._batch_timeout(proc, f"the engine stopped answering batch slot {slot}")
+                        raise self._batch_timeout(target[0], f"the engine stopped answering batch slot {slot}")
+                    if self._run is not run:
+                        raise EngineDied("the engine restarted during the request")
                     if line is _NO_LINE:               # no line within the wait: heartbeat/cancel only
                         if cancel.is_set() and not stop_sent:
-                            self._send(f"BSTOP {slot}")
+                            self._send(f"BSTOP {slot}", target=target)
                             stop_sent = True
                         if time.monotonic() - beat >= 10.0:
                             beat = time.monotonic()
@@ -521,16 +527,18 @@ class EngineBatch:
                                 out.append(t)
                                 if cancel.is_set():
                                     if not stop_sent:
-                                        self._send(f"BSTOP {slot}")
+                                        self._send(f"BSTOP {slot}", target=target)
                                         stop_sent = True
                                     continue
                                 burst_state.more = (k + 1 < n_tok)
                                 yield t
+                                if self._run is not run:      # a client may pause partway through a window
+                                    raise EngineDied("the engine restarted during the request")
                         finally:
                             burst_state.more = False
                         if not going_solo and not stop_sent and not cancel.is_set() and \
                                 self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
-                            self._send(f"BSTOP {slot}")         # alone now: continue solo
+                            self._send(f"BSTOP {slot}", target=target)         # alone now: continue solo
                             going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
@@ -602,7 +610,7 @@ class EngineBatch:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
-            if slot is not None and self.gen == slot_gen:
+            if slot is not None and self.gen == slot_gen and not getattr(self, "starting", False):
                 self.slot_used[slot] = time.time()
                 if phase == "slot":
                     self._hold(slot, 0)

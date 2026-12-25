@@ -26,6 +26,14 @@ for line in sys.stdin:
         print("ERR old child", flush=True)
     elif line.startswith("GEN "):
         print("T 7", flush=True)
+    elif line.startswith("PROMPTI "):
+        print("PROMPT 1 1", flush=True)
+    elif line.startswith("PMATCH "):
+        print("PMATCH 1 0:0 0:0", flush=True)
+    elif line.startswith("BGEN "):
+        print("DONE 0 1 1 0 length")
+        print("BADM 0 2")
+        print("BT 0 7 8", flush=True)
     else:
         print("TRACE " + line.strip(), flush=True)
 """
@@ -108,6 +116,31 @@ class ProcessRunTest(unittest.TestCase):
         with self.assertRaises(EngineDied):
             next(reply)
         self.assertEqual(e.lines.get(timeout=5), "T 7\n")
+
+    def test_old_slot_cannot_yield_a_buffered_token_or_stop_the_replacement(self):
+        self.headers.insert(0, "INFO batch_slots=2 continuous=1")
+        e = self.engine
+        for when in ("between tokens", "before cancel", "during cancel"):
+            with self.subTest(when=when):
+                self.start()
+                cancel = threading.Event()
+                reply = e.generate([1], 3, {}, cancel)
+                self.assertEqual(next(reply), 7)
+                send = e._send
+
+                def restart_before_write(*args, **kwargs):
+                    self.start()
+                    return send(*args, **kwargs)
+
+                if when != "during cancel":
+                    self.start()
+                if when != "between tokens":
+                    cancel.set()
+                with mock.patch.object(e, "_send", restart_before_write if when == "during cancel" else send):
+                    with self.assertRaises(EngineDied):
+                        next(reply)
+                send("ping")
+                self.assertEqual(e.trace_q.get(timeout=5), "TRACE ping\n")
 
     def test_control_commands_cannot_cross_a_restart_between_drain_and_send(self):
         e = self.engine
