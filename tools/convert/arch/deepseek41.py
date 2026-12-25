@@ -304,8 +304,16 @@ def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | N
                           ("expert_used_count", USED), ("block_size", BLOCK)):
         if integer(f"dflash.{key}") != expected:
             fail(f"dflash.{key} must be {expected}")
-    if ("dflash.expert_feed_forward_length" in g.metadata and integer("dflash.expert_feed_forward_length") != FF):
-        fail(f"dflash.expert_feed_forward_length must be {FF}")
+    for key, expected in (("dflash.expert_feed_forward_length", FF), ("dflash.attention.sliding_window", 128)):
+        if key in g.metadata and integer(key) != expected:
+            fail(f"{key} must be {expected}")
+    scale = "dflash.expert_weights_scale"
+    if scale in g.metadata and (g.meta_types.get(scale) not in {"f32", "f64"} or g.metadata[scale] != 1.5):
+        fail(f"{scale} must be the float 1.5")
+    for key in ("dflash.swiglu_clamp_exp", "dflash.swiglu_clamp_shexp"):
+        if key in g.metadata and (g.meta_types.get(key) not in {"array:f32", "array:f64"} or
+                                  g.metadata[key] != [10.0] * STAGES):
+            fail(f"{key} must be a float array with {STAGES} entries of 10.0")
     single = "dflash.hyper_connection.single_pass"
     if g.meta_types.get(single) not in INT_TYPES | {"bool"} or g.metadata[single] != 1:
         fail(f"{single} must be true")
@@ -374,8 +382,7 @@ def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | N
 
     def projection(name, width, rows):
         t = get(name)
-        # Standalone fc.weight is supplied pre-quantized.
-        if t.type_name not in DENSE_TYPES or (name == "fc.weight" and t.type_name == "BF16"):
+        if t.type_name not in DENSE_TYPES:
             fail(f"projection {name} has unsupported type {t.type_name}")
         if t.shape[0] != width or t.elements != width * rows:
             fail(f"projection {name} has shape {t.shape}, expected {width} input values and {rows} rows")

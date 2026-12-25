@@ -215,11 +215,13 @@ line shows the number actually loaded.
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
 
-A standalone `dflash` GGUF can pair MXFP8 projections with IQ2_XXS routed experts, or use Q6_K and Q8_0 projections as
+A standalone `dflash` GGUF can use BF16 or MXFP8 projections, including `fc.weight`, or Q6_K and Q8_0 projections as
 in the [1214 MRE drafter](https://huggingface.co/MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE). Match the drafter to the
 target release. Where the target specifies a mask token or ordered target layers, the drafter must match them. A drafter
 that includes a token table must use the same token IDs as the target. These checks also apply when
 `--sections-from` copies a drafter from another pack. The converter and loader reject overlapping tensor data.
+If the drafter declares its attention window, expert weight scale or SwiGLU limits, they must match the runtime's
+128-token window, scale of 1.5 and clamp of 10 for both routed and shared experts in all three stages.
 The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
 all use IQ2_XXS within that stage. The [pack guide](../model-file/deepseek.md#deepseek-pack) explains how to attach a drafter.
 If the pack already has a drafter, the converter refuses the attachment before reading the new weights.

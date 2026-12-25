@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <random>
 #include <string>
@@ -61,10 +62,70 @@ inline void parity_dspark_ids() {
 
 inline void parity_dspark_validation() {
     using namespace dspark_detail;
+    using basalt::MetaType;
+    using basalt::MetaValue;
+    std::map<std::string, MetaValue> meta;
+    bool ok = dspark_fixed_metadata_problem(meta).empty();
+    const auto rejects_metadata = [&](const char* key) {
+        return dspark_fixed_metadata_problem(meta).find(key) != std::string::npos;
+    };
+    const char* window_key = "dflash.attention.sliding_window";
+    MetaValue& window = meta[window_key];
+    window.type = MetaType::U32;
+    window.u = 128;
+    ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+    window.u = 127;
+    ok = rejects_metadata(window_key) && ok;
+    window.u = 128;
+    window.type = MetaType::F32;
+    window.f = 128;
+    ok = rejects_metadata(window_key) && ok;
+    window.type = MetaType::I32;
+    ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+
+    const char* scale_key = "dflash.expert_weights_scale";
+    MetaValue& scale = meta[scale_key];
+    scale.type = MetaType::F32;
+    scale.f = 1.5;
+    ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+    scale.f = 1.0;
+    ok = rejects_metadata(scale_key) && ok;
+    scale.f = 1.5;
+    scale.type = MetaType::U32;
+    ok = rejects_metadata(scale_key) && ok;
+    scale.type = MetaType::F64;
+    ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+
+    for (const char* key : {"dflash.swiglu_clamp_exp", "dflash.swiglu_clamp_shexp"}) {
+        MetaValue& clamp = meta[key];
+        clamp.type = MetaType::ARRAY;
+        clamp.elem = MetaType::F32;
+        clamp.count = 3;
+        clamp.items.resize(3);
+        for (auto& item : clamp.items) {
+            item.type = clamp.elem;
+            item.f = 10.0;
+        }
+        ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+        clamp.count = 2;
+        ok = rejects_metadata(key) && ok;
+        clamp.count = 3;
+        clamp.items.back().f = 9.0;
+        ok = rejects_metadata(key) && ok;
+        clamp.items.back().f = std::numeric_limits<double>::quiet_NaN();
+        ok = rejects_metadata(key) && ok;
+        clamp.items.back().f = 10.0;
+        clamp.elem = MetaType::U32;
+        ok = rejects_metadata(key) && ok;
+        clamp.elem = MetaType::F64;
+        for (auto& item : clamp.items) item.type = clamp.elem;
+        ok = dspark_fixed_metadata_problem(meta).empty() && ok;
+    }
+
     constexpr int all = kDsparkExperts;
     basalt::TensorInfo matrix{"hc_attn_fn.weight", {20480, 24}, 0, 32};
     std::string err;
-    bool ok = dspark_fp32_matrix(&matrix, 20480, 24, err);
+    ok = dspark_fp32_matrix(&matrix, 20480, 24, err) && ok;
     for (const auto& shape : {std::vector<uint64_t>{24, 20480}, {20480 * 24}, {20480, 24, 1}}) {
         matrix.shape = shape;
         ok = !dspark_fp32_matrix(&matrix, 20480, 24, err) && ok;

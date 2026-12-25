@@ -30,7 +30,7 @@ void DsparkDrafter::Impl::run_body() {
     ra.n_expert = kExperts;
     ra.n_embd = kN;
     ra.k = kUsed;
-    ra.weight_scale = 1.5f;
+    ra.weight_scale = kExpertWeightScale;
     for (int l = 0; l < kStages; ++l) {
         const Stage& s = stage[l];
         after(st, br_st, ev_br[0]);
@@ -95,7 +95,7 @@ void DsparkDrafter::Impl::run_body() {
                 kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
                 kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
             }
-            kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) kT * kFF, br_st);
+            kernels::swiglu_clamped_q8_1(sh_g, sh_u, kExpertClamp, sh_q2, (int64_t) kT * kFF, br_st);
             kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
         }
         after(br_st, st, ev_br[1]);
@@ -190,7 +190,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     ra.n_expert = s.n_exp;
     ra.n_embd = kN;
     ra.k = kUsed;
-    ra.weight_scale = 1.5f;
+    ra.weight_scale = kExpertWeightScale;
     AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
     const kernels::PdlScope pdl_post_attn(true, true);
     attn_out_q8(xq, ow, rows, xq, oa, attn_o, st);
@@ -214,7 +214,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
             kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
             kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
         }
-        kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) rows * kFF, br_st);
+        kernels::swiglu_clamped_q8_1(sh_g, sh_u, kExpertClamp, sh_q2, (int64_t) rows * kFF, br_st);
         kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
     }
     after(br_st, st, ev_br[1]);

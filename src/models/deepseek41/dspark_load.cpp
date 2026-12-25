@@ -19,6 +19,7 @@ std::string gguf_problem(const GgufFile& g) {
     if (u("dflash.block_count") != kStages || u("dflash.embedding_length") != kN || u("dflash.expert_count") != kExperts ||
         u("dflash.expert_used_count") != kUsed || u("dflash.block_size") != kDsparkBlock || !u("dflash.hyper_connection.single_pass"))
         return "the GGUF geometry is not the 3-stage, 128-expert, block-5 DSpark this build runs";
+    if (const std::string why = dspark_detail::dspark_fixed_metadata_problem(g.metadata()); !why.empty()) return why;
     return dspark_detail::dspark_tensor_ranges_problem(g.tensors(), g.file_size() - g.data_start());
 }
 
@@ -69,6 +70,28 @@ bool integer_meta(MetaType type) {
     }
 }
 }  // namespace
+
+std::string dspark_fixed_metadata_problem(const std::map<std::string, MetaValue>& meta) {
+    const auto get = [&](const char* key) -> const MetaValue* {
+        const auto it = meta.find(key);
+        return it == meta.end() ? nullptr : &it->second;
+    };
+    const auto float_meta = [](MetaType type) { return type == MetaType::F32 || type == MetaType::F64; };
+    if (const auto* v = get("dflash.attention.sliding_window");
+        v && (!integer_meta(v->type) || v->u != kDsparkWindow))
+        return "dflash.attention.sliding_window must be the integer " + std::to_string(kDsparkWindow);
+    if (const auto* v = get("dflash.expert_weights_scale");
+        v && (!float_meta(v->type) || v->f != kExpertWeightScale))
+        return "dflash.expert_weights_scale must be the float " + std::to_string(kExpertWeightScale);
+    for (const char* key : {"dflash.swiglu_clamp_exp", "dflash.swiglu_clamp_shexp"}) {
+        const auto* v = get(key);
+        if (!v) continue;
+        if (v->type != MetaType::ARRAY || !float_meta(v->elem) || v->count != kStages || v->items.size() != kStages ||
+            !std::all_of(v->items.begin(), v->items.end(), [](const MetaValue& item) { return item.f == kExpertClamp; }))
+            return std::string(key) + " must have one float per stage, each " + std::to_string(kExpertClamp);
+    }
+    return {};
+}
 
 bool dspark_read_ids(const MetaValue* targets, const MetaValue* mask, int64_t layers, int64_t vocab,
                      std::vector<int>& target_layers, int32_t& mask_id, std::string& err) {
