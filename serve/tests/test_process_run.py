@@ -142,6 +142,40 @@ class ProcessRunTest(unittest.TestCase):
                 send("ping")
                 self.assertEqual(e.trace_q.get(timeout=5), "TRACE ping\n")
 
+    def test_cancel_finishing_after_a_restart_cannot_free_the_new_slot(self):
+        self.headers.insert(0, "INFO batch_slots=2 continuous=1")
+        e = self.engine
+        caller = threading.current_thread()
+        restart = self.start
+
+        class Handoff(threading.Condition):
+            armed = False
+            replacement = None
+
+            def __enter__(self):
+                if self.armed and threading.current_thread() is caller and e.slot_held[0]:
+                    self.armed = False              # restart just before the old request takes the lock
+                    restart()
+                    self.replacement = e.generate([2], 3, {}, threading.Event())
+                    next(self.replacement)
+                return super().__enter__()
+
+        e.slot_cv = Handoff()
+        self.start()
+        cancel = threading.Event()
+        old = e.generate([1], 3, {}, cancel)
+        self.assertEqual(next(old), 7)
+        cancel.set()
+        e.slot_q[0].put("BDONE 0 2 cancel\n")
+        e.slot_cv.armed = True
+        self.assertEqual(list(old), [])
+        self.assertIsNotNone(e.slot_cv.replacement)
+        try:
+            self.assertEqual(e.slot_busy, [True, False])
+        finally:
+            e.slot_q[0].put("BDONE 0 2 cancel\n")
+            e.slot_cv.replacement.close()
+
     def test_control_commands_cannot_cross_a_restart_between_drain_and_send(self):
         e = self.engine
         self.start()
