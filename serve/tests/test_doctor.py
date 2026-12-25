@@ -7,11 +7,21 @@ import json
 import os
 import socket
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve import ROOT, doctor
+from serve import ROOT, doctor, handler
+from serve.engine.mock import MockEngine
+from serve.frontend import ChatTemplate
+from serve.router import Router
+from serve.service import Service
+from serve.startup import Registry, Shared
+from serve.tests.test_cert import generate_self_signed_cert
+from serve.tls import load_tls_context
+from serve.util.text import ByteTokenizer
 import serve.server  # noqa: F401  # imported before a test captures stderr: it enables faulthandler on the real one
 
 
@@ -389,6 +399,178 @@ class JsonReport(Settings):
             code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
         self.assertEqual(code, 0)
         self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)
+
+
+class TlsSettings(unittest.TestCase):
+    """--tls* through the settings checks: a pair that loads, and flags that cannot work."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.here = Path(self.dir.name)
+        self.model = self.here / "m.basalt"
+        self.model.write_bytes(b"x")
+        self.engine = self.here / "basalt"
+        self.engine.write_bytes(b"")
+
+    def args(self, *more: str) -> list[str]:
+        return ["--tag", "basalt doctor", "--engine-bin", str(self.engine),
+                "--model", str(self.model), "--port", str(free_port()), *more]
+
+    def settings(self, *more: str) -> list:
+        return doctor.settings_checks(["--engine-bin", str(self.engine), "--model", str(self.model),
+                                       "--port", str(free_port()), *more])
+
+    def test_a_pair_that_loads_passes(self):
+        cert, key = generate_self_signed_cert()
+        cert_path, key_path = self.here / "cert.pem", self.here / "key.pem"
+        cert_path.write_bytes(cert)
+        key_path.write_bytes(key)
+        flags = ("--tls", "on", "--tls-cert", str(cert_path), "--tls-key", str(key_path))
+        with mock.patch.object(doctor, "environment_problems", return_value=[]):
+            self.assertEqual([c for c in self.settings(*flags) if c[0] == "tls"],
+                             [("tls", True, f"tls: {cert_path}")])
+            code, lines = run(self.args(*flags))
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: tls: {cert_path}", lines)
+
+    def test_tls_flags_that_cannot_work_fail_the_check(self):
+        cert, key = generate_self_signed_cert()
+        cert_path, key_path = self.here / "cert.pem", self.here / "key.pem"
+        cert_path.write_bytes(cert)
+        key_path.write_bytes(key)
+        _, other_key = generate_self_signed_cert()
+        other = self.here / "other.key"
+        other.write_bytes(other_key)
+        gone = self.here / "gone.pem"
+        cases = (
+            (("--tls", "on"), "--tls on needs --tls-cert FILE and --tls-key FILE"),
+            (("--tls-cert", str(gone), "--tls-key", str(key_path)), "--tls-cert: file not found"),
+            (("--tls-cert", str(cert_path), "--tls-key", str(gone)), "--tls-key: file not found"),
+            (("--tls", "on", "--tls-cert", str(cert_path), "--tls-key", str(other)), "--tls-cert / --tls-key:"),
+        )
+        for flags, why in cases:
+            with self.subTest(flags=flags):
+                checks = [c for c in self.settings(*flags) if c[0] == "tls"]
+                self.assertEqual([c[0] for c in checks], ["tls"])
+                self.assertFalse(checks[0][1])
+                self.assertIn(why, checks[0][2])
+                with mock.patch.object(doctor, "environment_problems", return_value=[]):
+                    code, lines = run(self.args("--quiet", *flags))
+                self.assertEqual(code, doctor.PROBLEMS)
+                self.assertEqual(lines, [f"basalt doctor: error: {checks[0][2]}"])
+
+    def test_tls_off_emits_no_tls_check(self):
+        for flags in ((), ("--tls", "off"), ("--tls", "off", "--tls-cert", str(self.here / "x.pem"))):
+            with self.subTest(flags=flags):
+                self.assertEqual(sorted(c[0] for c in self.settings(*flags)), ["model", "port"])
+
+
+class ServesBasaltOverTls(unittest.TestCase):
+    """doctor.serves_basalt reads a listener's /health: http first, then https without checking the certificate,
+    so a self-signed Basalt reads as this server while it answers 200 or its starting 503."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.here = Path(self.dir.name)
+        cert, key = generate_self_signed_cert()
+        (self.here / "cert.pem").write_bytes(cert)
+        (self.here / "key.pem").write_bytes(key)
+        self.context = load_tls_context(self.here / "cert.pem", self.here / "key.pem").context
+
+    def serve_tls(self, target) -> int:
+        httpd = handler.serve(target, host="127.0.0.1", port=0, tls_context=self.context)
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        return httpd.server_address[1]
+
+    def test_a_loaded_basalt_answers_over_https(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "Hi."), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.assertTrue(doctor.serves_basalt("127.0.0.1", self.serve_tls(svc)))
+
+    def test_a_starting_basalt_is_basalt_too(self):
+        router = Router([], shared=Shared(None), registry=Registry([("Alpha", "a.basalt")]))
+        self.assertTrue(doctor.serves_basalt("127.0.0.1", self.serve_tls(router)))
+
+    def test_another_service_is_not_basalt(self):
+        from http.server import BaseHTTPRequestHandler
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"service": "other"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        httpd = handler.Server(("127.0.0.1", 0), Other, tls_context=self.context)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        self.assertFalse(doctor.serves_basalt("127.0.0.1", httpd.server_address[1]))
+
+    def test_https_basalt_ignores_https_proxy(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "Hi."), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        port = self.serve_tls(svc)
+        proxy = "http://127.0.0.1:1"
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": proxy, "https_proxy": proxy,
+                                          "HTTP_PROXY": proxy, "http_proxy": proxy,
+                                          "NO_PROXY": "", "no_proxy": ""}):
+            self.assertTrue(doctor.serves_basalt("127.0.0.1", port))
+
+    def test_tls_alert_or_non_http_banner_does_not_crash(self):
+        for banner in (b"\x15\x03\x03\x00\x02\x02\x0a", b"SSH-2.0-OpenSSH_9.0\r\n"):
+            with self.subTest(banner=banner), socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(4)
+                port = listener.getsockname()[1]
+                stop = threading.Event()
+
+                def reply(b=banner, ls=listener):
+                    ls.settimeout(0.5)
+                    while not stop.is_set():
+                        try:
+                            conn, _ = ls.accept()
+                        except OSError:
+                            continue
+                        with conn:
+                            try:
+                                conn.sendall(b)
+                            except OSError:
+                                pass
+
+                th = threading.Thread(target=reply, daemon=True)
+                th.start()
+                try:
+                    self.assertFalse(doctor.serves_basalt("127.0.0.1", port))
+                finally:
+                    stop.set()
+                    th.join(timeout=2)
+
+    def test_silent_socket_times_out_once(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(2)
+            accepted = []
+
+            def hold():
+                conn, _ = listener.accept()
+                accepted.append(conn)
+
+            th = threading.Thread(target=hold, daemon=True)
+            th.start()
+            t0 = time.monotonic()
+            try:
+                self.assertFalse(doctor.serves_basalt("127.0.0.1", listener.getsockname()[1]))
+                self.assertLess(time.monotonic() - t0, 3.5)
+            finally:
+                th.join(timeout=1)
+                for c in accepted:
+                    c.close()
 
 
 if __name__ == "__main__":

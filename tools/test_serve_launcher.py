@@ -1,4 +1,5 @@
-"""`basalt serve` hands the Python server its arguments, with MODEL.basalt and the --config/--model paths made absolute.
+"""`basalt serve` hands the Python server its arguments, with MODEL.basalt and the --config/--model/--tls-cert/--tls-key
+paths made absolute.
 
     BASALT_BIN=bin/basalt python3 -m unittest tools.test_serve_launcher
 """
@@ -52,6 +53,14 @@ class ServeLauncher(unittest.TestCase):
     def test_joined_paths_are_made_absolute(self):
         self.assertEqual(self.served("--config=c.json", "--model=m.basalt", "--parallel", "4"),
                          ["--config", str(self.dir / "c.json"), "--model", str(self.dir / "m.basalt"), "--parallel", "4"])
+
+    def test_tls_paths_are_made_absolute(self):
+        (self.dir / "cert.pem").write_text("")
+        (self.dir / "key.pem").write_text("")
+        self.assertEqual(self.served("--tls-cert", "cert.pem", "--tls-key", "key.pem"),
+                         ["--tls-cert", str(self.dir / "cert.pem"), "--tls-key", str(self.dir / "key.pem")])
+        self.assertEqual(self.served("--tls-cert=cert.pem", "--tls-key=key.pem"),
+                         ["--tls-cert", str(self.dir / "cert.pem"), "--tls-key", str(self.dir / "key.pem")])
 
     def test_first_bare_argument_is_the_model(self):
         self.assertEqual(self.served("m.basalt", "--parallel", "4"), ["--model", str(self.dir / "m.basalt"), "--parallel", "4"])

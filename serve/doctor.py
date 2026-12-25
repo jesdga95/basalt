@@ -18,6 +18,7 @@ interpreter is told what to do instead of failing on an import.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
@@ -34,21 +35,42 @@ PROBLEMS = 3                                # the exit code that says the proble
 
 
 def serves_basalt(host: str, port: int) -> bool:
-    """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
-    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(url, timeout=2) as r:
-            body = r.read(1 << 16)
-    except urllib.error.HTTPError as e:
-        body = e.read(1 << 16)
-    except (OSError, ValueError):
+    """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it
+    starts, 503). http is probed first; an https listener is probed without checking the certificate, so a
+    self-signed one still reads as this server."""
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bare, bare)
+    addr = f"[{target}]" if ":" in target else target
+
+    def ask(scheme: str, opener) -> str:
+        try:
+            with opener.open(f"{scheme}://{addr}:{port}/health", timeout=2) as r:
+                body = r.read(1 << 16)
+        except urllib.error.HTTPError as e:
+            body = e.read(1 << 16)
+        except TimeoutError:
+            return "timeout"
+        except urllib.error.URLError as e:
+            return "timeout" if isinstance(e.reason, TimeoutError) else "retry"
+        except (OSError, ValueError, http.client.HTTPException):
+            return "retry"
+        try:
+            return "basalt" if json.loads(body).get("service") == "basalt" else "other"
+        except (ValueError, AttributeError):
+            return "other"
+
+    first = ask("http", urllib.request.build_opener(urllib.request.ProxyHandler({})))
+    if first == "basalt":
+        return True
+    if first != "retry":
         return False
     try:
-        return json.loads(body).get("service") == "basalt"
-    except (ValueError, AttributeError):
+        import ssl
+    except ImportError:
         return False
+    tls = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+                                      urllib.request.ProxyHandler({}))
+    return ask("https", tls) == "basalt"
 
 
 def sync_fix(root: Path = ROOT) -> str:
@@ -166,6 +188,19 @@ def settings_checks(argv: list[str]) -> list[Check]:
     else:
         if a.web_port is not None:
             checks.append(("web_port", True, f"port {a.web_port} on {web_host} is free"))
+    if (a.tls or a.tls_cert or a.tls_key) and a.tls != "off":
+        try:
+            from serve.tls import check_tls_settings
+        except ImportError as e:
+            checks.append(("tls", False, f"TLS needs Python's ssl module ({e})"))
+        else:
+            try:
+                tls_check = check_tls_settings(a)
+            except ValueError as e:
+                checks.append(("tls", False, str(e)))
+            else:
+                if tls_check is not None:
+                    checks.append((tls_check[0], True, tls_check[1]))
     return checks
 
 

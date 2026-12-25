@@ -15,10 +15,19 @@ from serve.protocol import StreamCancelled, StreamClosed
 
 
 def _client_gone(sock) -> bool:
-    if sock.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)) == b"":
-        return True
-    # A peek keeps returning the same trailing byte even after FIN. Look behind it
-    # without consuming a pipelined request or changing the socket's blocking mode.
+    # A TLS socket answers a TCP end and a close_notify through peer_closed, under its lock: a raw descriptor peek
+    # could stall for the socket's timeout once OpenSSL already holds the pending record.
+    if hasattr(sock, "peer_closed"):
+        return sock.peer_closed() or _peer_end_behind(sock)
+    # A plain socket peeks the descriptor without consuming: nothing there at all is a hang-up.
+    flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+    peeked = socket.socket.recv(sock, 1, flags) if isinstance(sock, socket.socket) else sock.recv(1, flags)
+    return peeked == b"" or _peer_end_behind(sock)
+
+
+def _peer_end_behind(sock) -> bool:
+    """True when a FIN or an error sits behind unread trailing bytes. The probe looks without consuming, so a
+    pipelined request survives and the socket's blocking mode is unchanged."""
     if hasattr(select, "POLLRDHUP"):
         probe = select.poll()
         probe.register(sock, select.POLLRDHUP)
@@ -176,7 +185,8 @@ class _Deadline(io.RawIOBase):
             if stop_event.is_set():
                 return 0
             timeout = self.sock.gettimeout()
-            if timeout != 0:
+            pending = getattr(self.sock, "pending", None)
+            if timeout != 0 and not (callable(pending) and pending() > 0):
                 if self.deadline is not None:
                     left = self.deadline - time.monotonic()
                     if left <= 0:
@@ -228,10 +238,14 @@ def body_reading(shared):
             return lock
 
         def setup(self):
-            """The request's reads carry the head's deadline until its headers are in (parse_request)."""
+            """The request's reads carry the head's deadline until its headers are in (parse_request). The server
+            computes it as the connection began when a TLS handshake spends part of the budget; else it starts here."""
             super().setup()
             self._sock_read_lock = threading.Lock()
-            self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, time.monotonic() + HTTP_HEAD_S))
+            deadline = getattr(self.server, "_head_deadlines", {}).pop(id(self.connection), None)
+            if deadline is None:
+                deadline = time.monotonic() + HTTP_HEAD_S
+            self.rfile = io.BufferedReader(_Deadline(self.rfile.detach(), self.connection, deadline))
 
         def _start_body_feed(self, inp, source) -> None:
             lock = threading.Lock()
@@ -345,6 +359,8 @@ def body_reading(shared):
                 if watch_done is not None:
                     watch_done.set()
                 sock = getattr(self, "connection", None)
+                if sock is not None and hasattr(sock, "close_notify"):
+                    sock.close_notify()
                 shut_ok = False
                 if sock is not None and hasattr(sock, "shutdown"):
                     try:
