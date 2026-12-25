@@ -42,6 +42,29 @@ std::vector<SplitHopTransport>& split_hop_transport_override_for_test();
 /// `split_hop_bytes(capped, n_embd, transport)` fits the budget, and 0 when the budget is shed (0) or `n_embd` is
 /// invalid. Runtime rows above the cap keep the safe legacy-mapped fallback instead of allocating past the plan.
 int split_prompt_hop_cap_rows(int rows, uint64_t prompt_transport_bytes, int n_embd);
+/// Rows per slice for the sliced asynchronous non-P2P prompt staging (16 rows).
+constexpr int kSplitAsyncSliceRows = 16;
+/// Number of `slice`-row slices needed for `rows` rows (ceil); 0 for invalid inputs.
+int split_async_slice_count(int rows, int slice);
+/// Rows taken by the slice starting at `offset` (the last slice may be shorter); 0 for invalid inputs.
+int split_async_slice_take(int rows, int offset, int slice);
+/// Test-only observer for SplitShared::copy_host_async: counts only the cudaStreamSynchronize calls
+/// made by that function itself (its drain path on error), never the caller's own drains.
+struct AsyncHostBounceObserver {
+    int total_stream_syncs = 0;
+    int slice_loop_stream_syncs = 0;
+    int drain_stream_syncs = 0;
+    int slices_run = 0;
+    void record_stream_sync(bool drain) {
+        ++total_stream_syncs;
+        if (drain) ++drain_stream_syncs; else ++slice_loop_stream_syncs;
+    }
+};
+/// Test-only hook: the observer copy_host_async records its stream synchronizations into.
+AsyncHostBounceObserver& async_host_bounce_observer_for_test();
+/// Test-only hook: slice index at which copy_host_async should fail (simulated event/copy failure),
+/// or -1 (default) to disable injection. No effect on shipped behaviour when -1.
+int& async_host_bounce_fail_slice_for_test();
 /// Bytes a card must keep free past its planned state: the split margin, plus `reserve_mib` on card 0's device only.
 uint64_t split_card_keep_bytes(bool card0_device, int reserve_mib);
 struct SplitShared {
@@ -96,6 +119,20 @@ struct SplitShared {
     bool recv_window_hop(int src_card, float* dst_streams, int rows, cudaStream_t dst_stream, std::string& err);
     bool send_prompt_hop(int src_card, const float* src_streams, int rows, cudaStream_t src_stream, std::string& err);
     bool recv_prompt_hop(int src_card, float* dst_streams, int rows, cudaStream_t dst_stream, std::string& err);
+    /// Whether hop `src_card` should be staged by copy_host_async for `rows` rows: an allocated
+    /// kAsyncMapped prompt hop whose whole-chunk bytes cover the transfer. Peer, legacy (shed or
+    /// oversized) and unallocated hops keep the send/recv_prompt_hop paths.
+    bool prompt_hop_uses_async_staging(int src_card, int rows) const;
+    /// Sliced asynchronous non-P2P staging: transfer `rows` rows of [rows][kStreams][n_embd] fp32
+    /// from `src` on `src_dev`/`src_stream` to `dst` on `dst_dev`/`dst_stream` in `slice`-row slices
+    /// through hop's two pinned/dst_dev slots: D2H into pinned[slot], ready[slot] on src_stream,
+    /// dst_stream waits on ready, H2D into dst_dev[slot] then D2D into dst, consumed[slot] on
+    /// dst_stream. Before reusing a slot, src_stream waits on its prior consumed event. No
+    /// cudaStreamSynchronize in the slice loop; on error both streams are drained and the first
+    /// error is preserved. Requires a kAsyncMapped hop allocated for at least one slice.
+    bool copy_host_async(SplitHop& hop, float* dst, int dst_dev, const float* src, int src_dev,
+                         cudaStream_t src_stream, int rows, int slice, cudaStream_t dst_stream,
+                         std::string& err);
 };
 
 }  // namespace basalt::models::mistral5

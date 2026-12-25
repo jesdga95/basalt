@@ -666,6 +666,21 @@ void test_split_prompt_helpers() {
               !split_prompt_peer_copy(0, 1, true),
           "split_prompt_peer_copy selects a peer copy only between different devices of a non-same split");
 }
+void test_split_async_slice_helpers() {
+    check(kSplitAsyncSliceRows == 16, "the async host staging slice is 16 rows");
+    check(split_async_slice_count(352, 16) == 22 && split_async_slice_count(4096, 16) == 256 &&
+              split_async_slice_count(4096, 32) == 128 && split_async_slice_count(353, 16) == 23 &&
+              split_async_slice_count(16, 16) == 1 && split_async_slice_count(1, 16) == 1,
+          "split_async_slice_count counts 352 rows as 22 slices and 4096 rows as 256 slices of 16 rows");
+    check(split_async_slice_take(352, 0, 16) == 16 && split_async_slice_take(352, 336, 16) == 16 &&
+              split_async_slice_take(353, 336, 16) == 16 && split_async_slice_take(353, 352, 16) == 1 &&
+              split_async_slice_take(4096, 4080, 16) == 16,
+          "split_async_slice_take takes full slices and a short final slice");
+    check(split_async_slice_count(0, 16) == 0 && split_async_slice_count(352, 0) == 0 &&
+              split_async_slice_count(-1, 16) == 0 && split_async_slice_take(352, 352, 16) == 0 &&
+              split_async_slice_take(352, -1, 16) == 0 && split_async_slice_take(352, 0, 0) == 0,
+          "async slice helpers reject invalid rows, offsets and slice sizes");
+}
 
 
 void test_split_part_and_main_card_bytes() {
@@ -1861,6 +1876,7 @@ int main() {
     test_card_cells_and_fixed_layout();
     test_split_run_layout();
     test_split_prompt_helpers();
+    test_split_async_slice_helpers();
     test_split_part_and_main_card_bytes();
     test_split_batch_scratch();
     test_dry_run_split();

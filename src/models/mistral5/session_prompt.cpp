@@ -313,18 +313,27 @@ bool Session::prefill_step_split(const int32_t* tokens, const float* embeds, int
             m_.prompt(c).start(stream_of(c));
         }
         const int64_t keys = keys_of(pos0 + rows - 1);
+        std::vector<bool> async_done((size_t) ncards, false);
         for (const int c : split_prompt_card_order(ncards)) {
             const core::OnDevice on(m_.card_device(c));
             PromptPath& p = m_.prompt(c);
             const cudaStream_t st = stream_of(c);
-            if (c > 0) {
+            if (c > 0 && !async_done[(size_t) (c - 1)]) {
                 if (!sp->recv_prompt_hop(c - 1, p.work().streams, rows, st, err))
                     return fail(err.empty() ? "the split prompt's stream hand-off failed" : err);
             }
             prompt_ = &p;
             body_range(p.work(), rows, 0, keys, false, m_.block_begin(c), m_.block_end(c), c, false, 0, pos0 + rows, progress);
-            if (!sp->send_prompt_hop(c, p.work().streams, rows, st, err))
+            if (sp->prompt_hop_uses_async_staging(c, rows)) {
+                const int next = (c + 1) % ncards;
+                if (!sp->copy_host_async(sp->prompt_hops[(size_t) c], m_.prompt(next).work().streams,
+                                         m_.card_device(next), p.work().streams, m_.card_device(c), st, rows,
+                                         kSplitAsyncSliceRows, stream_of(next), err))
+                    return fail(err.empty() ? "the split prompt's async host staging failed" : err);
+                async_done[(size_t) c] = true;
+            } else if (!sp->send_prompt_hop(c, p.work().streams, rows, st, err)) {
                 return fail(err.empty() ? "the split prompt's card hand-off event failed" : err);
+            }
         }
         {
             const core::OnDevice on0(m_.card_device(0));
@@ -332,7 +341,8 @@ bool Session::prefill_step_split(const int32_t* tokens, const float* embeds, int
             const int last = ncards - 1;
             prompt_ = &m_.prompt(0);
             Work& w0 = prompt_->work();
-            if (!sp->recv_prompt_hop(last, w0.streams, rows, st0, err))
+            if (!async_done[(size_t) last] &&
+                !sp->recv_prompt_hop(last, w0.streams, rows, st0, err))
                 return fail(err.empty() ? "the split prompt's stream return failed" : err);
             body_range(w0, rows, 0, keys, false, m_.block_end(0), m_.block_end(0), 0, true, 0, pos0 + rows, progress);
         }

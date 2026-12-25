@@ -64,6 +64,25 @@ int split_prompt_hop_cap_rows(int rows, uint64_t prompt_transport_bytes, int n_e
 uint64_t split_card_keep_bytes(bool card0_device, int reserve_mib) {
     return kSplitMargin + (card0_device && reserve_mib > 0 ? (uint64_t) reserve_mib * (1ull << 20) : 0);
 }
+int split_async_slice_count(int rows, int slice) {
+    if (rows <= 0 || slice <= 0) return 0;
+    return (rows + slice - 1) / slice;
+}
+
+int split_async_slice_take(int rows, int offset, int slice) {
+    if (rows <= 0 || slice <= 0 || offset < 0 || offset >= rows) return 0;
+    return std::min(slice, rows - offset);
+}
+
+AsyncHostBounceObserver& async_host_bounce_observer_for_test() {
+    static AsyncHostBounceObserver observer;
+    return observer;
+}
+
+int& async_host_bounce_fail_slice_for_test() {
+    static int fail_slice = -1;
+    return fail_slice;
+}
 
 std::vector<SplitHopTransport>& split_hop_transport_override_for_test() {
     static std::vector<SplitHopTransport> override_hops;
@@ -746,6 +765,107 @@ bool SplitShared::recv_prompt_hop(int src_card, float* dst_streams, int rows, cu
         return false;
     }
     h.slot = (h.slot + 1) & 1;
+    return true;
+}
+bool SplitShared::prompt_hop_uses_async_staging(int src_card, int rows) const {
+    if (src_card < 0 || src_card >= (int) prompt_hops.size() || rows <= 0 || n_embd_ <= 0) return false;
+    const SplitHop& h = prompt_hops[(size_t) src_card];
+    if (h.transport != SplitHopTransport::kAsyncMapped) return false;
+    const uint64_t bytes = split_handoff_streams_bytes(rows, n_embd_);
+    return h.bytes >= bytes && h.bytes > 0;
+}
+
+bool SplitShared::copy_host_async(SplitHop& hop, float* dst, int dst_dev, const float* src, int src_dev,
+                                 cudaStream_t src_stream, int rows, int slice, cudaStream_t dst_stream,
+                                 std::string& err) {
+    AsyncHostBounceObserver& observer = async_host_bounce_observer_for_test();
+    observer.slices_run = 0;
+    const auto drain = [&]() {
+        if (src_stream) {
+            const core::OnDevice on(src_dev);
+            observer.record_stream_sync(true);
+            if (cudaStreamSynchronize(src_stream) != cudaSuccess && err.empty())
+                err = "the split prompt's async host staging drain failed: " +
+                      std::string(cudaGetErrorString(cudaGetLastError()));
+        }
+        if (dst_stream) {
+            const core::OnDevice on(dst_dev);
+            observer.record_stream_sync(true);
+            if (cudaStreamSynchronize(dst_stream) != cudaSuccess && err.empty())
+                err = "the split prompt's async host staging drain failed: " +
+                      std::string(cudaGetErrorString(cudaGetLastError()));
+        }
+    };
+    const auto fail = [&](const std::string& msg) {
+        if (err.empty()) err = msg;
+        drain();
+        return false;
+    };
+    if (!src || !dst || !src_stream || !dst_stream || src_dev < 0 || dst_dev < 0 || rows <= 0 || slice <= 0 ||
+        n_embd_ <= 0 || hop.transport != SplitHopTransport::kAsyncMapped || hop.bytes == 0) {
+        if (err.empty()) err = "the split prompt's async host staging has invalid arguments";
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!hop.pinned[i] || !hop.dst_dev[i] || !hop.ready[i] || !hop.consumed[i]) {
+            if (err.empty()) err = "the split prompt's async host staging hop is not allocated";
+            return false;
+        }
+    }
+    const int64_t per_row = (int64_t) kStreams * (int64_t) n_embd_;
+    const int max_take = std::min(slice, rows);
+    if ((uint64_t) max_take * (uint64_t) per_row * sizeof(float) > hop.bytes) {
+        if (err.empty()) err = "the split prompt's async host staging slice exceeds the hop allocation";
+        return false;
+    }
+    const int slices = split_async_slice_count(rows, slice);
+    int slot = hop.slot & 1;
+    for (int index = 0; index < slices; ++index) {
+        const int offset = index * slice;
+        const int take = split_async_slice_take(rows, offset, slice);
+        const size_t bytes = (size_t) take * (size_t) per_row * sizeof(float);
+        const float* src_slice = src + (size_t) offset * (size_t) per_row;
+        float* dst_slice = dst + (size_t) offset * (size_t) per_row;
+        {
+            const core::OnDevice on(src_dev);
+            if (const cudaError_t e = cudaStreamWaitEvent(src_stream, hop.consumed[slot], 0); e != cudaSuccess)
+                return fail("the split prompt's async host staging consumed wait failed: " +
+                            std::string(cudaGetErrorString(e)));
+            if (const cudaError_t e = cudaMemcpyAsync(hop.pinned[slot], src_slice, bytes, cudaMemcpyDeviceToHost,
+                                                      src_stream);
+                e != cudaSuccess)
+                return fail("the split prompt's async host staging D2H failed: " +
+                            std::string(cudaGetErrorString(e)));
+            if (async_host_bounce_fail_slice_for_test() == index)
+                return fail("the split prompt's async host staging failed (injected event/copy failure on slice " +
+                            std::to_string(index) + ")");
+            if (const cudaError_t e = cudaEventRecord(hop.ready[slot], src_stream); e != cudaSuccess)
+                return fail("the split prompt's async host staging ready event failed: " +
+                            std::string(cudaGetErrorString(e)));
+        }
+        {
+            const core::OnDevice on(dst_dev);
+            if (const cudaError_t e = cudaStreamWaitEvent(dst_stream, hop.ready[slot], 0); e != cudaSuccess)
+                return fail("the split prompt's async host staging ready wait failed: " +
+                            std::string(cudaGetErrorString(e)));
+            if (const cudaError_t e = cudaMemcpyAsync(hop.dst_dev[slot], hop.pinned[slot], bytes,
+                                                      cudaMemcpyHostToDevice, dst_stream);
+                e != cudaSuccess)
+                return fail("the split prompt's async host staging H2D failed: " +
+                            std::string(cudaGetErrorString(e)));
+            if (const cudaError_t e = cudaMemcpyAsync(dst_slice, hop.dst_dev[slot], bytes,
+                                                      cudaMemcpyDeviceToDevice, dst_stream);
+                e != cudaSuccess)
+                return fail("the split prompt's async host staging destination copy failed: " +
+                            std::string(cudaGetErrorString(e)));
+            if (const cudaError_t e = cudaEventRecord(hop.consumed[slot], dst_stream); e != cudaSuccess)
+                return fail("the split prompt's async host staging consumed event failed: " +
+                            std::string(cudaGetErrorString(e)));
+        }
+        slot = (slot + 1) & 1;
+        hop.slot = slot;
+        observer.slices_run = index + 1;
+    }
     return true;
 }
 

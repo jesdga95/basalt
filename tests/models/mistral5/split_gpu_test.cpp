@@ -11,6 +11,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/on_device.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/split_run.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -1120,6 +1121,134 @@ void test_split_mixed_hop_gpu_parity(const model::ModelAdapter& a, const std::st
     }
 }
 
+void check_copy_host_async_case(const std::vector<int>& devs, int rows, int slice, bool expect_ok, int fail_slice,
+                               const std::string& tag) {
+    const int src_dev = devs[0];
+    const int dst_dev = devs[1];
+    constexpr int kEmbd = 5120;
+    const int64_t per_row = (int64_t) models::mistral5::kStreams * kEmbd;
+    const size_t total_elems = (size_t) rows * (size_t) per_row;
+    const size_t total_bytes = total_elems * sizeof(float);
+    const uint64_t hop_bytes = models::mistral5::split_handoff_streams_bytes(rows, kEmbd);
+    models::mistral5::SplitShared sp;
+    sp.n_embd_ = kEmbd;
+    models::mistral5::SplitHop hop;
+    hop.transport = models::mistral5::SplitHopTransport::kAsyncMapped;
+    hop.bytes = hop_bytes;
+    hop.slot = 0;
+    cudaStream_t src_stream = nullptr, dst_stream = nullptr;
+    float* d_src = nullptr;
+    float* d_dst = nullptr;
+    bool alloc_ok = true;
+    {
+        const core::OnDevice on(src_dev);
+        alloc_ok = alloc_ok && cudaStreamCreateWithFlags(&src_stream, cudaStreamNonBlocking) == cudaSuccess;
+        alloc_ok = alloc_ok && cudaMalloc(&d_src, total_bytes) == cudaSuccess;
+        for (int i = 0; i < 2 && alloc_ok; ++i) {
+            alloc_ok = alloc_ok && cudaEventCreateWithFlags(&hop.ready[i], cudaEventDisableTiming) == cudaSuccess;
+            alloc_ok = alloc_ok && cudaHostAlloc((void**) &hop.pinned[i], (size_t) hop_bytes,
+                                                cudaHostAllocPortable) == cudaSuccess;
+        }
+    }
+    {
+        const core::OnDevice on(dst_dev);
+        alloc_ok = alloc_ok && cudaStreamCreateWithFlags(&dst_stream, cudaStreamNonBlocking) == cudaSuccess;
+        alloc_ok = alloc_ok && cudaMalloc(&d_dst, total_bytes) == cudaSuccess;
+        for (int i = 0; i < 2 && alloc_ok; ++i) {
+            alloc_ok = alloc_ok && cudaEventCreateWithFlags(&hop.consumed[i], cudaEventDisableTiming) == cudaSuccess;
+            alloc_ok = alloc_ok && cudaMalloc(&hop.dst_dev[i], (size_t) hop_bytes) == cudaSuccess;
+        }
+    }
+    check(alloc_ok && src_stream && dst_stream && d_src && d_dst, tag + " allocates streams, buffers and hop slots");
+    if (alloc_ok && src_stream && dst_stream && d_src && d_dst) {
+    std::vector<float> h_in(total_elems);
+    for (size_t i = 0; i < total_elems; ++i)
+        h_in[i] = (float) ((int32_t) ((i % 997u) - 498u)) * 0.015625f;
+    {
+        const core::OnDevice on(src_dev);
+        check(cudaMemcpyAsync(d_src, h_in.data(), total_bytes, cudaMemcpyHostToDevice, src_stream) == cudaSuccess &&
+                  cudaStreamSynchronize(src_stream) == cudaSuccess,
+              tag + " uploads its source pattern");
+    }
+    models::mistral5::async_host_bounce_observer_for_test() = models::mistral5::AsyncHostBounceObserver{};
+    models::mistral5::async_host_bounce_fail_slice_for_test() = fail_slice;
+    std::string err;
+    const bool ok = sp.copy_host_async(hop, d_dst, dst_dev, d_src, src_dev, src_stream, rows, slice, dst_stream, err);
+    const auto obs = models::mistral5::async_host_bounce_observer_for_test();
+    models::mistral5::async_host_bounce_fail_slice_for_test() = -1;
+    check(ok == expect_ok, tag + (expect_ok ? " succeeds" : " fails as injected") +
+                               (err.empty() ? "" : " (" + err + ")"));
+    check(expect_ok ? err.empty() : err.find("injected") != std::string::npos,
+          tag + " preserves the first error on failure");
+    check(obs.slice_loop_stream_syncs == 0, tag + " makes no cudaStreamSynchronize calls in the slice loop");
+    check(expect_ok ? obs.total_stream_syncs == 0 : obs.drain_stream_syncs == 2 && obs.total_stream_syncs == 2,
+          tag + (expect_ok ? " makes no host synchronizations on success" : " drains both streams on error"));
+    check(obs.slices_run == (expect_ok ? models::mistral5::split_async_slice_count(rows, slice) : fail_slice),
+          tag + " reports the slices it completed");
+    if (expect_ok) {
+        std::vector<float> h_got(total_elems, 0.0f);
+        {
+            const core::OnDevice on(dst_dev);
+            check(cudaStreamSynchronize(dst_stream) == cudaSuccess &&
+                      cudaMemcpy(h_got.data(), d_dst, total_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  tag + " drains and downloads its destination");
+        }
+        check(std::memcmp(h_got.data(), h_in.data(), total_bytes) == 0,
+              tag + " is bitwise identical to its source pattern");
+    } else {
+        // copy_host_async already drained both streams; the resources must be safely destroyable.
+        bool drained = true;
+        {
+            const core::OnDevice on(src_dev);
+            drained = drained && cudaStreamSynchronize(src_stream) == cudaSuccess;
+        }
+        {
+            const core::OnDevice on(dst_dev);
+            drained = drained && cudaStreamSynchronize(dst_stream) == cudaSuccess;
+        }
+        check(drained, tag + " leaves both streams drained after the injected failure");
+    }
+    }
+    {
+        const core::OnDevice on(src_dev);
+        if (src_stream) cudaStreamDestroy(src_stream);
+        if (d_src) cudaFree(d_src);
+        for (int i = 0; i < 2; ++i) {
+            if (hop.ready[i]) cudaEventDestroy(hop.ready[i]);
+            if (hop.pinned[i]) cudaFreeHost(hop.pinned[i]);
+        }
+    }
+    {
+        const core::OnDevice on(dst_dev);
+        if (dst_stream) cudaStreamDestroy(dst_stream);
+        if (d_dst) cudaFree(d_dst);
+        for (int i = 0; i < 2; ++i) {
+            if (hop.consumed[i]) cudaEventDestroy(hop.consumed[i]);
+            if (hop.dst_dev[i]) cudaFree(hop.dst_dev[i]);
+        }
+    }
+    (void) cudaGetLastError();
+}
+
+void test_split_async_host_bounce_events(const model::ModelAdapter& a, const std::string& pack,
+                                         const std::vector<int>& devs, const Out& ref) {
+    // 352-row prompt through the real split prefill, forced to async hops on both cards:
+    // prefill_step_split now stages each hop with copy_host_async.
+    {
+        HopOverrideGuard guard({models::mistral5::SplitHopTransport::kAsyncMapped,
+                                models::mistral5::SplitHopTransport::kAsyncMapped});
+        Setup su;
+        su.cards = 2;
+        su.cut = 2;
+        su.mtp = true;
+        su.prompt = 352;
+        compare(ref, run(a, pack, su, devs), "async host bounce 352-row prompt, forced async/async");
+    }
+    // Raw sliced staging: 352 rows is 22 slices of 16 rows, not 256; 4096 rows is the 256-slice case.
+    check_copy_host_async_case(devs, 352, 16, true, -1, "copy_host_async 352 rows, 16-row slices");
+    check_copy_host_async_case(devs, 4096, 16, true, -1, "copy_host_async 4096 rows, 16-row slices (256 slices)");
+    check_copy_host_async_case(devs, 352, 16, false, 3, "copy_host_async injected failure on slice 3");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1260,6 +1389,7 @@ int main(int argc, char** argv) {
     try_peer(*a, pack, devs);
     try_peer3(*a, pack, devs);
     test_split_mixed_hop_gpu_parity(*a, pack, devs, ref);
+    test_split_async_host_bounce_events(*a, pack, devs, ref);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
