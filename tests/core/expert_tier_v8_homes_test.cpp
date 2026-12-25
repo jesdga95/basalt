@@ -1,8 +1,9 @@
 // tests/core/expert_tier_v8_homes_test.cpp - tiered multi-class VRAM slots for v8 main-card homes (homes_.main > 0):
 // capacity-matched placement, VRAM savings vs uniform max_b, byte-exact home swaps with and without file spill, homes
 // of every size that keep moving through exact-size RAM places, homes that stay when the RAM budget is a byte short of a
-// free place of each size or the tier is frozen, and exact zero-slack sizing when all experts reside as
-// main-card homes.
+// free place of each size or the tier is frozen, lookups that return each expert's own bytes with swaps in flight and
+// across requests, exact zero-slack sizing when all experts reside as main-card homes, and the planned RAM of a pack
+// with a uniform layer.
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/loader.hpp"
@@ -201,7 +202,23 @@ int main() {
             int gone[3], moved[3];
             moved_by_size(gone, moved);
             Lcg r4{13579};
+            // what a lookup hands the CPU and the card, checked while earlier swaps are still in flight
+            std::vector<uint8_t> got(l_xl.bytes);
+            auto check_lookup_bytes = [&](int l, const core::ExpertTier::Lookup& lk) {
+                const auto& ly = layers[(size_t) l];
+                for (int i = 0; i < 4; ++i) {
+                    const size_t e = (size_t) lk.experts[i];
+                    const uint8_t* want = data.data() + ly.offset + ly.expert_offset[e];
+                    if (lk.dev[i]) CHECK(cudaMemcpy(got.data(), lk.dev[i], ly.expert_bytes[e], cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(std::memcmp(lk.dev[i] ? got.data() : lk.host[i], want, ly.expert_bytes[e]) == 0);
+                }
+            };
             for (int t = 0; t < 600; ++t) {
+                if (t % 150 == 100) {   // the next request starts: the tier settles and forgets its use, the experts stay
+                    tier4.settle();
+                    tier4.forget_use();
+                    check_homes_bytes();
+                }
                 if (t == 500) {
                     tier4.settle();
                     moved_by_size(gone, moved);
@@ -219,6 +236,7 @@ int main() {
                     core::ExpertTier::Lookup lk;
                     CHECK(tier4.lookup(l, ids, 4, lk, err));
                     CHECK(tier4.await_reads(err));
+                    check_lookup_bytes(l, lk);
                     tier4.promote(l, lk);
                     tier4.mark_gap(nullptr);
                     tier4.pump(l, 4);
@@ -267,6 +285,7 @@ int main() {
             const uint64_t uniform_all = (uint64_t) kLayers * (uint64_t) kExperts * a_xl;
             const uint64_t actual_all = tier5.slots_by_card()[0].bytes;
             CHECK(actual_all == exact_all && actual_all < uniform_all);
+            CHECK(tier5.ram_bytes() == 0 && plan5.planned_ram_bytes == 0);
             std::vector<uint8_t> buf(l_xl.bytes);
             for (int l = 0; l < kLayers; ++l) {
                 const auto& ly = layers[(size_t) l];
@@ -287,11 +306,12 @@ int main() {
         }
     }
 
-    // 3. A v8 pack with a uniform layer, which has a free RAM place whether or not the v8 layers do: the plan counts it.
-    {
+    // 3. A v8 pack with a uniform layer, which has a free RAM place beside homes whether or not the v8 layers do, and none
+    //    when the card holds only copies: the plan counts what is allocated.
+    for (const bool homes : {true, false}) {
         core::ExpertTierSpec s6;
         s6.area = "basalt test";
-        s6.name = "test-v8-homes-mixed";
+        s6.name = homes ? "test-v8-homes-mixed" : "test-v8-copies-mixed";
         s6.n_layers = kLayers;
         s6.n_expert = kExperts;
         s6.top_k = 4;
@@ -307,16 +327,19 @@ int main() {
         s6.fd = fd;
         s6.range = core::FileRange(path, 0, data.size());
         s6.diag_tier_vram = 24;
-        s6.diag_tier_ram = 24;
+        s6.diag_tier_ram = homes ? 24 : kExperts;
         s6.diag_tier_frozen = true;
-        s6.keep_homes = true;
+        s6.keep_homes = homes;
+        uint64_t want = (uint64_t) (homes ? 24 + 1 : kExperts) * l_xl.bytes;
+        for (int l = 1; l < kLayers; ++l)
+            for (int e = homes ? 24 : 0; e < kExperts; ++e) want += layers[(size_t) l].expert_bytes[(size_t) e];
         auto tier6 = std::make_unique<core::ExpertTier>(s6);
         core::LoadPlan plan6;
         core::ExpertTier::Reserve res6;
         std::string err;
         const bool ok6 = tier6->open(res6, h_rows, plan6, err);
-        if (!ok6) std::fprintf(stderr, "v8 mixed homes: %s\n", err.c_str());
-        CHECK(ok6 && tier6->ram_bytes() > 0 && plan_counts(plan6, tier6->ram_bytes()));
+        if (!ok6) std::fprintf(stderr, "%s: %s\n", s6.name.c_str(), err.c_str());
+        CHECK(ok6 && tier6->ram_bytes() == want && plan_counts(plan6, want));
     }
 
     cudaFreeHost(h_rows);
