@@ -27,7 +27,7 @@ struct PackIdentity {
     bool known = false;
     std::string model;          ///< the model's name as the rows write it; kUnknownLabel when no entry matches
     std::string quant;          ///< the weight format as written (NVFP4, Q8_0, MXFP4, FP8, IQ3_S, EXL3-2.5); kUnknownLabel without one
-    std::string community_kv;   ///< the KV cache format a community row passes when the model takes no int8; empty: int8
+    std::string community_kv;   ///< the KV cache format a community row passes when the model has no int8, or only an experimental one; empty: its default
 };
 
 inline const char* const kUnknownLabel = "Unknown";
@@ -40,7 +40,7 @@ struct ModelShape {
     const char* arch;           ///< general.architecture
     const char* prefix;         ///< the architecture's key prefix in gguf_kv
     int64_t layers, width, experts;
-    const char* community_kv;   ///< the KV format a community row passes when the model takes no int8; empty: int8
+    const char* community_kv;   ///< the KV format a community row passes when the model has no int8, or only an experimental one; empty: its default
     const char* alt_arch;       ///< a second general.architecture the same pack family carries, or nullptr
     const char* config_key = nullptr;  ///< Additional dimension in hf_config. Put specific rows before fallbacks.
     int64_t config_value = 0;

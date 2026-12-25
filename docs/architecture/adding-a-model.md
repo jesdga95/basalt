@@ -108,7 +108,7 @@ floor is held already, and `--kv-pool full|N` changes nothing.
 - If releases share those dimensions, put the more specific entry first and give it an additional
   integer dimension from the pack's `hf_config`. Hy4.1-flash uses the logit correction rank.
   Test both the specific entry and the fallback with the same backbone shape.
-- The KV format a community row passes when the model does not take int8, in the same line, if any.
+- The KV format a community row passes when the model does not take int8 or marks it experimental, in the same line, if any.
 - Nothing for the quant. It is read from the pack's tensor formats: the routed experts' gate/up type with the most bytes in `experts.layout`, else the quantized dense type with the most bytes. A new tensor type needs its label in `format_label` only when its ggml name is not how the format is written.
 - A test entry in `tests/program/model_registry_test.cpp` (the shape, and a case for any new quant rule).
 - The name in `MODELS` of `tools/check_benchmarks.py` and in [models.json](../models/models.json); `tools/test_model_registry.py` and `tools/test_model_metadata.py` fail when either differs from the table.

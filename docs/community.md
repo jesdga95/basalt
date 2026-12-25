@@ -16,10 +16,9 @@ The row records the executable version (`engine_version`) and commit, the regist
 (`model`), the weight format (`quant`) and the KV cache format (`kv`). UD packs that mix expert
 block types use the UD tag in their name, for example `IQ2_XS`. Compare rows for the same model.
 
-The preset selects INT8 when the engine lists it as supported, including experimental INT8 on
-Hy4-flash and [Hy4.1-flash](models/hy41-flash.md). Both use FP16 KV by default outside this preset.
-Otherwise the preset uses the model's registered community format, such as FP8 for DeepSeek
-and ERNIE-5.5-Flash, or the model's default when no community format is specified.
+The preset selects INT8 KV when the model supports it and does not mark it experimental. Otherwise it
+uses the model's registered community format: FP8 for DeepSeek and ERNIE-5.5-Flash, experimental
+INT8 for [Hy4.1-flash](models/hy41-flash.md). A model without one, such as Hy4-flash, runs its default.
 
 You need enough free RAM that no expert is read from the SSD; the bench checks this and refuses to print a row otherwise. The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
 

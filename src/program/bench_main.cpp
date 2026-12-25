@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
         }
     }
     std::string community_model, community_arch, community_plan_err;
-    std::string community_kv;   // the cache format a community run passes; empty when the model takes neither
+    std::string community_kv;   // the cache format a community run passes; empty: the model's default
     if ((do_perf && o.fixtures.empty()) || o.community) {   // the model's own fixtures, when it has them; the community row's model name
         std::string answer;
         const std::string plan_log = basalt::platform::temp_dir() + "/basalt-bench-plan-" + std::to_string((long long) basalt::platform::process_id());
@@ -166,12 +166,8 @@ int main(int argc, char** argv) {
         if (o.community) {
             community_model = asked == 0 ? basalt::program::plan_field(answer, "model") : std::string();
             community_arch = basalt::program::plan_field(answer, "arch");
-            const std::string adapter_kv = basalt::program::plan_field(answer, "community_kv");
             if (asked != 0) community_plan_err = plan_complaint(plan_log);   // read it before the log is removed
-            // the cache format users run: int8 when the model's list has it
-            if (basalt::program::plan_takes_kv(answer, "int8")) community_kv = "int8";
-            // else the format the model's registry entry names for community rows; a model that names none runs its default
-            else if (!adapter_kv.empty() && basalt::program::plan_takes_kv(answer, adapter_kv)) community_kv = adapter_kv;
+            community_kv = basalt::program::plan_community_kv(answer);
         }
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);
