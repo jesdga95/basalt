@@ -147,6 +147,14 @@ void bring_in(const std::vector<ViewRange>& ranges) {
     work();
 }
 
+void map_fresh(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return;
+    const uint64_t page = system_page_size();
+    volatile uint8_t* b = (volatile uint8_t*) p;
+    for (uint64_t at = 0; at < bytes; at += page) b[at] = 0;
+    b[bytes - 1] = 0;
+}
+
 void* alloc_aligned(size_t bytes, size_t alignment) {
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return nullptr;
 #if defined(_WIN32)

@@ -5,6 +5,7 @@
 // its bytes are there only after finish(); page-locked and ordinary host bytes, the bounce buffer, a save that does not
 // fit the spare and one that follows another all end with the same bytes.
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/device_copy.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -91,6 +92,23 @@ int main() {
         check(checkpoint_copy_in({{a.data(), d.regions()}}, nullptr, err), "copy in");
         cuda_check(cudaDeviceSynchronize());
         check(d.read() == original, "copy in restores the device state bitwise");
+    }
+    {   // map_copy_target: with an integrated GPU ordinary memory gets its pages (a zero each); the driver's memory is left alone
+        std::vector<uint8_t> loose(3 << 20, 7);
+        map_copy_target(loose.data(), loose.size());
+        const auto kept = [](const uint8_t* p, size_t n) { return std::all_of(p, p + n, [](uint8_t v) { return v == 7; }); };
+        check((loose[0] == 0) == any_integrated_device() && kept(loose.data(), loose.size()) != any_integrated_device(),
+              "ordinary memory is mapped exactly when a GPU is integrated");
+        if (locked) {
+            std::fill(b.begin(), b.end(), (uint8_t) 7);
+            map_copy_target(b.data(), total);
+            check(kept(b.data(), total), "page-locked memory is not written");
+        }
+        map_copy_target(d.bufs[0], d.sizes[0]);   // a device pointer: not touched by the CPU
+        map_copy_target(nullptr, 1);
+        std::vector<uint8_t> fresh(total);
+        check(checkpoint_copy_out({{fresh.data(), d.regions()}}, nullptr, err) && fresh == original,
+              "copy out to ordinary memory is bitwise the device state");
     }
     {   // a missing buffer is refused
         check(!checkpoint_copy_out({{a.data(), {{nullptr, 8}}}}, nullptr, err) && !err.empty(), "a region without a buffer is refused");

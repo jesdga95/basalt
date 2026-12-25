@@ -604,6 +604,9 @@ struct ViewRange { const void* p; uint64_t bytes; };
 /// Returns with the pages of these ranges of mapped file views in memory: those that were not are faulted in side by
 /// side, with read-ahead, on threads that end with the call.  A range already in memory costs one query.
 void bring_in(const std::vector<ViewRange>& ranges);
+/// Writes a zero into every page of [p, p + bytes), so that each exists and is mapped into this process.  For memory whose
+/// every byte is written next.
+void map_fresh(void* p, uint64_t bytes);
 /// Whether `advise_willneed` asks the OS for anything: it does on both platforms.
 bool read_ahead_enabled();
 /// Asks the OS to start bringing [p, p + bytes) of a mapped file view into memory, without waiting for the access.
