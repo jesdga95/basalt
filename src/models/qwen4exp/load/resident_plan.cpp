@@ -264,6 +264,7 @@ int resident_plan(Context& context) {
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();
         in.p_cores = topo.p_cores;
+        in.p_threads = topo.p_threads;
         in.e_cores = topo.e_cores;
         in.cpus = topo.cpus;
         in.hybrid = topo.is_hybrid;

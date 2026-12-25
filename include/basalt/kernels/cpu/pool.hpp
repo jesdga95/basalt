@@ -80,10 +80,16 @@ struct PoolCount {
     int workers = 1;
     int low = 0;
 };
-/// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
-/// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  With neither flag given, a hybrid
-/// CPU's pool measures the count with half the E-cores (`low`) against auto_pool_workers' (ExpertPool's tuning).
-/// It holds whatever the quant and the cards, so no model decides it.
+/// Pure start-up sizing from CPU topology counts and cgroup quota.  With default affinity (`!affinity_given`):
+/// - hybrid CPUs compare all E-cores (capped so an eighth of logical CPUs, at least two, stay free) against half the
+///   E-cores (auto_pool_low_workers);
+/// - non-hybrid SMT CPUs (`p_threads > p_cores`) compare physical worker cores (`low`) against adding half the SMT
+///   siblings (leaving at least two logical processors beside the host thread for the OS and GPU driver, and clamped
+///   by `cpu_quota`), so ExpertPool's ABBA tuner keeps the SMT threads only when they beat physical cores by >2%.
+PoolCount auto_pool_count(int worker_cores, int p_cores, int p_threads, int e_cores, bool hybrid, double cpu_quota,
+                          bool affinity_given, PoolAffinity affinity, int cpus = 0);
+/// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_count over this machine's topology
+/// and cgroup quota.  It holds whatever the quant and the cards, so no model decides it.
 PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
@@ -230,6 +236,7 @@ public:
     static int tune_pick(int low, int high, double low_time, double high_time);
 
 private:
+    ExpertPool(int n_workers, int low_workers, PoolAffinity affinity);
     void worker(int id);
     void drain(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);

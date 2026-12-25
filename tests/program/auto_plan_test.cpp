@@ -81,6 +81,17 @@ int main() {
         in = base(128, false);
         in.p_cores = 8; in.e_cores = 0; in.worker_cores = 7;
         CHECK(choose_auto(in).pool_workers == 7 && choose_auto(in).pool_workers_low == 0);   // plain CPU: every worker core
+        in.p_threads = 16;   // non-hybrid SMT: auto-tune physical (7) vs +50% SMT (11)
+        CHECK(choose_auto(in).pool_workers == 11 && choose_auto(in).pool_workers_low == 7);
+        in.cpu_quota = 10.0;
+        CHECK(choose_auto(in).pool_workers == 9 && choose_auto(in).pool_workers_low == 7);
+        in.cpu_quota = 6.0;
+        CHECK(choose_auto(in).pool_workers == 5 && choose_auto(in).pool_workers_low == 0);
+        in.cpu_quota = 0.0;
+        in.given.pool_affinity = true; in.given.pool_affinity_value = AutoAffinity::All;
+        CHECK(choose_auto(in).pool_workers == 7 && choose_auto(in).pool_workers_low == 0);   // explicit affinity disables SMT tuning
+        in.given.pool_affinity = false;
+        in.p_threads = 0;
         in.cpu_quota = 4.5;
         CHECK(choose_auto(in).pool_workers == 3);   // quota fit
         in.cpu_quota = 1.0;

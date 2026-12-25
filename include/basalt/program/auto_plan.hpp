@@ -34,6 +34,7 @@ struct AutoInputs {
     // CPU topology: worker_cores = cores left for pool workers once the host thread has its own.
     int worker_cores = 1;
     int p_cores = 0;
+    int p_threads = 0;
     int e_cores = 0;
     int cpus = 0;                         ///< logical CPUs, SMT siblings included, 0 = not known
     bool hybrid = false;
@@ -63,8 +64,8 @@ struct AutoPlan {
     AutoSource pool_workers_src = AutoSource::Auto;
 };
 
-/// The pool size used when no worker count is given (kernels::cpu::auto_pool_workers, the rule both the tier's default and
-/// this plan apply).
+/// The physical-core base pool size (kernels::cpu::auto_pool_workers).  choose_auto and start_pool_workers use
+/// kernels::cpu::auto_pool_count so hybrid and non-hybrid SMT CPUs also get their runtime-tuned count pair.
 int auto_pool_workers(const AutoInputs& in, AutoAffinity affinity);
 
 AutoPlan choose_auto(const AutoInputs& in);
