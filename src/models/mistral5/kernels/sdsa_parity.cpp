@@ -389,7 +389,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         int top_k;
         int64_t max_keys;
         int64_t n_keys;
-        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero, 10=exactly top_k keys above zeros
+        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero, 10=exactly top_k keys above zeros, 12=all within 1%
         int align_off;
         bool null_scratch;
     };
@@ -406,8 +406,8 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"boundary_tie_500000_r1", 1, 2048, 500000, 500000, 2, 0, false}, {"boundary_tie_300000_r4", 4, 2048, 300000, 300000, 2, 0, false},
         {"all_zeros_500000_r1", 1, 2048, 500000, 500000, 1, 0, false}, {"signed_zero_500000_r1", 1, 2048, 500000, 499001, 3, 0, false},
         {"tail_one_key_65537_r1", 1, 2048, 65537, 65537, 0, 0, false}, {"tail_one_key_ties_65537_r1", 1, 2048, 65537, 65537, 2, 0, false},
-        {"tail_partial_82000_ties_r1", 1, 2048, 82000, 82000, 2, 0, false}, {"random_200000_r2", 2, 2048, 200000, 200000, 0, 0, false},
-        {"random_200000_topk3000_r1", 1, 3000, 200000, 200000, 0, 0, false},
+        {"clustered_60000_r1", 1, 2048, 60000, 60000, 12, 0, false}, {"clustered_500000_r2", 2, 2048, 500000, 500000, 12, 0, false}, {"tail_partial_82000_ties_r1", 1, 2048, 82000, 82000, 2, 0, false}, {"random_200000_r2", 2, 2048, 200000, 200000, 0, 0, false},
+        {"random_200000_topk3000_r1", 1, 3000, 200000, 200000, 0, 0, false}, {"few_positive_100000_r4", 4, 2048, 100000, 99001, 11, 0, false}, {"clustered_240000_r4", 4, 2048, 240000, 239001, 12, 0, false},
         {"two_random_r128_20000", 128, 2048, 20000, 20000, 0, 0, false}, {"two_random_r128_70000", 128, 2048, 70000, 70000, 0, 0, false},
         {"two_unaligned3_r128_30000", 128, 2048, 30000, 29997, 0, 3, false}, {"two_boundary_tie_r128_70000", 128, 2048, 70000, 70000, 2, 0, false},
         {"two_bin_5800_ties_r128", 128, 2048, 70000, 70000, 4, 0, false}, {"two_bin_6250_ties_fallback", 128, 2048, 70000, 70000, 5, 0, false},
@@ -448,9 +448,9 @@ void test_idx_topk_parity(cudaStream_t st) {
                 for (int64_t i = 0; i < c.n_keys; ++i)
                     row[i] = rng() % every == 0 ? 2.0f + 0.4f * (float) (rng() & 0xFFFF) / 65536.f : -1.f;
                 if (c.mode == 8) for (int i = 0; i < 300; ++i) row[rng() % c.n_keys] = 8.0f + (float) (rng() & 0xFFFF) / 65536.f;
-            } else if (c.mode == 9) {
+            } else if (c.mode == 9 || c.mode >= 11) {   // 11: fewer than top_k positive scores, as on many rows of real text
                 std::exponential_distribution<float> expo(1.0f);
-                for (int64_t i = 0; i < c.n_keys; ++i) row[i] = expo(rng);
+                for (int64_t i = 0; i < c.n_keys; ++i) row[i] = c.mode == 9 ? expo(rng) : c.mode == 11 ? 0.005f - expo(rng) : -1.005f + 0.0005f * dist(rng);
             } else {
                 for (int64_t i = 0; i < c.n_keys; ++i) {
                     const int m = (int) (rng() % 5);
@@ -465,7 +465,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         void* d_scr = c.null_scratch ? nullptr : zeros<uint8_t>(scr_b);
 
         std::vector<int32_t> got; bool ok = true;
-        for (int rep = c.mode == 10 ? 200 : 1; rep > 0; --rep) {   // a race in the select shows on a few launches in a hundred
+        for (int rep = c.mode == 10 || c.mode == 12 ? 200 : 1; rep > 0; --rep) {   // a race in the select shows on a few launches in a hundred
             ck(cudaMemsetAsync(d_sel, 0xff, (size_t) c.rows * c.top_k * sizeof(int32_t), st), "clear");   // a pick left out shows
             idx_topk(d_sc + c.align_off, ld, d_pos, c.rows, c.top_k, c.max_keys, d_sel, d_scr, st);
             ck(cudaStreamSynchronize(st), "idx_topk");
@@ -499,14 +499,12 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
         void* d_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kRows, kTop, kMaxKeys), 256));
         idx_topk(d_sc, kMaxKeys, d_pos, kRows, kTop, kMaxKeys, d_sel, d_scr, st);
         ck(cudaStreamSynchronize(st), "idx_topk mixed");
-        const auto got = host(d_sel, (size_t) kRows * kTop);
-        bool ok = true;
+        const auto got = host(d_sel, (size_t) kRows * kTop); bool ok = true;
         for (int r = 0; r < kRows; ++r) {
             const auto ref = cpu_topk_ref(h_sc.data() + (size_t) r * kMaxKeys, (int64_t) pos_h[r] + 1, kTop);
             for (int i = 0; i < kTop; ++i) ok = ok && got[(size_t) r * kTop + i] == ref[(size_t) i];
         }
-        char msg[128];
-        std::snprintf(msg, sizeof(msg), "idx_topk exact match (mixed depths, %s)", mode == 0 ? "random" : "40 values");
+        char msg[128]; std::snprintf(msg, sizeof(msg), "idx_topk exact match (mixed depths, %s)", mode == 0 ? "random" : "40 values");
         expect(ok, msg);
         std::printf("TOPKHASH mixed_depths_%-14s %016llx\n", mode == 0 ? "random" : "ties",
                     (unsigned long long) fnv64(reinterpret_cast<const float*>(got.data()), got.size()));
@@ -514,28 +512,30 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
     }
 }
 
-// The select over deep score rows (the chunk and merge launches together), scores as a score call leaves them.
+// The select over deep score rows (all of its launches together), scores as a score call leaves them.
 void bench_idx_topk_depth(cudaStream_t st) {
     constexpr int kTop = 2048, kMaxRows = 4; constexpr int64_t kMaxDepth = 500000;
-    float* d_sc = dev(rnd((size_t) kMaxRows * kMaxDepth, -10.f, 10.f, 801));
+    std::vector<float> tailed((size_t) kMaxRows * kMaxDepth), negative(tailed.size());
+    std::mt19937 rng(802); std::lognormal_distribution<float> skew(0.0f, 0.7f); const char* kinds[] = {"uniform", "tailed", "few positive", "within 1%", "zeros"};
+    for (size_t i = 0; i < tailed.size(); ++i) { tailed[i] = skew(rng); negative[i] = 0.1f - skew(rng); }
+    float* d_all[] = {dev(rnd(tailed.size(), -10.f, 10.f, 801)), dev(tailed), dev(negative), dev(rnd(tailed.size(), -1.01f, -1.f, 803)), zeros<float>(tailed.size())};
     int32_t* d_sel = zeros<int32_t>((size_t) kMaxRows * kTop);
     void* d_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kMaxRows, kTop, kMaxDepth), 256));
     cudaEvent_t ev0 = nullptr, ev1 = nullptr; ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
-    for (int64_t depth : {150000, 300000, 500000}) for (int rows : {1, 4}) {
-        int32_t* d_pos = dev(std::vector<int32_t>((size_t) rows, (int32_t) (depth - 1)));
-        std::vector<float> t_us;
+    for (int kind : {0, 1, 2, 3, 4}) for (int64_t depth : {40000, 80000, 150000, 240000, 300000, 500000}) for (int rows : {1, 2, 4}) {
+        int32_t* d_pos = dev(std::vector<int32_t>((size_t) rows, (int32_t) (depth - 1))); std::vector<float> t_us;
         for (int i = 0; i < 33; ++i) {
-            ck(cudaEventRecord(ev0, st), "ev0"); idx_topk(d_sc, kMaxDepth, d_pos, rows, kTop, depth, d_sel, d_scr, st);
+            ck(cudaEventRecord(ev0, st), "ev0"); idx_topk(d_all[kind], kMaxDepth, d_pos, rows, kTop, depth, d_sel, d_scr, st);
             ck(cudaEventRecord(ev1, st), "ev1"); ck(cudaEventSynchronize(ev1), "sync");
             float ms = 0.f; ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
             if (i >= 3) t_us.push_back(ms * 1000.f);
         }
         std::sort(t_us.begin(), t_us.end());
-        std::printf("BENCH idx_topk depth=%-6lld rows=%d  %8.2f us median of 30\n", (long long) depth, rows, t_us[t_us.size() / 2]);
+        std::printf("BENCH idx_topk %-12s depth=%-6lld rows=%d  %8.2f us median of 30\n", kinds[kind], (long long) depth, rows, t_us[t_us.size() / 2]);
         cudaFree(d_pos);
     }
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaFree(d_sel); cudaFree(d_scr);
+    for (float* p : d_all) cudaFree(p);
 }
 
 void test_attend_and_q8_parity(cudaStream_t st) {
@@ -982,13 +982,13 @@ int main(int argc, char** argv) {
     }
     cudaStream_t st = nullptr; ck(cudaStreamCreate(&st), "cudaStreamCreate");
     if (bench_rows) bench_rows_tc(st);
-    else if (panels_only) { test_idx_panels_parity(st); bench_idx_panels(st); }
+    else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
     else if (panels_bench) bench_idx_panels(st);
     else if (wide_only) test_idx_scores_wide(st, do_bench);
     else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
     else {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
-        test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
+        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }

@@ -30,8 +30,8 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SYSTEMS = ("Linux", "Windows", "WSL2")
 MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Qwen4-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
           "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B", "GLM-5.3-Flash", "Mistral-5-Nano",
-          "Muse-Glimmer-1.5-30B")   # the model names of src/program/model_registry.cpp (tools/test_model_registry.py compares)
-KV_FORMATS = ("fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
+          "Muse-Glimmer-1.5-30B", "Hy4.1-flash")   # the model names of src/models/registry_table.cpp (tools/test_model_registry.py compares)
+KV_FORMATS = ("fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8+fp4", "fp8", "f32")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
 
 
 def _reject_constant(token):
@@ -127,6 +127,11 @@ def check_row(r, err):
     for key in ("ram_gib", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_DRAFT):
         if key in r and not is_pos(r[key]):
             err(f"{key} must be a number > 0")
+    # Total tokens / total time is a time-weighted mean. Rounding can put it on either endpoint.
+    if all(is_pos(r.get(k)) for k in ("decode_tps", *TEST_TPS)):
+        rates = [r[k] for k in TEST_TPS]
+        if not min(rates) <= r["decode_tps"] <= max(rates):
+            err("decode_tps must be within the range of the three decode fixture rates")
     for key in TEST_ACCEPT:
         if key in r and not (is_num(r[key]) and 0 <= r[key] <= 100):
             err(f"{key} must be a number from 0 to 100")

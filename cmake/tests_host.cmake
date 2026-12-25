@@ -108,6 +108,8 @@ if(Python3_Interpreter_FOUND)
                           BenchFlags.test_scaled_prefill_depth_must_fit_the_prompt)
   set_tests_properties(bench_selectors_test bench_integers_test PROPERTIES
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
+  basalt_cpu_test(NAME spill_check_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_spills.py)
 endif()
 
 # the engine as a child process: an error line in a healthy start does not fail it, an exit before READY does (CPU only)
@@ -141,6 +143,20 @@ target_link_libraries(first_token_timing_test PRIVATE warnings)
 basalt_embed_manifest(first_token_timing_test)
 basalt_cpu_test(NAME first_token_timing_test COMMAND first_token_timing_test)
 set_tests_properties(first_token_timing_test PROPERTIES TIMEOUT 30)
+
+add_executable(serving_session_test tests/program/serving_session_test.cpp tests/program/serving_session_edges.cpp
+    tests/program/serving_session_lifetime.cpp)
+target_include_directories(serving_session_test PRIVATE src ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(serving_session_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(serving_session_test)
+basalt_cpu_test(NAME serving_session_test COMMAND serving_session_test)
+set_tests_properties(serving_session_test PROPERTIES TIMEOUT 120)
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME serving_prompt_protocol_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/serving_prompt_protocol_test.py
+                          $<TARGET_FILE:serving_session_test>)
+  set_tests_properties(serving_prompt_protocol_test PROPERTIES TIMEOUT 30)
+endif()
 
 # the engine log helper: the line each level renders (CPU only)
 add_executable(log_test tests/core/log_test.cpp)
@@ -253,6 +269,13 @@ target_include_directories(window_clock_test PRIVATE include)
 target_link_libraries(window_clock_test PRIVATE warnings Threads::Threads)
 basalt_cpu_test(NAME window_clock_test COMMAND window_clock_test)
 set_tests_properties(window_clock_test PROPERTIES TIMEOUT 60)
+# the off-card expert doorbell's idle backoff and sleep parking: pure schedule, idle wakeups, parked silence, wake/stop (CPU only)
+add_executable(doorbell_nap_test tests/core/doorbell_nap_test.cpp)
+target_include_directories(doorbell_nap_test PRIVATE include)
+target_link_libraries(doorbell_nap_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(doorbell_nap_test)
+basalt_cpu_test(NAME doorbell_nap_test COMMAND doorbell_nap_test)
+set_tests_properties(doorbell_nap_test PROPERTIES TIMEOUT 60)
 # the flight recorder: chrome_json's exact text and a Recorder end to end - dump, window, pruning (CPU only)
 add_executable(trace_recorder_test tests/core/trace_recorder_test.cpp)
 target_include_directories(trace_recorder_test PRIVATE include)
@@ -442,6 +465,13 @@ target_link_libraries(between_requests_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(between_requests_test)
 basalt_cpu_test(NAME between_requests_test COMMAND between_requests_test)
 set_tests_properties(between_requests_test PROPERTIES TIMEOUT 60)
+# the floor Runtime::capture_admit_shedding names when it sheds parked conversations (CPU only)
+add_executable(park_shed_floor_test tests/program/park_shed_floor_test.cpp)
+target_include_directories(park_shed_floor_test PRIVATE src/program/serve include)
+target_link_libraries(park_shed_floor_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(park_shed_floor_test)
+basalt_cpu_test(NAME park_shed_floor_test COMMAND park_shed_floor_test)
+set_tests_properties(park_shed_floor_test PROPERTIES TIMEOUT 60)
 # Request::respell_prompt against the cells the admission backed (CPU only)
 add_executable(respell_bound_test tests/program/respell_bound_test.cpp)
 target_include_directories(respell_bound_test PRIVATE src/program/serve include)
@@ -449,6 +479,20 @@ target_link_libraries(respell_bound_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(respell_bound_test)
 basalt_cpu_test(NAME respell_bound_test COMMAND respell_bound_test)
 set_tests_properties(respell_bound_test PROPERTIES TIMEOUT 60)
+
+add_executable(decode_only_adapter_test tests/program/decode_only_adapter_test.cpp)
+target_include_directories(decode_only_adapter_test PRIVATE src/program/serve include)
+target_link_libraries(decode_only_adapter_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(decode_only_adapter_test)
+basalt_cpu_test(NAME decode_only_adapter_test COMMAND decode_only_adapter_test)
+set_tests_properties(decode_only_adapter_test PROPERTIES TIMEOUT 60)
+# SessionRuntime::spill_to_disk and restart restore across undersized disk queues (CPU only)
+add_executable(session_spill_test tests/program/session_spill_test.cpp)
+target_include_directories(session_spill_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(session_spill_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(session_spill_test)
+basalt_cpu_test(NAME session_spill_test COMMAND session_spill_test)
+set_tests_properties(session_spill_test PROPERTIES TIMEOUT 60)
 # SessionRequest::prepare_image over contiguous image pads and mismatch checks (CPU only)
 add_executable(prepare_image_test tests/program/prepare_image_test.cpp)
 target_include_directories(prepare_image_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
@@ -456,6 +500,13 @@ target_link_libraries(prepare_image_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(prepare_image_test)
 basalt_cpu_test(NAME prepare_image_test COMMAND prepare_image_test)
 set_tests_properties(prepare_image_test PROPERTIES TIMEOUT 60)
+# the stage a stall report names in a lone request's prompt read and decode windows (CPU only)
+add_executable(decode_stage_test tests/program/decode_stage_test.cpp)
+target_include_directories(decode_stage_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(decode_stage_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(decode_stage_test)
+basalt_cpu_test(NAME decode_stage_test COMMAND decode_stage_test)
+set_tests_properties(decode_stage_test PROPERTIES TIMEOUT 60)
 # a read that gave way leaves the KV pool's reach only while its request holds its prompt (CPU only)
 add_executable(partial_owner_test tests/program/partial_owner_test.cpp)
 target_include_directories(partial_owner_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
@@ -484,6 +535,8 @@ add_executable(grammar_tests
   tests/program/grammar_guard_test.cpp
   tests/program/grammar_guard_forms_test.cpp
   tests/program/grammar_guard_drafts_test.cpp
+  tests/program/grammar_guard_calls_test.cpp
+  tests/program/grammar_guard_replies_test.cpp
   tests/program/grammar_schema_test.cpp
   tests/program/grammar_schema_forms_test.cpp
   tests/program/grammar_schema_pattern_test.cpp
@@ -496,6 +549,7 @@ add_executable(grammar_tests
   tests/program/grammar_llama_schema_cases_b.cpp
   tests/program/grammar_llama_schema_cases_c.cpp)
 target_include_directories(grammar_tests PRIVATE src/program/grammar)
+target_compile_definitions(grammar_tests PRIVATE BASALT_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
@@ -536,7 +590,7 @@ set_tests_properties(device_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 6
 add_executable(elastic_array_test tests/core/elastic_array_test.cpp)
 target_link_libraries(elastic_array_test PRIVATE core ${_gpu_runtime_target})
 basalt_gpu_test(NAME elastic_array_test COMMAND elastic_array_test)
-set_tests_properties(elastic_array_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+set_tests_properties(elastic_array_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RUN_SERIAL ON)
 add_executable(kv_pool_test tests/core/kv_pool_test.cpp)
 target_include_directories(kv_pool_test PRIVATE include)
 basalt_cpu_test(NAME kv_pool_test COMMAND kv_pool_test)
@@ -585,6 +639,14 @@ basalt_embed_manifest(park_prompt_drain_order_test)
 basalt_cpu_test(NAME park_prompt_drain_order_test COMMAND park_prompt_drain_order_test)
 set_tests_properties(park_prompt_drain_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
+# Thread-safe SM count cache: concurrent first use, retry after failed query, and ordinal bounds. No GPU.
+add_executable(sm_count_cache_test tests/kernels/sm_count_cache_test.cpp)
+target_include_directories(sm_count_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
+target_link_libraries(sm_count_cache_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(sm_count_cache_test)
+basalt_cpu_test(NAME sm_count_cache_test COMMAND sm_count_cache_test)
+set_tests_properties(sm_count_cache_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
@@ -596,6 +658,14 @@ basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 add_executable(kv_arena_cow_test tests/models/qwen4exp/kv_arena_cow_test.cpp src/models/qwen4exp/decode/kv_arena.cpp)
 target_include_directories(kv_arena_cow_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
 target_link_libraries(kv_arena_cow_test PRIVATE core ${_gpu_runtime_target})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+   (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+    target_compile_definitions(kv_arena_cow_test PRIVATE BASALT_TEST_VMM_FAULTS=1)
+    target_link_options(kv_arena_cow_test PRIVATE
+        "-Wl,--wrap=_ZN6basalt4core3vmm8map_onlyEPhmy"
+        "-Wl,--wrap=_ZN6basalt4core3vmm10set_accessEPhmbPb"
+        "-Wl,--wrap=_ZN6basalt4core3vmm8map_hostEPhmPb")
+endif()
 basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
 set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()

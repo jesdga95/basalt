@@ -598,6 +598,12 @@ inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
     return n < (uint64_t) most ? (int64_t) n : most;
 }
 
+/// Even with all copies lent, each expert needs either a home across the layers or its staging space.
+/// This lower bound ignores the work buffers and KV, so a false result rules out even the narrowest prompt.
+inline bool staging_possible(uint64_t free_bytes, uint64_t one_each, uint64_t per_off, int64_t experts) {
+    return experts <= 0 || std::min(one_each, per_off) <= free_bytes / (uint64_t) experts;
+}
+
 /// Homes per layer that fit in `free_bytes` with `keep` left free and `per_off` more for each of the `most` experts a layer
 /// leaves off the card (a prompt's staging of it): h one_each + (most - h) per_off + keep <= free_bytes. A home that
 /// takes no more than the staging it spares fits none, as with no room.
@@ -688,6 +694,18 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
         if (best < 0 || stamp[e] < stamp[best]) best = e;
     }
     return best;
+}
+
+/// Peer VRAM budget for prompt-share tuning: protects `peer_reserve` (plus `prefill_keep`) and `acc_keep` before
+/// growing above `base_peer`. Candidates that stay at or below `base_peer` strictly free VRAM and never spend reserve.
+inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, uint64_t peer_reserve,
+                                       uint64_t acc_keep, uint64_t prefill_keep) {
+    const uint64_t avail = free_bytes + base_peer;
+    const uint64_t base_keep = acc_keep + prefill_keep;
+    const uint64_t grow_keep = peer_reserve + base_keep;
+    const uint64_t acc_budget = avail > base_keep ? avail - base_keep : 0;
+    const uint64_t grow_budget = avail > grow_keep ? avail - grow_keep : 0;
+    return std::min(acc_budget, std::max(base_peer, grow_budget));
 }
 
 }  // namespace basalt::core::policy

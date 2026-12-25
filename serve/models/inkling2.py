@@ -304,11 +304,13 @@ def _skip(s: str, pos: int) -> int:
 
 
 def _json_whole(s: str):
-    """The JSON value at the start of `s`: (value, end) once it is whole, (None, MORE) while more text may complete
+    """The JSON object at the start of `s`: (value, end) once it is whole, (None, MORE) while more text may complete
     it, (None, NO) when it is not JSON."""
     try:
         return json.JSONDecoder().raw_decode(s)
     except ValueError:
+        if s[1:].strip() and not frontend._starts_json_object(s):    # a brace of prose, LaTeX or code
+            return None, NO
         if "}" not in s and "]" not in s:
             return None, MORE
         return (None, MORE) if _json_may_grow(s) else (None, NO)

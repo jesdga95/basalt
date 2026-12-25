@@ -1,6 +1,8 @@
 #pragma once
 // Host-side VRAM planning helpers for layer-split stages, slot clamping and prompt-path fallback advice.
 
+#include "basalt/core/exact_slots.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "pin_plan.hpp"
 
 #include <algorithm>
@@ -10,6 +12,39 @@
 #include <vector>
 
 namespace basalt::models::qwen4exp::generate {
+
+/// Slot stride of one expert blob: its bytes rounded up to the cache's 256-byte alignment (0 for empty/non-positive).
+inline uint64_t aligned_blob_bytes(int64_t b) {
+    return b > 0 ? ((uint64_t) b + 255ull) / 256ull * 256ull : 0ull;
+}
+
+/// How many leading profile blobs fit in `budget_bytes` at their aligned slot strides; without blobs, uniform slots.
+inline int64_t slots_within_budget(const std::vector<int64_t>& blobs, int64_t budget_bytes, uint64_t fallback_slot_bytes) {
+    if (budget_bytes <= 0) return 0;
+    if (!blobs.empty()) return basalt::core::blobs_within(blobs, (uint64_t) budget_bytes);
+    return fallback_slot_bytes == 0 ? 0 : budget_bytes / (int64_t) fallback_slot_bytes;
+}
+
+/// Aligned bytes of the first `count` profile blobs (clamped to the profile); uniform slots without blobs.
+inline uint64_t bytes_for_slot_count(const std::vector<int64_t>& blobs, int64_t count, uint64_t fallback_slot_bytes) {
+    if (count <= 0) return 0;
+    if (!blobs.empty()) {
+        const size_t n = std::min((size_t) count, blobs.size());
+        uint64_t total = 0;
+        for (size_t i = 0; i < n; ++i) total += aligned_blob_bytes(blobs[i]);
+        return total;
+    }
+    return (uint64_t) count * fallback_slot_bytes;
+}
+
+/// Slots left after `tail_bytes` are taken from the end of `total_slots` profile slots.
+inline int64_t slots_after_tail(const std::vector<int64_t>& blobs, int64_t total_slots, uint64_t tail_bytes,
+                                uint64_t fallback_slot_bytes) {
+    const uint64_t total_b = bytes_for_slot_count(blobs, total_slots, fallback_slot_bytes);
+    if (tail_bytes >= total_b) return 0;
+    return std::clamp<int64_t>(slots_within_budget(blobs, (int64_t) (total_b - tail_bytes), fallback_slot_bytes), 0,
+                               total_slots);
+}
 
 /// Device memory the first use of a batch window row count's graph is allowed to take beside the experts
 /// (Verifier::batch_graph_count counts the row counts).
@@ -127,6 +162,24 @@ inline std::string prompt_oom_advice(int64_t failed_chunk, bool layer_split, int
         out += tips[i];
     }
     return out;
+}
+
+/// Refusal reason when `--gpu-mode split` cannot run a layer with expert ggml types `gu_type` / `d_type`, or empty
+/// when layer split supports the layer. Mirrors `engine_run.cpp`: EXL3/STQ and MXFP8 (type 46) have no layer-split
+/// execution path yet and require `--gpu-mode peer` instead.
+inline std::string split_expert_format_refusal(int64_t layer, int gu_type, int d_type, const char* gu_name,
+                                               const char* d_name) {
+    if (basalt::kernels::cpu::exl3_supported(gu_type) || basalt::kernels::cpu::stq_pair_supported(gu_type)) {
+        return "layer " + std::to_string(layer) + "'s experts are " +
+               std::string(gu_name ? gu_name : std::to_string(gu_type)) + "/" +
+               std::string(d_name ? d_name : std::to_string(d_type)) +
+               ": EXL3/STQ experts do not run in a layer split (use --gpu-mode peer instead)";
+    }
+    if (gu_type == 46) {
+        return "layer " + std::to_string(layer) +
+               "'s experts are MXFP8: layer split runs on one GPU only (use --gpu-mode peer instead of split)";
+    }
+    return {};
 }
 
 }  // namespace basalt::models::qwen4exp::generate

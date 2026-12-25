@@ -1,0 +1,47 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-24",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "ERNIE-5.5-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2895,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2917,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 155.1,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "fp8",
+  "prefill_16k_tps": 1613.3,
+  "prefill_64k_tps": 1933.6,
+  "decode_tps": 173.6,
+  "decode_conv_tps": 75.1,
+  "decode_struct_tps": 250.0,
+  "decode_prose_tps": 93.0,
+  "accept_conv_pct": 59.5,
+  "accept_struct_pct": 99.4,
+  "accept_prose_pct": 50.0,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 2.4,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66407 --kv fp8"
+}

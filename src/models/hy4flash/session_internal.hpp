@@ -182,6 +182,7 @@ public:
     std::array<core::ExpertTier*, 2> tiers() const { return {tier_of(0), split_ ? tier_of(1) : nullptr}; }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
+    double off_card_expert_share() const override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
@@ -193,13 +194,16 @@ public:
     // (running_state). A ring holds the last swa_ring() (window layers) or kRawRing (indexer rows) positions, so a checkpoint
     // at `pos` is intact while the session has not run more than kMaxRows rows past it.
 
-    int cell_format() const { return fp8() ? 1 : f32() ? 2 : 3; }   // 3: fp16 rows
+    int cell_format() const { return static_cast<int>(m_.cache_format()); }
     size_t ring_bytes() const { return (size_t) m_.ring_bytes(); }
     size_t raw_bytes() const { return (size_t) m_.raw_bytes(); }
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
 
     int64_t disk_row_cells() const override { return g_.idx_pool; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -218,7 +222,6 @@ private:
     // largest piece of memory, and a decode window's rows or a batch segment's are fewer)
     int swa_ring() const { return g_.window + kSwaStep; }
     int max_cells(int l) const { return g_.swa[(size_t) l] ? g_.window : cells_stride_; }   // a row's cells in layer l
-    bool fp8() const { return m_.cache_fp8(); }
     bool f32() const { return m_.cache_f32(); }
     int elem() const { return f32() ? 4 : 2; }
     int sparse_row_bytes() const { return (int) m_.cache_row_bytes(); }
@@ -255,6 +258,7 @@ private:
         int head;
     };
     std::vector<Seg> bsegs_;
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     bool pipe_counted_ = false;
     bool wide_bufs_ = false;          // a batch window of more rows than a session's own runs on the cards' wide buffers
     float* bt_logits_ = nullptr;   // the logits the last head wrote (the head card's): a batch's sessions take their rows
@@ -720,6 +724,7 @@ private:
     bool active_state_ = false;            // the slot's drafter is made (its pooled memory backs with its first position)
     std::array<core::PooledKv, 2> pk_;     // each card's caches and slot state, backed from the card's KV pool
     int64_t backed_ = 0;   // positions every card's memory is backed for
+    int64_t cells_valid_ = 0;
     std::vector<int32_t> hist_, picks_;
     core::HeadDraws draws_;                // the request's bias and the requests on the head rows, on the head card
     int* d_hist_ = nullptr;

@@ -1,6 +1,7 @@
 """The server's own routes: /props, the control bodies, the console's pages, logs and events, model lookups."""
 from __future__ import annotations
 
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api.responses import error_body as responses_error_body
@@ -10,8 +11,15 @@ from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
 from serve.security import may_save, on_this_machine, own_page
+from serve.startup import RETRY_AFTER_S
 
 
+CONFIG_ROUTES = {
+    "/api/config/read": "the config can be read",
+    "/api/config/check": "a config can be checked",
+    "/api/config/merge": "a config edit can be merged",
+    "/api/config/save": "the config can be changed",
+}
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
@@ -21,6 +29,60 @@ def page_routes(router, shared):
     """The mixin over make_handler's router and shared."""
     class PageRoutes:
         """The Handler methods behind the console's own routes and the model lookups."""
+
+        def _health(self):
+            if router.registering and not router.services:
+                return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
+                                        "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
+            shown = router.shown()
+            load = shown.load_progress()
+            body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
+                    "images": shown.vision is not None, "api_key": bool(shared.api_key),
+                    "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                    "percent": load.get("percent") if load else None, "swap": router.swap_status(),
+                    **router.extra_fields()}
+            if shown.loading and getattr(shared, "health_loading_503", False):
+                # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
+                pct = body["percent"]
+                message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
+                    (load or {}).get("kind"), "loading the model's weights")
+                return self._json(503, {**body, "status": "loading",
+                                        "progress": pct / 100.0 if isinstance(pct, (int, float)) else None,
+                                        "message": message},
+                                  {"Retry-After": str(RETRY_AFTER_S)})
+            self._json(200, body)
+
+        def _status(self):
+            shown = router.shown()
+            with shown.status_lock:
+                s = dict(shown.status)
+                live = list(shown.live_reqs.values())
+                if live:                          # batch mode: self.status is a start-time copy;
+                    st = dict(live[-1][0])        # serve the newest request
+                    st.setdefault("started", shown.status.get("started"))
+                    s.update(st)
+                elif not s.get("busy"):           # no request running: a finished copy is stale
+                    s.update(phase=None, generated=0)
+                # the rate belongs to the service, as in metrics(): any running request decoding,
+                # though the one shown may still be reading its prompt
+                decoding = any(st.get("first_token") is not None for st, _ in live) or \
+                           (not live and s.get("first_token"))
+            now = time.time()
+            if s.get("busy"):
+                s["elapsed_s"] = round(now - s["started"], 1)
+                if decoding:
+                    s["tokens_per_s"] = round(shown._tok_s(), 1)
+                    s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
+            for k in ("started", "first_token"):
+                s.pop(k, None)
+            self._json(200, s)
+
+        def _v1_status(self):
+            status = router.shown().v1_status() if router.services else {"service": "basalt"}
+            startup = {"startup": router.registry.status()} if router.registry is not None else {}
+            build = router.build()
+            self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
+                             **router.extra_fields()})
 
         def _props(self):
             name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
@@ -47,7 +109,7 @@ def page_routes(router, shared):
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
                      "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
+                     "is_sleeping": not svc.loaded(), "chat_template_caps": {**svc.dialect.caps, **svc.effort_caps()}}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             build = router.build()
@@ -236,6 +298,8 @@ def page_routes(router, shared):
             if what == "merge":
                 change = (req["target"], req.get("changes"), req.get("remove") is True) if "target" in req else None
                 return self._json(200, editor.merge(req.get("base"), req.get("text"), req.get("picks"), local, change))
+            if what != "save":
+                return self._json(404, {"error": {"message": "not found"}})
             if not local:
                 return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
                                                              "browser on the server's own machine or its private network"}})

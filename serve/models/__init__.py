@@ -75,6 +75,11 @@ class Dialect:
         the model's prompt states the schema."""
         return {}
 
+    def session_date(self) -> tuple[str, str] | None:
+        """(template kwarg name, today's formatted date), or None when the template writes no clock-dependent text.
+        The handler pins today's date per session for the named kwarg, so a conversation's prefix survives midnight."""
+        return None
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
@@ -112,6 +117,10 @@ class Dialect:
     def forced_opening(self, name: str | None) -> str:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
+
+    def unguarded_opening(self, name: str, tools: list[dict]) -> str:
+        """The opening for a named tool when no grammar constrains the continuation."""
+        return self.forced_opening(name)
 
 
 def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:

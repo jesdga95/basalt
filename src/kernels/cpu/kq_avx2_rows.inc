@@ -7,6 +7,10 @@
 // unpacked weight and scale vectors stay resident in YMM registers across all tokens without spilling, while dual/quad
 // int32 accumulators keep the AVX-VNNI latency chain short and preserve every integer sum and float FMA order.
 
+#ifndef BASALT_KQ_AVX2_VNNI_INT8
+#define BASALT_KQ_AVX2_VNNI_INT8 0
+#endif
+
 namespace basalt::kernels::cpu {
 namespace {
 
@@ -62,6 +66,7 @@ inline __m256i kq_acc_i16(const __m256i acc, const __m256i p16, const __m256i sc
 #endif
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 // Unsigned byte x signed byte four-wise sum converted to fp32.
 // With |ax| <= 128 and sy in [-128, 127], pair products stay in [-32768, 32512] and never saturate vpmaddubsw, so
 // vpdpbusd produces the exact same 8 int32 sums as vpmaddubsw + vpmaddwd(ones).
@@ -92,6 +97,7 @@ alignas(32) constexpr uint8_t k_shuffle_q3k[128] = {
     12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13, 14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15};
 inline __m256i get_scale_shuffle_q3k(int i) { return _mm256_load_si256((const __m256i*) k_shuffle_q3k + i); }
 
+#endif
 alignas(16) constexpr uint8_t k_shuffle_q6k[128] = {
      0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
      2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3,
@@ -101,7 +107,16 @@ alignas(16) constexpr uint8_t k_shuffle_q6k[128] = {
     10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
     12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13,
     14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15};
-inline __m128i get_scale_shuffle_q6k(int i) { return _mm_load_si128((const __m128i*) k_shuffle_q6k + i); }
+inline __m128i get_scale_shuffle_q6k(int i) {
+    const __m128i mask = _mm_load_si128((const __m128i*) k_shuffle_q6k + i);
+#if BASALT_KQ_AVX2_VNNI_INT8
+    // Each four-byte signed dot fits in the low int16 (4 * 32 * 128 = 16384). Zero the partner
+    // scale so madd_epi16 ignores its sign extension and gives the same scaled four-byte sum.
+    return _mm_or_si128(mask, _mm_set1_epi16(-32768));
+#else
+    return mask;
+#endif
+}
 
 // Outer fp32 accumulators kept in aligned stack slots when NT > 2 so unpacked sub-blocks and inner accumulators stay
 // resident in YMM registers with zero spills across all NT = 1..8.
@@ -151,7 +166,17 @@ struct Acc128Store<NT, true> {
     inline __m128 load(int t) const { return _mm_load_ps(buf[t]); }
 };
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 #include "kq_avx2_kquants.inc"
+#endif
+
+inline __m256i q6k_product(__m256i codes, __m256i act, __m256i bias) {
+#if BASALT_KQ_AVX2_VNNI_INT8
+    return _mm256_dpbssd_epi32(_mm256_setzero_si256(), _mm256_sub_epi8(codes, bias), act);
+#else
+    return _mm256_sub_epi16(_mm256_maddubs_epi16(codes, act), _mm256_maddubs_epi16(bias, act));
+#endif
+}
 
 // ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K)
 template<int NT>
@@ -159,7 +184,7 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
     const __m256i m4 = _mm256_set1_epi8(0xF);
     const __m256i m30 = _mm256_set1_epi8(0x30);
     const __m256i m32s = _mm256_set1_epi8(32);
-    if constexpr (NT == 1) {
+    if constexpr (NT == 1 && !BASALT_KQ_AVX2_VNNI_INT8) {
         const block_q8_K* y = (const block_q8_K*) act[0];
         __m256 acc = _mm256_setzero_ps();
         for (int i = 0; i < nb; ++i) {
@@ -267,14 +292,14 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
                 const uint8_t* yq = (const uint8_t*) ((const block_q8_K*) ((const uint8_t*) act[t] + y_off))->qs;
                 const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (yq + 0));
                 __m256i a0 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q0, q8_0), _mm256_maddubs_epi16(m32s, q8_0)), s0);
+                    q6k_product(q0, q8_0, m32s), s0);
                 const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (yq + 32));
                 __m256i a1 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q1, q8_1), _mm256_maddubs_epi16(m32s, q8_1)), s1);
+                    q6k_product(q1, q8_1, m32s), s1);
                 const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (yq + 64));
-                a0 = kq_acc_i16(a0, _mm256_sub_epi16(_mm256_maddubs_epi16(q2, q8_2), _mm256_maddubs_epi16(m32s, q8_2)), s2);
+                a0 = kq_acc_i16(a0, q6k_product(q2, q8_2, m32s), s2);
                 const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) (yq + 96));
-                a1 = kq_acc_i16(a1, _mm256_sub_epi16(_mm256_maddubs_epi16(q3, q8_3), _mm256_maddubs_epi16(m32s, q8_3)), s3);
+                a1 = kq_acc_i16(a1, q6k_product(q3, q8_3, m32s), s3);
                 _mm256_store_si256((__m256i*) sumi_buf[t], _mm256_add_epi32(a0, a1));
             }
         }
@@ -297,14 +322,14 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
                 const uint8_t* yq = (const uint8_t*) y->qs;
                 const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (yq + 128));
                 __m256i a0 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q0, q8_0), _mm256_maddubs_epi16(m32s, q8_0)), s0);
+                    q6k_product(q0, q8_0, m32s), s0);
                 const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (yq + 160));
                 __m256i a1 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q1, q8_1), _mm256_maddubs_epi16(m32s, q8_1)), s1);
+                    q6k_product(q1, q8_1, m32s), s1);
                 const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (yq + 192));
-                a0 = kq_acc_i16(a0, _mm256_sub_epi16(_mm256_maddubs_epi16(q2, q8_2), _mm256_maddubs_epi16(m32s, q8_2)), s2);
+                a0 = kq_acc_i16(a0, q6k_product(q2, q8_2, m32s), s2);
                 const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) (yq + 224));
-                a1 = kq_acc_i16(a1, _mm256_sub_epi16(_mm256_maddubs_epi16(q3, q8_3), _mm256_maddubs_epi16(m32s, q8_3)), s3);
+                a1 = kq_acc_i16(a1, q6k_product(q3, q8_3, m32s), s3);
                 const __m256i sumi = _mm256_add_epi32(_mm256_load_si256((const __m256i*) sumi_buf[t]),
                                                       _mm256_add_epi32(a0, a1));
                 acc.fmadd(t, _mm256_set1_ps(y->d * xd), _mm256_cvtepi32_ps(sumi));
@@ -328,14 +353,19 @@ void q5_0_dot_r(const block_q5_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         float xd[R];
-        __m256i qx[R], ax[R];
+        __m256i qx[R];
+#if !BASALT_KQ_AVX2_VNNI_INT8
+        __m256i ax[R];
+#endif
         for (int k = 0; k < R; ++k) {
             xd[k] = h2f(x[k][ib].d);
             __m256i q = bytes_from_nibbles_32(x[k][ib].qs);
             const __m256i bxhi = _mm256_andnot_si256(bytes_from_bits_32(x[k][ib].qh), mhi);
             q = _mm256_or_si256(q, bxhi);
             qx[k] = q;
+#if !BASALT_KQ_AVX2_VNNI_INT8
             ax[k] = _mm256_sign_epi8(q, q);
+#endif
         }
         const float* yd_ib = yd + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
@@ -348,8 +378,12 @@ void q5_0_dot_r(const block_q5_0* const* x, int nb, const void* const* act, cons
             const float dy = yd_ib[t];
             for (int k = 0; k < R; ++k) {
                 const __m256 d = _mm256_set1_ps(xd[k] * dy);
+#if BASALT_KQ_AVX2_VNNI_INT8
+                const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(_mm256_setzero_si256(), qx[k], qy));
+#else
                 const __m256i sy = _mm256_sign_epi8(qy, qx[k]);
                 const __m256 q = mul_sum_us8_pairs_float(ax[k], sy);
+#endif
                 acc[k][t] = _mm256_fmadd_ps(d, q, acc[k][t]);
             }
         }
@@ -358,6 +392,7 @@ void q5_0_dot_r(const block_q5_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) res[k][t] = hsum_float_8(acc[k][t]);
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
 template<int R, int NT, bool Packed>
 void q5_1_dot_r(const block_q5_1* const* x, int nb, const void* const* act, const __m256i* yq, const float* yd,
@@ -403,6 +438,7 @@ void q5_1_dot_r(const block_q5_1* const* x, int nb, const void* const* act, cons
     for (int k = 0; k < R; ++k)
         for (int t = 0; t < NT; ++t) res[k][t] = hsum_float_8(acc[k][t]) + summs[k][t];
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 // ---- Q8_0 x Q8_0 (ggml_vec_dot_q8_0_q8_0, __AVX2__)
 template<int R, int NT, bool Packed>
@@ -415,11 +451,16 @@ void q8_0_dot_r(const block_q8_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         float xd[R];
-        __m256i qx[R], ax[R];
+        __m256i qx[R];
+#if !BASALT_KQ_AVX2_VNNI_INT8
+        __m256i ax[R];
+#endif
         for (int k = 0; k < R; ++k) {
             xd[k] = h2f(x[k][ib].d);
             qx[k] = _mm256_loadu_si256((const __m256i*) x[k][ib].qs);
+#if !BASALT_KQ_AVX2_VNNI_INT8
             ax[k] = _mm256_sign_epi8(qx[k], qx[k]);
+#endif
         }
         const float* yd_ib = yd + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
@@ -432,8 +473,12 @@ void q8_0_dot_r(const block_q8_0* const* x, int nb, const void* const* act, cons
             const float dy = yd_ib[t];
             for (int k = 0; k < R; ++k) {
                 const __m256 d = _mm256_set1_ps(xd[k] * dy);
+#if BASALT_KQ_AVX2_VNNI_INT8
+                const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(_mm256_setzero_si256(), qx[k], qy));
+#else
                 const __m256i sy = _mm256_sign_epi8(qy, qx[k]);
                 const __m256 q = mul_sum_us8_pairs_float(ax[k], sy);
+#endif
                 acc[k][t] = _mm256_fmadd_ps(d, q, acc[k][t]);
             }
         }
@@ -467,6 +512,7 @@ void prep_q8_0(const void* const* act, int nb, __m256i* yq, float* yd) {
     }
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 template<int NT, bool PackQ>
 void prep_q8_1(const void* const* act, int nb, __m256i* yq, float* yd, float* ys) {
     (void) yq;
@@ -482,6 +528,7 @@ void prep_q8_1(const void* const* act, int nb, __m256i* yq, float* yd, float* ys
         }
     }
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 template<int NT>
 void rows_q5_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
@@ -520,6 +567,7 @@ void rows_q5_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* ac
     }
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 template<int NT>
 void rows_q5_1(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
     alignas(32) float yd_stack[kStackBlocks * NT];
@@ -560,6 +608,7 @@ void rows_q5_1(const uint8_t* w, size_t row_bytes, int nb, const void* const* ac
         for (int t = 0; t < NT; ++t) out[t][r] = s1[0][t];
     }
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 template<int NT>
 void rows_q8_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
@@ -602,13 +651,15 @@ template<int NT>
 void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
              int r1) {
     switch (type) {
+#if !BASALT_KQ_AVX2_VNNI_INT8
         case GGML_TYPE_Q2_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q2k_dot<NT>((const block_q2_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q3_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q3k_dot<NT>((const block_q3_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q4_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q4k_dot<NT>((const block_q4_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q5_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q5k_dot<NT>((const block_q5_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
+        case GGML_TYPE_Q5_1: rows_q5_1<NT>(w, row_bytes, n / QK5_1, act, out, r0, r1); break;
+#endif
         case GGML_TYPE_Q6_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q6k_dot<NT>((const block_q6_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q5_0: rows_q5_0<NT>(w, row_bytes, n / QK5_0, act, out, r0, r1); break;
-        case GGML_TYPE_Q5_1: rows_q5_1<NT>(w, row_bytes, n / QK5_1, act, out, r0, r1); break;
         case GGML_TYPE_Q8_0: rows_q8_0<NT>(w, row_bytes, n / QK8_0, act, out, r0, r1); break;
         default: break;
     }
