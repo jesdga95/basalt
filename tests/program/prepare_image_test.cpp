@@ -530,6 +530,61 @@ int main() {
             CHECK(h.sess->embeds[0].pos == 3 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 7.0f);
     }
 
+    // Embedded handles keep an image's canonical hash beside a multi-group video.
+    {
+        const auto mixed = dir / "handle_video.sve";
+        const auto video = dir / "video_records.sve";
+        Harness h(false, kVideoPad);
+        const std::string handle = put_block(*h.rt, 2, 7.0f, 0xBEEF);
+        write_media(video, {{0xCAFE, 2, 3, 5.0f, false}});
+        std::ofstream out(mixed, std::ios::binary);
+        const uint32_t header[2] = {(uint32_t) kMediaHandle, (uint32_t) handle.size()};
+        out.write(reinterpret_cast<const char*>(header), sizeof header);
+        out.write(handle.data(), (std::streamsize) handle.size());
+        std::ifstream records(video, std::ios::binary);
+        out << records.rdbuf();
+        out.close();
+        const std::vector<int64_t> ids = {1, 10, 10, 4, 11, 11, 11, 3, 11, 11, 11, 4};
+        CHECK(h.run_geni(mixed, ids) == Flow::next);
+        CHECK(h.sess->decode_calls == 1);
+        CHECK(h.rt->req_imgs.size() == 3);
+        if (h.rt->req_imgs.size() == 3) CHECK(h.rt->req_imgs[0].hash == 0xBEEF);
+        CHECK(h.sess->embeds.size() == 3);
+    }
+
+    // Missing, truncated and oversized embedded handles fail before reading any prompt rows.
+    for (const int which : {0, 1, 2, 3, 4}) {
+        const auto path = dir / ("bad_handle_" + std::to_string(which));
+        Harness h;
+        h.rt->live = {1, 3, 4};
+        h.rt->live_ok = true;
+        const auto before = h.rt->live;
+        const std::string stale = "stale-handle";
+        const uint32_t length = which == 0 ? 0u : which == 1 ? 257u : (uint32_t) stale.size();
+        const uint32_t header[2] = {(uint32_t) kMediaHandle, length};
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(header), which == 4 ? 4 : sizeof header);
+        if (which == 3) out.write(stale.data(), (std::streamsize) stale.size());
+        out.close();
+        CHECK(h.run_geni(path, {1, 10, 10, 4}) == Flow::next);
+        CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
+        CHECK(h.rt->live == before && h.rt->live_ok);
+    }
+
+    // A cached handle's row count must still match its prompt's pad run.
+    {
+        const auto path = dir / "handle_rows.sve";
+        Harness h;
+        const std::string handle = put_block(*h.rt, 3, 7.0f, 0xBEEF);
+        std::ofstream out(path, std::ios::binary);
+        const uint32_t header[2] = {(uint32_t) kMediaHandle, (uint32_t) handle.size()};
+        out.write(reinterpret_cast<const char*>(header), sizeof header);
+        out.write(handle.data(), (std::streamsize) handle.size());
+        out.close();
+        CHECK(h.run_geni(path, {1, 10, 10, 4}) == Flow::next);
+        CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
+    }
+
     if (g_fail) {
         std::printf("%d failures\n", g_fail);
         return 1;

@@ -36,7 +36,7 @@ All Q6_K kept 3,608 GPU copies on the 5090 and 697 experts on the peer, compared
 and 1,107 for NVFP4. The conversion changed only routed expert precision.
 
 The standard stayed within noise of all Q6_K (`--experts-q5k none`) on top-1 but not on mean KLD. Its
-[speed](../models/hy41-flash-benchmarks.md#q5_k-experts) lies between all Q6_K and all Q5_K. Each line subtracts the
+speed lies between all Q6_K and all Q5_K. Each line subtracts the
 second pack, with one paired standard error from 2,000 bootstrap samples of whole chunks (seed 0). The Q6_K scores come
 from the older engine in the table.
 
@@ -51,9 +51,27 @@ The layer range came from the NVFP4 mixes above and is the only Q6_K and Q5_K sp
 The reference PPL from the saved rows is 31.7396. The original BF16 run reported 32.7118 before
 the dump clipped logits more than 16 below each row maximum and encoded them as 16-bit integers.
 
+### NVFP4 and Q6_K on one card
+
+A second run of the two packs above with the same command, reference and engine settings, on one RTX 5090 alone with no peer
+card and the drafter loaded. It used engine `c7d05afe2` merged with `main`. The Q6_K pack held every expert at Q6_K, as
+`--experts-q5k none` builds it. Another program held 32 GiB of RAM during that run, so 100 of 512 Q6_K experts per layer
+stayed on the drive. The NVFP4 runs kept every expert in RAM or on the card. The NVFP4 pack came from the checkpoint with
+`--nvfp4`.
+
+| Routed experts | KV | Top-1 | Mean KLD | Median | p99 | PPL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 41 Q6_K | FP16 | 89.61% | 0.14065 | 0.01254 | 2.6755 | 32.2144 |
+| 41 NVFP4 | FP16 | 85.98% | 0.23050 | 0.02938 | 4.0675 | 32.2742 |
+| 41 NVFP4 | FP8 | 85.36% | 0.25177 | 0.03129 | 4.1619 | 32.5760 |
+
+The FP16 rows are within 0.22 percentage points of the Q6_K and NVFP4 rows above and within 0.004 in mean KLD.
+The NVFP4 pack's routed experts differ from the BF16 weights by a relative L2 error of 8.1% (layer 29, experts 0, 255
+and 511); that figure does not rank packs by output.
+
 ## Placement check
 
-This is a shorter WikiText-2 check of [one card versus peer mode](../models/hy41-flash-benchmarks.md#port-checks)
+This is a shorter WikiText-2 check of one card versus peer mode
 on `86b32e230f`. Both runs scored the same 5,100 predictions in the first 20 chunks
 against the Hy4.1 BF16 reference above. FP16 KV, 15 workers and 3,444 main expert copies
 were fixed. Peer mode added 861 copies on the RTX 5060 Ti. Power limits were 475 W

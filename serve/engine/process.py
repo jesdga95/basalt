@@ -35,7 +35,8 @@ Protocol (one line each):
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
     conversation unless the same prompt is held again under another handle.
-    With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
+    With `INFO left=1`, `LEFT <handle>` -> `LEFT <handle> <tokens of it held>` between two chunks of a read too, no one waits
+    for it. With `INFO prefix_min=N`, `PHEAD <handle> <other,...>` replies at once with `PHEAD <handle> <other>:<shared> ...`:
     exact token starts of held prompts, independent of slots and control lines.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `WAIT <slot> <positions>` is a bounded heartbeat while
@@ -56,6 +57,9 @@ Protocol (one line each):
     by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    `INFO media_references=1` also permits `SVH1` records inside mixed embeddings files: magic and handle length
+    (two little-endian uint32), then 1..256 handle bytes. They retain the image hash used by SVM1, and missing
+    handles return `ERR media rows needed <place>` so the server can supply the verified rows.
     In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
     conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
     `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
@@ -73,7 +77,7 @@ import signal
 import subprocess
 import threading
 import time
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
@@ -334,7 +338,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         self.starting = self.loading = False
         self.waiting = 0                            # requests waiting for ctl
         self.admitting = 0
-        self.wait_lens: list[list[int]] = []        # their prompt lengths
+        self.wait_lens: list[list[int]] = []        # the tokens each has left to read
         self.ctl_epoch = 0                          # times ctl was taken
         self.ctl = threading.Lock()                 # one admission or solo request at a time
         self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -524,6 +528,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
         self._ctl_erred = False                         # the control lines ended on an ERR
         with self.slot_cv:
             self.ended = False
+            self._run.on_left = partial(self._note_left, self.gen + 1)
             self.pump = self._run.start_reader(self._run.read_output, proc, self.slot_cv)
             self.gen += 1
         with self.wlock:                                # the console's figures from now on
