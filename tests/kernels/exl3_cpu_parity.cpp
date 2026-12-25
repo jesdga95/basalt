@@ -487,12 +487,13 @@ int extreme_checks() {
     return failures;
 }
 
-// Explicit bit-exact parity of both rows_avx2_base and rows_avx2_vnni (when supported) against scalar across all 11
-// bitrates, nt = 1..8, both gate/up and down shapes, row sub-ranges, and wide n_in > 4096 (tiled qd fallback).
+// Explicit bit-exact parity of rows_avx2_base, rows_avx2_vnni, and rows_avx512 (when supported) against scalar across
+// all 11 bitrates, nt = 1..8, both gate/up and down shapes, row sub-ranges, and wide n_in > 4096 (tiled qd fallback).
 int avx2_backend_checks() {
     if (!cpu::cpu_avx2_ok()) return 0;
     int failures = 0;
     const bool has_vnni = cpu::cpu_avxvnni_ok();
+    const bool has_avx512 = cpu::cpu_avx512_novbmi_ok();
     std::mt19937 rng(777);
     constexpr int kMaxT = cpu::kExl3MaxTokens;
 
@@ -541,7 +542,7 @@ int avx2_backend_checks() {
                     ++failures;
                 }
             }
-            if (cpu::cpu_avx512_ok()) {
+            if (has_avx512) {
                 std::vector<float> o_512((size_t) nt * n_out, 0.f);
                 float* p_512[kMaxT];
                 for (int t = 0; t < nt; ++t) p_512[t] = o_512.data() + (size_t) t * n_out;
@@ -563,7 +564,7 @@ int avx2_backend_checks() {
         check_shape(k2, FF, 256, 0, 256, true);
     }
     std::printf("rows_avx2_base%s%s vs scalar (11 bitrates, nt=1..8, wide/tiled): %s\n",
-                has_vnni ? " + rows_avx2_vnni" : "", cpu::cpu_avx512_ok() ? " + rows_avx512" : "",
+                has_vnni ? " + rows_avx2_vnni" : "", has_avx512 ? " + rows_avx512" : "",
                 failures ? "FAIL" : "BIT-EXACT ok");
     return failures;
 }
