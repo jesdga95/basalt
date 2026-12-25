@@ -70,6 +70,16 @@
 .ic.spin { animation: mspin .9s linear infinite; }
 @keyframes mspin { to { transform: rotate(360deg); } }
 
+/* the packs no documented model claims: a section under the cards, its rows the same shape as a card's pack row */
+#mcat-local:empty { display: none; }
+.mlocal { display: flex; flex-direction: column; gap: 6px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
+.mlocal-title { margin: 0; display: flex; align-items: baseline; gap: 8px; font: 600 15px/1.25 var(--font-sans); letter-spacing: -.005em; }
+.mlocal-count { font: 500 11px/1 var(--font-mono); letter-spacing: .06em; color: var(--fg-3); }
+.mlocal-hint { margin: 0 0 4px; font: var(--fs-meta)/1.4 var(--font-sans); color: var(--fg-3); }
+.mlocal-list { display: flex; flex-direction: column; gap: 8px; }
+.mlocal .mpack { background: var(--bg); }
+.mpack .mserve { display: inline-flex; align-items: center; gap: 6px; }
+
 /* the folder the page looks for packs in: its path, the change form and the scanned count */
 .mcat-dir:empty { display: none; } .mcat-dir { display: flex; align-items: center; gap: 10px; margin-top: -8px; }
 .mdir-view, .mdir-edit { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }

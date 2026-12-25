@@ -178,6 +178,8 @@ window.BASALT_LOCALES.tr = {
   "models.kindDense": "Yoğun",
   "models.kindMoe": "MoE",
   "models.loading": "Model listesi yükleniyor",
+  "models.localTitle": "Yerel diğer paketler",
+  "models.localHint": "Bu paketler model listesinde yok, ancak bu makinede bulundu; yapılandırmadaki takma adla yüklenir ve boşaltılır.",
   "models.needKey": "Bu sunucu bir anahtar istiyor",
   "models.noConfig": "Bu sunucu bir yapılandırma dosyasından başlatılmadı",
   "models.noPack": "Burada henüz paket yok",

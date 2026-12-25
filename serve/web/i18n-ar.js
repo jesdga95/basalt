@@ -574,6 +574,8 @@ window.BASALT_LOCALES.ar = {
   "models.kindDense": "كثيف",
   "models.kindMoe": "MoE",
   "models.loading": "جارٍ تحميل قائمة النماذج",
+  "models.localTitle": "حزم محلية أخرى",
+  "models.localHint": "هذه الحزم ليست في قائمة النماذج لكنها موجودة على هذا الجهاز؛ تُحمَّل وتُفرَّغ بالاسم المستعار في الإعدادات.",
   "models.needKey": "يطلب هذا الخادم مفتاحًا",
   "models.noConfig": "لم يبدأ هذا الخادم من ملف إعدادات",
   "models.noPack": "لا توجد حزمة هنا بعد",

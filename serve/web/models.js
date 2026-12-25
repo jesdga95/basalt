@@ -54,14 +54,41 @@ function statuses(data) {
 }
 
 /* a pack the config names loads and unloads from its own row: the button, or the running load */
-function serveCell(pack) {
+function serveButton(pack) {
   const s = pack.serve, alias = pack.alias || "";
   if (!s || !alias) return "";
   if (s.loading || servePend.has(alias)) {
-    return `<span class="mserve"><button type="button" class="btn q sm" disabled>${ICON.spinner}<span>${esc(BTI18N.t('ui.loading'))}</span></button></span>`;
+    return `<button type="button" class="btn q sm" disabled>${ICON.spinner}<span>${esc(BTI18N.t('ui.loading'))}</span></button>`;
   }
   const act = s.loaded ? "unload" : "load";
-  return `<span class="mserve"><button type="button" class="btn sm" data-act="${act}" data-serve="${esc(alias)}">${act === "unload" ? ICON.unload : ICON.download}<span>${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</span></button></span>`;
+  return `<button type="button" class="btn sm" data-act="${act}" data-serve="${esc(alias)}">${act === "unload" ? ICON.unload : ICON.download}<span>${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</span></button>`;
+}
+
+function serveCell(pack) {
+  const btn = serveButton(pack);
+  return btn ? `<span class="mserve">${btn}</span>` : "";
+}
+
+/* the packs no documented model claims: the config's own entries, listed under the cards */
+function localSection() {
+  const local = (catalog && catalog.local) || [];
+  if (!local.length) return "";
+  const rows = local.map(pack => {
+    const btn = serveButton(pack);
+    const live = pack.serve && pack.serve.loaded
+      ? `<span class="mstate hot" role="img" aria-label="${esc(BTI18N.t('ui.loaded'))}" title="${esc(BTI18N.t('ui.loaded'))}">${ICON.loaded}</span>` : "";
+    return `<div class="mpack">
+      <span class="mfile">${esc(pack.alias || pack.file)}</span>
+      <span class="mtag${pack.registered ? "" : " dim"}">${esc(BTI18N.t(pack.registered ? 'models.config' : 'models.onDisk'))}</span>
+      ${btn ? `<span class="mserve">${live}${btn}</span>` : ""}
+      <span class="mmeta">${esc(pack.file)}${pack.size != null ? ` · ${esc(gib(pack.size))}` : ""}</span>
+    </div>`;
+  }).join("");
+  return `<section class="mlocal" aria-label="${esc(BTI18N.t('models.localTitle'))}">
+    <h2 class="mlocal-title">${esc(BTI18N.t('models.localTitle'))} <span class="mlocal-count">${int(local.length)}</span></h2>
+    <p class="mlocal-hint">${esc(BTI18N.t('models.localHint'))}</p>
+    <div class="mlocal-list">${rows}</div>
+  </section>`;
 }
 
 function downloadBlock(model) {
@@ -219,7 +246,7 @@ function draw() {
   const grid = $("#mcat-grid");
   if (!grid) return;
   const sum = $("#mcat-sum"), foot = $("#mcat-foot");
-  const dirEl = $("#mcat-dir");
+  const dirEl = $("#mcat-dir"), localEl = $("#mcat-local");
   if (dirEl && !dirEditing) set(dirEl, dirLine());
   if (error) { set(grid, `<p class="mempty">${esc(error)}</p>`); if (sum) sum.textContent = ""; }
   else if (!catalog) { set(grid, `<p class="mempty">${esc(BTI18N.t('models.loading'))}</p>`); if (sum) sum.textContent = ""; }
@@ -230,6 +257,7 @@ function draw() {
       supported: int(models.length), downloaded: int(models.filter(m => m.downloaded).length),
       configured: int(models.filter(m => m.configured).length) });
   }
+  if (localEl) set(localEl, catalog && !error ? localSection() : "");
   if (foot) foot.textContent = catalog ? BTI18N.t(catalog.configured ? 'models.footHint' : 'models.noConfig') : "";
 }
 

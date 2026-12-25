@@ -34,6 +34,8 @@ window.BASALT_LOCALES.ko = {
   "models.kindDense": "Dense",
   "models.kindMoe": "MoE",
   "models.loading": "모델 목록 불러오는 중",
+  "models.localTitle": "로컬 기타 팩",
+  "models.localHint": "이 팩들은 모델 목록에 없지만 이 컴퓨터에서 발견되었습니다. 설정의 별칭으로 로드하고 언로드합니다.",
   "models.needKey": "이 서버는 키를 요구합니다",
   "models.noConfig": "이 서버는 설정 파일로 시작되지 않았습니다",
   "models.noPack": "아직 팩이 없습니다",

@@ -38,15 +38,21 @@ def catalog_routes(router, shared):
                           getattr(shared, "config_dir", "") or None,
                           model_dir=getattr(shared, "model_dir", None))
             rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
+
+            def attach_serve(pack: dict) -> None:
+                row = rows.get(pack.get("alias")) if pack.get("registered") else None
+                if row is None:
+                    pack["serve"] = None
+                    return
+                state = (row.get("status") or {}).get("value")
+                pack["serve"] = {"loaded": state == "loaded", "loading": state == "loading",
+                                 "asleep": row.get("asleep") is True}
+
             for model in out["models"]:
                 for pack in model.get("packs") or []:
-                    row = rows.get(pack.get("alias")) if pack.get("registered") else None
-                    if row is None:
-                        pack["serve"] = None
-                        continue
-                    state = (row.get("status") or {}).get("value")
-                    pack["serve"] = {"loaded": state == "loaded", "loading": state == "loading",
-                                     "asleep": row.get("asleep") is True}
+                    attach_serve(pack)
+            for pack in out.get("local") or []:
+                attach_serve(pack)
             return out
 
         def _catalog(self) -> None:

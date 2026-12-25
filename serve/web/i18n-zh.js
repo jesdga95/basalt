@@ -177,6 +177,8 @@ window.BASALT_LOCALES.zh = {
   "models.kindDense": "稠密",
   "models.kindMoe": "MoE",
   "models.loading": "正在加载模型列表",
+  "models.localTitle": "本地其他 pack",
+  "models.localHint": "这些 pack 不在模型列表里，但已在本机找到；按配置里的别名加载和卸载。",
   "models.needKey": "此服务器需要密钥",
   "models.noConfig": "此服务器不是从配置文件启动的",
   "models.noPack": "这里还没有 pack",

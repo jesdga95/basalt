@@ -309,6 +309,26 @@ class Api(unittest.TestCase):
         unserved = [p for m in body["models"] if m["id"] != "Qwen4-35B-A3B" for p in m["packs"]]
         self.assertTrue(all(p["serve"] is None for p in unserved), unserved)
 
+    def test_the_local_packs_carry_their_serve_state(self):
+        router = self.httpd.router
+        front = router.front
+        old = front.model
+        pack = Path(self.tmp.name) / "Orphan-Local.basalt"
+        pack.write_bytes(b"x" * 10)
+        front.model = "Orphan-Local"
+        router.shared.config_entries = [{"alias": "Orphan-Local", "model": str(pack)}]
+        router.shared.config_dir = self.tmp.name
+        try:
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                body = json.loads(r.read())
+        finally:
+            front.model = old
+            router.shared.config_entries = []
+            router.shared.config_dir = ""
+        row = next(p for p in body["local"] if p["file"] == "Orphan-Local.basalt")
+        self.assertTrue(row["registered"])
+        self.assertEqual(row["serve"], {"loaded": True, "loading": False, "asleep": False})
+
     def test_a_gone_pack_entry_does_not_break_the_catalog(self):
         self.httpd.router.shared.config_entries = [{"alias": "gone", "model": "/no/such/dir/gone.basalt"}]
         self.httpd.router.shared.config_dir = "/no/such/dir"
