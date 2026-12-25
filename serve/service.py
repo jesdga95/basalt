@@ -281,6 +281,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         ended_thinking = False          # the turn ended inside the thinking
                         opens = False                   # the thinking is over: write the forced call's opening
                         forced_answer_lead = None       # overrides answer_lead_for(tools) when reopened thinking is closed
+                        # An empty user message can give way to another thinking message even with no tools.
+                        retry_empty_answer = (wrap_up == "budget" and not tools and not has_grammar
+                                              and self.dialect.closes_message_for_call)
                         has_more = getattr(self.engine, "has_buffered_token", None)
                         mark_chars = tuple(dict.fromkeys((
                             "<",
@@ -503,7 +506,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         was_thinking = True
                                 if (thinking_closed and reopen_closes < 2 and parser.state == "reasoning"
                                         and not parser.buf and not detok.pending()
-                                        and self.dialect.answer_lead_for(None) != self.dialect.answer_lead_for(tools)):
+                                        and ((retry_empty_answer and not answered)
+                                             or self.dialect.answer_lead_for(None) != self.dialect.answer_lead_for(tools))):
                                     wrap = looped = True
                                     loop_reason = "reopened after closing"
                                     forced_answer_lead = self.dialect.answer_lead_for(None)
