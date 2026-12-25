@@ -28,12 +28,14 @@ Session::~Session() {
             for (const ngram::PleReader::Ticket& t : r.out) (void) m_.engram_reader().collect(t, e);
         }
         pipe_.reset();
-        cudaSetDevice(cs_[(size_t) head_].dev);
-        for (const auto* graphs : {&pipe_head_g_, &pipe_tail_g_})
-            for (cudaGraphExec_t e : *graphs)
-                if (e) cudaGraphExecDestroy(e);
-        cudaSetDevice(cs_[(size_t) card_].dev);
     }
+    if (m_.half_stream() == stream_on(0)) m_.half_stream() = nullptr;
+    for (const auto* graphs : {&pipe_head_g_, &pipe_tail_g_})
+        for (size_t i = 0; i < graphs->size(); ++i)
+            if (cudaGraphExec_t e = (*graphs)[i]) {
+                const core::OnDevice there(cs_[(size_t) m_.card_of((int) (graphs == &pipe_head_g_ ? i / 2 : i) % g_.n_layers)].dev);
+                cudaGraphExecDestroy(e);
+            }
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);

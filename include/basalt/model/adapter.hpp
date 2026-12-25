@@ -310,6 +310,12 @@ public:
         (void) sessions; (void) reqs; (void) n;
         return {Status::NotImplemented, "split pipeline not supported"};
     }
+    /// lab: LAB_PAIR: two chats can go through the two cards at once, each in windows of its own: the two stages called with one session run its lone window's halves.
+    virtual bool pairs() const { return false; }
+    /// ... its caches grow only while no other chat's half is at work: true when they must for `positions`.
+    virtual bool grows_alone(int64_t positions) const { (void) positions; return false; }
+    /// ... from now on (or no longer) its windows run so: own_window() leaves their length to the policy.
+    virtual void set_paired(bool) {}
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}

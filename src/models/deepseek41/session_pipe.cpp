@@ -1,4 +1,4 @@
-// src/models/deepseek41/session_pipe.cpp - lab: LAB_PIPE=1: a lone chat on both cards at once: while the second card runs its layers for a token, the first runs its own for the one the drafter expects next.
+// src/models/deepseek41/session_pipe.cpp - lab: both cards at once. LAB_PIPE=1, a lone chat: while the second card runs its layers for a token, the first runs its own for the one the drafter expects next. LAB_PAIR, two chats: the first card runs its layers for one while the second is at the other's.
 #include "basalt/core/lab_clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "models/deepseek41/session_internal.hpp"
@@ -22,7 +22,14 @@ void until(const std::atomic<uint32_t>& a, uint32_t v, bool equal) {
 
 bool Session::pipe_wanted() const {
     static const bool on = [] { const char* v = std::getenv("LAB_PIPE"); return v != nullptr && v[0] == '1'; }();
-    return on && (lab::Alt::get().every == 0 || lab::Alt::get().now == 1) && split_ && lead_ == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty() && m_.mirrored() < 0 && look_limit() <= 0.0f;
+    return on && (lab::Alt::get().every == 0 || lab::Alt::get().now == 1) && halves_apart();
+}
+
+bool Session::halves_apart() const { return split_ && lead_ == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty() && m_.mirrored() < 0 && look_limit() <= 0.0f; }
+
+bool Session::pairs() const {
+    static const bool on = [] { const char* v = std::getenv("LAB_PAIR"); return v != nullptr && std::atoi(v) > 1; }();
+    return on && halves_apart();
 }
 
 // The twin has this session's place on the first card: its streams, its rows and the caches, which only one of the two uses at a time. Its own are the word table's rows, the embedding and the graphs
@@ -48,7 +55,7 @@ bool Session::pipe_open(std::string& err) {
     t.rows_[0] = rows_[0], t.rows_[1] = rows_[1];
     t.head_g_.assign(head_g_.size(), nullptr);
     t.tail_g_.assign(tail_g_.size(), nullptr);
-    for (Session* s : {this, &t}) s->pipe_head_g_.assign((size_t) g_.n_layers * 4, nullptr), s->pipe_tail_g_.assign((size_t) g_.n_layers, nullptr);
+    for (Session* s : {this, &t}) s->half_graphs();
     t.eids_.resize(eids_.size()), t.erows_.resize(erows_.size()), t.eread_.resize(eread_.size()), t.efirst_ = efirst_;
     for (const auto& r : eraw_) t.eraw_.emplace_back(r.size());
     const size_t row = (size_t) m_.pack().engram.hash.n_cols() * 256 * kMaxWindow;
@@ -71,6 +78,12 @@ bool Session::pipe_open(std::string& err) {
     pipe_->thread = std::thread([this] { pipe_loop(); });
     basalt::log::info("basalt deepseek41", "lab pipe: the first card runs its layers for the token the drafter expects next while the second card is at the one before");
     return true;
+}
+
+void Session::half_graphs() {
+    if (!pipe_head_g_.empty()) return;
+    pipe_head_g_.assign((size_t) g_.n_layers * 4, nullptr);
+    pipe_tail_g_.assign((size_t) g_.n_layers, nullptr);
 }
 
 void Session::pipe_loop() {
@@ -131,9 +144,9 @@ void Session::pipe_settle() {
     if (!pipe_) return;
     pipe_stop();
     pipe_->n = 0, pipe_->live = false, pipe_->same = false, pipe_->last = {};
-    {
-        const std::lock_guard<std::mutex> g(pipe_->mu);
-        pipe_->names.clear();
+    if (SeeShared* const see = m_.see()) {
+        const std::lock_guard<std::mutex> g(see->sent_mu);
+        see->sent.clear();
     }
     if (m_.piper() == this) m_.piper() = nullptr;
 }
@@ -158,12 +171,56 @@ bool Session::first_half(const int32_t* tokens, int n, int64_t pos, bool ahead) 
     return ok;
 }
 
+// lab: LAB_PAIR: a chat's window in two halves, beside another chat's. The first card's layers, on the serving thread: its rows then wait in a hand-off slot.
+model::Result Session::lone_stage0(const model::DecodeRequest& r) {
+    settle();
+    const int T = r.n_tokens;
+    if (T < 1 || T > kMaxWindow || (!r.row_tokens && T > 1)) return {model::Status::Error, "deepseek41: half a window of " + std::to_string(T) + " rows"};
+    half_graphs();
+    if (reply_from_ < 0 || r.pos < reply_from_) reply_from_ = r.pos;
+    in_prompt_ = false;
+    careful_pos_ = -1;
+    ToCard here(*this, 0);
+    if (void* const last = m_.half_stream(); last != nullptr && last != stream_) (void) cudaStreamSynchronize((cudaStream_t) last);   // the other chat's half: its rows have crossed, this costs nothing
+    m_.half_stream() = stream_;
+    err_.clear();
+    LossyWindow lossy(*this, 0, 1);
+    if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(r.tokens, T, r.pos), r.pos, 0, 1);
+    if (flush_features(r.pos, err_) && step_impl(r.tokens, T, r.pos, false, nullptr, nullptr, Half::First)) return {};
+    for (cudaStream_t s : {stream_, mix_st_, eng_st_, row_st_}) (void) cudaStreamSynchronize(s);
+    op_[0]->end_window();
+    return {model::Status::Error, err_.empty() ? "deepseek41: the first card's half of a chat's window failed" : err_};
+}
+
+// ... and the second card's, on a thread of its own: from the hand-off slot to the picks.
+model::Result Session::lone_stage1(const model::DecodeRequest& r) {
+    const int T = r.n_tokens;
+    if (cudaSetDevice(cs_[(size_t) card_].dev) != cudaSuccess) return {model::Status::Error, "deepseek41: the second card's half of a chat's window has no card"};
+    std::string err;
+    if (!prepare_draw(r, err)) return {model::Status::Error, err};
+    bool ok = false;
+    {
+        LossyWindow lossy(*this, head_, head_ + 1);
+        ToCard there(*this, head_);
+        if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(r.tokens, T, r.pos), r.pos, head_, head_ + 1);
+        err_.clear();
+        ok = step_impl(r.tokens, T, r.pos, true, T == 1 && r.next_token != nullptr ? r.next_token : r.row_tokens, r.logits, Half::Second);
+    }
+    if (!ok) {
+        ToCard there(*this, head_);
+        for (cudaStream_t s : {stream_, mix_st_, eng_st_, row_st_}) (void) cudaStreamSynchronize(s);
+        return {model::Status::Error, err_.empty() ? "deepseek41: the second card's half of a chat's window failed" : err_};
+    }
+    feat_pos0_ = r.pos, feat_n_ = T;
+    return {};
+}
+
 // The names of the first card's map for layers of this card, left by the other thread: the window they are for comes after the one at work.
 void Session::take_sent(int il) {
     std::vector<Foresee::Name> got;
     {
-        const std::lock_guard<std::mutex> g(pipe_->mu);
-        got.swap(pipe_->names);
+        const std::lock_guard<std::mutex> g(m_.see()->sent_mu);
+        got.swap(m_.see()->sent);
     }
     if (got.empty()) return;
     (void) il;

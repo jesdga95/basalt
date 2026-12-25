@@ -397,8 +397,8 @@ bool Session::foresee(int il, int T, void* stream) {
         }
     }
     if (!sent.empty()) {
-        const std::lock_guard<std::mutex> g(lead_->pipe_->mu);
-        lead_->pipe_->names = std::move(sent);
+        const std::lock_guard<std::mutex> g(m_.see()->sent_mu);
+        m_.see()->sent = std::move(sent);
     }
     if (il == g_.n_layers - 1 && seen_[0] > 0 && seen_[0] % 200 == 0)
         basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.2f guests, %.0f%% of the answers late, %.0f experts in a lesson", seen_[0],
@@ -641,7 +641,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     const int il_end = half == Half::First ? xcut_ : g_.n_layers;
     for (int il = half == Half::Second ? xcut_ : 0; il < il_end; ++il) {
-        if (half == Half::First && !went && lead_->pipe_->stop.load(std::memory_order_relaxed)) return false;   // another token than the one guessed
+        if (half == Half::First && !went && unwanted()) return false;   // another token than the one guessed
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_ && half == Half::Whole) {   // the window crosses to the head card: its last tail, the rows, the taps
             if (tail_pending) {
@@ -776,7 +776,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 int32_t token;
                 bool* went;
             } next_layer{this, il + 1, T, pos, token, &went};
-            if (head_follows(il + 1, T) && !(half == Half::First && lead_->pipe_->stop.load(std::memory_order_relaxed)))
+            if (head_follows(il + 1, T) && !(half == Half::First && unwanted()))
                 ops_->set_next_head([](void* c) { auto* h = static_cast<Next*>(c); return *h->went = h->self->run_head(h->il, h->pos, h->token, true, h->T); }, &next_layer);
             if (names_next(il)) ops_->set_named();
             if (far_ && names_next(il)) {   // lab: the next layer's names, beside this layer's experts

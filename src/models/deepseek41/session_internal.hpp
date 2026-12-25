@@ -167,13 +167,18 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override;
     // session_pipe.cpp - lab: LAB_PIPE=1: a lone chat on both cards at once. While the second card runs its layers for a window, the first runs its own for the token the drafter expects next, and for
     // those behind it that it is sure of (LAB_PIPE_SURE, LAB_PIPE_ROWS); if the first of them is what the model says, half of the next window is done.
-    int piped_rows() const override { return !pipe_wanted() ? 0 : pipe_ && pipe_->live && pipe_->n > 0 ? pipe_->n : 1; }
+    int piped_rows() const override { return paired_ || !pipe_wanted() ? 0 : pipe_ && pipe_->live && pipe_->n > 0 ? pipe_->n : 1; }
     int own_window(const float* chance, int n) const override {   ///< a chat in a slot of the server: the rows whose first half is under way
         (void) chance;
         const int k = piped_rows();
         return k > 0 ? std::min(k, n + 1) : 0;
     }
     bool pipe_wanted() const;
+    bool halves_apart() const;   ///< the two cards' layers can run apart
+    // LAB_PAIR=2 (chats at once): while the second card runs its layers for one chat's window, the first runs its own for another chat's: no guess is needed (batch_round.cpp)
+    bool pairs() const override;
+    void set_paired(bool on) override { paired_ = on; }
+    bool grows_alone(int64_t positions) const override { return pairs() && (positions > op_[0]->backed_positions() || positions > op_[(size_t) head_]->backed_positions()); }
     model::Result pipe_window(const model::DecodeRequest& r);
     void settle() {   ///< every way into a session but its windows and drafts: no half may be running
         if (m_.piper() != nullptr) static_cast<Session*>(m_.piper())->pipe_settle();
@@ -298,10 +303,17 @@ protected:
     bool batch_stage0_capable() const override {
         // lab: LAB_TWO_WINDOWS=1: with the drafter on the head card as well. All the rows it reads come from layers of that card, and it drafts before the next window's second
         // half goes there (split_pipeline_draft_on_stage1)
-        static const bool lab = [] { const char* v = std::getenv("LAB_TWO_WINDOWS"); return v != nullptr && v[0] == '1'; }();
+        static const bool lab = two_windows_wanted() || std::getenv("LAB_PAIR") != nullptr;
         const bool beside = !drafter_ || drafter_card_ == 0 || (lab && drafter_card_ == head_ && feat_first_on_[0] < 0);
         return split_ && beside && cs_[0].dev != cs_[(size_t) head_].dev;
     }
+    static bool two_windows_wanted() {
+        static const bool on = [] { const char* v = std::getenv("LAB_TWO_WINDOWS"); return v != nullptr && v[0] == '1'; }();
+        return on;
+    }
+    bool lone_stages() const override { return pairs(); }   // session_pipe.cpp
+    model::Result lone_stage0(const model::DecodeRequest& r) override;
+    model::Result lone_stage1(const model::DecodeRequest& r) override;
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
     // session_batch.cpp
@@ -350,8 +362,6 @@ private:
         int64_t pos = -1;
         bool ahead = false, no_ahead = false;   ///< no_ahead: the card had no room for what taking rows back needs: windows of one row
         bool holds(const int32_t* t, int rows, int64_t at) const { return n >= rows && pos == at && std::equal(t, t + rows, token); }
-        std::mutex mu;
-        std::vector<Foresee::Name> names;   ///< of the first card's map, for the second card's layers: their store is the other thread's
         long windows = 0, rows = 0, right = 0, wrong = 0, none = 0;   ///< windows and their rows; whose first half was there, was another's, was not begun
         double first = 0, wait = 0, second = 0, between = 0;   ///< ms: the first card's halves, waited for one, the second card's halves, between two windows
         double draft = 0, room = 0;                            ///< of `between`: from the drafter's start to its drafts; waited for a half because the caches had to grow
@@ -368,9 +378,12 @@ private:
     std::unique_ptr<Pipe> pipe_;
     Session* lead_ = nullptr;   ///< the twin's: the session it works for
     Half half_ = Half::Whole;   ///< what step_impl is at
+    bool paired_ = false;       ///< lab: LAB_PAIR: its windows are two halves beside another chat's
+    bool unwanted() const { return lead_ != nullptr && lead_->pipe_->stop.load(std::memory_order_relaxed); }   ///< the twin's: another token than the one guessed
     /// A half of one row goes the way of a window of several (its kernels are the faster ones); its graphs are its own.
     bool one_row_half(int T) const { return T == 1 && half_ != Half::Whole; }
     std::vector<cudaGraphExec_t> pipe_head_g_, pipe_tail_g_;   ///< [lossy][layer][with previous tail], [layer]: of one card, the one whose half this session runs
+    void half_graphs();   ///< places for the graphs of halves of one row
     bool pipe_open(std::string& err);
     void pipe_loop();
     void pipe_start(const int32_t* tokens, int n, int64_t pos, const int32_t* before = nullptr, int n_before = 0, bool ahead = false);

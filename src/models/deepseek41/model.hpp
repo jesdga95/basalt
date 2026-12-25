@@ -160,6 +160,7 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
+    void*& half_stream() const { return half_stream_; }   ///< lab: LAB_PAIR: the first card's stream of the last chat whose half ran there
     void*& piper() const { return piper_; }   ///< lab: LAB_PIPE: the session whose first half of a token may be running on a thread of its own
     /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
     /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
@@ -280,6 +281,7 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
     mutable void* piper_ = nullptr;
+    mutable void* half_stream_ = nullptr;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;

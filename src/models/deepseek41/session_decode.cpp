@@ -68,7 +68,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (count <= 0) return {};
     settle();   // lab
-    if (split_ && batch_stage0_capable()) core::LabQueueReads::quiet(2, true);   // lab: the next window's rows of the word table come right behind the drafts (batch_layers_range ends it)
+    if (split_ && two_windows_wanted()) core::LabQueueReads::quiet(2, true);   // lab: the next window's rows of the word table come right behind the drafts (batch_layers_range ends it)
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
     std::vector<Session*> ss((size_t) count);
     DsparkDrafter* d0 = nullptr;
@@ -152,6 +152,12 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     last_drawn_ = d;
     if (!chain_held_) {   // lab
         last_block_ = d;
+        static std::FILE* const blocks = [] { const char* v = std::getenv("LAB_BLOCK_LOG"); return v != nullptr ? std::fopen(v, "w") : nullptr; }();   // a line a block: position, the token there, its guesses with their stated chances
+        if (blocks != nullptr) {
+            std::fprintf(blocks, "%lld %d", (long long) d.pos, d.anchor);
+            for (int i = 0; i < d.n; ++i) std::fprintf(blocks, " %d:%.4f", d.token[i], (double) d.conf[i]);
+            std::fputc('\n', blocks), std::fflush(blocks);
+        }
         if (pipe_ && pipe_->live) rows_soon(d);
     }
     chain_held_ = false;
