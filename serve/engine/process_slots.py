@@ -208,20 +208,56 @@ class EngineSlots:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
-        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None)]
+    def _ask_left(self, held: dict, size: int) -> None:
+        """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
+        counts in full. Nothing waits for the answer (_note_left)."""
+        if self.batch < 2 or size < self.PASS_MIN or (self.info or {}).get("left") != 1:
+            return
+        with self.slot_cv:
+            self.__dict__.setdefault("held_tokens", {})[(held["gen"], held["handle"])] = None
+        self._send(f"LEFT {held['handle']}")
+
+    def _held_of(self, held: dict) -> int:
+        with self.slot_cv:
+            return getattr(self, "held_tokens", {}).get((held["gen"], held["handle"])) or 0
+
+    def _note_left(self, born: int, line: str) -> None:
+        """`LEFT <handle> <tokens held>`, on the engine's reader thread: the prompt's place in the line, and what it need not
+        wait for another prompt to read."""
+        try:
+            handle, count = (int(v) for v in line.split()[1:3])
+        except ValueError:
+            return
+        with self.slot_cv:
+            known = getattr(self, "held_tokens", {})
+            if (born, handle) not in known:                 # its request is over
+                return
+            known[(born, handle)] = count
+            for e in self.wait_lens:
+                if e[2] == (born, handle):
+                    e[0] = max(1, e[3] - count)
+            for f in getattr(self, "prefix_flights", ()):
+                if (f.born, f.handle) == (born, handle):
+                    f.available = max(f.available, count)
+            self.slot_cv.notify_all()
+
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
+        whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
+        Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        entry = [plen, int(after_epoch is not None), asked, plen]
 
         def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+            return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
+            return not entry[1] and any(e[1] and e[0] < entry[0] * 2 for e in self.wait_lens)
         with self.slot_cv:
             self.waiting += 1
+            if asked is not None:
+                entry[0] = max(1, plen - (getattr(self, "held_tokens", {}).get(asked) or 0))
             self.wait_lens.append(entry)
         beat = time.monotonic()
         acquired = False
@@ -283,12 +319,28 @@ class EngineSlots:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
-    def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
-        """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
-        will run in, and the one the read waits in if it holds none yet)."""
+    def _unread(self, plen: int) -> int:
+        """What the read of `plen` tokens under way still has to go, by its last progress line (a resumed one's own, not the
+        furthest its client saw): a waiting prompt is weighed against that, not against what is already read."""
+        at = self.progress
+        return max(1, min(plen, at[1] - at[0])) if at else plen
+
+    def _ends_soon(self, plen: int) -> bool:
+        """Whether the read of `plen` tokens under way is past its half with at most two PASS_MIN to go: it gives way a
+        chunk after it is asked, and would then wait with next to nothing left."""
+        at = self.progress
+        return at is not None and 0 <= at[1] - at[0] <= min(2 * self.PASS_MIN, plen // 2)
+
+    def _shorter_waiting(self, plen: int, room: int | None = None, free: int = 1) -> int:
+        """The shortest waiting read when it is worth giving way to, else 0: under half this length, `free` slots free (the
+        one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
+        within the `room` left (PASS_MIN)."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+            least = min((e[0] for e in self.wait_lens), default=0)
+            if (0 < least * 2 <= plen and sum(1 for b in self.slot_busy if not b) >= free and
+                    (room is None or max(least, self.PASS_MIN) <= room)):
+                return least
+            return 0
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
