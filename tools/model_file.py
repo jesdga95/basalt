@@ -209,10 +209,12 @@ def _write_zeros(f, n: int) -> None:
         n -= k
 
 
-def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str) -> None:
+def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: str, *,
+                   expected_source: tuple[int, bytes] | None = None, expected_meta: bytes | None = None) -> None:
     """Adds a section to a file without moving or changing any other: the section and `new_meta` go past the file's end,
     then one write replaces the header and table, then the old meta's bytes, now a gap, are zeroed. Until that one write the
-    file reads as it did. `undo_dir` (new) keeps what undo_append restores."""
+    file reads as it did. `undo_dir` (new) keeps what undo_append restores. Callers that validated the source
+    against the target can supply the source (size, SHA-256) and the target metadata SHA-256."""
     m = ModelFile(path)
     if len(m.parts) > 1:
         raise ValueError(f"{path}: a pack of several parts takes no new section; join it first (tools/resplit.py)")
@@ -229,6 +231,8 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             raise ValueError(f"{path}: {os.path.getsize(path)} bytes, its table says {file_bytes}")
         if not m.verify("meta"):
             raise ValueError(f"{path}: its meta section does not match its hash")
+        if expected_meta is not None and m.sections["meta"][2] != expected_meta:
+            raise ValueError(f"{path}: pack metadata changed before append")
         old_off, old_size = m.section("meta")
         os.makedirs(undo_dir)
         with open(os.path.join(undo_dir, "header.bin"), "wb") as u:
@@ -248,9 +252,13 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             size = 0
             with open(src, "rb") as s:
                 while b := s.read(COPY_CHUNK):
+                    if expected_source is not None and size + len(b) > expected_source[0]:
+                        raise ValueError(f"{src}: source changed during append")
                     h.update(b)
                     f.write(b)
                     size += len(b)
+            if expected_source is not None and (size, h.digest()) != expected_source:
+                raise ValueError(f"{src}: source changed during append")
             meta_off = _align(off + size)
             _write_zeros(f, meta_off - (off + size))
             f.write(new_meta)

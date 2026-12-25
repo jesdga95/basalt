@@ -201,16 +201,31 @@ window takes the drafts that pay: of the windows of 1 to 6 rows, the one with th
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
-`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all).
+Keep `data/profiles/deepseek41-dspark-3x128.prof` beside the installation's other profiles. If this file is missing or
+empty, startup and `--gpu-plan` report the missing profile. If you request fewer than 128 experts and the ranking
+cannot be parsed, both warn and use all 128 experts per stage. This can take several GiB more VRAM. The startup
+line shows the number actually loaded.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
 
+A standalone `dflash` GGUF can use BF16 or MXFP8 projections, including `fc.weight`, or Q6_K and Q8_0 projections as
+in the [1214 MRE drafter](https://huggingface.co/MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE). Match the drafter to the
+target release. Where the target specifies a mask token or ordered target layers, the drafter must match them. A drafter
+that includes a token table must use the same token IDs as the target. These checks also apply when
+`--sections-from` copies a drafter from another pack. The converter and loader reject overlapping tensor data.
+If the drafter declares its attention window, expert weight scale or SwiGLU limits, they must match the runtime's
+128-token window, scale of 1.5 and clamp of 10 for both routed and shared experts in all three stages.
+The loader reads the format from each stage's gate, up and down tensors, which must all use MXFP4 or
+all use IQ2_XXS within that stage. The [pack guide](../model-file/deepseek.md#deepseek-pack) explains how to attach a drafter.
+If the pack already has a drafter, the converter refuses the attachment before reading the new weights.
+To remove the drafter later with `--roll-back`, keep the `--undo-dir` from that attachment.
+
 ### What it costs
 
-Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:
+Measured on the UD-IQ1_M pack with MXFP4 drafter experts, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:
 
 - The drafter takes 2.41 GiB of the main card with 32 experts per stage, 7.47 GiB with all 128 (which leaves 28 to 29 experts per
   layer in the file). A block takes 1.4 ms. On `Q6_K`-head packs, the drafter reuses the main model's ~197 MiB `q6k_vhead` proxy in place when on the head card (0 extra VRAM), or packs its own ~197 MiB proxy copy after expert-tier attachment when placed off the head card in `split` mode and that card has full expert residency plus spare headroom (0 bytes and 0 displaced slots on tight cards).

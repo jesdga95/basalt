@@ -1,5 +1,9 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
+#include "basalt/ggml/ggml.h"
+
+#include <algorithm>
+#include <limits>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -15,18 +19,172 @@ std::string gguf_problem(const GgufFile& g) {
     if (u("dflash.block_count") != kStages || u("dflash.embedding_length") != kN || u("dflash.expert_count") != kExperts ||
         u("dflash.expert_used_count") != kUsed || u("dflash.block_size") != kDsparkBlock || !u("dflash.hyper_connection.single_pass"))
         return "the GGUF geometry is not the 3-stage, 128-expert, block-5 DSpark this build runs";
-    if (!g.get("dflash.target_layers")) return "no dflash.target_layers";
-    if (!g.get("tokenizer.ggml.mask_token_id")) return "no mask token id";
-    for (const char* name : {"fc.weight", "blk.0.attn_kv.weight", "blk.0.attn_q_a.weight", "blk.0.attn_q_b.weight", "blk.0.attn_output_a.weight",
-                             "blk.0.attn_output_b.weight", "blk.0.ffn_gate_shexp.weight"}) {
-        const TensorInfo* t = g.find(name);
-        if (!t) return std::string("no tensor ") + name;
-        if (!kernels::native_mmvq_supported((int) t->type)) return std::string(name) + " has a type no decode kernel reads";
+    if (const std::string why = dspark_detail::dspark_fixed_metadata_problem(g.metadata()); !why.empty()) return why;
+    return dspark_detail::dspark_tensor_ranges_problem(g.tensors(), g.file_size() - g.data_start());
+}
+
+}  // namespace
+
+namespace dspark_detail {
+
+std::string dspark_tensor_ranges_problem(const std::vector<TensorInfo>& tensors, uint64_t data_bytes) {
+    struct Span {
+        const TensorInfo* tensor;
+        uint64_t end;
+    };
+    std::vector<Span> spans;
+    spans.reserve(tensors.size());
+    for (const TensorInfo& t : tensors) {
+        const uint64_t bytes = tensor_payload_bytes(t);
+        if (!bytes) return t.name + " has an invalid shape or unsupported storage type";
+        if (t.offset > data_bytes || bytes > data_bytes - t.offset) return t.name + " runs past the drafter section";
+        spans.push_back({&t, t.offset + bytes});
+    }
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        return a.tensor->offset < b.tensor->offset;
+    });
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].tensor->offset < spans[i - 1].end)
+            return spans[i - 1].tensor->name + " overlaps " + spans[i].tensor->name;
     }
     return {};
 }
 
+bool dspark_fp32_matrix(const TensorInfo* t, uint64_t width, uint64_t rows, std::string& err) {
+    if (!t) return false;
+    if (t->type == 0 && t->shape.size() == 2 && t->shape[0] == width && t->shape[1] == rows) return true;
+    err = "dspark: " + t->name + " must be FP32 with shape [" + std::to_string(width) + ", " + std::to_string(rows) + "]";
+    return false;
+}
+
+namespace {
+bool integer_meta(MetaType type) {
+    switch (type) {
+    case MetaType::U8: case MetaType::I8:
+    case MetaType::U16: case MetaType::I16:
+    case MetaType::U32: case MetaType::I32:
+    case MetaType::U64: case MetaType::I64:
+        return true;
+    default:
+        return false;
+    }
+}
 }  // namespace
+
+std::string dspark_fixed_metadata_problem(const std::map<std::string, MetaValue>& meta) {
+    const auto get = [&](const char* key) -> const MetaValue* {
+        const auto it = meta.find(key);
+        return it == meta.end() ? nullptr : &it->second;
+    };
+    const auto float_meta = [](MetaType type) { return type == MetaType::F32 || type == MetaType::F64; };
+    if (const auto* v = get("dflash.attention.sliding_window");
+        v && (!integer_meta(v->type) || v->u != kDsparkWindow))
+        return "dflash.attention.sliding_window must be the integer " + std::to_string(kDsparkWindow);
+    if (const auto* v = get("dflash.expert_weights_scale");
+        v && (!float_meta(v->type) || v->f != kExpertWeightScale))
+        return "dflash.expert_weights_scale must be the float " + std::to_string(kExpertWeightScale);
+    for (const char* key : {"dflash.swiglu_clamp_exp", "dflash.swiglu_clamp_shexp"}) {
+        const auto* v = get(key);
+        if (!v) continue;
+        if (v->type != MetaType::ARRAY || !float_meta(v->elem) || v->count != kStages || v->items.size() != kStages ||
+            !std::all_of(v->items.begin(), v->items.end(), [](const MetaValue& item) { return item.f == kExpertClamp; }))
+            return std::string(key) + " must have one float per stage, each " + std::to_string(kExpertClamp);
+    }
+    return {};
+}
+
+bool dspark_read_ids(const MetaValue* targets, const MetaValue* mask, int64_t layers, int64_t vocab,
+                     std::vector<int>& target_layers, int32_t& mask_id, std::string& err) {
+    if (!targets || targets->type != MetaType::ARRAY || !integer_meta(targets->elem) || targets->items.empty() ||
+        targets->items.size() != targets->count) {
+        err = "dspark: invalid dflash.target_layers";
+        return false;
+    }
+    if (!mask || !integer_meta(mask->type) || mask->u > (uint64_t) std::numeric_limits<int32_t>::max() ||
+        mask->u >= (uint64_t) vocab) {
+        err = "dspark: invalid tokenizer.ggml.mask_token_id";
+        return false;
+    }
+    std::vector<int> validated;
+    for (const MetaValue& v : targets->items) {
+        if (v.u > (uint64_t) std::numeric_limits<int>::max() || v.u >= (uint64_t) layers ||
+            std::find(validated.begin(), validated.end(), (int) v.u) != validated.end()) {
+            err = "dspark: invalid or duplicate target layer";
+            return false;
+        }
+        validated.push_back((int) v.u);
+    }
+    target_layers = std::move(validated);
+    mask_id = (int32_t) mask->u;
+    return true;
+}
+
+bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vector<int>& k,
+                         const std::function<const TensorInfo*(const std::string&)>& find,
+                         const std::function<bool(void**, size_t)>& alloc,
+                         const std::function<void(uint64_t, size_t, void*)>& queue, std::string& err) {
+    const TensorInfo* gate = find(b + "ffn_gate_exps.weight");
+    const TensorInfo* up = find(b + "ffn_up_exps.weight");
+    const TensorInfo* down = find(b + "ffn_down_exps.weight");
+    if (!gate || !up || !down) return false;
+    if (k.empty() || k.front() < 0 || k.back() >= kExperts || !std::is_sorted(k.begin(), k.end()) ||
+        std::adjacent_find(k.begin(), k.end()) != k.end()) {
+        err = "dspark: invalid kept experts for " + b + "ffn";
+        return false;
+    }
+    if (gate->shape != std::vector<uint64_t>{kN, kFF, kExperts} || up->shape != gate->shape ||
+        down->shape != std::vector<uint64_t>{kFF, kN, kExperts}) {
+        err = "dspark: unexpected routed expert shape in " + b + "ffn";
+        return false;
+    }
+    const int type = (int) gate->type;
+    if (gate->type != up->type || gate->type != down->type ||
+        (type != GGML_TYPE_MXFP4 && type != GGML_TYPE_IQ2_XXS)) {
+        err = "dspark: " + b + "ffn gate/up/down must be all MXFP4 or all IQ2_XXS";
+        return false;
+    }
+    const TensorInfo* router = find(b + "ffn_gate_inp.weight");
+    if (!dspark_fp32_matrix(router, kN, kExperts, err)) return false;
+    const TensorInfo* bias = find(b + "exp_probs_b.bias");
+    if (!bias) return false;
+    if (bias->type != 0 || bias->elements() != kExperts) {
+        err = "dspark: " + bias->name + " is not the expected fp32 tensor";
+        return false;
+    }
+    // All three matrices have the same number of elements. Queue directly into the execution layout.
+    const size_t one = tensor_payload_bytes(*gate) / kExperts;
+    const auto place = [&](const TensorInfo& t, void* dst, size_t row, size_t stride, size_t offset) {
+        for (size_t i = 0; i < k.size(); ++i)
+            queue(t.offset + (uint64_t) k[i] * row, row, (uint8_t*) dst + i * stride + offset);
+    };
+    if (type == GGML_TYPE_MXFP4) {
+        const size_t bytes = one * k.size() + kMxfp4Pad;
+        if (!alloc(&s.mx_gate, bytes) || !alloc(&s.mx_up, bytes) || !alloc(&s.mx_down, bytes)) return false;
+        place(*gate, s.mx_gate, one, one, 0);
+        place(*up, s.mx_up, one, one, 0);
+        place(*down, s.mx_down, one, one, 0);
+    } else {
+        s.layout = kernels::native_expert_layout(type, type, kN, kFF, kExpertClamp);
+        if (s.layout.up_off != one || s.layout.down_off != 2 * one || s.layout.bytes != 3 * one) {
+            err = "dspark: " + b + "ffn expert layout does not match the GGUF rows";
+            return false;
+        }
+        if (!alloc(&s.native_experts, k.size() * s.layout.bytes)) return false;
+        place(*gate, s.native_experts, one, s.layout.bytes, 0);
+        place(*up, s.native_experts, one, s.layout.bytes, s.layout.up_off);
+        place(*down, s.native_experts, one, s.layout.bytes, s.layout.down_off);
+    }
+    const auto place_rows = [&](const TensorInfo& t, float*& p, size_t row_floats) {
+        const size_t row = row_floats * sizeof(float);
+        if (!alloc((void**) &p, row * k.size())) return false;
+        place(t, p, row, row, 0);
+        return true;
+    };
+    s.n_exp = (int) k.size();
+    return place_rows(*router, s.router, kN) && place_rows(*bias, s.router_bias, 1);
+}
+
+}  // namespace dspark_detail
 
 uint64_t dspark_feature_bytes(const Pack& pack) {
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return 0;
@@ -98,36 +256,43 @@ bool DsparkDrafter::Impl::alloc(void** p, size_t bytes) {
     return true;
 }
 
-bool DsparkDrafter::Impl::upload(const void* src, size_t bytes, void** dst, size_t pad) {
-    if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
+bool DsparkDrafter::Impl::upload(const void* src, size_t bytes, void** dst) {
+    if (bytes == 0 || !alloc(dst, bytes)) return false;
     return basalt::core::device_copy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
-bool DsparkDrafter::Impl::load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err) {
+bool DsparkDrafter::Impl::load(const core::FileRange& section, std::string& err) {
     size_t free0 = 0, free1 = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free0, &total_b);
-    const bool ok = read(section, ranking, keep, err);
+    const bool ok = read(section, err);
     basalt::core::gpu_mem_info(&free1, &total_b);
     bytes_taken = free0 > free1 ? (uint64_t) (free0 - free1) : 0;
     return ok;
 }
 
-// The experts each stage keeps: the ranking's most routed, every one without a ranking that reads.
-std::vector<std::vector<int>> DsparkDrafter::Impl::kept_experts(const std::string& ranking, int asked) {
+DsparkExperts dspark_resolve_experts(const std::string& ranking, int asked) {
+    DsparkExperts selection;
     std::vector<std::pair<int32_t, int32_t>> ranked;
     int64_t slots = 0;
     uint64_t bytes = 0;
-    std::string why;
+    int keep = kExperts;
     if (asked > 0 && asked < kExperts) {
-        if (ranking.empty() || !platform::file_size(ranking, bytes) || bytes == 0) why = "no ranking at " + ranking;
-        else core::read_expert_profile(core::FileRange{ranking, 0, bytes}, kStages, kExperts, ranked, slots, why);
+        if (ranking.empty() || !platform::file_size(ranking, bytes) || bytes == 0) {
+            selection.problem = "no ranking at " + ranking;
+        } else if (core::read_expert_profile(core::FileRange{ranking, 0, bytes}, kStages, kExperts, ranked, slots,
+                                            selection.problem)) {
+            keep = asked;
+        } else {
+            basalt::log::warn("basalt deepseek41",
+                              "DSpark ranking rejected (%s). Keeping all %d experts per stage for --draft-experts %d",
+                              selection.problem.c_str(), kExperts, asked);
+        }
     }
-    const int keep = why.empty() && asked > 0 && asked < kExperts ? asked : kExperts;
-    kept_note = std::to_string(keep) + " of " + std::to_string(kExperts) + " experts per stage" + (why.empty() ? "" : " (" + why + ")");
-    return dspark_kept_experts(ranked, kStages, kExperts, keep);
+    selection.stages = dspark_kept_experts(ranked, kStages, kExperts, keep);
+    return selection;
 }
 
-bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string& ranking, int keep_asked, std::string& err) {
+bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err) {
     std::unique_ptr<GgufFile> g;
     try {
         g = std::make_unique<GgufFile>(section.path, section.offset, section.bytes);
@@ -139,6 +304,8 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: " + why;
         return false;
     }
+    if (!dspark_read_ids(g->get("dflash.target_layers"), g->get("tokenizer.ggml.mask_token_id"),
+                         main.geo().n_layers, main.geo().n_vocab, target_layers, mask_id, err)) return false;
     // the weights are read in the start's one pass: each upload is an allocation and a queued read of its file range
     core::LoadPlan* reads = main.planning();
     if (reads == nullptr) {
@@ -157,28 +324,25 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         it.device = dev;
         reads->add(it);
     };
-    const auto upload_t = [&](const TensorInfo& t, size_t bytes, void** dst, size_t pad = 0) {
-        if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
+    const auto upload_t = [&](const TensorInfo& t, size_t bytes, void** dst) {
+        if (bytes == 0 || !alloc(dst, bytes)) return false;
         queue(t.offset, bytes, *dst);
         return true;
     };
-    for (const MetaValue& v : g->get("dflash.target_layers")->items) target_layers.push_back((int) v.u);
-    mask_id = (int32_t) g->get("tokenizer.ggml.mask_token_id")->u;
-
     auto find = [&](const std::string& n) -> const TensorInfo* {
         const TensorInfo* t = g->find(n);
         if (!t) err = "dspark: missing tensor " + n;
         return t;
     };
-    // the shared reader has no MXFP4 geometry: 32 elements in 17 bytes
-    auto bytes_of = [&](const TensorInfo& t) {
-        return t.type == kMxfp4 ? (size_t) (t.elements() / kMxfp4BlockElems) * kMxfp4BlockBytes : (size_t) tensor_payload_bytes(t);
-    };
-    auto wt = [&](const std::string& n, W& w) {
+    auto wt = [&](const std::string& n, W& w, uint64_t in, uint64_t out) {
         const TensorInfo* t = find(n);
         if (!t) return false;
         w.type = (int) t->type;
-        return upload_t(*t, bytes_of(*t), &w.p, t->type == kMxfp4 ? kMxfp4Pad : 0);
+        if (!kernels::native_mmvq_supported(w.type) || t->shape[0] != in || t->elements() != in * out) {
+            err = "dspark: unsupported projection type or shape for " + n;
+            return false;
+        }
+        return upload_t(*t, tensor_payload_bytes(*t), &w.p);
     };
     auto ft = [&](const std::string& n, float*& p, size_t expect) {
         const TensorInfo* t = find(n);
@@ -187,55 +351,35 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             err = "dspark: " + n + " is not the expected fp32 tensor";
             return false;
         }
-        return upload_t(*t, bytes_of(*t), (void**) &p);
+        return upload_t(*t, tensor_payload_bytes(*t), (void**) &p);
     };
-    // a stage's kept experts, and their router rows and biases, in ascending order
-    const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
-    auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
+    const auto matrix = [&](const std::string& n, float*& p, uint64_t width, uint64_t rows) {
         const TensorInfo* t = find(n);
-        if (!t) return false;
-        w.type = (int) t->type;
-        const size_t one = bytes_of(*t) / kExperts;
-        if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
-        for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
-        return true;
+        return dspark_fp32_matrix(t, width, rows, err) && upload_t(*t, tensor_payload_bytes(*t), (void**) &p);
     };
-    auto rows_of = [&](const std::string& n, float*& p, size_t row_floats, const std::vector<int>& k) {
-        const TensorInfo* t = find(n);
-        if (!t) return false;
-        if (t->type != 0 || t->elements() != row_floats * kExperts) {
-            err = "dspark: " + n + " is not the expected fp32 tensor";
-            return false;
-        }
-        const size_t row = row_floats * 4;
-        if (k.empty() || !alloc((void**) &p, row * k.size())) return false;
-        for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * row, row, (uint8_t*) p + i * row);
-        return true;
-    };
+    const auto& selection = main.draft_expert_selection();
+    kept_note = std::to_string(selection.stages.front().size()) + " of " + std::to_string(kExperts) + " experts per stage";
+    if (!selection.problem.empty()) kept_note += " (" + selection.problem + ")";
     for (int l = 0; l < kStages; ++l) {
         Stage& s = stage[l];
         const std::string b = "blk." + std::to_string(l) + ".";
-        const std::vector<int>& kp = keep[(size_t) l];
-        s.n_exp = (int) kp.size();
-        bool ok = wt(b + "attn_q_a.weight", s.wq_a) && wt(b + "attn_q_b.weight", s.wq_b) &&
-                  wt(b + "attn_kv.weight", s.wkv) && wt(b + "attn_output_a.weight", s.wo_a) &&
-                  wt(b + "attn_output_b.weight", s.wo_b) && wt(b + "ffn_gate_shexp.weight", s.sh_gate) &&
-                  wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down) &&
-                  experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+        const std::vector<int>& kp = selection.stages[(size_t) l];
+        bool ok = wt(b + "attn_q_a.weight", s.wq_a, kN, kAttnQRank) &&
+                  wt(b + "attn_q_b.weight", s.wq_b, kAttnQRank, kAttnHeads * kAttnHeadDim) &&
+                  wt(b + "attn_kv.weight", s.wkv, kN, kLatent) &&
+                  wt(b + "attn_output_a.weight", s.wo_a, kAttnGroupIn, kAttnGroups * kAttnOutRank) &&
+                  wt(b + "attn_output_b.weight", s.wo_b, kAttnGroups * kAttnOutRank, kN) &&
+                  wt(b + "ffn_gate_shexp.weight", s.sh_gate, kN, kFF) && wt(b + "ffn_up_shexp.weight", s.sh_up, kN, kFF) &&
+                  wt(b + "ffn_down_shexp.weight", s.sh_down, kFF, kN) &&
+                  dspark_place_routed(s, b, kp, find, [&](void** dst, size_t bytes) { return alloc(dst, bytes); }, queue, err);
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
-             ft(b + "ffn_norm.weight", s.ffn_norm, kN) && ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
+             ft(b + "ffn_norm.weight", s.ffn_norm, kN) && matrix(b + "hc_attn_fn.weight", s.hc_attn_fn, 4 * kN, 24) &&
              ft(b + "hc_attn_scale.weight", s.hc_attn_scale, 3) && ft(b + "hc_attn_base.weight", s.hc_attn_base, 24) &&
-             ft(b + "hc_ffn_fn.weight", s.hc_ffn_fn, 20480 * 24) && ft(b + "hc_ffn_scale.weight", s.hc_ffn_scale, 3) &&
-             ft(b + "hc_ffn_base.weight", s.hc_ffn_base, 24) && rows_of(b + "ffn_gate_inp.weight", s.router, (size_t) kN, kp) &&
-             rows_of(b + "exp_probs_b.bias", s.router_bias, 1, kp);
+             matrix(b + "hc_ffn_fn.weight", s.hc_ffn_fn, 4 * kN, 24) && ft(b + "hc_ffn_scale.weight", s.hc_ffn_scale, 3) &&
+             ft(b + "hc_ffn_base.weight", s.hc_ffn_base, 24);
         if (!ok) {
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
-            return false;
-        }
-        if (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4) {
-            err = "dspark: the routed experts are not MXFP4";
             return false;
         }
         if (!buf(s.ring, (size_t) kWindowSlots * kLatent)) {
@@ -243,18 +387,20 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             return false;
         }
     }
-    if (!wt("fc.weight", fc) || !ft("enc.output_norm.weight", enc_norm, kN) || !ft("output_norm.weight", out_norm, kN) ||
+    if (!wt("fc.weight", fc, kN * target_layers.size(), kN) ||
+        !ft("enc.output_norm.weight", enc_norm, kN) || !ft("output_norm.weight", out_norm, kN) ||
         !ft("conf_proj.weight", conf_w, kN + kMarkovR)) {
         if (err.empty()) err = "dspark: cannot upload the heads";
         return false;
     }
     const TensorInfo *t1 = find("markov_w1.weight"), *t2 = find("markov_w2.weight");
     if (!t1 || !t2) return false;
-    if (t1->type != 30 || t2->type != 30 || t1->shape[0] != kMarkovR) {
-        err = "dspark: the Markov tables are not bf16 rank-256";
+    if (t1->type != 30 || t2->type != 30 ||
+        t1->shape != std::vector<uint64_t>{kMarkovR, (uint64_t) main.geo().n_vocab} || t2->shape != t1->shape) {
+        err = "dspark: expected BF16 rank-256 Markov tables matching the target vocabulary";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
+    if (!upload_t(*t1, tensor_payload_bytes(*t1), (void**) &w1) || !upload_t(*t2, tensor_payload_bytes(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }
@@ -322,10 +468,14 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
                                                kernels::native_q8_1_bytes(kN, std::max(cap_rows, 8)),
                                                attn_out_scratch_bytes(cap_rows), 1 << 16});
+    const int pairs = cap_rows * kUsed;
+    size_t moe_bytes = kernels::native_q8_1_bytes(pairs * kFF, 1);
+    for (const Stage& s : stage)
+        if (s.native_experts) moe_bytes = std::max(moe_bytes, kernels::native_expert_scratch_bytes(s.layout, pairs));
     ok = ok && alloc(&xq, xq_bytes) && alloc(&xq2, std::max<size_t>(q_path_scratch_bytes(cap_rows), 1 << 16)) &&
          alloc(&sh_q1, kernels::native_q8_1_bytes(kN, cap_rows)) &&
          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
-         alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
+         alloc(&moe_scratch, moe_bytes) &&
          alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
          alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
