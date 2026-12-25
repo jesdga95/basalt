@@ -2,6 +2,10 @@
 //   dory2_forward_test PACK REF [CONTEXT [LOOP_DRAFT]]
 // CONTEXT (default 8192) sizes the cache: the attention splits its work by it. LOOP_DRAFT (default 0) sets --loop-draft:
 // the drafts run on the main cache: a greedy decode with the chain's drafts keeps the plain run's tokens and logits.
+// Its inputs: M=tests/models/dory2/make_reference.py, RELEASE a folder with the release's config and tokenizer files:
+//   python3 $M checkpoint RELEASE CKPT [--nvfp4] [--rank N]
+//   python3 tools/convert/convert.py --checkpoint CKPT --out PACK
+//   python3 $M reference CKPT LOOPS TOKENS REF
 // REF (little endian): int32 loops, n, n_vocab; n int32 token ids; [n][n_vocab] float32 logits of a reference run.
 // The reference rounds what the kernels round: the products' activations to bf16, and in the attention K, V, the scaled
 // query and a chunk's probabilities to fp16. Single precision flips some of those roundings, so the bounds hold for a model
