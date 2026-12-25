@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
-import os
 import re
 import struct
 import sys
@@ -19,7 +17,7 @@ import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 from arch import deepseek41  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_append  # noqa: E402
-from convert_job import Job, attachment_target, die, source_record  # noqa: E402
+from convert_job import Job, attachment_target, checked_source, die, source_record  # noqa: E402
 
 
 def add_dense_i8(a) -> None:
@@ -590,25 +588,16 @@ def splice_one_copy(a) -> None:
 
 def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[dict, bytes | None]:
     """Bind the source record and the digest used at write time to the drafter we inspected."""
-    def stamp(info):
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    def inspect(f):
+        deepseek41.check_dspark(path, target_kv, stream=f)
+        return source_record(path, stream=f)
 
     if not path.is_file():
         raise S.ConvertError(f"missing input: {path}")
     try:
-        with path.open("rb") as f:
-            before = stamp(os.fstat(f.fileno()))
-            deepseek41.check_dspark(path, target_kv, stream=f)
-            record = source_record(path, stream=f)
-            digest = None
-            if not dry:
-                f.seek(0)
-                digest = hashlib.file_digest(f, "sha256").digest()
-            if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
-                raise S.ConvertError(f"{path}: DSpark input changed during preflight")
-    except OSError as e:
-        raise S.ConvertError(f"{path}: {e}") from e
-    return record, digest
+        return checked_source(path, "DSpark", inspect, dry=dry)
+    except (OSError, ValueError) as e:
+        raise S.ConvertError(str(e)) from e
 
 
 def dspark_record(size: int) -> dict:

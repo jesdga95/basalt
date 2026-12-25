@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
+from contextlib import nullcontext
 from pathlib import Path
+from typing import BinaryIO
 
 PREFIX = "model.dfly_layers."
 SECTION = "dfly"
@@ -24,18 +27,21 @@ def die(msg: str):
 
 def read_header(path: Path) -> tuple[dict, int]:
     """The safetensors header (without __metadata__) and the file offset where the tensor data starts."""
-    size = path.stat().st_size
     with path.open("rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            die(f"{path}: not a safetensors file")
-        (n,) = struct.unpack("<Q", raw)
-        if n > 64 << 20 or 8 + n > size:
-            die(f"{path}: truncated or not a safetensors file")
-        try:
-            head = json.loads(f.read(n))
-        except ValueError:
-            die(f"{path}: not a safetensors file")
+        return _read_header(path, f, os.fstat(f.fileno()).st_size)
+
+
+def _read_header(path: Path, f: BinaryIO, size: int) -> tuple[dict, int]:
+    raw = f.read(8)
+    if len(raw) != 8:
+        die(f"{path}: not a safetensors file")
+    (n,) = struct.unpack("<Q", raw)
+    if n > 64 << 20 or 8 + n > size:
+        die(f"{path}: truncated or not a safetensors file")
+    try:
+        head = json.loads(f.read(n))
+    except ValueError:
+        die(f"{path}: not a safetensors file")
     if not isinstance(head, dict):
         die(f"{path}: not a safetensors file")
     head.pop("__metadata__", None)
@@ -81,7 +87,7 @@ def is_dfly21(text: dict) -> bool:
     return bool(text.get("dfly_enable_logit_correction") or text.get("dfly_mtp_fusion") == "fuse012")
 
 
-def dfly_record(path: Path, hf_config: dict | None) -> dict:
+def dfly_record(path: Path, hf_config: dict | None, *, stream: BinaryIO | None = None) -> dict:
     """meta.dfly2 for the file: what the engine loads by, from the file's header and the checkpoint's config."""
     text = settings(hf_config or {})
     for k in ("dfly_num_hidden_layers", "dfly_mask_token_id", "dfly_target_kv_layers", "dfly_target_index_layer"):
@@ -106,7 +112,9 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
                 die(f"DFly2.1 requires {key}={value!r}; convert without --dfly for a target-only pack")
     elif text.get("dfly_mtp_fusion", "slot0") != "slot0" or text.get("dfly_enable_hidden_correction", True) is not True:
         die("the engine requires DFly2 slot0 fusion with hidden correction")
-    head, base = read_header(path)
+    with (path.open("rb") if stream is None else nullcontext(stream)) as f:
+        size = os.fstat(f.fileno()).st_size
+        head, base = _read_header(path, f, size)
     tensors = {}
     for name, t in head.items():
         if not name.startswith(PREFIX):
@@ -133,7 +141,7 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
                 die(f"{path}: DFly2.1 expects {name} of shape {shape}")
     window = text.get("dfly_context_local_window")
     return {
-        "section": SECTION, "format": "safetensors", "bytes": path.stat().st_size, "layers": layers,
+        "section": SECTION, "format": "safetensors", "bytes": size, "layers": layers,
         **({"logit_correction_rank": text["dfly_logit_correction_rank"], "vocab_size": text["vocab_size"]} if logit else {}),
         "mask_token_id": int(text["dfly_mask_token_id"]),
         "target_kv_layers": [int(x) for x in text["dfly_target_kv_layers"]],
@@ -169,7 +177,7 @@ def shared_head_config(path: Path, target: dict) -> dict | None:
 
 def add_dfly(a, source_record=None) -> None:
     """--dfly with --into: the drafter joins a pack that exists, whose other sections stay where and as they are."""
-    from convert_job import attachment_target
+    from convert_job import attachment_target, checked_source
     from model_file import append_section
     pack = Path(a.into)
     m, meta = attachment_target(pack)
@@ -187,13 +195,19 @@ def add_dfly(a, source_record=None) -> None:
             config = donor
             if source_record is not None:
                 meta.setdefault("sources", []).append({**source_record(path), "path": "dfly/config.json"})
-    meta["dfly2"] = dfly_record(src, config)
-    if source_record is not None:
-        meta.setdefault("sources", []).append(source_record(src))
+
+    def inspect(f):
+        record = dfly_record(src, config, stream=f)
+        if source_record is not None:
+            meta.setdefault("sources", []).append(source_record(src, stream=f))
+        return record
+
     try:
+        record, digest = checked_source(src, "DFly", inspect)
+        meta["dfly2"] = record
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         committed = append_section(str(pack), SECTION, str(src), new_meta, a.undo_dir,
-                                   expected_meta=m.sections["meta"][2])
+                                   expected_source=(record["bytes"], digest), expected_meta=m.sections["meta"][2])
     except (ValueError, OSError) as e:
         die(str(e))
     print(f"done: {pack} is {committed.total_bytes} bytes, {len(committed.names())} sections")

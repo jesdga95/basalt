@@ -73,6 +73,23 @@ def source_record(path: Path, *, stream: BinaryIO | None = None) -> dict:
         return {"path": path.name, "size": size, "fingerprint_sha256_first_last_64mib_and_size": _fingerprint(f, size)}
 
 
+def checked_source(path: Path, label: str, inspect, *, dry: bool = False) -> tuple[dict, bytes | None]:
+    """Read metadata and the copy digest from the same open file. Dry runs only need the metadata."""
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    with path.open("rb") as f:
+        before = stamp(os.fstat(f.fileno()))
+        record = inspect(f)
+        digest = None
+        if not dry:
+            f.seek(0)
+            digest = hashlib.file_digest(f, "sha256").digest()
+        if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
+            raise ValueError(f"{path}: {label} input changed during preflight")
+    return record, digest
+
+
 # ------------------------------------------------------------------ the conversion
 class DryWriter:
     """ModelWriter's interface without writing: sections get the offsets and sizes a real build would give them."""

@@ -65,6 +65,7 @@ class DflyAttachTest(unittest.TestCase):
         self.assertEqual(m.read("dense"), dense)
         self.assertEqual(m.read("dfly"), self.st.read_bytes())
         meta = json.loads(m.read("meta"))
+        self.assertEqual(meta["sources"], [convert.source_record(self.st)])
         rec = meta["dfly2"]
         self.assertEqual((rec["layers"], rec["mask_token_id"], rec["target_kv_layers"]), (2, 7, [3, 5]))
         self.assertEqual(len(rec["tensors"]), len(self.names))
@@ -79,6 +80,39 @@ class DflyAttachTest(unittest.TestCase):
         write_safetensors(self.st, self.names)
         rec = dfly_attach.dfly_record(self.st, {"text_config": {}, **CONFIG["text_config"]})
         self.assertEqual((rec["layers"], rec["mask_token_id"], rec["target_index_layers"]), (2, 7, [3, 5]))
+
+    def test_same_size_replacement_before_append_preserves_the_original_pack(self):
+        write_safetensors(self.st, self.names)
+        replacement = self.t / "replacement.safetensors"
+        write_safetensors(replacement, reversed(self.names))
+        self.assertEqual(replacement.stat().st_size, self.st.stat().st_size)
+        self.assertNotEqual(dfly_attach.dfly_record(replacement, CONFIG), dfly_attach.dfly_record(self.st, CONFIG))
+        original = self.pack.read_bytes()
+        append = model_file.append_section
+
+        def append_replacement(*args, **kwargs):
+            replacement.replace(self.st)
+            return append(*args, **kwargs)
+
+        with mock.patch.object(model_file, "append_section", append_replacement):
+            with self.assertRaisesRegex(SystemExit, "source changed during append"):
+                dfly_attach.add_dfly(self.args(), convert.source_record)
+        self.assertEqual(self.pack.read_bytes(), original)
+
+    def test_source_truncation_during_preflight_preserves_the_original_pack(self):
+        write_safetensors(self.st, self.names)
+        original = self.pack.read_bytes()
+
+        def truncate_after_fingerprint(path, **kwargs):
+            source = convert.source_record(path, **kwargs)
+            with path.open("r+b") as f:
+                f.truncate(source["size"] - 1)
+            return source
+
+        with self.assertRaisesRegex(SystemExit, "DFly input changed during preflight"):
+            dfly_attach.add_dfly(self.args(), truncate_after_fingerprint)
+        self.assertEqual(self.pack.read_bytes(), original)
+        self.assertFalse((self.t / "undo").exists())
 
     def test_hf_dir_leaves_the_original_dfly2_to_the_packs_own_config(self):
         write_safetensors(self.st, self.names)

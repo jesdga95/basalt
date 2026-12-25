@@ -303,7 +303,7 @@ class DeepSeek41Test(unittest.TestCase):
         draft = self.drafter()
         before = set(self.t.iterdir())
         stdout = io.StringIO()
-        with (patch.object(convert_splice.hashlib, "file_digest", side_effect=AssertionError("unexpected full digest")),
+        with (patch.object(convert_job.hashlib, "file_digest", side_effect=AssertionError("unexpected full digest")),
               patch.object(convert.S, "stage_pack", side_effect=AssertionError("unexpected staging")),
               contextlib.redirect_stdout(stdout)):
             self._convert_with_tiny_dspark(self.args(dspark=str(draft), dry_run=True))
