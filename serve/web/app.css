@@ -801,11 +801,10 @@ a.tot { color: inherit; text-decoration: none; }
 
 /* ---------- the Share dialog (share.js): the card over a dimmed, blurred page; its controls are DOM over the canvas ---------- */
 .scrim { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: rgba(8, 10, 12, .82); backdrop-filter: blur(6px); }
-.shr { width: min(860px, calc(62 * var(--vw))); outline: none; }
+.shr { position: relative; outline: none; }   /* share.js sets its width */
 .shr .cv { position: relative; }
 .shr canvas { display: block; width: 100%; height: auto; outline: 1px solid rgba(255, 255, 255, .07); }
-.shr .sc1 { position: absolute; top: 0; right: 0; width: 22%; height: 20%; background: radial-gradient(ellipse at 100% 0, rgba(8, 10, 12, .85), rgba(8, 10, 12, 0) 70%); pointer-events: none; }
-.shr .xb { position: absolute; top: 14px; right: 14px; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--fg-3); }
+.shr .xb { display: grid; margin: 0 -8px 6px auto; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--fg-3); }
 .shr .xb:hover { color: var(--fg); }
 /* the buttons rest on a shade that fades out to the left and upward, so they stay clear of the card's footer text */
 .shr .bs { position: absolute; right: 0; bottom: 0; z-index: 1; display: flex; gap: 10px; padding: 34px 16px 10px 96px; }
@@ -813,7 +812,7 @@ a.tot { color: inherit; text-decoration: none; }
   -webkit-mask-image: linear-gradient(to top, #000 60%, transparent); mask-image: linear-gradient(to top, #000 60%, transparent); }
 .shr .bs .btn { background: #090B0D; }
 .shr .note { margin: 12px 0 0; min-height: 18px; text-align: center; font: 400 12.5px/1.4 var(--font-sans); color: var(--fg-3); }
-@media (max-width: 900px) { .shr { width: min(860px, calc(calc(100 * var(--vw)) - 40px)); } .shr .bs { padding: 28px 8px 8px 56px; gap: 6px; } .shr .bs .btn { padding: 0 10px; } }
+@media (max-width: 900px) { .scrim:has(> .shr) { padding-inline: 4px; } .shr .xb { margin-right: 0; } .shr .bs { position: static; flex-wrap: wrap; justify-content: center; gap: 8px; padding: 14px 0 0; } .shr .bs::before { display: none; } .shr .bs .btn { padding: 0 12px; } }   /* no room on the card: under it */
 .mon-tb { display: flex; align-items: baseline; gap: 12px; }
 
 /* ---- the chat drawer (chat.js): a right sidebar under the top bar, over the page ---- */

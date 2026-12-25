@@ -375,6 +375,58 @@ int main() {
         write(dir() / "other_key.gguf", gguf({{"output.weight.lora_a", {32, R}, a32}, {"output.weight.lora_b", {R, V}, bh}}, kLora, 6.0, nullptr, "adapter.lora_alpha"));
         check(ad::read(files((dir() / "other_key.gguf").string()), wide, 1 << 20, a, err) && a.at[0].scale == 1.0f, "alpha under another key is not read, as in llama.cpp");
     }
+    {   // 16-bit dense factors stay 16-bit when both sides share the type; FP32 and mixed types widen to FP32; sums widen to FP32
+        const std::vector<T> bf_st = {
+            {lm + "layers.1.attn.q.lora_A.weight", {R, H}, aq, BF16}, {lm + "layers.1.attn.q.lora_B.weight", {Q, R}, bq, BF16},
+            {m + "layers.1.attn.out.lora_A.weight", {R, Z}, ao, F16}, {m + "layers.1.attn.out.lora_B.weight", {H, R}, bo, F16},
+            {"base_model.model.lm_head.lora_A.weight", {R, H}, ah, F32}, {"base_model.model.lm_head.lora_B.weight", {V, R}, bh, F32}};
+        const fs::path bdir = peft("dense16", bf_st);
+        ad::Adapter a, sum;
+        ad::Cost c, slab_c;
+        const bool ok = ad::read(files(bdir.string()), places, 1 << 20, a, err) && a.at.size() == 3;
+        bool types_ok = ok;
+        for (const ad::Factors& f : a.at) {
+            const ad::Num want_t = f.place == kQkv ? ad::Num::BF16 : f.place == kOut ? ad::Num::F16 : ad::Num::F32;
+            types_ok &= f.type == want_t && close_to(product(f, places.list[(size_t) f.place]), want[f.place]);
+        }
+        check(types_ok, "dense PEFT: BF16 and F16 stay 16-bit, F32 stays F32");
+        check(ad::measure(files(bdir.string()), places, c, err) && c.dense == a.bytes() && c.experts == 0,
+              "dense PEFT 16-bit: measure matches stored bytes");
+        const std::vector<ad::Named> one_named = {{"", files(bdir.string())}};
+        check(ad::cost(places, one_named, slab_c, err) && slab_c.dense == 2560 && slab_c.experts == 0 && slab_c.rank == R,
+              "dense PEFT 16-bit: planner cost matches aligned slab and table");
+        const std::vector<T> bf_f32_st = {
+            {lm + "layers.1.attn.q.lora_A.weight", {R, H}, aq, F32}, {lm + "layers.1.attn.q.lora_B.weight", {Q, R}, bq, F32},
+            {m + "layers.1.attn.out.lora_A.weight", {R, Z}, ao, F32}, {m + "layers.1.attn.out.lora_B.weight", {H, R}, bo, F32},
+            {"base_model.model.lm_head.lora_A.weight", {R, H}, ah, F32}, {"base_model.model.lm_head.lora_B.weight", {V, R}, bh, F32}};
+        ad::Adapter a32;
+        check(ad::read(files(peft("dense32", bf_f32_st).string()), places, 1 << 20, a32, err) && a32.id != a.id,
+              "dense PEFT: 16-bit and F32 storage get distinct ids");
+        const std::vector<T> mix_st = {
+            {lm + "layers.1.attn.q.lora_A.weight", {R, H}, aq, BF16}, {lm + "layers.1.attn.q.lora_B.weight", {Q, R}, bq, F16},
+            {m + "layers.1.attn.out.lora_A.weight", {R, Z}, ao, BF16}, {m + "layers.1.attn.out.lora_B.weight", {H, R}, bo, F32}};
+        ad::Adapter mix;
+        bool mix_ok = ad::read(files(peft("dense_mix", mix_st).string()), places, 1 << 20, mix, err) && mix.at.size() == 2;
+        for (const ad::Factors& f : mix.at) mix_ok &= f.type == ad::Num::F32 && close_to(product(f, places.list[(size_t) f.place]), want[f.place]);
+        check(mix_ok, "dense PEFT mixed A/B types (BF16/F16, BF16/F32) widen to F32");
+        Mat fb_neg0 = fb;
+        for (double& v : fb_neg0)
+            if (v == 0.0) v = -0.0;
+        const std::vector<T> bf_gg = {
+            {"blk.1.fused.weight.lora_a", {H, 2 * R}, fa, BF16}, {"blk.1.fused.weight.lora_b", {2 * R, Q + Z}, fb_neg0, BF16}};
+        write(dir() / "fused_bf16.gguf", gguf(bf_gg, kLora, 6.0));
+        ad::Adapter g16;
+        const bool gok = ad::read(files((dir() / "fused_bf16.gguf").string()), places, 1 << 20, g16, err) && g16.at.size() == 2 &&
+                         std::all_of(g16.at.begin(), g16.at.end(), [&](const ad::Factors& f) {
+                             return f.type == ad::Num::BF16 && f.rank == R && close_to(product(f, places.list[(size_t) f.place]), want[f.place]);
+                         });
+        check(gok, "dense GGUF fused BF16: keeps BF16 and drops idle +/-0 ranks");
+        bool sum_ok = ad::read(joined({files(bdir.string(), 1.5f), files(bdir.string(), -0.5f)}), places, 1 << 20, sum, err) &&
+                      sum.at.size() == 3;
+        for (const ad::Factors& f : sum.at)
+            sum_ok &= f.type == ad::Num::F32 && f.rank == 2 * R && close_to(product(f, places.list[(size_t) f.place]), want[f.place]);
+        check(sum_ok, "summed 16-bit dense steps widen to F32 with signed scales");
+    }
 
     // ---- 2. sums, scales, layers, vectors
     {
@@ -417,6 +469,10 @@ int main() {
         check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(v, 1.0f, -1, -1, "project"), files(g)}), places, 1 << 20, add, err) && add.at.size() == 7, "vectors and a LoRA together");
         write(dir() / "hint.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
         check(ad::read(files((dir() / "hint.gguf").string()), places, 1 << 20, p, err) && p.at[0].rank == 1, "a vector that states its mode");
+        write(dir() / "pad.gguf", gguf({{"direction.2", {H, 1, 1, 1}, d}}, {{"general.architecture", "controlvector"}}));
+        ok = ad::read(files((dir() / "pad.gguf").string(), 0.5f, -1, -1, "add"), places, 1 << 20, add, err) && add.at.size() == 1 && add.at[0].bias.size() == H;
+        for (size_t j = 0; ok && j < H; ++j) ok = add.at[0].bias[j] == (float) (0.5 * d[j]);
+        check(ok, "a direction stored with unit dims after its width reads as one direction");
 
         refused("a vector without a mode", files(v), "needs mode=add or mode=project");
         refused("a mode on a LoRA", files(g, 1.0f, -1, -1, "add"), "mode is for control vectors");
@@ -441,6 +497,8 @@ int main() {
         refused("two directions to add", files((dir() / "two.gguf").string(), 1.0f, -1, -1, "add"), "take mode=project");
         write(dir() / "skew.gguf", gguf({{"direction.2", {H, 4}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
         refused("directions that lean on each other", files((dir() / "skew.gguf").string(), 0.1f, -1, -1, "project"), "not at right angles");
+        write(dir() / "cube.gguf", gguf({{"direction.2", {H, 2, 2}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
+        refused("a direction of three dims", files((dir() / "cube.gguf").string(), 0.1f, -1, -1, "project"), "3 dims, a direction has 1 or 2");
     }
 
     // ---- 3. refusals

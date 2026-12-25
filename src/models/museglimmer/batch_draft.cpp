@@ -28,7 +28,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const DraftGeometry& dg = w.g;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
-    const bool tree = count == 1 && !m_.cut().split();
+    const bool tree = count == 1;
     // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8); the drafts change, never the output.
@@ -131,7 +131,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                              d.lp_scratch, s, m_.head().rows);
             if (tree) {
-                // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
+                // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
                                    std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);

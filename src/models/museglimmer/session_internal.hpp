@@ -296,10 +296,10 @@ private:
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0,
-                      bool share = false);
-    void split_card_body(int card, int rows, int64_t dma_prefix, SplitGraph* share);
-    void split_main_body(int rows, int64_t dma_prefix, SplitGraph* share);
+    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false,
+                      int64_t dma_prefix = 0, bool share = false);
+    void split_card_body(int card, int rows, bool tree, int64_t dma_prefix, SplitGraph* share);
+    void split_main_body(int rows, bool tree, int64_t dma_prefix, SplitGraph* share);
     // split_heads.cpp
     bool prepare_heads(int64_t pos);
     void capture_heads(SplitGraph& graph, const Attn& a, int layer, int rows, cudaStream_t stream);

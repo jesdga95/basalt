@@ -32,11 +32,13 @@ class EngineSlots:
             raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, received: int | None = None):
+                                born: int | None = None, received: int | None = None, owner=None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background). When supplied, received includes the entire BT window where the consumer stopped."""
         with self.slot_cv:
+            if owner is not None and self._run is not owner:
+                return None
             if getattr(self, "starting", False) or (born is not None and self.gen != born) or slot >= len(self.slot_q):
                 return None
             slots = self.slot_q
@@ -175,8 +177,14 @@ class EngineSlots:
         """Keep the reused-prefix count of the request's first engine run: later runs of the same request (solo, then
         a slot; a read that gave way) find its own prompt and tokens in the slot, which is not an earlier cache."""
         last = self.last
-        if not first and isinstance(last, dict) and last is not last0 and last.get("reused") is not None:
-            first.append(last["reused"])
+        if not isinstance(last, dict) or last is last0 or last.get("reused") is None:
+            return
+        if not first:
+            first.extend((last["reused"], last["reused"]))
+        # A resumed read can start at an earlier checkpoint. Count each prompt position once for cancellation,
+        # while net_read still counts every token processed for the read rate.
+        if last.get("prompt_read") is not None:
+            first[1] = max(first[1], last["reused"] + last["prompt_read"])
 
     def _carry_run(self, carry: list[int], first: list, last0, final: bool):
         """After an engine run: carry the draft counts and, at the request's last run, report the first run's reuse
@@ -185,7 +193,10 @@ class EngineSlots:
         last = self.last
         if final and isinstance(last, dict) and last is not last0:
             if first:
-                last["reused"] = first[0]
+                cached, reached = first
+                last["reused"] = cached
+                if last.get("finish") == "cancel" and last.get("prompt_read") is not None:
+                    last["prompt_read"] = reached - cached
             if self.read_ms > 0:
                 # the read count of the whole request belongs beside the read time of all its runs, else a later run
                 # that re-reads almost nothing reports a stamp-sized prompt_ms for the whole prompt

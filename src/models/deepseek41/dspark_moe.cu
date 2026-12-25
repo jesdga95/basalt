@@ -3,6 +3,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cuda_fp16.h>
@@ -33,13 +34,17 @@ struct MoeGroupWs {
     int32_t dead_pair[kMaxGroupPairs];
 };
 
-constexpr uint32_t kPos0 = 0x03020100u, kPos1 = 0x0c080604u;
-constexpr uint32_t kNeg0 = 0xfdfeff00u, kNeg1 = 0xf4f8fafcu;
+// E2M1 values doubled to signed bytes via register prmt.b32, matching e2m1x4 bit-for-bit.
+__device__ __forceinline__ uint32_t mx4_four(uint32_t x) {
+    uint32_t a, b;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(b) : "r"(0x7d7e7f7fu), "r"(0x74787a7cu), "r"(x ^ 0x8888u));
+    return a + b - 0x7f7f7f7fu;
+}
 
-__device__ __forceinline__ int e2m1x4(uint32_t q) {
-    const uint32_t pos = __byte_perm(kPos0, kPos1, q);
-    const uint32_t neg = __byte_perm(kNeg0, kNeg1, q);
-    return (int) __byte_perm(pos, neg, 0x3210 | ((q & 0x8888u) >> 1));
+__device__ __forceinline__ int2 mx4_signed_pair(uint32_t word) {
+    const uint32_t a = mx4_four(word), b = mx4_four(word >> 16);
+    return make_int2((int) __byte_perm(a, b, 0x6420), (int) __byte_perm(a, b, 0x7531));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -68,9 +73,11 @@ void check_cuda(const char* what) {
 }
 
 // Single-warp expert grouping for pairs <= 32 via hardware match_any.
-__global__ void __launch_bounds__(32) k_moe_group_warp(const int32_t* __restrict__ ids, int pairs, int k,
-                                                       const int32_t* __restrict__ live, int live_stride,
+__global__ void __launch_bounds__(32) k_moe_group_warp(const int32_t* ids, int pairs, int k,
+                                                       const int32_t* live, int live_stride,
                                                        MoeGroupWs* __restrict__ ws) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ int32_t s_start[33];
     const int p = (int) threadIdx.x;
     const uint32_t active_mask = pairs == 32 ? 0xffffffffu : ((1u << pairs) - 1u);
@@ -133,9 +140,11 @@ __global__ void __launch_bounds__(32) k_moe_group_warp(const int32_t* __restrict
 }
 
 // Single-block expert grouping for pairs <= kMaxGroupPairs via bitonic sort in shared memory.
-__global__ void __launch_bounds__(256) k_moe_group_block(const int32_t* __restrict__ ids, int pairs, int k,
-                                                         const int32_t* __restrict__ live, int live_stride,
+__global__ void __launch_bounds__(256) k_moe_group_block(const int32_t* ids, int pairs, int k,
+                                                         const int32_t* live, int live_stride,
                                                          MoeGroupWs* __restrict__ ws) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ uint64_t keys[kMaxGroupPairs];
     __shared__ int32_t s_n_live, s_n_dead;
     const int tid = (int) threadIdx.x;
@@ -219,10 +228,9 @@ __device__ __forceinline__ void unpack_mxfp4_block_smem(const uint8_t* __restric
     };
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int a = e2m1x4(ns[k]);
-        const int b = e2m1x4(ns[k] >> 16);
-        w_lo[k] = (int) __byte_perm(a, b, 0x6420);
-        w_hi[k] = (int) __byte_perm(a, b, 0x7531);
+        const int2 p = mx4_signed_pair(ns[k]);
+        w_lo[k] = p.x;
+        w_hi[k] = p.y;
     }
 }
 
@@ -310,9 +318,10 @@ __device__ __forceinline__ void gu_paired_chunk(const uint8_t* __restrict__ gw_r
 // streaming 32-block (544-byte) slices via double-buffered 16-byte cp.async.ca and quantizing up to 5 tokens in parallel.
 __global__ void __launch_bounds__(512, 2) k_gate_up_cpasync(const uint8_t* __restrict__ gw,
                                                             const uint8_t* __restrict__ uw, int n_in, int n_ff,
-                                                            const Q81* __restrict__ x,
-                                                            const MoeGroupWs* __restrict__ ws, float clamp,
+                                                            const Q81* x, const MoeGroupWs* ws, float clamp,
                                                             kernels::Q81Fm* __restrict__ h_q8) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     constexpr int kWarps = 16;
     __shared__ alignas(16) uint8_t sw[kWarps * 2 * 1088];
     __shared__ float h_smem[5][32];
@@ -419,22 +428,26 @@ __device__ __forceinline__ void down_pair_dot(const uint8_t* __restrict__ sw_w, 
     }
 }
 
-// Grid (n_out / 16, max_pairs): 8 warps x 2 contiguous rows (2,448 B = 153 x 16 B) streamed via cp.async.ca.
+// Grid (n_out / 16, max_pairs): 16 contiguous rows streamed via cooperative 256-thread cp.async.ca; weights are
+// preloaded ahead of pdl_wait() (ws was written before k_gate_up_cpasync released its dependents).
 // Inactive pairs (when has_live is true) are zeroed in the trailing y-slots [n_groups, n_groups + n_dead).
 template <int NFF_BLKS>
-__global__ void __launch_bounds__(256, 4) k_down_cpasync(const uint8_t* __restrict__ dw, int n_out,
-                                                         const Q81* __restrict__ h,
-                                                         const MoeGroupWs* __restrict__ ws, bool has_live,
+__global__ void __launch_bounds__(256, 4) k_down_cpasync(const uint8_t* __restrict__ dw, int n_out, const Q81* h,
+                                                         const MoeGroupWs* ws, bool has_live,
                                                          float* __restrict__ d) {
     constexpr int kRowB = NFF_BLKS * kMxfp4BlockBytes;
     constexpr int kPairB = 2 * kRowB;
-    constexpr int kPairU4 = kPairB / 16;
+    constexpr int kBlkU4 = (16 * kRowB) / 16;
     __shared__ alignas(16) uint8_t sw[8 * kPairB];
     const int ng = ws->n_groups;
     const int by = (int) blockIdx.y;
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    const int r0 = (int) blockIdx.x * 16 + warp * 2;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int blk_r0 = (int) blockIdx.x * 16;
+    const int r0 = blk_r0 + warp * 2;
     if (by >= ng) {
+        kernels::pdl_wait();
+        kernels::pdl_launch_dependents();
         if (has_live && by < ng + ws->n_dead) {
             const int dp = ws->dead_pair[by - ng];
             if (lane < 2) d[(size_t) dp * n_out + r0 + lane] = 0.f;
@@ -442,23 +455,25 @@ __global__ void __launch_bounds__(256, 4) k_down_cpasync(const uint8_t* __restri
         return;
     }
     const int e = ws->grp_exp[by];
-    const uint8_t* src = dw + ((size_t) e * n_out + r0) * kRowB;
-    uint8_t* sw_w = sw + warp * kPairB;
-    constexpr int kFull = kPairU4 / 32, kRem = kPairU4 % 32;
+    const uint8_t* blk_src = dw + ((size_t) e * n_out + blk_r0) * kRowB;
+    constexpr int kFull = kBlkU4 / 256, kRem = kBlkU4 % 256;
 #pragma unroll
     for (int i = 0; i < kFull; ++i) {
-        const int u = i * 32 + lane;
-        cp_async_ca_16(sw_w + u * 16, src + u * 16);
+        const int u = i * 256 + tid;
+        cp_async_ca_16(sw + u * 16, blk_src + u * 16);
     }
     if constexpr (kRem > 0) {
-        if (lane < kRem) {
-            const int u = kFull * 32 + lane;
-            cp_async_ca_16(sw_w + u * 16, src + u * 16);
+        if (tid < kRem) {
+            const int u = kFull * 256 + tid;
+            cp_async_ca_16(sw + u * 16, blk_src + u * 16);
         }
     }
     cp_async_commit();
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     cp_async_wait<0>();
-    __syncwarp();
+    __syncthreads();
+    uint8_t* sw_w = sw + warp * kPairB;
 
     const int e0 = ws->grp_start[by], e1 = ws->grp_start[by + 1];
     for (int ei = e0; ei < e1; ei += 5) {
@@ -494,9 +509,11 @@ void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* li
         throw std::invalid_argument("dspark_moe_group: pairs out of range");
     auto* ws = static_cast<MoeGroupWs*>(workspace);
     if (pairs <= 32) {
-        k_moe_group_warp<<<1, 32, 0, (cudaStream_t) stream>>>(ids, pairs, k, live_rows, live_stride, ws);
+        kernels::launch_pdl(k_moe_group_warp, dim3(1), dim3(32), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
+                            live_stride, ws);
     } else {
-        k_moe_group_block<<<1, 256, 0, (cudaStream_t) stream>>>(ids, pairs, k, live_rows, live_stride, ws);
+        kernels::launch_pdl(k_moe_group_block, dim3(1), dim3(256), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
+                            live_stride, ws);
     }
     check_cuda("dspark_moe_group");
 }
@@ -509,10 +526,10 @@ void dspark_moe_gate_up_grouped(const void* gate_w, const void* up_w, int n_in, 
         throw std::invalid_argument("dspark_moe_gate_up_grouped: shape or alignment");
     }
     const dim3 grid((unsigned) (n_ff / 32), (unsigned) max_pairs);
-    k_gate_up_cpasync<<<grid, 512, 0, (cudaStream_t) stream>>>(
-        static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), n_in, n_ff,
-        static_cast<const Q81*>(x_q8_1), static_cast<const MoeGroupWs*>(group_ws), clamp,
-        static_cast<kernels::Q81Fm*>(h_q8_1));
+    kernels::launch_pdl(k_gate_up_cpasync, grid, dim3(512), 0, (cudaStream_t) stream,
+                        static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), n_in, n_ff,
+                        static_cast<const Q81*>(x_q8_1), static_cast<const MoeGroupWs*>(group_ws), clamp,
+                        static_cast<kernels::Q81Fm*>(h_q8_1));
     check_cuda("dspark_moe_gate_up_grouped");
 }
 
@@ -523,9 +540,9 @@ void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void
         throw std::invalid_argument("dspark_moe_down_grouped: shape or alignment");
     }
     const dim3 grid((unsigned) (n_out / 16), (unsigned) max_pairs);
-    k_down_cpasync<kDownBlks2304><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        static_cast<const uint8_t*>(down_w), n_out, static_cast<const Q81*>(h_q8_1),
-        static_cast<const MoeGroupWs*>(group_ws), has_live, d);
+    kernels::launch_pdl(k_down_cpasync<kDownBlks2304>, grid, dim3(256), 0, (cudaStream_t) stream,
+                        static_cast<const uint8_t*>(down_w), n_out, static_cast<const Q81*>(h_q8_1),
+                        static_cast<const MoeGroupWs*>(group_ws), has_live, d);
     check_cuda("dspark_moe_down_grouped");
 }
 
