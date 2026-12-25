@@ -38,7 +38,10 @@ The converter recognizes a `Hy4.1-flash` prefix in the BF16 GGUF name or filenam
 pass `--name "Hy4.1-flash Q6_K"`. Omit `--dfly` for a target-only pack. For text only, skip the projector
 export and replace `--mmproj mmproj-Hy4.1-flash.gguf` with `--no-vision`. For the smaller NVFP4 variant,
 add `--nvfp4` and change both output and verification filenames. The separate `--dense-q6k` option
-changes dense projections on the NVFP4 path. Rebuild from BF16 to change expert precision.
+changes dense projections on the NVFP4 path. To store some or all layers' experts as Q5_K, add
+`--experts-q5k LAYERS` (`1-41` for all) and change the output filename. `1-16,34-41` keeps Q6_K on layers 17–33: on an
+RTX 5090 with an 8 GB RTX 5060 Ti it decoded [about 13 to 17% faster](hy41-flash-benchmarks.md#q5_k-experts) than Q6_K
+with [top-1 agreement within noise](../precision/hy41-flash.md#against-the-bf16-reference) and slightly higher KLD. Rebuild from BF16 to change expert precision.
 
 ## Attaching DFly2.1 to an existing INT4 pack
 

@@ -68,6 +68,7 @@ of work. Each routed expert has three 1,536 × 1,536 matrices.
 | Expert format | Bytes per expert | All 41 × 512 experts |
 | --- | ---: | ---: |
 | Hy4.1-flash Q6_K | 5,806,080 | 113.5 GiB |
+| Hy4.1-flash Q5_K (`--experts-q5k 1-41`) | 4,866,048 | 95.1 GiB |
 | Hy4-flash NVFP4 | 3,981,328 | 77.8 GiB |
 
 Q6_K uses 210 bytes per 256 weights. NVFP4 uses 36 per 64 plus 16 bytes of scales per expert.
@@ -80,6 +81,24 @@ engine log. With promotions enabled, compare the `TIER final` shares for the mai
 bus copies and CPU. The CPU pool's GB/s measures its own expert batches. Check the generated
 tokens per second too, since the CPU and GPUs work concurrently. The [original Hy4-flash speed
 figures](hy4-flash.md#speed) use a warmed server, so use the same benchmark and warm-up for both packs.
+
+### Q5_K experts
+
+Smaller experts leave more of them in GPU memory and cost less RAM bandwidth per miss. These runs at `b39626760` used an
+RTX 5090 (475 W), an 8 GB RTX 5060 Ti (180 W, PCIe 4.0 x4) and a Core Ultra 9 285K. The command is the two-fixture
+one below (`-t conv,prose --spec 8 --seed 1`, FP16 KV, 15 workers, 768 MiB reserved on each GPU) with automatic cache sizes
+and promotions enabled. Window time covers both fixtures.
+
+| Routed experts | Expert slots | Conversation tok/s (runs 1, 2) | Prose tok/s (runs 1, 2) | ms/window |
+| --- | ---: | ---: | ---: | ---: |
+| 41 Q6_K | 4,592 | 48.7, 50.2 | 56.3, 56.7 | 31.9, 31.6 |
+| 17 Q6_K (17–33), 24 Q5_K | 5,084 | 58.5, 57.1 | 63.7, 63.7 | 27.8, 27.1 |
+| 41 Q5_K | 5,494 | 62.8, 63.8 | 70.0, 71.2 | 25.0, 25.0 |
+
+Q6_K and Q5_K ran as Q6_K, Q5_K, Q5_K, Q6_K. The mix ran later between two Q5_K runs. The first of those began as the
+185 GB pack finished writing and gave 55.3 and 62.5 tok/s; the second gave 63.0 and 71.7. With Q5_K, INT8 KV averaged
+63.2 and 70.5 tok/s against 64.5 and 70.2 for FP16 (two runs each, FP16 first and last). Quality is on the
+[precision page](../precision/hy41-flash.md#against-the-bf16-reference).
 
 ### Q6_K CPU scheduling with DFly2.1
 

@@ -24,6 +24,8 @@ drafter was loaded. Scoring used one teacher-forced token per step across 100 ch
 | Routed experts | Engine | Loaded weights | Top-1 | Mean KLD | Median | p99 | PPL |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **41 Q6_K** | `f1b3a4c4e` | 122.1 GiB | **89.39%** | **0.14432** | 0.01294 | 2.7655 | 32.4719 |
+| 17 Q6_K (17–33), 24 Q5_K | `b39626760` | 111.3 GiB | 89.32% | 0.15431 | 0.01399 | 2.9473 | 32.4142 |
+| 41 Q5_K | `b39626760` | 103.7 GiB | 88.55% | 0.16255 | 0.01567 | 2.9064 | 32.3068 |
 | 33 Q6_K, 8 NVFP4 | `f1b3a4c4e` | 115.1 GiB | 88.86% | 0.17103 | 0.01499 | 3.3309 | 32.4654 |
 | 25 Q6_K, 16 NVFP4 | `f1b3a4c4e` | 108.2 GiB | 88.17% | 0.17364 | 0.01766 | 3.2073 | 32.4336 |
 | 41 NVFP4 | `3f3ba3da0` | 86.4 GiB | 85.97% | 0.22734 | 0.02861 | 3.8803 | 32.6976 |
@@ -32,6 +34,20 @@ The standard matched 22,795 BF16 picks. Using NVFP4 on layers 9–16 saved 7 GiB
 The 25-layer experiment used Q6_K on layers 1–8 and 17–33.
 The standard kept 3,608 GPU copies on the 5090 and 697 experts on the peer, compared with 5,289
 and 1,107 for NVFP4. The conversion changed only routed expert precision.
+
+Q6_K on layers 17–33 with Q5_K elsewhere (`--experts-q5k 1-16,34-41`) stayed within noise of the standard on top-1 but
+not on mean KLD. Its [speed](../models/hy41-flash-benchmarks.md#q5_k-experts) lies between the two. Each line subtracts the
+second pack, with one paired standard error from 2,000 bootstrap samples of whole chunks (seed 0). The Q6_K scores come
+from the older engine in the table.
+
+| Comparison | Top-1 change (percentage points) | Mean KLD change |
+| --- | ---: | ---: |
+| Mix minus Q6_K | −0.07 ± 0.18 | +0.00999 ± 0.00437 |
+| Q5_K minus Q6_K | −0.84 ± 0.19 | +0.01823 ± 0.00426 |
+| Mix minus Q5_K | +0.76 ± 0.21 | −0.00824 ± 0.00354 |
+
+The layer range came from the NVFP4 mixes above and is the only Q6_K and Q5_K split tested.
+
 The reference PPL from the saved rows is 31.7396. The original BF16 run reported 32.7118 before
 the dump clipped logits more than 16 below each row maximum and encoded them as 16-bit integers.
 
@@ -84,6 +100,13 @@ Each difference below subtracts FP16. The uncertainty is one paired standard err
 | INT8 | −0.33 ± 0.26 | +0.01818 ± 0.00809 | +0.00042 ± 0.00824 |
 | FP8 | −0.72 ± 0.27 | +0.02536 ± 0.00874 | +0.00040 ± 0.00804 |
 | NVFP4 | −2.08 ± 0.24 | +0.06013 ± 0.00819 | −0.03159 ± 0.00946 |
+
+INT8 on the packs with Q5_K experts, at `b39626760` with automatic placement, against the same pack with FP16:
+
+| Routed experts | INT8 top-1 | INT8 mean KLD | Top-1 change | Mean KLD change |
+| --- | ---: | ---: | ---: | ---: |
+| 17 Q6_K (17–33), 24 Q5_K | 88.79% | 0.16814 | −0.53 ± 0.24 | +0.01383 ± 0.00692 |
+| 41 Q5_K | 88.11% | 0.17295 | −0.44 ± 0.22 | +0.01040 ± 0.00751 |
 
 NVFP4 saved 736 bytes per sparse row but lost 530 top-1 matches. Its lower PPL reflects
 the likelihood of the recorded next tokens. On the 2,835 predictions where FP16 gave the
