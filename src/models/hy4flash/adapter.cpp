@@ -93,9 +93,17 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Hy4Model>(); }
 
+    std::string profile_key_override(const core::Json& meta, const std::string& base_key) const override {
+        if (base_key != "hy4flash-42x512") return base_key;
+        const core::Json* hc = meta.get("hf_config");
+        const core::Json* rank = hc ? hc->get("dfly_logit_correction_rank") : nullptr;
+        if (rank && rank->type == core::Json::Type::Int && !rank->neg && rank->u64() == 128) return "hy41flash-42x512";
+        return base_key;
+    }
+
     // the routing order of the experts: decode routing over prose, code, conversation, structured output and agent turns
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "hy4flash-42x512") return {};
+        if (key != "hy4flash-42x512" && key != "hy41flash-42x512") return {};
         return {key + ".prof"};
     }
 
