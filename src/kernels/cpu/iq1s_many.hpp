@@ -21,7 +21,10 @@ constexpr int kPack = 256 + 64;             // a packed block: 256 bytes, then s
 constexpr int kTokens = 12;                 // tokens a pass
 constexpr int kStrip = 96;                  // matrix rows unpacked at a time
 constexpr int kPanel = 10;                  // blocks of a row at a time
-constexpr size_t kIq1sBytes = 50;           // a block in the pack: fp16 d, 32 index bytes, eight uint16
+/// The formats: IQ1_S as above. IQ1_M: the shift s has a sign for every eight weights and ls one value for sixteen, so 8 w = ls (8 g + s) = 2 ls (4 (g + 1) + [s > 0]) - 9 ls: the bytes are ls times 0, 1, 4, 5, 8 or 9. IQ2_XXS: w = dw / 8 ls (+-8, 25 or 43): the bytes
+/// are 43 +- g, their sums of 32 weights take ls (1..31) as a product of integers.
+enum class Form { iq1s, iq1m, iq2xxs };
+constexpr size_t block_bytes(Form f) { return f == Form::iq1s ? 50 : f == Form::iq1m ? 56 : 66; }   // a block of 256 weights in the pack
 
 /// Bytes of a token's packed row of n values (a multiple of 256): its blocks, then a scale a block.
 inline size_t row_bytes(int64_t n) { return (size_t) (n / kBlock) * kPack + (((size_t) (n / kBlock) * 4 + 63) & ~(size_t) 63); }
@@ -58,7 +61,7 @@ inline void pack_row(const float* x, int64_t n, uint8_t* dst) {
 /// `nb` blocks of an IQ1_S row as packed blocks, their scales (dw / 8) into dw. `grid`: ggml's iq1s_grid.
 inline void unpack_row(const uint8_t* w, int nb, const uint64_t* grid, uint8_t* a, float* dw) {
     const __m128i one = _mm_set1_epi16(1);
-    for (int b = 0; b < nb; ++b, w += kIq1sBytes, a += kPack) {
+    for (int b = 0; b < nb; ++b, w += block_bytes(Form::iq1s), a += kPack) {
         uint16_t half;
         std::memcpy(&half, w, 2);
         dw[b] = 0.125f * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(half)));
@@ -85,8 +88,68 @@ inline void unpack_row(const uint8_t* w, int nb, const uint64_t* grid, uint8_t* 
     }
 }
 
+inline void unpack_iq1m(const uint8_t* w, int nb, const uint64_t* grid, uint8_t* a, float* dw) {
+    static const auto times = [] {   // ls * i for ls = 1, 3 .. 15
+        struct T { alignas(16) uint8_t v[8][16]; } t{};
+        for (int l = 0; l < 8; ++l)
+            for (int i = 0; i < 10; ++i) t.v[l][i] = (uint8_t) ((2 * l + 1) * i);
+        return t;
+    }();
+    for (int b = 0; b < nb; ++b, w += 56, a += kPack) {
+        uint16_t sc[4];
+        std::memcpy(sc, w + 48, 8);
+        const uint16_t half = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+        dw[b] = 0.125f * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(half)));
+        _mm512_store_si512((void*) (a + kBlock), _mm512_setzero_si512());
+        int16_t* const co = (int16_t*) (a + kBlock);
+        for (int j = 0; j < 4; ++j) {
+            uint32_t q0, q1, qh;
+            std::memcpy(&q0, w + 8 * j, 4), std::memcpy(&q1, w + 4 + 8 * j, 4), std::memcpy(&qh, w + 32 + 4 * j, 4);
+            const uint64_t i0 = _pdep_u64(q0, 0x00ff00ff00ff00ffULL) | _pdep_u64(qh & 0x7777u, 0x0f000f000f000f00ULL);
+            const uint64_t i1 = _pdep_u64(q1, 0x00ff00ff00ff00ffULL) | _pdep_u64((qh >> 16) & 0x7777u, 0x0f000f000f000f00ULL);
+            const __m256i lo = _mm256_set_epi64x((long long) grid[i0 >> 48], (long long) grid[(i0 >> 32) & 0xffff], (long long) grid[(i0 >> 16) & 0xffff], (long long) grid[i0 & 0xffff]);
+            const __m256i hi = _mm256_set_epi64x((long long) grid[i1 >> 48], (long long) grid[(i1 >> 32) & 0xffff], (long long) grid[(i1 >> 16) & 0xffff], (long long) grid[i1 & 0xffff]);
+            const __m512i g1 = _mm512_add_epi8(_mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1), _mm512_set1_epi8(1));
+            const __mmask64 up = _cvtu64_mask64(~(_pdep_u64(_pext_u32(qh, 0x88888888u), 0x0101010101010101ULL) * 0xff));   // s > 0
+            const __m512i four = _mm512_slli_epi16(g1, 2), at = _mm512_mask_add_epi8(four, up, four, _mm512_set1_epi8(1));
+            const int l[4] = {sc[j] & 7, (sc[j] >> 3) & 7, (sc[j] >> 6) & 7, (sc[j] >> 9) & 7};
+            __m512i t = _mm512_castsi128_si512(_mm_load_si128((const __m128i*) times.v[l[0]]));
+            t = _mm512_inserti32x4(t, _mm_load_si128((const __m128i*) times.v[l[1]]), 1), t = _mm512_inserti32x4(t, _mm_load_si128((const __m128i*) times.v[l[2]]), 2), t = _mm512_inserti32x4(t, _mm_load_si128((const __m128i*) times.v[l[3]]), 3);
+            _mm512_store_si512((void*) (a + 64 * j), _mm512_shuffle_epi8(t, at));
+            for (int q = 0; q < 4; ++q) co[4 * j + q] = (int16_t) (-9 * (2 * l[q] + 1));
+        }
+    }
+}
+
+inline void unpack_iq2xxs(const uint8_t* w, int nb, const uint64_t* grid, uint8_t* a, float* dw) {
+    const __m512i mid = _mm512_set1_epi8(43);
+    for (int b = 0; b < nb; ++b, w += 66, a += kPack) {
+        uint16_t half;
+        std::memcpy(&half, w, 2);
+        dw[b] = 0.125f * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(half)));
+        int16_t* const co = (int16_t*) (a + kBlock);
+        uint8_t* const ls = a + kBlock + 32;   // where a token's blocks hold zeros: the products of the sums do not see it
+        for (int j = 0; j < 4; ++j) {
+            uint32_t q[4];
+            std::memcpy(q, w + 2 + 16 * j, 16);
+            const __m512i g = _mm512_set_epi64((long long) grid[q[2] >> 24], (long long) grid[(q[2] >> 16) & 255], (long long) grid[(q[2] >> 8) & 255], (long long) grid[q[2] & 255], (long long) grid[q[0] >> 24], (long long) grid[(q[0] >> 16) & 255],
+                                               (long long) grid[(q[0] >> 8) & 255], (long long) grid[q[0] & 255]);
+            // seven bits of signs for eight weights, the eighth makes their number even
+            const uint64_t s7 = _pdep_u64((uint64_t) (q[1] & 0x0fffffffu) | ((uint64_t) (q[3] & 0x0fffffffu) << 28), 0x7f7f7f7f7f7f7f7fULL);
+            uint64_t p = s7 ^ (s7 >> 4);
+            p ^= p >> 2, p ^= p >> 1;
+            const __mmask64 neg = _cvtu64_mask64(s7 | ((p & 0x0101010101010101ULL) << 7));
+            _mm512_store_si512((void*) (a + 64 * j), _mm512_mask_sub_epi8(_mm512_add_epi8(mid, g), neg, mid, g));
+            const int sa = 2 * (int) (q[1] >> 28) + 1, sb = 2 * (int) (q[3] >> 28) + 1;
+            ls[2 * j] = (uint8_t) sa, ls[2 * j + 1] = (uint8_t) sb;
+            co[4 * j] = co[4 * j + 1] = (int16_t) (-43 * sa), co[4 * j + 2] = co[4 * j + 3] = (int16_t) (-43 * sb);
+        }
+        std::memset(ls + 8, 0, 24);
+    }
+}
+
 /// res[t] += a row's nb blocks times NT tokens': `y` holds the tokens' blocks as pack_group lays them, `d` their scales, sixteen floats a block.
-template <int NT>
+template <Form FO, int NT>
 inline void dot(const uint8_t* __restrict a, const float* __restrict dw, int nb, const uint8_t* __restrict y, const float* __restrict d, float* __restrict res) {
     __m512 f[NT];
     for (int t = 0; t < NT; ++t) f[t] = _mm512_setzero_ps();
@@ -95,12 +158,19 @@ inline void dot(const uint8_t* __restrict a, const float* __restrict dw, int nb,
         for (int t = 0; t < NT; ++t) s[t] = _mm512_setzero_si512();
         for (int j = 0; j < 4; ++j) {
             const __m512i w = _mm512_load_si512((const void*) (a + 64 * j));
-            for (int t = 0; t < NT; ++t) s[t] = _mm512_dpbusd_epi32(s[t], w, _mm512_load_si512((const void*) (y + 64 * (size_t) (j * NT + t))));
+            if constexpr (FO == Form::iq2xxs) {
+                const __m512i ls = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(a[kBlock + 32 + 2 * j])), _mm256_set1_epi32(a[kBlock + 33 + 2 * j]), 1);
+                for (int t = 0; t < NT; ++t)
+                    s[t] = _mm512_add_epi32(s[t], _mm512_mullo_epi32(ls, _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, _mm512_load_si512((const void*) (y + 64 * (size_t) (j * NT + t))))));
+            } else {
+                for (int t = 0; t < NT; ++t) s[t] = _mm512_dpbusd_epi32(s[t], w, _mm512_load_si512((const void*) (y + 64 * (size_t) (j * NT + t))));
+            }
         }
         const __m512i c = _mm512_load_si512((const void*) (a + kBlock));
         alignas(64) float sc[16];
         _mm512_store_ps(sc, _mm512_mul_ps(_mm512_set1_ps(dw[b]), _mm512_load_ps(d)));
         for (int t = 0; t < NT; ++t) {
+            if constexpr (FO == Form::iq1m) s[t] = _mm512_add_epi32(s[t], s[t]);
             s[t] = _mm512_dpwssd_epi32(s[t], c, _mm512_load_si512((const void*) (y + 64 * (size_t) (4 * NT + t))));
             f[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s[t]), _mm512_set1_ps(sc[t]), f[t]);
         }
@@ -108,20 +178,21 @@ inline void dot(const uint8_t* __restrict a, const float* __restrict dw, int nb,
     for (int t = 0; t < NT; ++t) res[t] += _mm512_reduce_add_ps(f[t]);
 }
 
+template <Form FO>
 inline void dots(int nt, const uint8_t* a, const float* dw, int nb, const uint8_t* y, const float* d, float* res) {
     switch (nt) {
-        case 1: dot<1>(a, dw, nb, y, d, res); break;
-        case 2: dot<2>(a, dw, nb, y, d, res); break;
-        case 3: dot<3>(a, dw, nb, y, d, res); break;
-        case 4: dot<4>(a, dw, nb, y, d, res); break;
-        case 5: dot<5>(a, dw, nb, y, d, res); break;
-        case 6: dot<6>(a, dw, nb, y, d, res); break;
-        case 7: dot<7>(a, dw, nb, y, d, res); break;
-        case 8: dot<8>(a, dw, nb, y, d, res); break;
-        case 9: dot<9>(a, dw, nb, y, d, res); break;
-        case 10: dot<10>(a, dw, nb, y, d, res); break;
-        case 11: dot<11>(a, dw, nb, y, d, res); break;
-        default: dot<12>(a, dw, nb, y, d, res); break;
+        case 1: dot<FO, 1>(a, dw, nb, y, d, res); break;
+        case 2: dot<FO, 2>(a, dw, nb, y, d, res); break;
+        case 3: dot<FO, 3>(a, dw, nb, y, d, res); break;
+        case 4: dot<FO, 4>(a, dw, nb, y, d, res); break;
+        case 5: dot<FO, 5>(a, dw, nb, y, d, res); break;
+        case 6: dot<FO, 6>(a, dw, nb, y, d, res); break;
+        case 7: dot<FO, 7>(a, dw, nb, y, d, res); break;
+        case 8: dot<FO, 8>(a, dw, nb, y, d, res); break;
+        case 9: dot<FO, 9>(a, dw, nb, y, d, res); break;
+        case 10: dot<FO, 10>(a, dw, nb, y, d, res); break;
+        case 11: dot<FO, 11>(a, dw, nb, y, d, res); break;
+        default: dot<FO, 12>(a, dw, nb, y, d, res); break;
     }
 }
 
@@ -162,7 +233,8 @@ struct Ahead {
 };
 
 /// sums[m][r - r0][t] for matrix m < nm (w + m * w_off), rows [r0, r1), r1 - r0 <= kStrip, of n weights, and nt tokens (`y`: their packed rows); a row of sums has `stride` floats, a matrix kStrip rows.
-inline void strip(const uint8_t* w, size_t w_off, int nm, size_t w_row, int64_t n, const uint64_t* grid, const uint8_t* const* y, int nt, int r0, int r1, float* sums, size_t stride, Scratch& k, Ahead next = {}) {
+template <Form FO>
+inline void strip_of(const uint8_t* w, size_t w_off, int nm, size_t w_row, int64_t n, const uint64_t* grid, const uint8_t* const* y, int nt, int r0, int r1, float* sums, size_t stride, Scratch& k, Ahead next) {
     const int nb = (int) (n / kBlock), rows = r1 - r0;
     if (const size_t lines = (next.left[0] + next.left[1] + 63) / 64; lines > 0) {
         const size_t calls = (size_t) nm * (size_t) rows * (size_t) ((nb + kPanel - 1) / kPanel) * (size_t) ((nt + kTokens - 1) / kTokens);
@@ -173,18 +245,31 @@ inline void strip(const uint8_t* w, size_t w_off, int nm, size_t w_row, int64_t 
     for (int p = 0; p < nb; p += kPanel) {
         const int pb = std::min(kPanel, nb - p);
         for (int m = 0; m < nm; ++m)
-            for (int r = 0; r < rows; ++r)
-                unpack_row(w + (size_t) m * w_off + (size_t) (r0 + r) * w_row + (size_t) p * kIq1sBytes, pb, grid, k.a + (size_t) (m * rows + r) * (size_t) pb * kPack, k.dw + (size_t) (m * rows + r) * (size_t) pb);
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* const from = w + (size_t) m * w_off + (size_t) (r0 + r) * w_row + (size_t) p * block_bytes(FO);
+                uint8_t* const to = k.a + (size_t) (m * rows + r) * (size_t) pb * kPack;
+                float* const dw = k.dw + (size_t) (m * rows + r) * (size_t) pb;
+                if constexpr (FO == Form::iq1s) unpack_row(from, pb, grid, to, dw);
+                else if constexpr (FO == Form::iq1m) unpack_iq1m(from, pb, grid, to, dw);
+                else unpack_iq2xxs(from, pb, grid, to, dw);
+            }
         for (int t = 0; t < nt; t += kTokens) {
             const int g = std::min(kTokens, nt - t);
             pack_group(y + t, n, g, p, pb, k);
             for (int m = 0; m < nm; ++m)
                 for (int r = 0; r < rows; ++r) {
-                    dots(g, k.a + (size_t) (m * rows + r) * (size_t) pb * kPack, k.dw + (size_t) (m * rows + r) * (size_t) pb, pb, k.y, k.d, sums + (size_t) (m * kStrip + r) * stride + t);
+                    dots<FO>(g, k.a + (size_t) (m * rows + r) * (size_t) pb * kPack, k.dw + (size_t) (m * rows + r) * (size_t) pb, pb, k.y, k.d, sums + (size_t) (m * kStrip + r) * stride + t);
                     next.pull();
                 }
         }
     }
+}
+
+/// strip_of for a format that is known at run time; `grid`: the format's (iq1s_grid for both IQ1, iq2xxs_grid).
+inline void strip(Form f, const uint8_t* w, size_t w_off, int nm, size_t w_row, int64_t n, const uint64_t* grid, const uint8_t* const* y, int nt, int r0, int r1, float* sums, size_t stride, Scratch& k, Ahead next = {}) {
+    if (f == Form::iq1s) strip_of<Form::iq1s>(w, w_off, nm, w_row, n, grid, y, nt, r0, r1, sums, stride, k, next);
+    else if (f == Form::iq1m) strip_of<Form::iq1m>(w, w_off, nm, w_row, n, grid, y, nt, r0, r1, sums, stride, k, next);
+    else strip_of<Form::iq2xxs>(w, w_off, nm, w_row, n, grid, y, nt, r0, r1, sums, stride, k, next);
 }
 
 /// exp for the gate: |error| below 2 in the last place over what fp32 holds (the polynomial of degree 6 on +-ln2 / 2)

@@ -570,6 +570,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     std::vector<uint8_t> passed((size_t) g_.n_expert, 0);   // the experts of the groups so far
     next_need(il, used);
+    pc.lap(pc.plan, lap);
     const bool rolling = next_reads_ != nullptr;
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;

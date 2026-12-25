@@ -117,7 +117,7 @@ inline constexpr uint64_t kPostPlanHostBytes = 2ull << 30;
 
 /// The reserve a RAM tier is sized against: the free RAM the user asked for (`reserve`, the guard's line) and the
 /// allowance for what the engine takes after the sizing.  0 (the guard off) leaves nothing, as asked.
-/// lab: LAB_POST_PLAN=MiB: that allowance, when it is known (DeepSeek on two cards took less than 0.5 GiB of it over whole runs)
+/// lab: LAB_POST_PLAN=MiB: that allowance, when it is known (a mixture-of-experts model on two cards took less than 0.5 GiB of it over whole runs)
 inline uint64_t post_plan_bytes() {
     static const uint64_t b = [] { const char* v = std::getenv("LAB_POST_PLAN"); return v != nullptr ? (uint64_t) std::atoll(v) << 20 : kPostPlanHostBytes; }();
     return b;

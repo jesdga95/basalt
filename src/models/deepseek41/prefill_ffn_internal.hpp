@@ -136,6 +136,7 @@ private:
         std::vector<float> many_w;                          // their weights, [T][k], where the rows come back summed by token
         size_t many_rows = 0;                               // the rows that come back
         bool many_sum = false, many_ok = true;
+        double many_in = 0.0, many_run = 0.0;               // ms: the inputs' way to the host, the computing
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main

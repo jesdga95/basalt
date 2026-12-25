@@ -231,7 +231,7 @@ inline int sms() {
     return n;
 }
 
-// The shapes DeepSeek-V4.1's matrices have, each as it measured best on a card of 36 processors: warps a block, steps deep, blocks a processor.
+// The shapes of a large mixture-of-experts model's matrices, each as it measured best on a card of 36 processors: warps a block, steps deep, blocks a processor.
 template<typename Fn>
 bool each_shape(const Fn& fn) {   // fn<F, NB, NW, D>(blocks a processor); true: taken
     return fn.template operator()<Q4KTraits, 32, 8, 2>(1) || fn.template operator()<Q4KTraits, 5, 5, 2>(2) || fn.template operator()<Q5KTraits, 20, 5, 2>(1) ||

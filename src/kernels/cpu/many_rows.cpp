@@ -18,7 +18,12 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-constexpr int kIq1s = 19;
+/// The format of a ggml type, and whether there is one.
+bool form_of(int type, many::Form& f) {
+    f = type == 29 ? many::Form::iq1m : type == 16 ? many::Form::iq2xxs : many::Form::iq1s;
+    return type == 19 || type == 29 || type == 16;
+}
+const uint64_t* grid_of(many::Form f) { return f == many::Form::iq2xxs ? iq2xxs_grid : iq1s_grid; }
 
 /// 64-byte aligned room that only grows.
 template <class T>
@@ -67,12 +72,15 @@ ManyRows::~ManyRows() = default;
 
 bool ManyRows::fits(const NativeFmt& f) {
     static const bool cpu = cpu_avx512_ok();
-    return cpu && f.gu_type == kIq1s && f.d_type == kIq1s && (f.up_type < 0 || f.up_type == kIq1s) && f.tail == 0 && f.gate_softcap <= 0.f && f.up_softcap <= 0.f && !f.gelu && f.relu2_cap <= 0.f && !f.down_sectors &&
-           f.n_embd % many::kBlock == 0 && f.n_ff % many::kBlock == 0 && f.gu_row == (size_t) (f.n_embd / many::kBlock) * many::kIq1sBytes && f.d_row == (size_t) (f.n_ff / many::kBlock) * many::kIq1sBytes;
+    many::Form g, d;
+    return cpu && form_of(f.gu_type, g) && form_of(f.d_type, d) && (f.up_type < 0 || f.up_type == f.gu_type) && f.tail == 0 && f.gate_softcap <= 0.f && f.up_softcap <= 0.f && !f.gelu && f.relu2_cap <= 0.f && !f.down_sectors &&
+           f.n_embd % many::kBlock == 0 && f.n_ff % many::kBlock == 0 && f.gu_row == (size_t) (f.n_embd / many::kBlock) * many::block_bytes(g) && f.d_row == (size_t) (f.n_ff / many::kBlock) * many::block_bytes(d);
 }
 
 void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k, const float* x, int T, const float* w, bool sum, float* out, ExpertPool& pool) {
     const int64_t N = f.n_embd, F = f.n_ff;
+    many::Form gu, down;
+    (void) form_of(f.gu_type, gu), (void) form_of(f.d_type, down);
     const size_t xb = many::row_bytes(N), hb = many::row_bytes(F);
     std::vector<int> first;   // each expert's first pair
     int pairs = 0;
@@ -106,7 +114,7 @@ void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k
             for (int i = 0; i < n; ++i) y[(size_t) i] = xq + (size_t) (experts[e].pairs[(size_t) i] / k) * xb, to[(size_t) i] = h + (size_t) (first[e] + i) * (size_t) F;
             many::Ahead next;
             if (e + 1 < e1) next.p[0] = experts[e + 1].blob + at, next.p[1] = next.p[0] + f.up_off, next.left[0] = next.left[1] = bytes;
-            many::strip(experts[e].blob, f.up_off, 2, f.gu_row, N, iq1s_grid, y.data(), n, r0, r1, sums.data(), stride, s, next);
+            many::strip(gu, experts[e].blob, f.up_off, 2, f.gu_row, N, grid_of(gu), y.data(), n, r0, r1, sums.data(), stride, s, next);
             many::glu(sums.data(), sums.data() + many::kStrip * stride, stride, n, r0, r1, f.swiglu_limit, to.data());
         }
     });
@@ -128,7 +136,7 @@ void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k
             for (int i = 0; i < n; ++i) y[(size_t) i] = hq + (size_t) (first[e] + i) * hb;
             many::Ahead next;
             if (e + 1 < experts.size()) next.p[0] = experts[e + 1].blob + f.down_off + (size_t) r0 * f.d_row, next.left[0] = (size_t) (r1 - r0) * f.d_row;
-            many::strip(experts[e].blob + f.down_off, 0, 1, f.d_row, F, iq1s_grid, y.data(), n, r0, r1, sums.data(), stride, s, next);
+            many::strip(down, experts[e].blob + f.down_off, 0, 1, f.d_row, F, grid_of(down), y.data(), n, r0, r1, sums.data(), stride, s, next);
             for (int i = 0; i < n; ++i) {
                 const int32_t p = experts[e].pairs[(size_t) i];
                 float* const o = out + (sum ? (size_t) (p / k) : (size_t) (first[e] + i)) * (size_t) N;

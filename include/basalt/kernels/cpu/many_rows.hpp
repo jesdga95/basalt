@@ -19,7 +19,7 @@ public:
     };
     ManyRows();
     ~ManyRows();
-    /// IQ1_S gate, up and down rows of whole blocks without a tail, on a processor with AVX-512 VNNI.
+    /// IQ1_S, IQ1_M or IQ2_XXS gate, up and down rows of whole blocks without a tail, on a processor with AVX-512 VNNI.
     static bool fits(const NativeFmt& f);
     /// The experts' outputs for the rows `x` [T][n_embd]. `sum`: out [T][n_embd] = each token's outputs times their weights w[pair]; else out holds a row a pair, one expert's after the other's.
     /// `out` may be `x`: every input is packed before the first output is written. The caller's thread works along with the pool's.

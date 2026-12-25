@@ -30,7 +30,8 @@ struct LabLaps {
                           c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.read > 0 ? c.mb / c.read : 0.0, c.ahead, c.ahead_used);
         static const char* const path = std::getenv("LAB_LOG");   // the same numbers in a file: the server keeps an engine's lines to itself
         if (std::FILE* const f = path != nullptr && *path != 0 ? std::fopen(path, "a") : nullptr; f != nullptr) {
-            std::fprintf(f, "%d tokens: %s | routing %.0f, stage %.0f, drive %.0f ms: %ld of %ld experts, %.1f GB; read ahead %ld, used %ld; crossed ahead %ld, used %ld\n", n, text.c_str(), c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.ahead, c.ahead_used, c.up, c.up_used);
+            std::fprintf(f, "%d tokens: %s | routing %.0f, stage %.0f, drive %.0f ms: %ld of %ld experts, %.1f GB; read ahead %ld, used %ld; crossed ahead %ld, used %ld; planning %.0f, the processor %ld experts, %ld rows, inputs %.0f, computing %.0f, waited for %.0f ms\n", n, text.c_str(), c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.ahead, c.ahead_used, c.up,
+                         c.up_used, c.plan, c.cpu_experts, c.cpu_rows, c.cpu_in, c.cpu_run, c.join);
             std::fclose(f);
         }
         c = {};

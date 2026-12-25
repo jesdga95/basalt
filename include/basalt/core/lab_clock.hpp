@@ -54,6 +54,8 @@ struct PromptClock {
     using C = std::chrono::steady_clock;
     double ids = 0, stage = 0, read = 0, mb = 0;   // ms waiting for a layer's routing (its attention, and all before it), for a stage's copies, for the drive
     long blobs = 0, groups = 0, used = 0, layers = 0, ahead = 0, ahead_used = 0, up = 0, up_used = 0;   // up: LAB_EARLY_UP
+    double plan = 0, join = 0, cpu_in = 0, cpu_run = 0;   // the host's planning of a layer; its wait for the processor's share; the share's inputs on their way, its computing
+    long cpu_experts = 0, cpu_rows = 0;
     static PromptClock& get() { static PromptClock c; return c; }
     static void lap(double& to, C::time_point& t) {
         const auto now = C::now();

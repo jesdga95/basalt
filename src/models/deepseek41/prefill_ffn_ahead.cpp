@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn_ahead.cpp - PrefillFfnImpl peer share, expert read-ahead and the prefetch loop.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/core/lab_clock.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/ggml/ggml.h"
 
@@ -339,9 +340,12 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.cpu_thread = std::thread([this, tl, T, K, n, x, &s, &host] {
             core::OnDevice here(device_);
             float* const room = host.many((size_t) T, n);
+            auto t = lab::PromptClock::C::now();
             // the ids came after these rows on the layers' stream: they are whole
             s.many_ok = cudaMemcpyAsync(room, x, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess && cudaStreamSynchronize(ids_st_) == cudaSuccess;
+            lab::PromptClock::lap(s.many_in, t);
             if (s.many_ok) many_.run(tier_->fmt(tl), s.many, K, room, T, s.many_w.data(), s.many_sum, room, *tier_->pool());
+            lab::PromptClock::lap(s.many_run, t);
         });
         return true;
     }
@@ -367,7 +371,13 @@ double PrefillFfnImpl::link_rate() const {
 
 bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err, void* rows_over) {
     if (rows_over == nullptr) rows_over = stream;   // the stream that carries the processor's rows
+    auto& pc = lab::PromptClock::get();
+    auto lap = lab::PromptClock::C::now();
     s.join();
+    pc.lap(pc.join, lap);
+    pc.cpu_in += s.many_in, pc.cpu_run += s.many_run, pc.cpu_experts += (long) (s.many.empty() ? s.cpu.jobs.size() : s.many.size());
+    for (const auto& x : s.many) pc.cpu_rows += (long) x.pairs.size();
+    pc.cpu_rows += (long) s.cpu.pair.size();
     if (s.peer) {
         s.peer = false;
         if (!active_share(s.layer)->join(stream, err)) return false;
