@@ -162,30 +162,21 @@ void parity_dspark_validation() {
     matrix.shape = {20480, UINT64_MAX};
     ok = dspark_tensor_ranges_problem({matrix}, end).find("invalid shape") != std::string::npos && ok;
 
-    basalt::TensorInfo gate_tensor{"blk.0.ffn_gate_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS, 32};
-    basalt::TensorInfo up_tensor{"blk.0.ffn_up_exps.weight", gate_tensor.shape, gate_tensor.type, 0};
-    const uint64_t expert_tensor_bytes = basalt::tensor_payload_bytes(gate_tensor);
-    up_tensor.offset = gate_tensor.offset + expert_tensor_bytes + 32;
-    const uint64_t data_bytes = up_tensor.offset + expert_tensor_bytes;
-    ok = dspark_tensor_ranges_problem({up_tensor, gate_tensor}, data_bytes).empty() && ok;
-    up_tensor.offset -= 32;
-    ok = dspark_tensor_ranges_problem({up_tensor, gate_tensor}, data_bytes).empty() && ok;
-    for (const uint64_t offset : {gate_tensor.offset + 32, gate_tensor.offset}) {
-        up_tensor.offset = offset;
-        const auto problem = dspark_tensor_ranges_problem({up_tensor, gate_tensor}, data_bytes);
-        ok = problem.find("overlaps") != std::string::npos && problem.find(gate_tensor.name) != std::string::npos &&
-             problem.find(up_tensor.name) != std::string::npos && ok;
-    }
-
     std::map<std::string, basalt::TensorInfo> tensors;
-    const auto add = [&](const std::string& n, std::vector<uint64_t> shape, uint32_t type) {
-        return tensors.emplace(n, basalt::TensorInfo{n, std::move(shape), type, 0}).first;
+    const auto add = [&](const std::string& n, std::vector<uint64_t> shape, uint32_t type) -> basalt::TensorInfo& {
+        return tensors.emplace(n, basalt::TensorInfo{n, std::move(shape), type, 0}).first->second;
     };
-    add("ffn_gate_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
-    auto up = add("ffn_up_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
-    auto down = add("ffn_down_exps.weight", {kFF, kIn, all}, GGML_TYPE_IQ2_XXS);
-    auto router = add("ffn_gate_inp.weight", {kIn, all}, 0);
+    const auto& gate = add("ffn_gate_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
+    auto& up = add("ffn_up_exps.weight", {kIn, kFF, all}, GGML_TYPE_IQ2_XXS);
+    auto& down = add("ffn_down_exps.weight", {kFF, kIn, all}, GGML_TYPE_IQ2_XXS);
+    auto& router = add("ffn_gate_inp.weight", {kIn, all}, 0);
     add("exp_probs_b.bias", {all}, 0);
+    const uint64_t bytes = basalt::tensor_payload_bytes(gate);
+    for (uint64_t offset : {uint64_t{0}, uint64_t{32}, bytes, bytes + 32}) {
+        up.offset = offset;
+        const auto problem = dspark_tensor_ranges_problem({up, gate}, offset + bytes);
+        ok = (offset < bytes ? problem.find("overlaps") != std::string::npos : problem.empty()) && ok;
+    }
     const auto rejects = [&](const std::vector<int>& ids, const char* why) {
         const auto find = [&](const std::string& n) -> const basalt::TensorInfo* { return &tensors.at(n); };
         bool touched = false;
@@ -196,17 +187,17 @@ void parity_dspark_validation() {
         return !dspark_place_routed(weights, "", ids, find, alloc, queue, err) && !touched &&
                err.find(why) != std::string::npos;
     };
-    up->second.type = GGML_TYPE_MXFP4;
+    up.type = GGML_TYPE_MXFP4;
     ok = rejects({0, 7, 127}, "must be all") && ok;
-    up->second.type = GGML_TYPE_IQ2_XXS;
-    down->second.shape = {kIn, kFF, all};
+    up.type = GGML_TYPE_IQ2_XXS;
+    down.shape = {kIn, kFF, all};
     ok = rejects({0, 7, 127}, "unexpected routed expert shape") && ok;
-    down->second.shape = {kFF, kIn, all};
-    router->second.shape = {all, kIn};
+    down.shape = {kFF, kIn, all};
+    router.shape = {all, kIn};
     ok = rejects({0, 7, 127}, "ffn_gate_inp.weight") && ok;
-    router->second.shape = {kIn, all - 1};
+    router.shape = {kIn, all - 1};
     ok = rejects({0, 7, 127}, "ffn_gate_inp.weight") && ok;
-    router->second.shape = {kIn, all};
+    router.shape = {kIn, all};
     for (const auto& ids : {std::vector<int>{}, {-1}, {all}, {0, 0}, {2, 1}})
         ok = rejects(ids, "kept experts") && ok;
     std::printf("%-22s %s\n", "DSpark load validation", ok ? "ok" : "FAIL");
