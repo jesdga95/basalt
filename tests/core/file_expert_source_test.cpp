@@ -854,6 +854,11 @@ void test_arena_v8_mixed_layout() {
                     "ArenaExpertSource v8 blob marker mismatch (layer overlap or truncation)");
         }
     }
+    // the arena reads at the layout it opened with, whatever the global one becomes
+    const auto* saved = arena.blob(0, 1);
+    expert_layout_none(layers);
+    require(arena.blob(0, 1) == saved && arena.resident_blob(0, 1) == saved, "arena lost its opening layout");
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward), err);
     arena.close();
     if (!basalt::platform::arena_source_version(files.experts.path).empty()) {
         const auto backing = (dir.path / "reuse.arena").string();
