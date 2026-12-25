@@ -391,8 +391,8 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     const size_t f32_bytes = max_f32_elems > 0 ? up((size_t) TpSync::kSlots * (size_t) max_f32_elems * sizeof(float)) : 0;
     // Each rank only receives its own half of every row (h = row_elems / 2), packed contiguously [rows][h].
     const size_t sl_half_elems = prompt ? (size_t) (sliced_elems / 2) : 0;
-    // (a packed pair: the peer's whole partial, 25/16 bytes an element as tp_row_bytes counts them, and nothing gathered)
-    const size_t sl_bytes = !prompt ? 0 : up(packed ? (size_t) sliced_elems * 25 / 16 : sl_half_elems * sizeof(float));
+    // (a packed pair: the peer's whole partial, and nothing gathered)
+    const size_t sl_bytes = !prompt ? 0 : packed ? tp_packed_area_bytes(sliced_elems) : up(sl_half_elems * sizeof(float));
     const size_t ag_bytes = prompt && !packed && !sliced_f32 ? up(sl_half_elems * sizeof(uint16_t)) : 0;
     const size_t ag_f32_bytes = prompt && !packed && sliced_f32 ? up(sl_half_elems * sizeof(float)) : 0;
     const size_t topk_bytes = head ? up((size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK *

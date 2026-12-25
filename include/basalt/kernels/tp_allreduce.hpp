@@ -94,6 +94,10 @@ struct TpSync {
     bool valid() const { return dev >= 0 && my_epoch != nullptr && my_sig != nullptr && peer_sig != nullptr; }
 };
 
+/// Bytes of one area of a packed prompt pair for `elems` FP32 elements (25/16 an element, as tp_row_bytes counts a row).
+/// Each card holds two in its VRAM over either link: its send area, and the one the peer's partial is summed from.
+constexpr size_t tp_packed_area_bytes(int64_t elems) { return ((size_t) elems * 25 / 16 + 255) & ~(size_t) 255; }
+
 /// Allocates paired TP=2 sync buffers for dev0 (rank 0) and dev1 (rank 1) over `link`: all-reduce inboxes of
 /// `max_f32_elems` per slot (zero or a multiple of four) and, with `sliced_elems` > 0 (the prompt path's pair), the sliced all-reduce's receive area,
 /// streams and events (with `sliced_f32`, an FP32 all-gather receive area instead of the BF16 one); a decode pair of

@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -12,6 +13,17 @@ namespace basalt::models::qwen4exp::serve {
 namespace {
 // The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
 constexpr int kFullRing = 1 << 20;
+
+// The VRAM each card's sync pairs take in tensor mode: the packed prompt pair's send and receive areas for `elems` FP32
+// elements and, with P2P, the FP32 inboxes of `f32_elems` a slot (host memory holds them otherwise).
+constexpr int64_t tp_sync_bytes(basalt::kernels::TpLink link, int64_t elems, int64_t f32_elems) {
+    const int64_t areas = 2 * (int64_t) basalt::core::cuda_malloc_bytes(basalt::kernels::tp_packed_area_bytes(elems));
+    if (link == basalt::kernels::TpLink::Host) return areas + (1ll << 20);
+    return (int64_t) basalt::kernels::TpSync::kSlots * f32_elems * (int64_t) sizeof(float) + areas + (2ll << 20);
+}
+// 2,048 rows of 2,048: two areas of 6.25 MiB, 8 MiB each as allocated
+static_assert(tp_sync_bytes(basalt::kernels::TpLink::Host, 2048 * 2048, 131072 + 49156) == 17825792);
+static_assert(tp_sync_bytes(basalt::kernels::TpLink::P2P, 2048 * 2048, 131072 + 49156) == 21758016);
 }  // namespace
 
 int64_t Engine::part_slots(const PfPart& p, int64_t c) {
@@ -221,12 +233,7 @@ int Engine::init_prompt() {
     auto tp_sync_vram_bytes = [&](int64_t c) -> int64_t {
         if (!tp.active || tp.sync_ready) return 0;
         const int64_t pf_rows = std::min<int64_t>(16384, c);
-        const int64_t half_elems = (pf_rows * (int64_t) g.n_embd) / 2;
-        if (tp.link == basalt::kernels::TpLink::Host)
-            return half_elems * (int64_t) sizeof(float) + (1ll << 20);
-        const int64_t f32_elems = (int64_t) dec_max_elems + (int64_t) tp_pf_f32_elems(c);
-        return (int64_t) basalt::kernels::TpSync::kSlots * f32_elems * (int64_t) sizeof(float) +
-               half_elems * (int64_t) (sizeof(float) + sizeof(uint16_t)) + (2ll << 20);
+        return tp_sync_bytes(tp.link, pf_rows * (int64_t) g.n_embd, (int64_t) dec_max_elems + (int64_t) tp_pf_f32_elems(c));
     };
     any_loan = borrow != nullptr;
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
