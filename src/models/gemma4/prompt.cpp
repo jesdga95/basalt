@@ -99,9 +99,11 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&copy_, cudaStreamNonBlocking, lo) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&done_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -112,15 +114,13 @@ bool PromptPath::init(const Gemma4Model& m, std::string& err) {
         err = "out of memory for the prompt path\x27s staging";
         return false;
     }
-    int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, lo) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot create the prompt path\x27s stream";
         return false;
     }
     if (m.geo().moe() &&
-        (cudaStreamCreateWithFlags(&moe_, cudaStreamNonBlocking) != cudaSuccess ||
+        (cudaStreamCreateWithPriority(&moe_, cudaStreamNonBlocking, lo) != cudaSuccess ||
          cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess)) {
         cudaGetLastError();
@@ -265,12 +265,12 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int32_t* pos = io_ + kChunk;
     if (staging_)
         for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
-    constexpr int kSlice = 4;   // layers a paced slice launches
+    constexpr int kSlice = 2;   // layers a paced slice launches
     for (int l = 0; l < g.n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run
-            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+            model::beside_take(model::beside_slice_cost(rows, std::min(kSlice, g.n_layers - l), g.n_layers, pos0));
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
