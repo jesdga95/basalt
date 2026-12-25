@@ -776,10 +776,11 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 
 void PromptPath::start(cudaStream_t st) {
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
+    pass_rows_ = 0;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
-    pass_rows_ = timed_rows_ = 0;
+    timed_rows_ = 0;
     pass_timed_ = pass_ev_[1] && cudaEventRecord(pass_ev_[0], st) == cudaSuccess;
 }
 

@@ -90,6 +90,25 @@ int main() {
     check(!pays(512, 0.068, 292, -1) && pays(512, 0.068, 292, 292 * 0.068 / 4096), "fast link: the time of a longer pass is enough to try one");
     check(!routed_pays(0, 5, 5), "the card's own work outlasts the copies: never");
 
+    // a time that a hold-up made far too long is measured again, also where it leaves the link or the pool next to nothing
+    std::vector<int> falling(NE), first(NE);
+    for (int e = 0; e < NE; ++e) falling[(size_t) e] = std::max(1, 2500 / (e + 8)), first[(size_t) e] = e;
+    const auto settles = [&](double copy_off, double job_off) {
+        constexpr double REAL = 0.07;
+        double copy_ms = REAL * copy_off, job_ms = REAL * job_off;
+        for (int layer = 0; layer < 400; ++layer) {
+            const RoutedSplit s = routed_split(first, falling, 256, JOB, copy_ms, job_ms);
+            copy_ms = routed_retimed(copy_ms, s.copies * REAL, s.copies);
+            job_ms = routed_retimed(job_ms, s.pool_units * REAL, s.pool_units);
+        }
+        return std::fabs(copy_ms / REAL - 1) < 0.1 && std::fabs(job_ms / REAL - 1) < 0.1;
+    };
+    check(settles(1, 1), "right times stay right");
+    check(settles(20, 1) && settles(1000, 1), "a link timed far too slow comes back");
+    check(settles(1, 20) && settles(1, 1000), "and so does the pool");
+    check(settles(0.02, 1) && settles(1, 0.02), "or either of them timed too fast");
+    check(near(routed_retimed(1, 64, 32), 1.25) && near(routed_retimed(1, 640, 320), 1.25), "from 32 on a layer counts a quarter");
+
     // the host room: the same for every read, and only from what the experts leave
     const RoutedRoom room = routed_room(NE, K, 768);
     check(room.choices == 16384ull * 10 * 4 && room.latent == 16384ull * 768 * 4 && room.table == 2ull * 512 * sizeof(void*), "a chunk's rows");

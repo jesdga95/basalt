@@ -74,6 +74,15 @@ inline RoutedSplit routed_split(const std::vector<int>& order, const std::vector
     return s;
 }
 
+/// The time of a copy, or of a full job, after a layer in which `n` of them took `ms`: a layer counts the more the more it had of them, a quarter
+/// from 32 on. A layer that got none lowers it a little. So a time that a hold-up made far too long, and that leaves the link or the pool next
+/// to nothing to do, is still measured again.
+inline double routed_retimed(double now, double ms, double n) {
+    if (n <= 0) return 0.99 * now;
+    const double weight = 0.25 * std::min(1.0, n / 32);
+    return (1 - weight) * now + weight * ms / n;
+}
+
 /// What a layer of a routed read is expected to need of the link and the pool, from the choices of the reads before: the rows
 /// that chose each expert, older reads at half the weight of the next. Before a layer's first read all experts are as likely.
 class RoutedChoices {

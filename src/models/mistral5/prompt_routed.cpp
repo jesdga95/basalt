@@ -59,9 +59,18 @@ bool PromptPath::start_routed(std::string& err) {
         routed_close();
         basalt::log::warn("basalt mistral5", "prompt path: no page-locked room for routed reads, every read copies all off-card experts in");
     }
-    // as after the tier's pins: past what the driver backs the card stops answering for good, so the start ends here, not a request
+    // as after the tier's pins: past what the driver backs the card stops answering, so the start looks here, not a request. The room is
+    // what it can do without: only a card that does not answer without it either ends the start.
     std::string dead;
     if (core::devices_allocate({-1}, dead)) return true;
+    if (acts_) {
+        routed_close();
+        if (core::devices_allocate({-1}, dead)) {
+            basalt::log::warn("basalt mistral5", "prompt path: the device cannot allocate beside the routed reads' room, every read copies all "
+                              "off-card experts in");
+            return true;
+        }
+    }
     err = "the device cannot allocate after pinning the routed reads' room (" + dead + "); pin less with a smaller --resident-budget-gib";
     return false;
 }
@@ -200,7 +209,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     if (link_timed_ > 0) {   // the copies of the routed layer before: a link that was held up when it was probed does not stay slow
         float ms = 0;
         if (cudaEventElapsedTime(&ms, link_ev_[0], link_ev_[1]) != cudaSuccess) cudaGetLastError();
-        else if (ms > 0) copy_ms_ = 0.75 * copy_ms_ + 0.25 * ms / link_timed_;
+        else if (ms > 0) copy_ms_ = routed_retimed(copy_ms_, ms, link_timed_);
         link_timed_ = 0;
     }
     if (l == 0) card_ms_ *= 0.5, card_rows_ *= 0.5;   // older reads count half as much as the next
@@ -218,6 +227,8 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return cnt_[(size_t) a] > cnt_[(size_t) b]; });
     const RoutedSplit split = routed_split(order_, cnt_, 2 * stage_n_, bk::cpu::MAXT, copy_ms_, job_ms_);
     const int copies = split.copies, left = split.pool_rows;
+    if (!order_.empty() && copies == 0) copy_ms_ = routed_retimed(copy_ms_, 0, 0);
+    if (!order_.empty() && left == 0) job_ms_ = routed_retimed(job_ms_, 0, 0);
     std::copy(up_h_.begin() + (size_t) l * NE, up_h_.begin() + (size_t) (l + 1) * NE, tab_h_);
     std::copy(dn_h_.begin() + (size_t) l * NE, dn_h_.begin() + (size_t) (l + 1) * NE, tab_h_ + NE);
     const size_t down_off = (size_t) ((const uint8_t*) dn_h_[(size_t) l * NE] - (const uint8_t*) up_h_[(size_t) l * NE]);
@@ -234,7 +245,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         tab_h_[e] = to, tab_h_[NE + e] = to + down_off;
         cnt_[(size_t) e] = 0;   // the card's
     }
-    const bool timed = copies >= 32 && batch_dst_.size() == (size_t) copies && cudaEventRecord(link_ev_[0], st) == cudaSuccess;
+    const bool timed = copies > 0 && batch_dst_.size() == (size_t) copies && cudaEventRecord(link_ev_[0], st) == cudaSuccess;
     flush_copies(cudaMemcpyHostToDevice, st);
     if (timed && cudaEventRecord(link_ev_[1], st) == cudaSuccess) link_timed_ = copies;
     // the pool's share: jobs of up to MAXT rows an expert, the rows past its room in turns (cpu_merge)
@@ -297,7 +308,7 @@ void PromptPath::cpu_merge(float* out, cudaStream_t st) {
     if (!cpu_pending_) return;
     cpu_pending_ = false;
     const double ms = cpu_fut_.get();
-    if (units_ >= 32) job_ms_ = 0.75 * job_ms_ + 0.25 * ms / units_;
+    if (units_ > 0) job_ms_ = routed_retimed(job_ms_, ms, units_);
     bk::scatter_rows_f32(cpu_out_, out, dst_h_, cpu_n_, m_.geo().n_latent, st);   // both page-locked: the card reads them in place
     for (size_t at = 0; at < late_.size();) {
         if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the pool's rows did not reach the card");
