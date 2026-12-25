@@ -6,6 +6,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/log.hpp"
@@ -49,8 +50,11 @@ void PromptPath::routed_measure() {
 bool PromptPath::start_routed(std::string& err) {
     if (copy_ms_ == 0) return true;   // no room, nothing was pinned for them
     const bool probed = copy_ms_ > 0;   // else its pins may already have been the ones past what the driver backs: on to the check
-    if (probed && routed_open()) {
-        const RoutedRoom room = routed_room(m_.geo().n_expert, m_.geo().n_used, m_.geo().n_latent);
+    const RoutedRoom room = routed_room(m_.geo().n_expert, m_.geo().n_used, m_.geo().n_latent);
+    uint64_t allowance = 0;   // what the driver still backs, where it tells: a room the start can do without does not go past it
+    std::string note;
+    const bool backed = !core::host_pin_budget(allowance, note) || allowance >= room.pinned();
+    if (probed && backed && routed_open()) {
         basalt::log::info("basalt mistral5", "prompt path: routed reads hold %llu MiB of the %llu MiB of RAM the experts left",
                           (unsigned long long) ((room.pinned() + room.pageable) >> 20),
                           (unsigned long long) ((m_.tier_ram_room() - m_.tier()->ram_bytes()) >> 20));
@@ -59,18 +63,9 @@ bool PromptPath::start_routed(std::string& err) {
         routed_close();
         basalt::log::warn("basalt mistral5", "prompt path: no page-locked room for routed reads, every read copies all off-card experts in");
     }
-    // as after the tier's pins: past what the driver backs the card stops answering, so the start looks here, not a request. The room is
-    // what it can do without: only a card that does not answer without it either ends the start.
+    // as after the tier's pins: past what the driver backs the card stops answering for good, so the start ends here, not a request
     std::string dead;
     if (core::devices_allocate({-1}, dead)) return true;
-    if (acts_) {
-        routed_close();
-        if (core::devices_allocate({-1}, dead)) {
-            basalt::log::warn("basalt mistral5", "prompt path: the device cannot allocate beside the routed reads' room, every read copies all "
-                              "off-card experts in");
-            return true;
-        }
-    }
     err = "the device cannot allocate after pinning the routed reads' room (" + dead + "); pin less with a smaller --resident-budget-gib";
     return false;
 }
@@ -227,8 +222,6 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return cnt_[(size_t) a] > cnt_[(size_t) b]; });
     const RoutedSplit split = routed_split(order_, cnt_, 2 * stage_n_, bk::cpu::MAXT, copy_ms_, job_ms_);
     const int copies = split.copies, left = split.pool_rows;
-    if (!order_.empty() && copies == 0) copy_ms_ = routed_retimed(copy_ms_, 0, 0);
-    if (!order_.empty() && left == 0) job_ms_ = routed_retimed(job_ms_, 0, 0);
     std::copy(up_h_.begin() + (size_t) l * NE, up_h_.begin() + (size_t) (l + 1) * NE, tab_h_);
     std::copy(dn_h_.begin() + (size_t) l * NE, dn_h_.begin() + (size_t) (l + 1) * NE, tab_h_ + NE);
     const size_t down_off = (size_t) ((const uint8_t*) dn_h_[(size_t) l * NE] - (const uint8_t*) up_h_[(size_t) l * NE]);

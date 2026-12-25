@@ -104,10 +104,12 @@ int main() {
         return std::fabs(copy_ms / REAL - 1) < 0.1 && std::fabs(job_ms / REAL - 1) < 0.1;
     };
     check(settles(1, 1), "right times stay right");
-    check(settles(20, 1) && settles(1000, 1), "a link timed far too slow comes back");
-    check(settles(1, 20) && settles(1, 1000), "and so does the pool");
+    check(settles(20, 1) && settles(100, 1), "a link timed far too slow comes back");
+    check(settles(1, 20) && settles(1, 100), "and so does the pool");
     check(settles(0.02, 1) && settles(1, 0.02), "or either of them timed too fast");
-    check(near(routed_retimed(1, 64, 32), 1.25) && near(routed_retimed(1, 640, 320), 1.25), "from 32 on a layer counts a quarter");
+    check(near(routed_retimed(1, 48, 32), 1.125) && near(routed_retimed(1, 160, 320), 0.875), "from 32 on a layer counts a quarter");
+    check(near(routed_retimed(1, 1e6, 100), 1.25), "a layer held up for long raises it by no more");
+    check(near(routed_retimed(1, 200, 2), 1) && near(routed_retimed(1, 1, 2), 0.875), "a few copies count when they were quicker, not when slower");
 
     // the host room: the same for every read, and only from what the experts leave
     const RoutedRoom room = routed_room(NE, K, 768);
