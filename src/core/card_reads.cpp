@@ -44,6 +44,13 @@ struct BarReq { uint64_t addr, len; int32_t fd; uint32_t runs; };
 constexpr unsigned kEntries = 1024;
 constexpr int kMostDisks = 8;
 
+template <class T>
+T vk(VkStructureType type) {
+    T x{};
+    x.sType = type;
+    return x;
+}
+
 }  // namespace
 
 struct CardReads::Impl {
@@ -70,9 +77,9 @@ bool CardReads::Impl::vulkan(uint64_t bytes, int& opaque, uint64_t& size, std::s
     if (!lib || !(gipa = (PFN_vkGetInstanceProcAddr) dlsym(lib, "vkGetInstanceProcAddr"))) return no("no loader");
 #define I_(n) const auto n = (PFN_##n) gipa(inst, #n); if (!n) return no(#n)
     I_(vkCreateInstance);
-    VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    auto ai = vk<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
     ai.apiVersion = VK_API_VERSION_1_3;
-    VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    auto ic = vk<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
     ic.pApplicationInfo = &ai;
     if (vkCreateInstance(&ic, nullptr, &inst) != VK_SUCCESS) return no("no instance");
     I_(vkEnumeratePhysicalDevices); I_(vkGetPhysicalDeviceProperties2); I_(vkCreateDevice); I_(vkGetPhysicalDeviceMemoryProperties);
@@ -86,19 +93,19 @@ bool CardReads::Impl::vulkan(uint64_t bytes, int& opaque, uint64_t& size, std::s
     VkPhysicalDevice pd[16], phys = VK_NULL_HANDLE;
     vkEnumeratePhysicalDevices(inst, &n, pd);
     for (uint32_t i = 0; i < n; ++i) {
-        VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        auto id = vk<VkPhysicalDeviceIDProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES);
+        auto p2 = vk<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
         p2.pNext = &id;
         vkGetPhysicalDeviceProperties2(pd[i], &p2);
         if (std::memcmp(id.deviceUUID, want.bytes, 16) == 0) phys = pd[i];
     }
     if (!phys) return no("not the CUDA card");
     const float prio = 1.f;
-    VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    auto qc = vk<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
     qc.queueCount = 1;
     qc.pQueuePriorities = &prio;
     const char* exts[] = {"VK_KHR_external_memory_fd"};
-    VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    auto dc = vk<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     dc.queueCreateInfoCount = 1;
     dc.pQueueCreateInfos = &qc;
     dc.enabledExtensionCount = 1;
@@ -106,9 +113,9 @@ bool CardReads::Impl::vulkan(uint64_t bytes, int& opaque, uint64_t& size, std::s
     if (vkCreateDevice(phys, &dc, nullptr, &dev) != VK_SUCCESS) return no("no device");
 #define D_(n) const auto n = (PFN_##n) vkGetDeviceProcAddr(dev, #n); if (!n) return no(#n)
     D_(vkCreateBuffer); D_(vkGetBufferMemoryRequirements); D_(vkAllocateMemory); D_(vkBindBufferMemory); D_(vkMapMemory); D_(vkGetMemoryFdKHR);
-    VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    auto eb = vk<VkExternalMemoryBufferCreateInfo>(VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
     eb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    auto bc = vk<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
     bc.pNext = &eb;
     bc.size = bytes;
     bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -122,12 +129,12 @@ bool CardReads::Impl::vulkan(uint64_t bytes, int& opaque, uint64_t& size, std::s
     for (uint32_t i = 0; i < mp.memoryTypeCount && type < 0; ++i)
         if ((mr.memoryTypeBits >> i & 1) && (mp.memoryTypes[i].propertyFlags & need) == need && mp.memoryHeaps[mp.memoryTypes[i].heapIndex].size > (1ull << 30)) type = (int) i;
     if (type < 0) return no("the card's memory is not mapped whole (resizable BAR)");
-    VkMemoryDedicatedAllocateInfo dd{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    auto dd = vk<VkMemoryDedicatedAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
     dd.buffer = buf;
-    VkExportMemoryAllocateInfo ex{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    auto ex = vk<VkExportMemoryAllocateInfo>(VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
     ex.pNext = &dd;
     ex.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    auto ma = vk<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
     ma.pNext = &ex;
     ma.allocationSize = size = mr.size;
     ma.memoryTypeIndex = (uint32_t) type;
@@ -135,7 +142,7 @@ bool CardReads::Impl::vulkan(uint64_t bytes, int& opaque, uint64_t& size, std::s
     if (vkAllocateMemory(dev, &ma, nullptr, &mem) != VK_SUCCESS || vkBindBufferMemory(dev, buf, mem, 0) != VK_SUCCESS) return no("no memory");
     if (vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &at) != VK_SUCCESS) return no("cannot map the memory");
     host = (const volatile uint8_t*) at;
-    VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    auto gi = vk<VkMemoryGetFdInfoKHR>(VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR);
     gi.memory = mem;
     gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     if (vkGetMemoryFdKHR(dev, &gi, &opaque) != VK_SUCCESS) return no("cannot export the memory");
