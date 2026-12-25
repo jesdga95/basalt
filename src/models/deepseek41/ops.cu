@@ -276,7 +276,7 @@ void weighted_sum_choices(const int32_t* ids, const kernels::ResidentTabs& held,
 }
 
 __global__ void k_wsum_late(const int* ids, kernels::ResidentTabs held, const float* card_rows, const float* host_rows, const float* w, float* pend, const float* was,
-                            const float* late_rows, float most, int n_rows, int n, float* out, const float* add) {
+                            const float* late_rows, float most, int n_rows, int n, float* out, const float* add, unsigned in_time) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int t = blockIdx.y;
@@ -285,7 +285,7 @@ __global__ void k_wsum_late(const int* ids, kernels::ResidentTabs held, const fl
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int r = t * n_rows + k, e = k < n_rows ? ids[r] : -1, at = e < 0 ? 2 : held.where(e);
-        const bool later = e >= 0 && at == 1 && pend != nullptr && w[r] < most * sum;
+        const bool later = e >= 0 && at == 1 && pend != nullptr && w[r] < most * sum && !(t < 32 && (in_time >> t & 1u));
         if (i == 0 && k < n_rows && pend != nullptr) pend[r] = later ? w[r] : 0.f;
         v[k] = e < 0 || later ? 0.f : (at == 0 ? card_rows : host_rows)[(size_t) r * n + i];
         wu[k] = k < n_rows && was != nullptr ? was[r] : 0.f;
@@ -301,9 +301,9 @@ __global__ void k_wsum_late(const int* ids, kernels::ResidentTabs held, const fl
 }
 
 void weighted_sum_late(const int32_t* ids, const kernels::ResidentTabs& held, const float* card_rows, const float* host_rows, const float* w, float* pend,
-                       const float* was, const float* late_rows, float most, int n_tokens, int n_rows, int n, float* out, void* stream, const float* add) {
+                       const float* was, const float* late_rows, float most, int n_tokens, int n_rows, int n, float* out, void* stream, const float* add, uint32_t in_time) {
     k_wsum_late<<<dim3((unsigned) std::max(1, (n + 255) / 256), n_tokens), 256, 0, (cudaStream_t) stream>>>(ids, held, card_rows, host_rows, w, pend, was, late_rows, most, n_rows, n,
-                                                                                                                out, add);
+                                                                                                                out, add, in_time);
 }
 
 __global__ void k_add_late(LateRows r, int n_rows, int n, float* x) {

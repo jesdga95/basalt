@@ -88,7 +88,7 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
 /// goes to pend[entry] (0 for all others); one that carries the part `most` of its token's weight or more still counts here (host_rows). With `was` set (the layer before's
 /// `pend`) its rows, late_rows[entry], are added here.
 void weighted_sum_late(const int32_t* ids, const kernels::ResidentTabs& held, const float* card_rows, const float* host_rows, const float* w, float* pend,
-                       const float* was, const float* late_rows, float most, int n_tokens, int n_rows, int n, float* out, void* stream, const float* add);
+                       const float* was, const float* late_rows, float most, int n_tokens, int n_rows, int n, float* out, void* stream, const float* add, uint32_t in_time = 0);   // in_time, bit t: none of token t's comes late
 /// ... the same for the host: is entry r of the weights w (n_rows a token) light enough to come a layer later?
 inline bool comes_late(const float* w, int r, int n_rows, float most) {
     float sum = 0.f;

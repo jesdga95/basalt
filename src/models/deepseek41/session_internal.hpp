@@ -168,7 +168,8 @@ public:
     void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share, on the cards whose rules are on
     void set_care(uint32_t rows, int64_t pos);   ///< bit r: the window's row r is computed with care; `pos`: the window's first position
     static const std::vector<std::pair<float, int>>& wait_start();
-    static const std::vector<uint8_t>& care_ids();   ///< [token] LAB_CARE_IDS=file: 1 the rows of this token are computed with care, 2 only behind such a one
+    enum : uint8_t { kCareNone, kCare, kCareBehind, kCareEquals, kCareDigit };
+    static const std::vector<uint8_t>& care_ids();   ///< [token] LAB_CARE_IDS=file: the rows of a token of this list are computed with care, one of kCareBehind only behind such a one
     uint32_t careful_tokens(const int32_t* tokens, int n, int64_t pos) const;
     int64_t reply_from_ = -1;     ///< where the reply began: the first window behind a prompt
     void look_report(bool again);

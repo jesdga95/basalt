@@ -188,7 +188,7 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     const bool before = late_open_, later = plan_late() && il + 1 < g_.n_layers && m_.card_of(il + 1) == card_ && N <= kLateRows;   // the last layer's experts from RAM come in here; this layer's go to the next one
     if (before || later)
         weighted_sum_late(plan_ids_, held, ex_rows_, d_rows_, w, later ? sc_->d_pend[il & 1] : nullptr, before ? sc_->d_pend[(il - 1) & 1] : nullptr, sc_->d_late[(il - 1) & 1],
-                          late_most(), T, K, n, out, stream, shared_out);
+                          late_most(), T, K, n, out, stream, shared_out, tier_->in_time());
     else
         weighted_sum_choices(plan_ids_, held, ex_rows_, d_rows_, w, T, K, n, out, stream, shared_out);
     if (nan_on() && nan_mask_ != nullptr) mark_broken_rows(ex_rows_, std::min(N, 64), n, nan_mask_ + il, stream), mark_broken_rows(out, T, n, nan_mask_ + g_.n_layers + il, stream);
@@ -293,7 +293,7 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
         for (int i = 0; i < nu; ++i) {
             if (lk.dev[i] || lk.dropped[i] || lk.reading[i]) continue;
             bool waits = !tier_->published_in_ram(tl, uniq[i]);
-            for (int j = start[i]; !waits && j < start[i + 1]; ++j) waits = !comes_late(sc_->h_rw, row[j], K, late_most());
+            for (int j = start[i]; !waits && j < start[i + 1]; ++j) waits = !comes_late(sc_->h_rw, row[j], K, late_most()) || (row[j] / K < 32 && (tier_->in_time() >> (row[j] / K) & 1u));
             rest.dropped[i] = waits, here.dropped[i] = !waits;
             any = any || !waits, now = now || waits;
         }

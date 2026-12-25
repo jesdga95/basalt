@@ -1,4 +1,4 @@
-// include/basalt/core/lab_clock.hpp - lab: LAB_CLOCK=N prints every N decode windows where the host's time went, in ms a window.
+// include/basalt/core/lab_clock.hpp - lab: LAB_CLOCK=N prints every N decode windows where the host's time went, in ms a window; LAB_WLOG=file: a line for every window of a lone chat (Session::decode_window).
 #pragma once
 
 #include <chrono>
@@ -12,15 +12,19 @@ enum Part { kIds, kLaunch, kCpu, kReadWait, kReadCpu, kRest, kParts };
 struct Clock {
     using C = std::chrono::steady_clock;
     const int every = [] { const char* v = std::getenv("LAB_CLOCK"); return v ? std::atoi(v) : 0; }();
+    std::FILE* const wlog = [] { const char* v = std::getenv("LAB_WLOG"); return v != nullptr && *v != 0 ? std::fopen(v, "w") : nullptr; }();
+    double part[kParts] = {};                        // the parts and counts of the lab's log, never cleared
+    long n_reads_ = 0, n_cpu_ = 0, planned = 0;
     double ms[kParts] = {}, layer_reads[4] = {};
     long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0, late = 0;   // now_, late: the processor's experts in time and a layer late (LAB_LATE_RAM)
     C::time_point began = C::now();
     static Clock& get() { static Clock c; return c; }
     /// Adds the time since `t` to a part and sets `t` to now.
     void lap(Part p, C::time_point& t) {
-        if (!every) return;
+        if (!every && !wlog) return;
         const auto now = C::now();
-        ms[p] += std::chrono::duration<double, std::milli>(now - t).count();
+        const double d = std::chrono::duration<double, std::milli>(now - t).count();
+        ms[p] += d, part[p] += d;
         t = now;
     }
     void window(int n_rows) {   // the first layer of a window
@@ -42,6 +46,7 @@ struct Clock {
         rows += n_rows;
     }
     void layer(int n_reads, bool cpu) {
+        n_reads_ += n_reads, n_cpu_ += cpu;
         if (!every) return;
         reads += n_reads;
         layer_reads[n_reads > 2 ? 3 : n_reads] += 1;

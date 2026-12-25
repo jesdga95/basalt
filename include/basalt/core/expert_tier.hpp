@@ -342,6 +342,8 @@ public:
     /// window's rows whose bit is set in `rows`, `fast` for the others.
     void set_care(uint32_t rows, float fast, float slow) { care_rows_ = rows, care_fast_ = fast, care_slow_ = slow; }
     bool careful() const { return care_fast_ >= 0.0f && care_rows_ != 0; }   ///< does a row of this window wait longer?
+    static int plan_care();   ///< lab: LAB_PLAN_CARE
+    uint32_t in_time() const { return plan_care() == 2 && careful() ? care_rows_ : 0u; }   ///< lab: rows of a planned window none of whose experts comes a layer late
     bool learning() const { return !later_.empty() && (!looks_ahead() || learn_beside() > 0); }
     /// lab: LAB_EARLY=D: a layer's router input is also shown to the router of the layer D further on; the experts it names there and
     /// that only the file holds are read in the drive's idle time. `early` starts one such read into a RAM place, never one of `busy`

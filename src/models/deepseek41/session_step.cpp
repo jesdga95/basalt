@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
+#include "basalt/core/lab_clock.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -450,6 +451,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (lossy_) lossy_->set_published(plan);
         planned += plan;
     }
+    lab::Clock::get().planned = planned;
     far_ = planned == 2 && m_.far() != nullptr && T <= FarShared::kRows;   // lab: LAB_FAR
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_far(far_ ? m_.far() : nullptr);
     if (far_ && !m_.far()->begin(0, T, stream_)) return fail("deepseek41: the other card's shared experts did not start");

@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
+#include "basalt/core/lab_clock.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -148,7 +149,7 @@ const std::vector<std::pair<float, int>>& Session::wait_start() {
 }
 
 // The file holds token ids, for instance of all numbers and signs of arithmetic: a slip there costs a result, not a word. A negative one
-// (a point, a comma) counts only behind another of the list.
+// (a point, a comma) counts only behind another of the list. 2^20 more: an equals sign; 2^21 more: a token with a digit (both for LAB_CARE_SURE).
 const std::vector<uint8_t>& Session::care_ids() {
     static const std::vector<uint8_t> on = [] {
         std::vector<uint8_t> v;
@@ -158,11 +159,11 @@ const std::vector<uint8_t>& Session::care_ids() {
             if (p != nullptr && *p != 0) basalt::log::warn("basalt deepseek41", "lab: cannot read LAB_CARE_IDS %s", p);
             return v;
         }
-        for (long id; std::fscanf(f, "%ld", &id) == 1;)
-            if (const size_t t = (size_t) std::labs(id); t < 1u << 20) {
-                if (t >= v.size()) v.resize(t + 1);
-                v[t] = id < 0 ? 2 : 1;
-            }
+        for (long id; std::fscanf(f, "%ld", &id) == 1;) {
+            const size_t all = (size_t) std::labs(id), t = all & ((1u << 20) - 1);
+            if (t >= v.size()) v.resize(t + 1);
+            v[t] = id < 0 ? kCareBehind : all >> 20 == 1 ? kCareEquals : all >> 20 == 2 ? kCareDigit : kCare;
+        }
         std::fclose(f);
         return v;
     }();
@@ -170,16 +171,31 @@ const std::vector<uint8_t>& Session::care_ids() {
 }
 
 uint32_t Session::careful_tokens(const int32_t* tokens, int n, int64_t pos) const {
-    const auto kind = [&](int32_t t) { return t >= 0 && (size_t) t < care_ids().size() ? care_ids()[(size_t) t] : (uint8_t) 0; };
-    bool before = false;   // what stands before the window
-    for (int64_t q = std::min<int64_t>(pos, (int64_t) hist_.size()) - 1, stop = std::max<int64_t>(q - 4, -1); q > stop; --q)
-        if (const uint8_t k = kind(hist_[(size_t) q]); k != 2) { before = k == 1; break; }
-    uint32_t rows = 0;
+    const auto kind = [&](int32_t t) { return t >= 0 && (size_t) t < care_ids().size() ? care_ids()[(size_t) t] : (uint8_t) kCareNone; };
+    bool before = false, result = false;   // what stands before the window: a token with care; a result, that is what follows an equals sign up to the next word
+    for (int64_t end = std::min<int64_t>(pos, (int64_t) hist_.size()), q = std::max<int64_t>(end - 12, 0); q < end; ++q) {
+        const uint8_t k = kind(hist_[(size_t) q]);
+        before = k == kCareBehind ? before : k != kCareNone;
+        result = k == kCareEquals || (result && before);
+    }
+    uint32_t rows = 0, results = 0;
     for (int i = 0; i < n && i < 32; ++i) {
         const uint8_t k = kind(tokens[i]);
-        before = k == 1 || (k == 2 && before);
-        rows |= (uint32_t) before << i;
+        before = k == kCareBehind ? before : k != kCareNone;
+        result = k == kCareEquals || (result && before);
+        rows |= (uint32_t) before << i, results |= (uint32_t) result << i;
     }
+    // LAB_CARE_SURE=c[:d]: no care for a row whose next token the drafter names with a chance of c or more (d, when it names one with a digit): the form of a list, of a tool call. What
+    // follows an equals sign keeps it always: with c = 0.9 alone turbo wrote 4 + 20 + 7 + 8 = 35 (Dec 25).
+    static const std::pair<float, float> sure = [] {
+        const char* v = std::getenv("LAB_CARE_SURE");
+        char* end = nullptr;
+        const float c = v != nullptr ? std::strtof(v, &end) : 0.0f;
+        return std::pair<float, float>(c, end != nullptr && *end == ':' ? std::strtof(end + 1, nullptr) : c);
+    }();
+    if (const DsparkDraft& d = last_block_; sure.first > 0.0f && rows != 0 && d.n > 0 && d.pos == pos && d.anchor == tokens[0])
+        for (int i = 0; i < std::min(std::min(n, d.n), 32) && (i == 0 || d.token[i - 1] == tokens[i]); ++i)
+            if (!(results >> i & 1u) && d.conf[i] >= (kind(d.token[i]) == kCareDigit ? sure.second : sure.first)) rows &= ~(1u << i);
     return rows;
 }
 
@@ -238,7 +254,18 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         for (;;) {
             if (cares) set_care(care, r.pos);
             const auto t0 = std::chrono::steady_clock::now();
+            auto& lab = lab::Clock::get();   // LAB_WLOG: position, rows, rows with care, how many cards planned, ms; of them ids, launch, processor, drive, its experts, rest, the word table's rows; experts waited for, layers with the processor's experts
+            double part[lab::kParts];
+            std::copy(lab.part, lab.part + lab::kParts, part);
+            const long reads = lab.n_reads_, cpus = lab.n_cpu_;
+            const double table = lab.wlog != nullptr ? (double) m_.engram_reader().snapshot().wait_us : 0.0;
             if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
+            if (lab.wlog != nullptr) {
+                std::fprintf(lab.wlog, "%lld %d %x %ld %.2f", (long long) (r.pos - reply_from_), r.n_tokens, cares ? care : 0u, lab.planned, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                for (int i = 0; i < lab::kParts; ++i) std::fprintf(lab.wlog, " %.2f", lab.part[i] - part[i]);
+                std::fprintf(lab.wlog, " %.2f %ld %ld\n", ((double) m_.engram_reader().snapshot().wait_us - table) / 1000, lab.n_reads_ - reads, lab.n_cpu_ - cpus);
+                std::fflush(lab.wlog);
+            }
             noted(r.n_tokens, r.pos, t0);
             if (limit <= 0.0f || (care & 1u) || h_sure_[0] >= limit) break;
             care |= 1u;
