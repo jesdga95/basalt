@@ -73,6 +73,7 @@ struct DBuf {
         CK(cudaSetDevice(d));
         CK(cudaMalloc(&p, std::max<size_t>(count, 1) * sizeof(T)));
         CK(cudaMemset(p, 0, std::max<size_t>(count, 1) * sizeof(T)));
+        CK(cudaStreamSynchronize(nullptr));   // order legacy-stream zero before any cudaStreamNonBlocking consumer
     }
     ~DBuf() {
         if (p) {
@@ -85,6 +86,7 @@ struct DBuf {
     void up(const std::vector<T>& v) {
         CK(cudaSetDevice(dev));
         CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(nullptr));   // ensure staged H2D finishes before nonblocking streams read p
     }
     std::vector<T> down(size_t count = 0) const {
         const size_t k = count ? count : n;
