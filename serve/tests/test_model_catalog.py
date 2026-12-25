@@ -181,6 +181,12 @@ class Api(unittest.TestCase):
         cls.httpd.server_close()
         cls.tmp.cleanup()
 
+    def test_the_models_page_with_a_trailing_slash_keeps_its_relative_urls(self):
+        with urllib.request.urlopen(self.base + "/model-catalog/?x=1", timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.geturl(), self.base + "/model-catalog?x=1")
+            self.assertIn(b"web/models.js", r.read())
+
     def test_the_catalog_route_lists_the_documented_models(self):
         with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
             self.assertEqual(r.status, 200)

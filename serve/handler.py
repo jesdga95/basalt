@@ -417,6 +417,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if not _serves(path, surface):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
+            raw = self.path.split("?")[0]
+            if path in ("/api-monitor", "/model-catalog") and raw.endswith("/"):
+                # The page's links and fetches are relative: under /model-catalog/ they would resolve beneath it.
+                self.send_response(302)
+                self.send_header("Location", "../" + path.lstrip("/") + self.path[len(raw):])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
                 f = ROOT / "serve" / "web" / "fonts" / name
