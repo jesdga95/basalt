@@ -153,6 +153,8 @@ struct BatchScratch {
     float* r1_logits_dev1 = nullptr;
     int32_t* keep0_d = nullptr;       // TP=2 device int32(0): keep_mode = 0 for full batch logits
     int32_t* tp_keep_d = nullptr;     // TP=2 shared batch keep_mode on device [1]
+    int32_t* tp_head_idx = nullptr;   // TP=2 device row indices gathered for mixed-head batch graphs [kBatchCap]
+    int32_t* tp_head_idx_h = nullptr; // TP=2 pinned staging for tp_head_idx [kStage * kBatchCap]
     int32_t* tp_div_d = nullptr;      // TP=2 shared batch div outputs on device [3 * kTpMaxSlots] (a, tok, prob_bits)
     int32_t* tp_div_h = nullptr;      // TP=2 pinned host copy of tp_div_d on rank 0 [3 * kTpMaxSlots]
     void* tp_vhead_scr = nullptr;     // TP=2 shared mx_vhead scratch (zeroed once per rank)
@@ -605,6 +607,7 @@ private:
     int batch_vhead_mode_ = 0;               // tensor mode: 0 exact, 1 mx_vhead top-64, 2 mx_vhead depth
     int batch_slot_ = 0;                     // tensor mode: leader staging slot for io_h_ / keep_h_
     int batch_n_sseg_ = 0;                   // tensor mode: 4-row indexer segments staged in BatchScratch::sseg
+    int batch_heads_ = 0;                    // tensor mode: total head rows in this batch window (0..31)
     bool batch_any_paged_ = false;           // tensor mode: any segment in the batch exceeds kv-resident
     bool batch_all_head_ = false;            // tensor mode: every segment has sg.head == sg.rows (H == rows)
     bool batch_no_head_ = false;             // tensor mode: every segment has sg.head == 0 (H == 0)

@@ -37,6 +37,8 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
+/// dst[r] = src[idx[r]] for r in 0..n_rows-1 (width a multiple of 4, 16-byte aligned rows).
+void gather_rows_f32(const float* src, const int32_t* idx, int n_rows, int width, float* dst, void* stream);
 /// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
 /// its q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of out).
 struct StreamRead {

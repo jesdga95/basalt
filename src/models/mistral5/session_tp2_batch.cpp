@@ -54,30 +54,22 @@ bool vhead_depth_safe(const model::DecodeRequest& r, bool has_bias) {
 }  // namespace
 
 // Run the vocab-sharded head once over the concatenated head rows into BatchScratch's shared buffers (two-stage
-// mx_vhead when vhead_mode > 0) and exchange with one finish/push. When batch_all_head_ holds, every pointer belongs
-// to BatchScratch so the entire body+head is leader- and composition-agnostic for shared dual-GPU CUDA graphs.
+// mx_vhead when vhead_mode > 0) and exchange with one finish/push. Every pointer belongs to BatchScratch (using
+// tp_head_idx to gather mixed-head rows into dead w.xf), so body+head is composition-agnostic for dual-GPU graphs.
 void Session::head_batch_tp2(int rank, Work& w, int rows, int vhead_mode) {
-    if (batch_no_head_) return;
+    const int H = batch_heads_;
+    if (H == 0) return;
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const bk::TpSync& sync = m_.tp_dec(rank);
     const int E = g_.n_embd, V = g_.n_vocab, r0n = (int) m_.head(0).rows, r1n = (int) m_.head(1).rows;
-    const size_t qrow = (size_t) (E / 32) * 36;
-    int H = 0;
-    if (batch_all_head_) {
-        bk::native_quantize_q8_1(w.hn, w.xq, E, rows, st);
-        H = rows;
-    } else {
-        for (const Seg& sg : segs_) {
-            if (sg.head > 0) {
-                bk::native_quantize_q8_1(w.hn + (size_t) (sg.row0 + sg.rows - sg.head) * E,
-                                         static_cast<uint8_t*>(w.xq) + (size_t) H * qrow, E, sg.head, st);
-                H += sg.head;
-            }
-        }
-    }
-    if (H == 0) return;
     BatchScratch& b0 = m_.batch(0);
     BatchScratch& br = m_.batch(rank);
+    if (batch_all_head_) {
+        bk::native_quantize_q8_1(w.hn, w.xq, E, rows, st);
+    } else {
+        gather_rows_f32(w.hn, br.tp_head_idx, H, E, w.xf, st);
+        bk::native_quantize_q8_1(w.xf, w.xq, E, H, st);
+    }
     float* y = br.r0_logits;
     const int n = rank == 0 ? r0n : r1n;
     if (vhead_mode > 0) {
@@ -375,13 +367,15 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     batch_any_paged_ = any_paged;
     batch_all_head_ = all_head && heads > 0;
     batch_no_head_ = no_head;
+    batch_heads_ = heads;
     batch_n_sseg_ = 0;
     for (const Seg& sg : segs) batch_n_sseg_ += (sg.rows + 3) / 4;
     if (batch_n_sseg_ > bk::kWindowSegsMax) batch_n_sseg_ = 0;
-    // Gate batch draft-in-verify to small low-latency batches (<= 2 slots, <= 8 rows, <= 16K keys): beyond that, running
-    // the full MTP block on rejected verify rows steepens DraftCost's per-row slope and costs more than draft_batch.
-    bool can_div = keep_mode == 1 && batch_all_head_ && m_.mtp(0) != nullptr && m_.draft_map(0) && m_.draft_map(1) &&
-                   (int) segs.size() <= 2 && v.w.rows <= 8 && most_keys <= 16384 && batch_n_sseg_ > 0 &&
+    // Gate batch draft-in-verify on two physical invariants: VRAM-resident MTP KV (avoiding BF16 PCIe amplification on
+    // rejected rows) and total verify rows <= 2x solo window width (where running MTP over all rows beats a separate step).
+    const int div_row_cap = 2 * (m_.drafts() + 1);
+    bool can_div = keep_mode == 1 && batch_all_head_ && !any_paged && m_.mtp(0) != nullptr && m_.draft_map(0) &&
+                   m_.draft_map(1) && v.w.rows <= div_row_cap && batch_n_sseg_ > 0 &&
                    (int64_t) v.w.rows * most_keys <= w_.score_cap && v.w.rows <= w_.R &&
                    (int64_t) v.w.rows * (g_.n_embd + g_.n_latent) <= m_.tp_dec(0).max_f32_elems;
     for (int i = 0; can_div && i < v.n; ++i) {
@@ -429,6 +423,13 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
             else gs[i] = GdpSeg{t.r1_.gconv, t.r1_.rec_in, t.r1_.rec_conv, t.r1_.rec_ab, t.r1_.gs, t.r1_.gs_win, segs_[i].row0, segs_[i].rows};
         }
         cudaMemcpyAsync(br.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, st);
+        if (batch_heads_ > 0 && !batch_all_head_) {
+            int32_t* hi = br.tp_head_idx_h + (size_t) aslot * kBatchCap;
+            int at = 0;
+            for (const Seg& sg : segs_)
+                for (int k = 0; k < sg.head; ++k) hi[at++] = sg.row0 + sg.rows - sg.head + k;
+            cudaMemcpyAsync(br.tp_head_idx, hi, (size_t) batch_heads_ * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        }
         cudaEventRecord(br.stage_ev[aslot], st);
     };
     bool ok0 = false, ok1 = false;
@@ -471,15 +472,15 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
                              : std::max_element(segs_.begin(), segs_.end(),
                                                 [](const Seg& a, const Seg& b) { return a.keys < b.keys; })
                                    ->keys;
-    // Composition-agnostic dual-GPU CUDA graphs: when all head rows equal rows (or all zero) and fused SDSA fits
-    // score_cap, every kernel inside embed+body+head reads per-segment/per-row state through staged device tables
-    // (gseg, row_kv, sseg), so the graph key depends only on (most_keys, any_paged, all_head, vhead, n_sseg, nseg, rows).
-    const bool can_cap = (batch_all_head_ || batch_no_head_) && batch_n_sseg_ > 0 &&
-                         (int64_t) rows * keys <= w_.score_cap && rows <= 32 && nseg <= 8 && batch_n_sseg_ <= 32;
+    // Composition-agnostic dual-GPU CUDA graphs: every kernel inside embed+body+head reads per-segment/per-row state
+    // through staged device tables (gseg, row_kv, sseg, tp_head_idx), so all-head, no-head, and mixed-head (folded
+    // prompt + decoding slots) batches share graphs keyed only on (keys, div, any_paged, heads, vhead, n_sseg, nseg, rows).
+    const bool can_cap = batch_n_sseg_ > 0 && (int64_t) rows * keys <= w_.score_cap && rows <= 32 && nseg <= 8 &&
+                         batch_n_sseg_ <= 32 && batch_heads_ <= 31;
     const uint64_t bkey = can_cap
-                              ? (((uint64_t) keys << 21) | ((uint64_t) (batch_div_ ? 1 : 0) << 20) |
-                                 ((uint64_t) (batch_any_paged_ ? 1 : 0) << 19) |
-                                 ((uint64_t) (batch_all_head_ ? 1 : 0) << 18) | ((uint64_t) batch_vhead_mode_ << 16) |
+                              ? (((uint64_t) keys << 25) | ((uint64_t) (batch_div_ ? 1 : 0) << 24) |
+                                 ((uint64_t) (batch_any_paged_ ? 1 : 0) << 23) |
+                                 ((uint64_t) batch_heads_ << 18) | ((uint64_t) batch_vhead_mode_ << 16) |
                                  ((uint64_t) batch_n_sseg_ << 10) | ((uint64_t) nseg << 6) | (uint64_t) rows)
                               : 0;
     BatchScratch& b0 = m_.batch(0);
@@ -501,7 +502,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
         if (b0.tp_batch_graphs.size() >= 12) {
             bool pruned = false;
             for (auto it = b0.tp_batch_graphs.begin(); it != b0.tp_batch_graphs.end();)
-                if ((it->first >> 21) != (uint64_t) keys) {
+                if ((it->first >> 25) != (uint64_t) keys) {
                     b0.tp_batch_lru.erase(it->first);
                     it = b0.tp_batch_graphs.erase(it);
                     pruned = true;
@@ -509,7 +510,7 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
             if (pruned)
                 m_.tp_worker().run([&] {
                     for (auto it = b1.tp_batch_graphs.begin(); it != b1.tp_batch_graphs.end();)
-                        if ((it->first >> 21) != (uint64_t) keys) it = b1.tp_batch_graphs.erase(it); else ++it;
+                        if ((it->first >> 25) != (uint64_t) keys) it = b1.tp_batch_graphs.erase(it); else ++it;
                 });
         }
         if (b0.tp_batch_graphs.size() >= kMaxTpBatchGraphs) {

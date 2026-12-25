@@ -315,6 +315,7 @@ BatchScratch::~BatchScratch() {
     if (sseg_h) cudaFreeHost(sseg_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
+    if (tp_head_idx_h) cudaFreeHost(tp_head_idx_h);
     if (tp_div_h) cudaFreeHost(tp_div_h);
     if (r1_logits_host) cudaFreeHost(r1_logits_host);
 }
@@ -406,6 +407,7 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
     b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
+    b.tp_head_idx = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
     b.picks = (int32_t*) a((size_t) verify_rows * sizeof(int32_t));
     b.tp_div_d = (int32_t*) a((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
     if (mtp) {
@@ -442,6 +444,12 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
                       cudaHostAllocPortable) != cudaSuccess) {
         b.sseg_h = nullptr;
         err = "cannot pin tensor-mode batch indexer segments";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.tp_head_idx_h, (size_t) kStage * kBatchCap * sizeof(int32_t), cudaHostAllocPortable) !=
+        cudaSuccess) {
+        b.tp_head_idx_h = nullptr;
+        err = "cannot pin tensor-mode batch head row map";
         return false;
     }
     if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * kTpMaxSlots * 4, cudaHostAllocPortable) != cudaSuccess) {

@@ -285,6 +285,26 @@ void tp_accept_row_segs(const int32_t* pick, const int32_t* tok, const GdpSeg* s
         throw std::runtime_error(std::string("mistral5 tp_accept_row_segs: ") + cudaGetErrorString(e));
 }
 
+__global__ void __launch_bounds__(256) gather_rows_f32_kernel(const float* __restrict__ src,
+                                                              const int32_t* __restrict__ idx, int width4,
+                                                              float* __restrict__ dst) {
+    bk::pdl_wait();
+    const int r = (int) blockIdx.x;
+    const float4* s = reinterpret_cast<const float4*>(src) + (size_t) idx[r] * (size_t) width4;
+    float4* d = reinterpret_cast<float4*>(dst) + (size_t) r * (size_t) width4;
+    for (int i = (int) threadIdx.x; i < width4; i += 256) d[i] = s[i];
+}
+
+void gather_rows_f32(const float* src, const int32_t* idx, int n_rows, int width, float* dst, void* stream) {
+    if (n_rows <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) src & 15u) != 0 || ((uintptr_t) dst & 15u) != 0)
+        throw std::runtime_error("mistral5 gather_rows_f32: width % 4 and 16-byte rows required");
+    bk::launch_pdl(gather_rows_f32_kernel, dim3((unsigned) n_rows), dim3(256), 0, (cudaStream_t) stream, src, idx,
+                   width / 4, dst);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 gather_rows_f32: ") + cudaGetErrorString(e));
+}
+
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     if (n % 32 != 0) throw std::runtime_error("mistral5 relu2_q8_1: a multiple of 32 values");
