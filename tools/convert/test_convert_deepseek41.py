@@ -17,11 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
 import convert_job  # noqa: E402
 import convert_splice  # noqa: E402
+import gguf_writer  # noqa: E402
 import model_file  # noqa: E402
 import verify_pack  # noqa: E402
 from arch import deepseek41  # noqa: E402
 from arch.deepseek41 import check_dspark, check_dspark_tensors  # noqa: E402
-from gguf_reader import GGUFFile  # noqa: E402
+from gguf_reader import GGUFFile, TensorInfo  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
 from model_sections import ConvertError  # noqa: E402
@@ -59,7 +60,7 @@ class DeepSeek41Test(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def write_model(self, path, table_type="IQ4_NL"):
+    def write_model(self, path, table_type="IQ4_NL", dspark_target=None):
         """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw."""
         rng = np.random.default_rng(3)
         g = GGUFWriter()
@@ -80,6 +81,12 @@ class DeepSeek41Test(unittest.TestCase):
         g.add(P + "engram.token_map", [0, 1, 2, 3], "array:u32")
         g.add("tokenizer.ggml.tokens", TOKENS)
         g.add("tokenizer.chat_template", CHAT_TEMPLATE)
+        if dspark_target is not None:
+            mask, layers = dspark_target
+            g.add(P + "embedding_length", 5120, "u32")
+            g.add(P + "block_count", 4, "u32")
+            g.add(P + "dspark.noise_token_id", mask, "u32")
+            g.add(P + "dspark.target_layers", layers, "array:i32")
         self.raw = {}
 
         def raw(name, shape, ty, n_blocks):
@@ -540,7 +547,8 @@ class FromBaseTest(DeepSeek41Test):
         self._convert_with_tiny_dspark(self.args(gguf=[str(full)], dspark=str(d), out=str(self.t / "base.basalt")))
         short = self.t / "short-00001-of-00001.gguf"
         short.write_bytes(full.read_bytes()[:-len(self.raw["per_layer_token_embd.weight"])])
-        convert.convert(self.args(gguf=[str(short)], sections_from=str(self.t / "base.basalt"), out=str(self.t / "new.basalt")))
+        self._convert_with_tiny_dspark(
+            self.args(gguf=[str(short)], sections_from=str(self.t / "base.basalt"), out=str(self.t / "new.basalt")))
         base, new = ModelFile(str(self.t / "base.basalt")), ModelFile(str(self.t / "new.basalt"))
         for n in ("engram", "dspark/gguf", "experts", "dense", "gguf"):
             self.assertEqual(new.read(n), base.read(n), n)
@@ -548,6 +556,34 @@ class FromBaseTest(DeepSeek41Test):
         meta = json.loads(new.read("meta"))
         self.assertEqual(meta["dspark"], json.loads(base.read("meta"))["dspark"])
         self.assertEqual(set(meta["sections_from"]["copied"]), {"engram", "dspark/gguf"})
+
+    def test_dspark_copy_checks_mask_and_layer_order(self):
+        draft = self.t / "draft.gguf"
+        base = self.t / "base.basalt"
+        matching = self.write_model(self.t / "matching.gguf", dspark_target=(2, [0, 3]))
+
+        # Keep the actual tensor shapes and use a single storage byte per row for pack I/O.
+        with patch.object(deepseek41, "_dspark_geometry", side_effect=lambda t: (t.shape[0], 1)):
+            DSparkValidationTest.write_fixture_header(draft, payload=True)
+            convert.convert(self.args(gguf=[str(matching)], dspark=str(draft), out=str(base)))
+            for mask, layers, key in ((2, [0, 3], None), (1, [0, 3], "noise_token_id"),
+                                      (2, [3, 0], "target_layers")):
+                target = self.write_model(self.t / "target.gguf", dspark_target=(mask, layers))
+                for dry in (True, False):
+                    with self.subTest(mask=mask, layers=layers, dry=dry):
+                        out = self.t / "copied.basalt"
+                        args = self.args(gguf=[str(target)], sections_from=str(base), out=str(out), dry_run=dry)
+                        if key is not None:
+                            with self.assertRaisesRegex(SystemExit, rf"deepseek41\.dspark\.{key}"):
+                                convert.convert(args)
+                            self.assertFalse(out.exists())
+                        else:
+                            convert.convert(args)
+                            if not dry:
+                                copied = ModelFile(str(out))
+                                self.assertEqual(copied.read("dspark/gguf"), draft.read_bytes())
+                                self.assertTrue(copied.verify("dspark/gguf"))
+                                out.unlink()
 
     def test_header_only_table_without_a_base_is_refused(self):
         full = self.write_gguf(self.t / "full-00001-of-00001.gguf")
@@ -636,6 +672,10 @@ class DSparkValidationTest(unittest.TestCase):
         self.draft = Path(directory.name) / "draft.gguf"
 
     def write_header(self, types=("IQ2_XXS",) * 3, changes=None, metadata=None, duplicate=None):
+        return self.write_fixture_header(self.draft, types, changes, metadata, duplicate)
+
+    @staticmethod
+    def write_fixture_header(path, types=("IQ2_XXS",) * 3, changes=None, metadata=None, duplicate=None, *, payload=False):
         g = GGUFWriter()
         kv = {
             "general.architecture": ("dflash", "string"),
@@ -695,8 +735,20 @@ class DSparkValidationTest(unittest.TestCase):
                 g.add_raw(name, *entry, b"")
         if duplicate:
             g.add_raw(duplicate, *tensors[duplicate], b"")
-        self.draft.write_bytes(next(g.chunks()))
-        return GGUFFile(self.draft)
+
+        def tensor_bytes(t):
+            ty = gguf_writer.TYPE_IDS[t.type_name]
+            info = TensorInfo(t.name, t.shape, ty, t.type_name, 0)
+            block, size = deepseek41._dspark_geometry(info) or (1, 1)
+            return max(1, info.elements // block) * size
+
+        with patch.object(gguf_writer._Tensor, "nbytes", tensor_bytes):
+            head = next(g.chunks())
+            path.write_bytes(head)
+            if payload:
+                with path.open("r+b") as f:
+                    f.truncate(len(head) + sum((tensor_bytes(t) + 31) // 32 * 32 for t in g.tensors))
+        return GGUFFile(path)
 
     def test_preflight_reads_the_header_fingerprint_and_digest_from_one_open(self):
         header = self.write_header()
@@ -857,6 +909,32 @@ class DSparkValidationTest(unittest.TestCase):
         self.write_header()
         with self.assertRaisesRegex(ConvertError, "truncated payload"):
             check_dspark(self.draft)
+
+    def test_tensors_may_be_out_of_order_but_must_not_overlap(self):
+        g = self.write_header()
+        available = max(t.offset + t.expected_bytes() for t in g.tensors) + 32
+        g.tensors.reverse()
+        check_dspark_tensors(g, available=available)
+        gate = g.find("blk.0.ffn_gate_exps.weight")[0]
+        up = g.find("blk.0.ffn_up_exps.weight")[0]
+        for delta in (0, 32):
+            with self.subTest(delta=delta):
+                up.offset = gate.offset + delta
+                with self.assertRaisesRegex(ConvertError, r"ffn_gate_exps\.weight overlaps tensor blk\.0\.ffn_up_exps\.weight"):
+                    check_dspark_tensors(g, available=available)
+
+    def test_embedded_header_and_payload_stay_within_the_section(self):
+        prefix = b"x" * 123
+        pack = self.draft.with_suffix(".basalt")
+        with patch.object(deepseek41, "_dspark_geometry", side_effect=lambda t: (t.shape[0], 1)):
+            g = self.write_fixture_header(self.draft, payload=True)
+            data = self.draft.read_bytes()
+            pack.write_bytes(prefix + data)
+            check_dspark(pack, section=(len(prefix), len(data)))
+            with self.assertRaisesRegex(ConvertError, "truncated GGUF header in section"):
+                check_dspark(pack, section=(len(prefix), 25))
+            with self.assertRaisesRegex(ConvertError, "truncated payload"):
+                check_dspark(pack, section=(len(prefix), g.data_start))
 
     def test_rejects_duplicate_gguf_metadata_keys(self):
         duplicate = "dflash.block_extra"

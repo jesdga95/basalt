@@ -76,6 +76,9 @@ class Arch:
     def check_tensors(self, tensors: dict) -> None:
         """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
 
+    def check_reused_sections(self, base, kv: dict) -> None:
+        """Raise ConvertError when auxiliary sections from BASE do not fit the target."""
+
 
 REGISTRY: dict[str, Arch] = {}
 
