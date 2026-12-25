@@ -315,6 +315,11 @@ def convert(a) -> None:
         kv, tensors = source_tensors(model, arch.own_sections)
         if dspark is not None and not draft_dir:
             draft, draft_digest = dspark_source(dspark, kv, dry=dry)
+        if base is not None:
+            if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
+                raise S.ConvertError(f"{a.sections_from}'s vocabulary differs from the GGUF's; "
+                                     "its drafter and vision sections would not fit")
+            arch.check_reused_sections(base, kv)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -340,9 +345,6 @@ def convert(a) -> None:
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
-        if base is not None:
-            if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
-                die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its drafter and vision sections would not fit")
     except S.ConvertError as e:
         err = str(e)
     if err is not None:

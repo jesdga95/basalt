@@ -93,6 +93,11 @@ class DeepSeek41(Arch):
     projector_type = "deepseek41v"
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 1.0, "general.sampling.top_k": 0}
 
+    def check_reused_sections(self, base, kv):
+        if "dspark/gguf" in base.sections:
+            path, offset, size = base.at("dspark/gguf")
+            check_dspark(Path(path), kv, section=(offset, size))
+
     def license(self, kv):
         lic = {"name": "MIT", "text": MIT}
         if kv.get("general.quantized_by"):
@@ -223,8 +228,9 @@ def _dspark_geometry(t) -> tuple[int, int] | None:
     return BLOCK_GEOMETRY.get(t.type_name)
 
 
-def check_dspark(path: Path, target_kv: dict | None = None, *, stream: BinaryIO | None = None) -> None:
-    """Check a standalone drafter and its payload bounds without reading weights."""
+def check_dspark(path: Path, target_kv: dict | None = None, *, stream: BinaryIO | None = None,
+                 section: tuple[int, int] | None = None) -> None:
+    """Check a standalone or embedded drafter and its payload bounds without reading weights."""
     from gguf_reader import GGUFFile
     from model_sections import ConvertError
 
@@ -236,8 +242,12 @@ def check_dspark(path: Path, target_kv: dict | None = None, *, stream: BinaryIO 
 
     try:
         with (path.open("rb") if stream is None else nullcontext(stream)) as f:
-            g = DSparkGGUF(path, stream=f)
-            available = os.fstat(f.fileno()).st_size - g.data_start
+            file_size = os.fstat(f.fileno()).st_size
+            offset, size = section if section is not None else (0, file_size)
+            if offset < 0 or size < 0 or offset + size > file_size:
+                raise ValueError("DSpark section runs beyond the file")
+            g = DSparkGGUF(path, stream=f, section=(offset, size))
+            available = size - g.data_start
     except (ValueError, KeyError, OSError, struct.error, OverflowError) as e:
         raise ConvertError(f"{path}: {e}") from e
     check_dspark_tensors(g, target_kv, available=available)
@@ -337,6 +347,7 @@ def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | N
 
     truncated = None
     tensors = {}
+    spans = []
     for t in g.tensors:
         if t.name in tensors:
             fail(f"duplicate tensor {t.name}")
@@ -350,8 +361,10 @@ def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | N
         size = t.elements // block_elems * block_bytes
         if t.elements > UINT64_MAX or size > UINT64_MAX:
             fail(f"tensor {t.name} has an overflowing payload size")
-        if available is not None and t.offset + size > available:
+        end = t.offset + size
+        if available is not None and end > available:
             truncated = t.name
+        spans.append((t.offset, end, t.name))
 
     def get(name):
         t = tensors.get(name)
@@ -423,6 +436,10 @@ def check_dspark_tensors(g, target_kv: dict | None = None, *, available: int | N
         fail(f"{MASK} is outside the vocabulary of {vocab} tokens")
     if truncated is not None:
         fail(f"tensor {truncated} has a truncated payload or runs beyond the data section")
+    spans.sort()
+    for (_, end, name), (next_start, _, next_name) in zip(spans, spans[1:]):
+        if next_start < end:
+            fail(f"tensor {name} overlaps tensor {next_name}")
 
 
 register(DeepSeek41())
