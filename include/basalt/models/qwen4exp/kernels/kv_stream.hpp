@@ -30,6 +30,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace basalt::kernels {
 
@@ -83,7 +84,8 @@ inline int64_t kv_stream_window_blocks(const QsaShapes& s, int64_t rows) {
 }
 
 /// Every block evicted: page table all -1, slots free, counters zero.
-void kv_stream_reset(const KvStreamMap& m, void* stream);
+/// Pass err to return a launch failure to the caller. Other callers treat a launch error as fatal.
+bool kv_stream_reset(const KvStreamMap& m, void* stream, std::string* err = nullptr);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
