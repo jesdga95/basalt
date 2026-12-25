@@ -269,7 +269,7 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(${name} PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
   endfunction()
   hy4_prompt_steps(hy4flash_prompt_steps_test Hy4-flash-NVFP4)
-  hy4_prompt_steps(hy41flash_prompt_steps_test Hy4.1-flash-Q6_K)
+  hy4_prompt_steps(hy41flash_prompt_steps_test Hy4.1-flash-Q6_K-Q5_K)
   endif()
   basalt_cpu_test(NAME community_row_fix_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py

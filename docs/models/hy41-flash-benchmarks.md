@@ -255,10 +255,10 @@ These trace comparisons measure agreement between placements, separate from
 
 ### Long prompts and images
 
-With the pack under `models/Hy4.1-flash-Q6_K.basalt`, run
+With the pack under `models/Hy4.1-flash-Q6_K-Q5_K.basalt`, run
 `ctest --test-dir build -R '^hy41flash_prompt_steps_test$' -V`. The test reads
-4,500 tokens as one chunk and again in chunks of 1,024. Both picked token 220
-on the last row. KL divergence from the smaller chunks to one chunk was
+4,500 tokens as one chunk and again in chunks of 1,024. With the all-Q6_K pack, both
+picked token 220 on the last row. KL divergence from the smaller chunks to one chunk was
 0.005040, below the test limit of 0.01. This checks prompt chunking only.
 It does not establish exact logprob agreement during long speculative decoding.
 
