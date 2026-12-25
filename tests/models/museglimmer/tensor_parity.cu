@@ -5,7 +5,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/tp_rows.hpp"
+#include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -33,7 +33,7 @@ constexpr int kNodes = 104;
 constexpr int kMaxRows = 512;
 constexpr int kRows[] = {1, 16, 64, 512};
 constexpr int kBenchRows[] = {1, 16, 64, 512};
-constexpr double kPackedBytes = 1.3125;   // a value's bytes over the link (tp_row_bytes)
+constexpr double kPackedBytes = 1.3125;   // a value's bytes over the link (tp_row10_bytes)
 constexpr double kRelFloor = 1e-2;       // relative-error denominator floor; keeps near-zero outputs meaningful
 
 int fails = 0;
@@ -173,7 +173,7 @@ struct TestLinks {
     }
 };
 
-// A partial's first n values as they read back from its packed row (kernels/tp_rows.hpp): per 32 values a BF16 scale (the
+// A partial's first n values as they read back from its packed row (kernels/tp_rows10.hpp): per 32 values a BF16 scale (the
 // largest magnitude / 511, rounded up) and 10-bit codes.
 std::vector<float> coded(const std::vector<float>& y, size_t n) {
     std::vector<float> back(n);
@@ -750,10 +750,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // The prompt chunks' sum: each card packs its partial (tp_pack_rows), the packed rows cross by a copy, both cards sum them.
+    // The prompt chunks' sum: each card packs its partial (tp_pack_rows10), the packed rows cross by a copy, both cards sum them.
     // Against the FP32 fused kernel over the exact sum and against the CPU's double sum of the coded partials.
     {
-        const size_t rb = bk::tp_row_bytes(kWidth);
+        const size_t rb = bk::tp_row10_bytes(kWidth);
         uint8_t* d_box[2][2] = {};   // [card][partial]
         for (int r = 0; r < 2; ++r) {
             check_cuda(cudaSetDevice(r), "dev");
@@ -767,7 +767,7 @@ int main(int argc, char** argv) {
                     host_to_device(d_x[r], x, rows, r, st[r], "up x");
                     host_to_device(d_p[r], r == 0 ? y0 : y1, rows, r, st[r], "up p");
                     check_cuda(cudaSetDevice(r), "dev");
-                    bk::tp_pack_rows(d_p[r], d_box[r][r], rows, kWidth, st[r]);
+                    bk::tp_pack_rows10(d_p[r], d_box[r][r], rows, kWidth, st[r]);
                     check_cuda(cudaStreamSynchronize(st[r]), "sync pack");
                 }
                 for (int r = 0; r < 2; ++r) {
@@ -796,7 +796,7 @@ int main(int argc, char** argv) {
             }
             const bool ok = sym && same && place && to_ref.abs <= 5e-2 && to_cpu.abs <= 1e-4 && to_cpu.rel <= 1e-2;
             std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e\n", ok ? "ok" : "FAIL",
-                        "tp_pack_rows+sum_add_norm", "10bit", rows, (int) sym, (int) same, rows == 64 ? (place ? "1" : "0") : "-",
+                        "tp_pack_rows10+sum_add_norm", "10bit", rows, (int) sym, (int) same, rows == 64 ? (place ? "1" : "0") : "-",
                         to_ref.abs, to_ref.rel, to_cpu.abs, to_cpu.rel);
             fails += !ok;
             prev_x = g0;
@@ -834,13 +834,13 @@ int main(int argc, char** argv) {
                 return best;
             };
             const double copy = best_us([&] { cudaMemcpyAsync(x, y, n * 4, cudaMemcpyDeviceToDevice, st[0]); });
-            const double tp = best_us([&] { bk::tp_pack_rows(y, box[0], rows, kWidth, st[0]); });
-            bk::tp_pack_rows(y, box[1], rows, kWidth, st[0]);
+            const double tp = best_us([&] { bk::tp_pack_rows10(y, box[0], rows, kWidth, st[0]); });
+            bk::tp_pack_rows10(y, box[1], rows, kWidth, st[0]);
             const double ts = best_us([&] { mg::tp_sum_add_norm(x, box[0], box[1], d_w[0], 1e-8f, rows, kWidth, st[0]); });
             const double fp32 = (double) n * 4, packed = (double) rows * (double) rb;
             std::printf("\n=== PROMPT SUM MICROBENCH (H=%d, %d rows) ===\n", kWidth, rows);
             std::printf("device copy      %.1f us  %.1f GB/s\n", copy, 2 * fp32 / copy / 1e3);
-            std::printf("tp_pack_rows     %.1f us  %.1f GB/s\n", tp, (fp32 + packed) / tp / 1e3);
+            std::printf("tp_pack_rows10     %.1f us  %.1f GB/s\n", tp, (fp32 + packed) / tp / 1e3);
             std::printf("tp_sum_add_norm  %.1f us  %.1f GB/s\n", ts, (2 * fp32 + 2 * packed) / ts / 1e3);
             cudaFree(y);
             cudaFree(x);

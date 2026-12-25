@@ -1,8 +1,8 @@
-// include/basalt/kernels/tp_rows.cuh - a packed row on the device (tp_rows.hpp): its codes, -511 .. 511, and their scales.
+// include/basalt/kernels/tp_rows10.cuh - a packed row on the device (tp_rows10.hpp): its codes, -511 .. 511, and their scales.
 #pragma once
 
 #include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/tp_rows.hpp"
+#include "basalt/kernels/tp_rows10.hpp"
 
 #include <cuda_bf16.h>
 

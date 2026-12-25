@@ -8,7 +8,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/tp_rows.hpp"
+#include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -565,7 +565,7 @@ uint8_t* PromptPath::inbox(bool attn) const { return outbox(attn) + (size_t) kCh
 size_t PromptPath::outbox_bytes(bool attn, int rows) const {
     const Geometry& g = m_->geo();
     return attn ? fp4d::act_bytes(rows, (int64_t) (g.n_head / 2) * g.hd) + (size_t) rows * sizeof(float)
-                : (size_t) rows * bk::tp_row_bytes(g.n_embd);
+                : (size_t) rows * bk::tp_row10_bytes(g.n_embd);
 }
 
 void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
@@ -607,7 +607,7 @@ void PromptPath::tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st) 
     fp4d::rms_norm_quantize_static(x_ + (size_t) r0 * E, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
     fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
     fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, y, E, false, st);
-    bk::tp_pack_rows(y, outbox(false) + (size_t) r0 * bk::tp_row_bytes(E), rows, E, st);
+    bk::tp_pack_rows10(y, outbox(false) + (size_t) r0 * bk::tp_row10_bytes(E), rows, E, st);
 }
 
 void PromptPath::tensor_attn_sum(int l, int rank, int rows, cudaStream_t st) {
@@ -626,7 +626,7 @@ void PromptPath::tensor_attn_sum(int l, int rank, int rows, cudaStream_t st) {
 void PromptPath::tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t st) {
     const Geometry& g = m_->geo();
     const int E = g.n_embd;
-    const size_t at = (size_t) r0 * bk::tp_row_bytes(E);
+    const size_t at = (size_t) r0 * bk::tp_row10_bytes(E);
     const uint8_t *mine = outbox(false) + at, *other = inbox(false) + at;
     tp_sum_add_norm(x_ + (size_t) r0 * E, rank == 0 ? mine : other, rank == 0 ? other : mine, m_->layer(l, rank).post_ffw, g.post_eps, rows,
                     E, st);

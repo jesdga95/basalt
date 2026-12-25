@@ -99,7 +99,7 @@ public:
     /// over both cards' heads (each card runs all of it), then the MLP's two partial sums of rows r0 ...
     void tensor_attn_sum(int l, int rank, int rows, cudaStream_t st);
     void tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t st);
-    /// What a card sends the other: the attention's rounded heads or the MLP's packed partial sums (tp_pack_rows), in the
+    /// What a card sends the other: the attention's rounded heads or the MLP's packed partial sums (tp_pack_rows10), in the
     /// projection output the sublayer leaves unused, and its bytes.
     uint8_t* outbox(bool attn) const { return reinterpret_cast<uint8_t*>(attn ? mlp_ : tmp_); }
     size_t outbox_bytes(bool attn, int rows) const;

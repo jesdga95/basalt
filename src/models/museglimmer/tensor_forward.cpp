@@ -5,7 +5,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
-#include "basalt/kernels/tp_rows.hpp"
+#include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
@@ -118,7 +118,7 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
             event(a.packed[r]);
             for (cudaEvent_t& e : a.sent[p2p ? r : 1 - r]) event(e);   // on the card whose copy brings them in
             if (!p2p) {   // the main card also sends the embedded rows
-                const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row_bytes(m.geo().n_embd);
+                const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row10_bytes(m.geo().n_embd);
                 ok = ok && cudaStreamCreateWithFlags(&a.recv[r], cudaStreamNonBlocking) == cudaSuccess &&
                      cudaHostAlloc(&a.stage[r], (size_t) kChunk * row, cudaHostAllocPortable) == cudaSuccess;
                 for (auto& part : a.left[r])
@@ -390,7 +390,7 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         c.ready = ts.ready[rank], c.ready_seq = ++ts.ready_seq[rank];
         wg::gemm(c, act, rows, x.ws, st);
         const int values = (int) (wg::early_rows(c) / 256 * 256);
-        return TpEarly{c.ready, c.ready_seq, values, (int) (ts.link_clocks * (double) bk::tp_row_bytes(values))};
+        return TpEarly{c.ready, c.ready_seq, values, (int) (ts.link_clocks * (double) bk::tp_row10_bytes(values))};
     };
 
     const LayerWeights& w = m_.layer(l, rank);
@@ -593,7 +593,7 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
     };
     constexpr int kTile = 256;   // tokens of a product's tile
     const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
-    const size_t row = bk::tp_row_bytes(E);
+    const size_t row = bk::tp_row10_bytes(E);
     const bool drafted = ds_ && tokens;
     for (int l = 0; l < g_.n_layers; ++l) {
         for (int r = 0; r < kTensorCards; ++r) {

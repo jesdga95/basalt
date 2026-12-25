@@ -39,6 +39,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
+        prompt_->windows_ran();
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -49,7 +50,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
-    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
+    // (a window-sized tail uses the window kernels)
+    const int fits = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);
+    const int S = whole_rest(rows, R, fits, chunk_from());
     rows = std::min(rows, S * R);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
@@ -148,6 +151,12 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
+int Session::prefill_alone_rows() const {
+    return m_.slots() > 1 && !m_.tp2() ? prompt_->pass_rows() : prefill_window_rows();   // (the tensor pair has a path of its own)
+}
+
+int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
+
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
@@ -192,15 +201,26 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
     bool windows = false;
+    // With other slots the chunks end on the grid wherever the read starts (behind a cached prefix or a picture), also when a pass
+    // of them comes in one call: the rows up to the next grid line go first, as a chunk of their own.
+    const bool gridded = m_.slots() > 1;
+    const int lead = gridded ? grid_lead(r.pos, r.n_tokens, kGridRows) : 0;
+    // the text of the read's next call, which finds the buffers this one opens (beside decoding slots they are given back between; a
+    // picture's rows are passes of their own)
+    const int64_t whole = r.n_tokens - lead + (gridded && !r.others ? r.next_n : 0);
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
-    const int last = r.n_tokens % PromptPath::kMaxChunk;
-    prompt_->ride(r.n_tokens > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0);
+    const int last = (int) (whole % PromptPath::kMaxChunk);
+    const int rides = whole > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0;
+    const int64_t in_chunks = last <= chunk_from() ? whole - last : whole;   // a shorter last piece runs in windows
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
+        prompt_->ride(t0 < lead ? 0 : rides);   // the lead's buffers are its own: as wide as when it comes in a call of its own
+        prompt_->expect(gridded && t0 >= lead ? (int) std::min<int64_t>(in_chunks, (int64_t) prompt_->pass_limit() * kGridRows) : 0);
         const int64_t at = r.pos + t0;
+        if (gridded && at % kGridRows == 0) windows = false;   // no room for the buffers before: a call of several chunks asks again at each
         // the chunks left, spread evenly over the passes they need (7 chunks, 3 a pass: 3, 2, 2), so the last pass is not a lone
         // short tail that waits for a whole sweep of the staging
-        const int left = r.n_tokens - t0;
+        const int left = (t0 < lead ? lead : r.n_tokens) - t0;
         // Keep a short final read on the same window kernels as a single-chunk pass.
         const int tail = left % PromptPath::kMaxChunk;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
@@ -385,6 +405,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     bool windows = false;
     prompt_->ride(0);   // a picture's rows are chunks of their own
+    prompt_->expect(0);
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
