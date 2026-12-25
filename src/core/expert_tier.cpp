@@ -48,7 +48,7 @@ ExpertTier::~ExpertTier() {
     }
     drain_direct_pending();
     std::string read_err;
-    await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
+    finish_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
     wait_stage_all();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
@@ -695,6 +695,14 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit
+        // would only read it again.
+        visit_reads_ = s_.visit_reads && peers_.empty() && !p.unified &&
+                       !should_keep_page_cache(s_.range.size(), est_ram_bytes - deduct);
+        if (visit_reads_) {
+            visited_.assign((size_t) n_layers_ * n_expert_, 0);
+            from_file_.assign((size_t) n_layers_ * n_expert_, 0);
+        }
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {
