@@ -276,6 +276,9 @@ private:
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
+    double skip_ = 0.0;                             // lab: the part of the weight that may be left out of the chunk at work (LAB_PROMPT_SKIP, LAB_PROMPT_START)
+    bool message_seen_ = false;                     // lab: the prompt read so far holds a message
+    int64_t start_end_ = -1;                        // lab: where the part of the instructions read last ended
     std::vector<uint8_t> lab_mark_;                 // [row of the chunk] a special mark or one of the first words: the prompt shortcut spares it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     int64_t issued_ = 0, consumed_ = 0;

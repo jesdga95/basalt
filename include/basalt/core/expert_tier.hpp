@@ -578,6 +578,10 @@ public:
     const float* zero_row() const { return zero_row_; }
 
     void report(const char* tag) const;
+    void save_order() const;   ///< lab: LAB_ORDER_SAVE
+    /// lab: LAB_AUTO: the part of the routed weight that the quick rules would have left out of the last windows, or did (a running mean over some ten of them, one window late), -1 when nothing was counted yet
+    double quick_lost_of_late() const { return quick_lost_; }
+    void set_quick(bool on) { quick_ = on; }                    ///< lab: LAB_AUTO: the quick rules hold from the next window on
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
@@ -1056,6 +1060,9 @@ private:
     bool await_direct_ssd(cudaStream_t main, std::string& err);
 
     bool held(int layer, int e) const;
+    unsigned long long *counts_pin_ = nullptr, counts_was_[8] = {};   ///< lab: route_counts_ as of the last window's start
+    double quick_lost_ = -1.0;
+    bool quick_ = true;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> slot_pub_;          ///< lab: the slot (or -1) of every expert as published last

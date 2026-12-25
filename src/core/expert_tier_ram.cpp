@@ -12,6 +12,7 @@
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <cstdlib>
+#include <mutex>
 #include <cstring>
 #include <algorithm>
 #include <array>
@@ -528,6 +529,17 @@ bool ExpertTier::waits_for_reads() const {
 void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
+    static const bool counts = std::getenv("LAB_AUTO") != nullptr;
+    if (counts && counts_pin_ == nullptr && route_counts_ != nullptr && cudaHostAlloc((void**) &counts_pin_, 64, cudaHostAllocPortable) == cudaSuccess) std::memset(counts_pin_, 0, 64);
+    if (counts_pin_ != nullptr) {
+        const unsigned long long rows = (counts_pin_[0] - counts_was_[0]) / (unsigned long long) std::max(s_.top_k, 1), quick = counts_pin_[7] - counts_was_[7];
+        if (counts_pin_[0] >= counts_was_[0] && counts_pin_[7] >= counts_was_[7] && rows > 0) {
+            const double q = 1e-6 * (double) quick / (double) rows;
+            quick_lost_ = quick_lost_ < 0.0 ? q : quick_lost_ + 0.1 * (q - quick_lost_);
+        }
+        std::memcpy(counts_was_, counts_pin_, 64);
+        cudaMemcpyAsync(counts_pin_, route_counts_, 64, cudaMemcpyDeviceToHost, stream);   // the windows until now; read at the next one's start
+    }
     if (addr_dev_ != nullptr && lands_late()) {   // lab: whatever has landed counts from this window on
         size_t still = 0;
         for (size_t i = 0; i < pending_.size(); ++i) {
@@ -589,7 +601,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     if (care_fast_ >= 0.0f) {
         const size_t at = (size_t) n_layers_ * ne;
         std::memcpy(held_pin_ + at, &care_fast_, 4), std::memcpy(held_pin_ + at + 1, &care_slow_, 4), std::memcpy(held_pin_ + at + 2, &care_rows_, 4);
-        held_pin_[at + 3] = 0;
+        held_pin_[at + 3] = quick_ ? 1 : 0;
         cudaMemcpyAsync(held_dev_ + at, held_pin_ + at, 16, cudaMemcpyHostToDevice, stream);
     }
     cudaEventRecord(held_ev_, stream);
@@ -623,6 +635,9 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     static const float wait_draft = std::getenv("LAB_WAIT_DRAFT") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_DRAFT")) : 0.f;   // lab: for the drafts' rows (1: they never wait)
     t.wait_draft = wait_draft;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];
+    static const bool auto_on = std::getenv("LAB_AUTO") != nullptr;
+    static const float ram_calm = std::getenv("LAB_AUTO_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_AUTO_RAM")) : 0.12f;
+    if (auto_on && !wait.empty()) t.ram_calm = ram_calm, t.quick_wait = t.wait;
     if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.wait_draft = 0.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_;
     return t;
 }
@@ -753,6 +768,35 @@ bool ExpertTier::load_rank(std::string& err) {
     int64_t slots = 0;
     if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
     return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
+}
+
+// lab: LAB_ORDER_SAVE=file: what this run's chats used is what the next start loads first (--expert-profile file): of each layer the experts on the card by what they were worth of late, then
+// RAM's, then the rest in the order this start had. The two cards' tiers write one file between them. A run of a few tokens leaves the file as it is.
+void ExpertTier::save_order() const {
+    static const std::string path = [] { const char* v = std::getenv("LAB_ORDER_SAVE"); return std::string(v != nullptr ? v : ""); }();
+    if (path.empty() || token_ < 400 || (sq_.empty() && hot_.empty()) || res_.empty() || ram_idx_.empty()) return;
+    static std::mutex mu;
+    static std::vector<std::pair<int32_t, int32_t>> all;
+    const int total = s_.profile_layers > 0 ? s_.profile_layers : n_layers_, lo = s_.profile_layers > 0 ? s_.profile_layer_lo : 0;
+    const std::lock_guard<std::mutex> lk(mu);
+    for (int l = 0; l < n_layers_; ++l) {
+        std::vector<std::pair<float, int32_t>> order;   // the key falls: 2 to 3 on the card, 1 to 2 in RAM, 0 to 1 nowhere
+        float most = 1e-9f;
+        const size_t base = (size_t) l * n_expert_;
+        for (int e = 0; e < n_expert_; ++e) most = std::max(most, worth(base + e));
+        for (int r = 0; r < n_expert_; ++r) {
+            const int e = ranked(l, r);
+            order.push_back({(res_[base + e] >= 0 ? 2.0f : ram_idx_[base + e] >= 0 ? 1.0f : 0.0f) + 0.999f * worth(base + e) / most, e});
+        }
+        std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& o : order) all.push_back({(int32_t) (lo + l), o.second});
+    }
+    if (all.size() < (size_t) total * n_expert_) return;
+    std::string err;
+    if (all.size() > (size_t) total * n_expert_ || !core::write_expert_profile(path, total, n_expert_, all, err))
+        basalt::log::warn(s_.area.c_str(), "lab: the order of the experts was not saved: %s", err.empty() ? "layers came twice" : err.c_str());
+    else basalt::log::info(s_.area.c_str(), "lab: the order of the experts is saved to %s", path.c_str());
+    all.clear();
 }
 
 uint64_t ExpertTier::slot_cap(int layer, int32_t slot) const {

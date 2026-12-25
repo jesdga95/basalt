@@ -235,7 +235,7 @@ public:
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_alone_rows() const override { return prefillp::max_chunk() > prefillp::kMaxChunk ? prefillp::max_chunk() : prefillp::kHomeChunk; }   // lab: LAB_MAX_CHUNK
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     // lab: LAB_GROUP_READ=1: what several slots have yet to read runs as one pass: an expert that more than one of them needs is read once
     bool prefill_groups() const override {
@@ -296,7 +296,10 @@ private:
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err, bool lent = false);
     uint64_t prefill_lend_bytes(int tokens) const;
-    void lend_tiers(uint64_t need_bytes = 0);
+    void lend_tiers(uint64_t need_bytes = 0, uint64_t less_second = 0);   // lab: LAB_NARROW: the second card needs that much less
+    uint64_t narrow_less(int tokens) const;
+    bool quick_ = false;    // lab: LAB_AUTO
+    bool wide_ = false;   // lab: the read at work may take every row through all layers
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.

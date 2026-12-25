@@ -105,6 +105,8 @@ void ExpertTier::report(const char* tag) const {
         cudaGetLastError();
     if (c[0] > 0)   // lab
         basalt::log::info(s_.area.c_str(), "TIER %s: lab: the entries left out carried %.2f%% of the routed weight", tag, 100.0 * (double) c[6] * 1e-6 / ((double) c[0] / s_.top_k));
+    if (c[0] > 0 && c[7] > 0)   // lab: LAB_AUTO
+        basalt::log::info(s_.area.c_str(), "TIER %s: lab: the quick rules would have left out %.2f%% of it", tag, 100.0 * (double) c[7] * 1e-6 / ((double) c[0] / s_.top_k));
 }
 
 }  // namespace basalt::core

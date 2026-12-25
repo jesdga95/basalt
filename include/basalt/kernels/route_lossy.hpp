@@ -31,7 +31,9 @@ struct ResidentTabs {
     float wait_draft = 0.f; ///< lab: above 0, the drafts' rows (all but a window's first) wait for a missing expert only from this part on
     /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows
     /// whose bit is set in [2] (LAB_LOOK, LAB_WAIT_START). Read by every launch, so that a replayed graph sees this window's values.
-    const int32_t* live = nullptr;
+    const int32_t* live = nullptr;   ///< [3]: 1: the quick rules for experts in RAM (ram_most) hold in this window, 0: `ram_calm` alone (LAB_AUTO)
+    float ram_calm = -1.f;   ///< lab: LAB_AUTO: `wait_ram` of a window without the quick rules (below 0: there is no such choice)
+    float quick_wait = 0.f;  ///< lab: LAB_AUTO: `wait` of the quick rules: what they would leave out is counted in every window (counts[7]), whichever hold
     /// lab: 0 on a card, 1 in RAM, 2 nowhere
     ROUTE_LOSSY_HD int where(int32_t e) const {
         int v = 2;

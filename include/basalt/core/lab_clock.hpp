@@ -15,6 +15,7 @@ struct Clock {
     std::FILE* const wlog = [] { const char* v = std::getenv("LAB_WLOG"); return v != nullptr && *v != 0 ? std::fopen(v, "w") : nullptr; }();
     double part[kParts] = {};                        // the parts and counts of the lab's log, never cleared
     long n_reads_ = 0, n_cpu_ = 0, planned = 0;
+    long quick = 0;   // LAB_AUTO: windows under the quick rules
     double ms[kParts] = {}, layer_reads[4] = {};
     long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0, late = 0;   // now_, late: the processor's experts in time and a layer late (LAB_LATE_RAM)
     C::time_point began = C::now();

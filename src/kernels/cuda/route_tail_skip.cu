@@ -42,8 +42,24 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
             miss = e >= 0 && e < n_expert && !held.held(e);
         }
     }
+    const bool calm = held.ram_calm >= 0.f && held.live != nullptr && held.live[3] == 0;   // LAB_AUTO
+    if (calm && tid < n && s_part[tid] >= 0.f) {
+        const bool careful = tid / k < 32 && (((uint32_t) held.live[2] >> (tid / k)) & 1u);
+        float sum = 0.f;
+        for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
+        const float from = careful ? fmaxf(held.ram_calm, held.care_ram) : held.ram_calm;
+        s_tail[tid] = w[tid] < from * sum;
+        miss = from > 0.f;
+    }
+    if (held.quick_wait > 0.f && counts != nullptr && tid < n && ids[tid] >= 0) {
+        const int at = held.where(ids[tid]);
+        float sum = 0.f;
+        for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
+        const float part = w[tid] / (sum + 1e-20f);
+        if (at == 2 ? part < held.quick_wait : at == 1 && part < held.ram_under) atomicAdd(&counts[7], (unsigned long long) (part * 1e6f));
+    }
     __syncthreads();
-    if (held.ram_most > 0) {
+    if (held.ram_most > 0 && !calm) {
         float worth = -1.f;   // one entry stands for its expert: the first of the window
         if (tid < n && s_part[tid] >= 0.f) {
             bool first = true;

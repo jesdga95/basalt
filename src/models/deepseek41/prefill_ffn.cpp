@@ -274,6 +274,15 @@ static double prompt_mark() {
 
 void PrefillFfnImpl::lab_rows(const int32_t* tokens, int n_tokens, int64_t pos0, bool more) {
     if (prompt_skip() <= 0.0) return;
+    // LAB_PROMPT_START=P: the part P instead of LAB_PROMPT_SKIP as long as a prompt that begins at its first token has not come to its first message: a client's instructions and tools. They are stored
+    // and serve all of its chats, so they are worth the longer read: 19,593 tokens of them read with 6% left out made a third of fast's distance from the exact mode (Dec 25)
+    static const double start = [] { const char* v = std::getenv("LAB_PROMPT_START"); return v != nullptr ? std::atof(v) : -1.0; }();
+    constexpr int32_t kUserMark = 128803;
+    if (!more && pos0 == 0) message_seen_ = false;
+    else if (pos0 != (more ? 0 : start_end_)) message_seen_ = true;   // it goes on from a stored chat: whatever that held, this is no start
+    message_seen_ = message_seen_ || std::find(tokens, tokens + n_tokens, kUserMark) != tokens + n_tokens;
+    start_end_ = message_seen_ ? -1 : pos0 + n_tokens;
+    skip_ = start >= 0.0 && !message_seen_ && pos0 + n_tokens >= 1024 ? start : prompt_skip();
     // DeepSeek's marks are the ids 0 to 2 and 128798 up; four first words, because every later word looks at them
     if (!more) lab_mark_.clear();
     const size_t r0 = lab_mark_.size();
@@ -567,7 +576,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         const size_t shift = lab_mark_.size() > (size_t) T ? lab_mark_.size() - (size_t) T : 0;   // late layers take the chunk's last rows only
         const auto most = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] ? prompt_mark() : prompt_loss(); };
         for (const auto& [key, s, e, ram] : file) {
-            if (lost + s > prompt_skip() * all) break;
+            if (lost + s > skip_ * all) break;
             bool fits = true;
             for (int32_t p : by[(size_t) e]) {
                 const int t = p / K;
@@ -1095,7 +1104,7 @@ void PrefillFfnImpl::next_need(int il, const std::vector<int>& used) {
         // LAB_VOTES_KEEP=x (1): the guesses end where the experts not at hand carry less than x times the part that may be left out. What is there is used, so a guess at a light expert is a read that would have been spared: with 1 a prompt on a
         // known subject read twice as many, with 2 only a new subject's prompts guess
         static const double keep = [] { const char* v = std::getenv("LAB_VOTES_KEEP"); return v != nullptr ? std::atof(v) : 1.0; }();
-        const double spare = prompt_skip() > 0.0 ? keep * prompt_skip() : 0.03;   // what the lightest carry is not worth a guess: they may be left out, or (nothing left out) the guess is often wrong
+        const double spare = skip_ > 0.0 ? keep * skip_ : 0.03;   // what the lightest carry is not worth a guess: they may be left out, or (nothing left out) the guess is often wrong
         if (there && !layer_is_exl3(en) && !en.has_per_expert() && slot_ >= (en.blob_bytes + 4095) / 4096 * 4096 + 4096) {
             std::vector<std::pair<float, int>> want;
             double all = 0.0, rest = 0.0;

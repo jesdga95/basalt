@@ -53,7 +53,7 @@ static int lab_step_prompt() {
     static const int n = [] { const char* v = std::getenv("LAB_STEP_PROMPT"); return v != nullptr ? std::atoi(v) : 0; }();
     return n;
 }
-static int lab_own_chunk(int tokens) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::kMaxChunk); }
+static int lab_own_chunk(int tokens) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::max_chunk()); }
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
@@ -111,13 +111,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     }
                 return t;
             };
+            wide_ = r.rows_after < 0;
             LabLaps laps;
             laps.text = "at hand " + hand();
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             open_prompt_path(plan_tokens);
             laps.lap("open");
             laps.room(m_, nc_);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (plan_tokens >= kLendTierTokens && !prefill_) lend_tiers(prefill_lend_bytes(plan_tokens), narrow_less(plan_tokens));   // (with the workspaces there, a further piece would lend their size once more: 5.4 and 3.0 GiB of the cards lay idle)
             laps.lap("lend");
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
@@ -140,7 +141,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
                 err.clear();
                 short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens));
+                lend_tiers(prefill_lend_bytes(plan_tokens), narrow_less(plan_tokens));
                 if (!make_prefill_fit(plan_tokens, err, /*lent=*/true)) {
                     err.clear();
                     lend_tiers();
@@ -252,15 +253,16 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
     }
     settle_tier();
     forget_tier_use();
+    wide_ = true;
     if (total > prefillp::kShortPrompt) release_short_prompt();
     open_prompt_path(total);
-    if (total >= kLendTierTokens) lend_tiers(prefill_lend_bytes(total));
+    if (total >= kLendTierTokens) lend_tiers(prefill_lend_bytes(total), narrow_less(total));
     for (int i = 0; i < n; ++i)
         if (!s[(size_t) i]->ensure_positions(rq[i].pos + rq[i].n_tokens, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(total, err)) {
         err.clear();
         short_prompt_ = false;
-        lend_tiers(prefill_lend_bytes(total));
+        lend_tiers(prefill_lend_bytes(total), narrow_less(total));
         if (!make_prefill_fit(total, err, /*lent=*/true)) {
             err.clear();
             lend_tiers();
@@ -454,12 +456,13 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
     reply_from_ = -1;   // lab
+    wide_ = true;
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
         err.clear();
         short_prompt_ = false;
-        lend_tiers(prefill_lend_bytes(n_rows));
+        lend_tiers(prefill_lend_bytes(n_rows), narrow_less(n_rows));
         if (!make_prefill_fit(n_rows, err, /*lent=*/true)) {
             err.clear();
             lend_tiers();
@@ -503,7 +506,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
             err = "deepseek41: cannot read the free device memory: " + why;
             return false;
         }
-        free_b = std::min(free_b, f);
+        free_b = std::min(free_b, c == 1 ? f + narrow_less(tokens) : f);
     }
     // the reserve stays free through the read: the chunk halves to fit above it
     std::string te;
@@ -534,7 +537,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e, wide_) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
         const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
@@ -560,7 +563,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
-    int c = prefillp::kMaxChunk;
+    int c = prefillp::max_chunk();
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens)), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // the desktop on the first card takes 50 to 150 MiB more at times: a pass cut in two costs far more
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
@@ -569,12 +572,21 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
 // When need_bytes > 0 and segmented VMM lending is active, unmap only enough tail segments for the prompt
 // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
-void Session::lend_tiers(uint64_t need_bytes) {
+// lab: LAB_NARROW: what the second card does not need of the scratch for a prompt of `tokens`
+uint64_t Session::narrow_less(int tokens) const {
+    if (wide_ || !split_) return 0;
+    int c = prefillp::max_chunk();
+    while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
+    if (lab_tight() >= 0) c = std::min(c, lab_own_chunk(tokens));
+    return prefillp::narrow_saving(m_.prompt_dims(), c, narrow_rows(m_));
+}
+
+void Session::lend_tiers(uint64_t need_bytes, uint64_t less_second) {
     std::string te;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+            if (const uint64_t need = need_bytes - (c == 1 ? std::min(less_second, need_bytes) : 0); need_bytes > 0 && t->partial_lend() && (need == 0 || t->lend(need))) continue;
             t->lend_all();
         }
     }

@@ -202,6 +202,30 @@ uint32_t Session::careful_tokens(const int32_t* tokens, int n, int64_t pos) cons
 void Session::set_care(uint32_t rows, int64_t pos) {
     static const float usual = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
     float fast = usual;
+    // LAB_AUTO=on:off:x: LAB_WAIT and the quick rules for RAM's experts (LAB_RAM_MOST, LAB_PLAN, LAB_PLAN_LATE) hold as long as they leave out less than the part `on` of the routed weight; from `off` on
+    // the limit x and the rules of the mode "fast", until the topic is an easier one again. What they would leave out is counted in every window
+    static const std::array<double, 3> automatic = [] {
+        std::array<double, 3> v{0.0, 0.0, 0.25};
+        if (const char* e = std::getenv("LAB_AUTO")) std::sscanf(e, "%lf:%lf:%lf", &v[0], &v[1], &v[2]);
+        return v;
+    }();
+    if (automatic[0] > 0.0) {
+        double lost = 0.0;
+        int cards = 0;
+        const int at = card_;
+        for (int i = 0; i < nc_; ++i) {
+            set_card(i);
+            if (lossy_ && lossy_->quick_lost_of_late() >= 0.0) lost += lossy_->quick_lost_of_late(), ++cards;
+        }
+        if (cards > 0) quick_ = lost / cards < (quick_ ? automatic[1] : automatic[0]);
+        for (int i = 0; i < nc_; ++i) {
+            set_card(i);
+            if (lossy_) lossy_->set_quick(quick_);
+        }
+        set_card(at);
+        if (!quick_) fast = (float) automatic[2];
+        lab::Clock::get().quick += quick_;
+    }
     for (const auto& [x, n] : wait_start())
         if (pos - reply_from_ < n) { fast = std::min(x, usual); break; }
     static const float slow = [] { const char* v = std::getenv("LAB_LOOK_WAIT"); return v != nullptr ? std::max(1e-6f, (float) std::atof(v)) : 1e-6f; }();

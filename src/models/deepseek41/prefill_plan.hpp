@@ -35,6 +35,11 @@ inline int lab_int(const char* name, int least, int most) {
     const int n = v != nullptr ? std::atoi(v) : most;
     return n < least ? least : n > most ? most : n;
 }
+// lab: LAB_MAX_CHUNK=N: a prompt's largest piece. Of a layer's experts most are read from the drive for every piece: 19,593 tokens in pieces of 8,192 read 72 GB
+inline int max_chunk() {
+    static const int n = [] { const char* v = std::getenv("LAB_MAX_CHUNK"); return v != nullptr ? std::clamp(std::atoi(v) / 256 * 256, kHomeChunk, 65536) : kMaxChunk; }();
+    return n;
+}
 inline int ahead_slots() {
     static const int n = lab_int("LAB_AHEAD", 1, kAheadSlots);
     return n;
@@ -177,7 +182,7 @@ inline uint64_t per_token_bytes(const Dims& d) {
 
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk) {
-    if (most_stage() < kStageExperts) return std::clamp<int64_t>(chunk, 1024, kStageRows);   // lab: an expert that every token uses fits, and the shared expert's step of 1,024
+    if (most_stage() < kStageExperts) return std::clamp<int64_t>(chunk, 1024, std::max<int64_t>(kStageRows, max_chunk()));   // lab: an expert that every token uses fits, and the shared expert's step of 1,024
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) (small() ? std::min(chunk, kShortChunk) : kShortChunk) * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
@@ -196,6 +201,14 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
 
+/// lab: LAB_NARROW=1: what the second card of a split does not take for a chunk of `chunk` tokens when only the last `past` of them go through its layers (Prefill's narrow_rows): of the others its first
+/// layer's compressor reads four streams, their mixes and one normed row.
+inline uint64_t narrow_saving(const Dims& d, int chunk, int past) {
+    if (past <= 0 || chunk <= past) return 0;
+    const uint64_t all = 4 * (5 * (uint64_t) d.n_embd + 3 * (uint64_t) d.hc_coef + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) + d.attn_token_bytes;
+    return fixed_bytes(d, chunk) - fixed_bytes(d, past) - d.attn_bytes(chunk) + d.attn_bytes(past) + (per_token_bytes(d) - all) * (uint64_t) (chunk - past);
+}
+
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
 inline uint64_t ahead_bytes(const Dims& d) { return (uint64_t) ahead_slots() * d.expert_blob_bytes * kStageExperts; }
 
@@ -212,7 +225,7 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
-inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
+inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = prefillp::max_chunk(), int min_chunk = kMinChunk) {
     Fit f;
     for (int c = max_chunk; c >= min_chunk; c /= 2) {
         if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt

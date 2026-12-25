@@ -50,6 +50,7 @@ ExpertTier::~ExpertTier() {
     wait_stage_all();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
+    save_order();
     guests_close();
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
@@ -82,6 +83,7 @@ ExpertTier::~ExpertTier() {
         if (addr_pin_) cudaFreeHost(addr_pin_);
     }
     cudaFree(held_dev_);
+    if (counts_pin_ != nullptr) cudaFreeHost(counts_pin_);
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
