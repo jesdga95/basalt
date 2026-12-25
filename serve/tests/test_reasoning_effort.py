@@ -101,9 +101,15 @@ class Caps(unittest.TestCase):
                     return r.status, json.loads(r.read())
                 finally:
                     c.close()
-            self.assertEqual(props("/props?model=qwen")[1]["chat_template_caps"], Qwen.caps)
-            self.assertEqual(props("/props?model=ds")[1]["chat_template_caps"], DeepSeek41.caps)
-            self.assertEqual(props("/props")[1]["chat_template_caps"], Qwen.caps)
+            self.assertEqual(props("/props?model=qwen")[1]["chat_template_caps"],
+                             {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
+                              "reasoning_effort_rejected": ["minimal", "max"]})
+            self.assertEqual(props("/props?model=ds")[1]["chat_template_caps"],
+                             {**DeepSeek41.caps, "reasoning_effort_levels": ["low", "high", "max"],
+                              "reasoning_effort_rejected": ["minimal", "xhigh"]})
+            self.assertEqual(props("/props")[1]["chat_template_caps"],
+                             {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
+                              "reasoning_effort_rejected": ["minimal", "max"]})
             self.assertEqual(props("/props?model=nope")[0], 404)
         finally:
             router.stop()
@@ -218,6 +224,7 @@ class EffortTiers(unittest.TestCase):
         self.assertEqual(svc.supported_efforts(), ["none"])
         self.assertIsNone(svc.default_effort())
         self.assertEqual(svc.model_entry()["reasoning"], {"supported_efforts": ["none"], "default_effort": None})
+        self.assertEqual(svc.effort_caps(), {"reasoning_effort_levels": [], "reasoning_effort_rejected": []})
 
     def test_derived_values_by_dialect(self):
         qwen4 = tier_service(Qwen4())

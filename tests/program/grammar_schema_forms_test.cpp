@@ -1,5 +1,5 @@
 // tests/program/grammar_schema_forms_test.cpp - grammar_schema_test cases: JSON-argument forms, the ERNIE and shared-block
-// tool forms, open parameters, unordered nested objects and the union/param-close exclusion.
+// tool forms, open parameters, unordered nested objects, required key order and the union/param-close exclusion.
 #include "grammar_schema_fixture.hpp"
 
 namespace grammar_schema_test {
@@ -465,6 +465,58 @@ void test_unordered_nested_objects() {
     const std::string s = "<|m|>log<|j|>{\"name\":\"log\",\"args\":";
     CHECK(sg && call_ok(sg, s + R"({"details":{"amount":3,"unit":"oz","feed_method":"bottle"},"event_type":"feed"}}<|e|>)"));
     CHECK(sg && !pre(sg, s + R"({"event_type":"feed","details")"));        // top-level still sorted
+    set_tool_form(saved);
+}
+
+// Required keys come in any order up to ToolGrammarOptions::max_permute, in a JSON arguments object and in a nested one.
+// In a fixed order the closing quote of a declared key written early is refused, and an open object lets the model go on
+// writing that key as an undeclared one.
+void test_required_key_order() {
+    const ToolForm saved = tool_form();
+    std::string err;
+    auto schema = [](int n) {   // n required strings a, b, ... and an optional integer, open to undeclared keys
+        std::string props, required;
+        for (int i = 0; i < n; ++i) {
+            const std::string key = std::string("\"") + (char) ('a' + i) + "\"";
+            props += key + R"(:{"type":"string"},)";
+            required += (i ? "," : "") + key;
+        }
+        return R"({"type":"object","properties":{)" + props + R"("opt":{"type":"integer"}},"required":[)" + required +
+               R"(],"additionalProperties":true})";
+    };
+    auto object = [](const std::string& keys) {
+        std::string o;
+        for (char k : keys) o += (o.empty() ? "{\"" : ", \"") + std::string(1, k) + "\": \"v\"";
+        return o + "}";
+    };
+    auto tool = [&](const std::string& params, const ToolGrammarOptions& opt) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"t","parameters":)" + params + "}]", opt, err), err);
+    };
+
+    ToolForm f;
+    f.call_open = "[CALL]"; f.fn_mid = "[ARGS]"; f.json_args = true;
+    set_tool_form(f);
+    const std::string head = "[CALL]t[ARGS]";
+    auto g5 = tool(schema(5), ToolGrammarOptions{});
+    CHECK(g5 && call_ok(g5, head + object("abcde")) && call_ok(g5, head + object("edcba")));
+    CHECK(g5 && call_ok(g5, head + object("cabed")) && pre(g5, head + "{\"e\":"));
+    CHECK(g5 && call_ok(g5, head + R"({"e": "v", "opt": 1, "d": "v", "x": [], "c": "v", "b": "v", "a": "v"})"));
+    CHECK(g5 && !call_ok(g5, head + object("edcb")) && !pre(g5, head + R"({"e": "v", "e")"));   // each once
+    auto g6 = tool(schema(6), ToolGrammarOptions{});
+    CHECK(g6 && call_ok(g6, head + object("fedcba")) && !call_ok(g6, head + object("fedcb")));
+    // past max_permute the declared order
+    auto g7 = tool(schema(7), ToolGrammarOptions{});
+    CHECK(g7 && call_ok(g7, head + object("abcdefg")) && !pre(g7, head + "{\"g\":"));
+    ToolGrammarOptions one;
+    one.max_permute = 1;
+    auto g1 = tool(schema(2), one);
+    CHECK(g1 && call_ok(g1, head + object("ab")) && !pre(g1, head + "{\"b\":"));
+
+    set_test_tool_form();
+    auto gn = tool(R"({"type":"object","properties":{"o":)" + schema(5) + R"(},"required":["o"]})", ToolGrammarOptions{});
+    const std::string nhead = "<tool_call>\n<function=t>\n<parameter=o>\n";
+    const std::string tail = "\n</parameter>\n</function>\n</tool_call>";
+    CHECK(gn && call_ok(gn, nhead + object("edcba") + tail) && !call_ok(gn, nhead + object("edcb") + tail));
     set_tool_form(saved);
 }
 

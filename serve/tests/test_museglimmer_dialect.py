@@ -649,8 +649,11 @@ class RequiredMultiTool(unittest.TestCase):
 
 
 class ThinkingWrapUp(unittest.TestCase):
-    """Issue #3523: Muse Glimmer closes thinking with a wrap-up cue, opens to=user<|message|> when no tools are
-    offered, and catches a reopened to=self<|message|> when tools kept the recipient open."""
+    """Forced thinking closes and bounded reopens with tools or on plain replies without tools."""
+
+    THOUGHT = " to=self" + MESSAGE + "still thinking about the problem here " * 3
+    # the model ends the to=user message the server opened and addresses the next one to itself
+    REOPEN = EOM + START + "assistant to=self" + MESSAGE
 
     class GlimmerByteTok:
         """ByteTokenizer extended with Muse Glimmer's framing markers as single token IDs."""
@@ -710,8 +713,9 @@ class ThinkingWrapUp(unittest.TestCase):
                 yield t
 
     def _run(self, replies, tools=None, reasoning_budget=24, max_new=120, wrap_up_mode="model", max_codeblocks=0,
-             answer_room=0):
+             answer_room=0, thinking=True, grammar=None):
         import threading
+        from serve.api.grammar import REQUEST_KEY
         from serve.service import Service
         tok = self.GlimmerByteTok()
         eng = self.ScriptEngine(tok, replies)
@@ -720,17 +724,23 @@ class ThinkingWrapUp(unittest.TestCase):
         svc.reasoning_wrap_up_mode = wrap_up_mode
         svc.thinking_max_codeblocks = max_codeblocks
         svc.answer_room = answer_room
-        ids = tok.encode(d.template(TEMPLATE).render(
-            [{"role": "user", "content": "hi"}], tools=tools, add_generation_prompt=True,
-            current_date="2026-01-02", reasoning_effort="high"), parse_special=True)
+        kwargs = {"reasoning_effort": "high"} if thinking else {"enable_thinking": False}
+        ids, thinking, max_new = svc.prepare([{"role": "user", "content": "hi"}], tools,
+                                             {"current_date": "2026-01-02", **kwargs}, max_new)
         sampling = {"reasoning_budget_tokens": reasoning_budget} if reasoning_budget else {}
+        if grammar:
+            sampling[REQUEST_KEY] = grammar
         events, done = [], None
-        for kind, x in svc.run(ids, True, tools, max_new, sampling, threading.Event()):
+        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, threading.Event()):
             if kind == "event":
                 events.append(x)
             elif kind == "done":
                 done = x
         return eng.prompts, events, done
+
+    @staticmethod
+    def _text(events, kind):
+        return "".join(e.text for e in events if e.kind == kind)
 
     def test_budget_without_tools_opens_user_message_model_and_bare(self):
         # Header (" to=self<|message|>") is 9 tokens, so pass 1 consumes 9 header + 21 thought tokens and pass 2
@@ -792,6 +802,87 @@ class ThinkingWrapUp(unittest.TestCase):
         self.assertEqual(done_t["finish"], "stop")
         self.assertNotIn("still looping", "".join(e.text for e in events_t if e.kind == "reasoning"))
         self.assertEqual("".join(e.text for e in events_t if e.kind == "content"), "answer")
+
+    def test_budget_without_tools_catches_reopened_self_thinking(self):
+        prompts, events, done = self._run(
+            [self.THOUGHT, "still thinking more", self.REOPEN + "endless second thought " * 30, "direct answer" + EOT],
+            tools=None, reasoning_budget=30, max_new=300)
+        self.assertEqual(self._text(events, "content"), "direct answer")
+        self.assertNotIn("endless second thought", self._text(events, "reasoning"))
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(done["reasoning_wrap_up"], "budget")
+        self.assertEqual(len(prompts), 4)
+        self.assertTrue(prompts[2].endswith(MuseGlimmer.reasoning_wrap_up + " to=user" + MESSAGE))
+        self.assertTrue(prompts[3].endswith(self.REOPEN + MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
+
+    def test_without_tools_a_grammar_can_reach_the_models_own_answer_header(self):
+        header = EOM + START + "assistant to="
+        for recipient in ("self", "commentary"):
+            with self.subTest(recipient=recipient):
+                reply = (header + recipient + MESSAGE + "Checking." + header + "user" + MESSAGE
+                         + '{"n": 5}' + EOT)
+                _, events, done = self._run([self.THOUGHT, "still thinking more", reply],
+                                            reasoning_budget=30, max_new=300, grammar={"kind": "json_object"})
+                self.assertIn("Checking.", self._text(events, "reasoning"))
+                self.assertEqual(self._text(events, "content"), '{"n": 5}')
+                self.assertEqual(done["finish"], "stop")
+
+    def test_reopened_self_thinking_is_closed_twice_at_most(self):
+        from serve.api.grammar import grammar_spec
+        last = self.REOPEN + "third thought" + EOM + START + "assistant to=user" + MESSAGE + "late answer" + EOT
+        for tools in (None, WEATHER):
+            with self.subTest(tools=bool(tools)):
+                # with tools the close leaves the next message's header open: the model writes the recipient at once
+                first = " to=self" + MESSAGE if tools else self.REOPEN
+                prompts, events, done = self._run(
+                    [self.THOUGHT, "still thinking more", first + "second thought", self.REOPEN + "another thought", last],
+                    tools=tools, reasoning_budget=30, max_new=400, grammar=grammar_spec(True, tools, None, tools, None))
+                reasoning = self._text(events, "reasoning")
+                self.assertNotIn("second thought", reasoning)
+                self.assertNotIn("another thought", reasoning)
+                self.assertIn("third thought", reasoning)
+                self.assertEqual(self._text(events, "content"), "late answer")
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(len(prompts), 5)
+
+    def test_reopened_self_thinking_after_answer_text_is_closed_and_the_answer_goes_on(self):
+        for said in (" ", "First part. "):
+            with self.subTest(said=said):
+                prompts, events, done = self._run(
+                    [self.THOUGHT, "still thinking more", said + self.REOPEN + "endless second thought " * 30,
+                     "the rest" + EOT], tools=None, reasoning_budget=30, max_new=300)
+                self.assertEqual(self._text(events, "content"), said + "the rest")
+                kinds = [e.kind for e in events if e.kind in ("reasoning", "content")]
+                self.assertNotIn("reasoning", kinds[kinds.index("content"):])   # no thinking after the text sent
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(len(prompts), 4)
+
+    def test_loop_or_turn_end_close_without_tools_catches_reopened_self_thinking(self):
+        fenced = " to=self" + MESSAGE + "draft\n```py\n1\n```\n```py\n2\n```\nmore"
+        ended = " to=self" + MESSAGE + "hmm" + EOT
+        for label, first, more in (("code blocks", fenced, {"max_codeblocks": 2}), ("turn end", ended, {}),
+                                   ("turn end, thinking requested off", ended, {"thinking": False})):
+            with self.subTest(close=label):
+                prompts, events, done = self._run(
+                    [first, self.REOPEN + "endless second thought " * 30, "answer" + EOT], tools=None,
+                    reasoning_budget=0, max_new=300, **more)
+                self.assertEqual(self._text(events, "content"), "answer")
+                self.assertNotIn("endless second thought", self._text(events, "reasoning"))
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(done["reasoning_wrap_up"], "loop")
+                self.assertEqual(len(prompts), 3)
+                self.assertTrue(prompts[2].endswith(self.REOPEN + MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
+
+    def test_a_second_self_message_is_left_alone_while_the_server_has_not_closed_the_thinking(self):
+        reply = (" to=self" + MESSAGE + "first thought" + self.REOPEN + "second thought" + EOM + START
+                 + "assistant to=user" + MESSAGE + "answer" + EOT)
+        for budget in (0, 200):
+            with self.subTest(budget=budget):
+                prompts, events, done = self._run([reply], tools=None, reasoning_budget=budget, max_new=300)
+                self.assertEqual(self._text(events, "reasoning"), "first thoughtsecond thought")
+                self.assertEqual(self._text(events, "content"), "answer")
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual(len(prompts), 1)
 
 
 class QuotedMarkers(unittest.TestCase):

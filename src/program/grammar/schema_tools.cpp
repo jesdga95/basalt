@@ -78,6 +78,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         return "";
     }
     SchemaConverter c;
+    c.set_max_permute(opt.max_permute);
     const bool sections = !form.text_reopen.empty();
     if (!form.json_args && !sections) c.set_excluded_string_tag(form.text_end);
     auto json_value = [&](const std::string& name, const SchemaNode& schema) {

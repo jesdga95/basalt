@@ -102,7 +102,7 @@ struct Model {
 };
 
 }  // namespace
-
+#include "expert_tier_spill.hpp"
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -132,6 +132,7 @@ int main() {
     const int fd = platform::open_fd_utf8(path);
     CHECK(fd >= 0);
     if (fd < 0) return 1;
+    if (check_spill(path, fd, data, blob)) return 1;
 
     auto make_spec = [&] {
         core::ExpertTierSpec spec;
@@ -181,7 +182,6 @@ int main() {
         CHECK(ok);
         if (!ok) return 1;
         CHECK(tier.slots() == (int64_t) kLayers * kSlots);
-
         // single-expert lookups: the tier's hits equal the rule's, token by token
         Model model(k);
         Lcg r{1234};
@@ -207,7 +207,6 @@ int main() {
         CHECK(tier.lookups() == (int64_t) kTokens * kLayers);
         std::printf("expert_tier_test: k=%d hit rate %.3f (%lld of %d)\n", k, (double) tier.hits() / (double) tier.lookups(),
                     (long long) tier.hits(), kTokens * kLayers);
-
         // every expert the tier says a slot holds is the pack's bytes
         int checked = 0;
         std::vector<uint8_t> back(blob);
@@ -220,7 +219,6 @@ int main() {
                 ++checked;
             }
         CHECK(checked == kLayers * kSlots);
-
         // windows of several experts at once keep the slots full and the bytes right
         for (int t = 0; t < 500; ++t) {
             tier.begin_token(4);

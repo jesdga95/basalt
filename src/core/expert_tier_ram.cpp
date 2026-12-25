@@ -370,6 +370,7 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
     return true;
 }
 
@@ -468,7 +469,9 @@ bool ExpertTier::init_sparse_down(std::string& err) {
 // Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
-    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || reads_.is_open()) return;
+    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr ||
+        direct_vram_ssd_ || s_.diag_tier_frozen || cover_ <= 0 || (reads_.is_open() && !s_.fetch_spill_hits))
+        return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
@@ -627,10 +630,9 @@ bool ExpertTier::land_ram(std::string& err) {
         for (size_t l = 0; l < ram_pins_.size(); ++l) {
             if (!ram_allocations_[l].capacity()) continue;
             ++allocated;
-            if (!ram_pins_[l].registered_bytes) {
-                ++unpinned;
-                note = ram_pins_[l].lock_note.c_str();
-            }
+            if (ram_pins_[l].registered_bytes) continue;
+            ++unpinned;
+            note = ram_pins_[l].lock_note.c_str();
         }
         if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, allocated, note);
