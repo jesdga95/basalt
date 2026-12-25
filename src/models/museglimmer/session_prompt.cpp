@@ -86,8 +86,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
-    // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
+    // ENC runs between calls. Drain prompt and decode streams before reusing their shared staging planes.
+    if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "museglimmer: the session streams failed"};
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
     const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
@@ -111,7 +111,7 @@ model::Result Session::lend_encoder() {
                                                "the prompt path's buffers lent to the image encoder cannot come back: %s", e.c_str());
                             std::abort();
                         }
-                    }});
+                    }}, sh->prompt.vision_scratch());
     return {};
 }
 

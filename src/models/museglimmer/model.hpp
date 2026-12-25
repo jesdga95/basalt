@@ -131,6 +131,8 @@ struct LayerSlab {
 
 LayerSlab make_layer_slab(const Geometry& g);
 bool layer_nvfp4_packable(const Pack& pack, int l);
+/// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
+bool mlp_formats_mixed(const Pack& pack);
 /// Each layer's device weight bytes after slab packing, shared by single-card planning and split accounting.
 std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack);
 /// Total device weight bytes for a single-card load before any host embedding mapping.
