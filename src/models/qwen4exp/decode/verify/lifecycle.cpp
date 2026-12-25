@@ -401,28 +401,28 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t nG = (uint64_t) g.n_gdn_layers();
 
     // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
-              mapped(64, (void**) &h_pend_, (void**) &m_pend_) &&
-              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_) &&
-              mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_) &&
-              mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_) &&
-              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_head_from_, (void**) &m_head_from_) &&
-              mapped(64, (void**) &h_pprev_, (void**) &m_pprev_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
-              (g.adapters == nullptr || mapped(T * 4, (void**) &h_ad_, (void**) &m_ad_));
-    if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
+              mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
+              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
+              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
+              mapped(64, (void**) &h_pend_, (void**) &m_pend_, "pend", &err) &&
+              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, "ple", &err) &&
+              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, "out", &err) &&
+              mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_, "q", &err) &&
+              mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_, "qp", &err) &&
+              mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_, "top", &err) &&
+              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_, "x", &err) &&
+              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_, "ids", &err) &&
+              mapped(64, (void**) &h_seq_, (void**) &m_seq_, "seq", &err) &&
+              mapped(64, (void**) &h_flag_, (void**) &m_flag_, "flag", &err) &&
+              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_, "flagA", &err) &&
+              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_, "flagB", &err) &&
+              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_, "plan_err", &err) &&
+              mapped(64, (void**) &h_head_from_, (void**) &m_head_from_, "head_from", &err) &&
+              mapped(64, (void**) &h_pprev_, (void**) &m_pprev_, "pprev", &err) &&
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_, "ymiss", &err) &&
+              (g.adapters == nullptr || mapped(T * 4, (void**) &h_ad_, (void**) &m_ad_, "ad", &err));
+    if (!ok) return false;
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
         const int64_t cap = (int64_t) (T * K);

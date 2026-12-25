@@ -11,8 +11,8 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -60,6 +60,16 @@ int lookup_limit(const Pools& pools, int64_t pos) {
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
+// Copying a full prefix does not pay for a short reply. Scale the minimum reply budget
+// by the fraction still missing. A warm mirror can catch up a narrow window even at the tail.
+inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t remaining) {
+    if (rows < 2 || rows > kRows || pos < (rows <= 4 ? 262144 : 65536)) return false;
+    const int64_t missing = pos - mirrored;   // mirrored was clipped to the first write
+    constexpr int64_t cold = 512;
+    if (missing <= kRows || remaining >= cold) return true;
+    return remaining > 0 && missing * cold <= pos * remaining;
+}
+
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
@@ -92,7 +102,27 @@ struct LayerWeights {
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
 
-inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+// The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
+// call sites unqualified.
+using basalt::kernels::StqDenseMat;
+using basalt::kernels::StqDecodeScratch;
+using basalt::kernels::StqPromptScratch;
+using basalt::kernels::stq_decode_scratch_bytes;
+using basalt::kernels::stq_decode_scratch_init;
+using basalt::kernels::stq_dense_gemm;
+using basalt::kernels::stq_dense_gemm_prepped;
+using basalt::kernels::stq_dense_mlp;
+using basalt::kernels::stq_dense_prepare_device;
+using basalt::kernels::stq_dense_swiglu;
+using basalt::kernels::stq_prompt_gemm;
+using basalt::kernels::stq_prompt_norm_mlp;
+using basalt::kernels::stq_prompt_scratch_bytes;
+using basalt::kernels::stq_prompt_scratch_init;
+using basalt::kernels::stq_rms_norm_f32;
+
+inline StqDenseMat dense_of(const StqMat& m) {
+    return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
+}
 
 /// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
 struct LayerSlab {

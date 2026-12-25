@@ -1,15 +1,15 @@
-// src/models/museglimmer/kernels/stq_prompt_internal.cuh - internal declarations shared between stq_prompt.cu
-// (FP16->FP32 / FP16->FP16 prompt GEMMs and mode dispatch) and stq_prompt_mxfp8.cu (Blackwell mxf8f6f4 MXFP8 prompt).
+// src/kernels/cuda/stq_prompt_internal.cuh - internal declarations shared between stq_prompt.cu
+// (FP16->FP32 / FP16->FP16 prompt GEMMs and mode dispatch) and stq_prompt_mxfp8.cu (mxf8f6f4 MXFP8 prompt).
 #pragma once
 
-#include "basalt/models/museglimmer/stq_dense.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "stq_pair_common.cuh"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace basalt::models::museglimmer::stq_detail {
+namespace basalt::kernels::stq_detail {
 
 /// Configures dynamic shared memory attributes for MXFP8 prompt kernels on the current device (before graph capture).
 void stq_prompt_mxfp8_prepare_device();
@@ -28,4 +28,4 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);
 
-}  // namespace basalt::models::museglimmer::stq_detail
+}  // namespace basalt::kernels::stq_detail

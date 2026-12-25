@@ -569,6 +569,7 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertEqual(o["copied"], ["B"])
         self.assertEqual(o["postsAfterCopy"], 0)
         self.assertIn('class="tx ok" data-k="rcopy:B"', o["copiedMarkup"])
+        self.assertIn('data-act="rcopy" data-id="B" title="B, Copy model name"', o["copiedMarkup"])
         self.assertIn('<span class="fx cp">Copied</span>', o["copiedMarkup"])
         self.assertEqual(o["postsAfterParkedClick"], [{"path": "v1/load", "body": {"model": "A"}}])
         self.assertTrue(o["pendingWhileAsleep"])
