@@ -143,6 +143,12 @@ verified SVE output as `ENC` and adds an opaque `media=<handle>` to each reply.
 `GENI` also accepts an `SVM1` file: its first line is `SVM1`, followed by one
 handle per image in prompt order. The engine retains up to 256 MiB in an LRU.
 Active requests share ownership of the rows independently of that budget.
+When `INFO media_references=1` is advertised, a mixed embeddings file can contain `SVH1` image references
+(two little-endian uint32 fields for magic and handle length, followed by 1–256 handle bytes) beside video
+identity records. Images keep their canonical hashes across image-only and mixed requests. A video already
+held by KV needs only its identity header; a missing image handle or video prefix asks for the verified rows
+before generating output. The server retains the ordinary image manifest path for image-only requests.
+
 
 A missing handle returns `ERR media cache miss` before prompt evaluation. The
 server retries once from the immutable bytes verified when the encoder published

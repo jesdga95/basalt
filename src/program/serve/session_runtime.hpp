@@ -37,6 +37,7 @@ namespace basalt::program::serve {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
 constexpr int32_t kMediaMagic = 0x31495653;
+constexpr int32_t kMediaHandle = 0x31485653;
 
 /// What a request's embeddings file has ahead of a picture's record or a video's `parts` records: its identity, which
 /// stands for the rows in the conversation's picture keys. With `rows` > 0 no records follow: each part is `rows` rows
