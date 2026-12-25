@@ -1900,14 +1900,14 @@ void test_split_graph_keys_and_eviction() {
     in.heads = {1, 0};
     in.adapters = {-1, 3};
     in.positions = {31, 31};
-    in.keys = {1024, 1024};
+    in.keys = {1024, 2048};
     in.all_on_card = true;
     in.off_card = false;
     in.total_rows = 6;
     in.copy_out = SplitHopTransport::kLegacyMapped;
     const SplitGraphKey bbase = split_batch_graph_key(in);
     check(bbase.fields == std::vector<uint64_t>{0, 11, 22, 0, 4, 4, 2, 1, 0, 0xFFFFFFFFull, 3, 31, 31, 1, 0, 6, 0} &&
-          bbase.bucket == std::vector<int64_t>{1024, 1024},
+          bbase.bucket == std::vector<int64_t>{1024, 2048},
           "split_batch_graph_key stores every staged scalar in order and segment keys as the bucket");
     const auto mutated = [&](auto fn) {
         SplitBatchGraphInput m = in;
@@ -1921,14 +1921,9 @@ void test_split_graph_keys_and_eviction() {
     check(mutated([](SplitBatchGraphInput& m) { m.heads[0] = 0; }) != bbase, "split_batch_graph_key distinguishes heads");
     check(mutated([](SplitBatchGraphInput& m) { m.adapters[1] = -1; }) != bbase, "split_batch_graph_key distinguishes adapters");
     check(mutated([](SplitBatchGraphInput& m) { m.positions[0] = 30; }) != bbase, "split_batch_graph_key distinguishes staged positions");
-    check(mutated([](SplitBatchGraphInput& m) { m.keys[1] = 2048; }) != bbase, "split_batch_graph_key distinguishes segment keys");
-    check(mutated([](SplitBatchGraphInput& m) { std::swap(m.keys[0], m.keys[1]); m.keys[0] = 1024; m.keys[1] = 1024; }) == bbase,
-          "split_batch_graph_key bucket order is the segment order (identical keys stay identical)");
-    {
-        SplitBatchGraphInput m = in;
-        m.keys = {2048, 1024};
-        check(split_batch_graph_key(m) != bbase, "split_batch_graph_key distinguishes segment-key order");
-    }
+    check(mutated([](SplitBatchGraphInput& m) { m.keys[1] = 1024; }) != bbase, "split_batch_graph_key distinguishes segment keys");
+    check(mutated([](SplitBatchGraphInput& m) { std::swap(m.keys[0], m.keys[1]); }) != bbase,
+          "split_batch_graph_key bucket order is the segment order");
     check(mutated([](SplitBatchGraphInput& m) { m.all_on_card = false; }) != bbase, "split_batch_graph_key distinguishes all_on_card");
     check(mutated([](SplitBatchGraphInput& m) { m.off_card = true; }) != bbase, "split_batch_graph_key distinguishes off_card");
     check(mutated([](SplitBatchGraphInput& m) { m.total_rows = 7; }) != bbase, "split_batch_graph_key distinguishes total_rows");

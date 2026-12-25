@@ -326,6 +326,10 @@ protected:
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     bool batch_draw_rows(const model::BatchView& v);
     bool batch_end(std::optional<cudaError_t> synced) override;
+    /// Shared serial split batch window: `captured` runs each card's embed + block range
+    /// through capture_or_get_prototype_graph (per-card graphs, hops outside capture);
+    /// direct runs the same card loops with plain launches. --diag-gpu-same always direct.
+    bool split_batch_forward_impl(const model::BatchView& v, std::string& err, bool captured);
 
 private:
     friend class PromptPath;
@@ -377,6 +381,12 @@ private:
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
     bool split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    /// Shared split decode window: `captured` runs each card's embed + block range through
+    /// capture_or_get_prototype_graph (per-card graphs, hops outside capture); direct runs
+    /// the same setup, staging, card loops and teardown with plain launches. --diag-gpu-same
+    /// and embeds != nullptr always run direct, as the prototype guard requires.
+    bool split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
+                            std::string& err, bool captured);
     /// Shared per-card prototype capture: replay a cached body/finish_head, run `run_body`
     /// direct when the key is marked nocapture (or a finish_head has no cached body),
     /// otherwise capture it on `st` under the capture observer, evicting stale buckets
@@ -385,7 +395,7 @@ private:
     /// failures preserve the CUDA error text in `err`. Exceptions from `run_body`
     /// propagate after abandoning any open capture.
     bool capture_or_get_prototype_graph(SplitGraphCache& cache, const SplitGraphKey& key, cudaStream_t st,
-                                        const std::function<void()>& run_body, bool finish_head,
+                                        const std::function<void()>& run_body, bool finish_head, int card,
                                         const std::vector<int64_t>& keep_bucket, std::string& err);
     /// Ensure `caches` holds one SplitGraphCache per card.
     static void ensure_prototype_caches(std::vector<std::unique_ptr<SplitGraphCache>>& caches, int n);

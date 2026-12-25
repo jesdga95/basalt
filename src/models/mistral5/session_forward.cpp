@@ -56,17 +56,39 @@ bool Session::check(std::string& err) {
 // pinned memory between adjacent cards and back to card 0, which runs the final norm, tap and head. With --diag-gpu-same
 // every range runs in turn on card 0's stream and Work without the flags. Direct launches only: no graph capture.
 bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
+    return split_forward_impl(tokens, rows, pos0, head, embeds, err, false);
+}
+
+// Shared split decode window: one setup, staging, card-window loop and teardown for both
+// the direct path and the per-card graph-capture prototype (`captured`). With `captured`,
+// each card's embed + block range runs through capture_or_get_prototype_graph on that
+// card's stream (a separate card-0 finish-head graph in the same SplitGraphSet); every
+// cross-card hop -- destination waits, ready/consumed records and any P2P copy-out -- runs
+// outside capture, between the per-card captures, so no graph ever spans cards. Direct
+// runs the identical body lambda with plain launches. --diag-gpu-same (every range in
+// turn on card 0) and embeds != nullptr keep the serial path: a captured graph would bake
+// the embeds device pointer, which the key does not cover.
+bool Session::split_forward_impl(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds,
+                                 std::string& err, bool captured) {
     SplitShared* sp = m_.split_shared();
     adapted_ = adapter_ >= 0;   // the rows staged below carry this session's adapter index
     if (!sp) {
         err = "mistral5: the split's shared state is missing";
         return false;
     }
+    captured = captured && !m_.split_same() && !embeds;
     const int n = m_.cards();
     const int E = g_.n_embd;
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     const bool same = m_.split_same();
+    bool all_on_card = true, off_card = false;
+    if (captured)
+        for (int c = 0; c < n; ++c)
+            if (TierExperts* ex = m_.experts(c)) {
+                all_on_card = all_on_card && ex->all_on_card();
+                off_card = off_card || ex->off_card();
+            }
     const auto stream_c = [&](int c) -> cudaStream_t {
         return same ? sp->card(0).stream : sp->card(c).stream;
     };
@@ -99,6 +121,27 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
                 return false;
             }
     }
+    if (captured) ensure_prototype_caches(split_decode_graphs_, n);
+    const auto run_body = [&](int c, Work& w, const cudaStream_t st, bool finish_head, int head_arg) {
+        const bk::PdlScope pdl(true, true);
+        if (c == 0 && !finish_head) {
+            if (embeds) replicate_streams(embeds, rows, E, w.streams, st);
+            else embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
+        }
+        body_range(w, rows, head_arg, keys, true, finish_head ? m_.block_end(0) : m_.block_begin(c),
+                   finish_head ? m_.block_end(0) : m_.block_end(c), c, finish_head);
+    };
+    const auto run_card = [&](int c, Work& w, const cudaStream_t st, bool finish_head, int head_arg) -> bool {
+        if (!captured) {
+            run_body(c, w, st, finish_head, head_arg);
+            return true;
+        }
+        const SplitGraphKey key = split_decode_graph_key(c, keys, all_on_card, off_card, head, rows, 0,
+                                                         adapted_, sp->window_hop_transport(c));
+        return capture_or_get_prototype_graph(*split_decode_graphs_[(size_t) c], key, st,
+                                             [&] { run_body(c, w, st, finish_head, head_arg); }, finish_head, c,
+                                             {keys}, err);
+    };
     bool ok = true;
     try {
         if (same) {
@@ -107,17 +150,11 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
             const cudaStream_t st0 = cd0.stream;
             for (int c = 0; c < n; ++c) {
                 const core::OnDevice on(m_.card_device(c));
-                const bk::PdlScope pdl(true, true);
-                if (c == 0) {
-                    if (embeds) replicate_streams(embeds, rows, E, w.streams, st0);
-                    else embed_streams(m_.embedding(), w.io, rows, E, w.streams, st0);
-                }
-                body_range(w, rows, 0, keys, true, m_.block_begin(c), m_.block_end(c), c, false);
+                run_body(c, w, st0, false, 0);
             }
             {
                 const core::OnDevice on(m_.card_device(0));
-                const bk::PdlScope pdl(true, true);
-                body_range(w, rows, head, keys, true, m_.block_end(0), m_.block_end(0), 0, true);
+                run_body(0, w, st0, true, head);
             }
         } else {
             for (int c = 0; c < n; ++c) {
@@ -125,17 +162,9 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
                 SplitShared::Card& cd = sp->card(c);
                 Work& w = cd.work;
                 const cudaStream_t st = cd.stream;
-                if (c > 0) {
-                    if (!sp->recv_window_hop(c - 1, w.streams, rows, st, err))
-                        throw std::runtime_error(err);
-                    const bk::PdlScope pdl(true, true);
-                    body_range(w, rows, 0, keys, true, m_.block_begin(c), m_.block_end(c), c, false);
-                } else {
-                    const bk::PdlScope pdl(true, true);
-                    if (embeds) replicate_streams(embeds, rows, E, w.streams, st);
-                    else embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
-                    body_range(w, rows, 0, keys, true, m_.block_begin(c), m_.block_end(c), c, false);
-                }
+                if (c > 0 && !sp->recv_window_hop(c - 1, w.streams, rows, st, err))
+                    throw std::runtime_error(err);
+                if (!run_card(c, w, st, false, 0)) throw std::runtime_error(err);
                 if (!sp->send_window_hop(c, w.streams, rows, st, err))
                     throw std::runtime_error(err);
             }
@@ -146,8 +175,7 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
                 const cudaStream_t st = cd.stream;
                 if (!sp->recv_window_hop(n - 1, w.streams, rows, st, err))
                     throw std::runtime_error(err);
-                const bk::PdlScope pdl(true, true);
-                body_range(w, rows, head, keys, true, m_.block_end(0), m_.block_end(0), 0, true);
+                if (!run_card(0, w, st, true, head)) throw std::runtime_error(err);
             }
         }
     } catch (const std::exception& e) {
@@ -185,8 +213,8 @@ void Session::ensure_prototype_caches(std::vector<std::unique_ptr<SplitGraphCach
 }
 
 bool Session::capture_or_get_prototype_graph(SplitGraphCache& cache, const SplitGraphKey& key, cudaStream_t st,
-                                             const std::function<void()>& run_body, bool finish_head,
-                                             const std::vector<int64_t>& keep_bucket, std::string& err) {
+                                            const std::function<void()>& run_body, bool finish_head, int card,
+                                            const std::vector<int64_t>& keep_bucket, std::string& err) {
     SplitGraphSet* found = cache.find(key);
     if (!finish_head && found) return found->body.launch(st, err);
     if (finish_head && found && found->finish_head && found->finish_head->valid())
@@ -240,7 +268,12 @@ bool Session::capture_or_get_prototype_graph(SplitGraphCache& cache, const Split
         (void) cudaGetLastError();
         err.clear();
         (void) cudaStreamSynchronize(st);
+        const bool had_graphs = cache.size() > 0;
         cache.clear();
+        if (had_graphs) {   // as evict_graphs(): release the device graph memory pool of this card
+            const core::OnDevice on(m_.card_device(card));
+            (void) cudaDeviceGraphMemTrim(m_.card_device(card));
+        }
         cache.mark_nocapture(key);
         run_body();
         return true;
@@ -249,115 +282,11 @@ bool Session::capture_or_get_prototype_graph(SplitGraphCache& cache, const Split
 }
 
 // Per-card graph-capture prototype for a split decode window (test-only, SplitShared::prototype_mode).
-// Like split_forward, but each card's embed + block range is captured on that card's own stream
-// (a separate card-0 finish-head graph in the same SplitGraphSet). Every cross-card hop -- the
-// destination waits, the ready/consumed records and any P2P copy-out -- runs outside capture,
-// between the per-card captures, so no graph ever spans cards. Capture failure with
-// cudaErrorMemoryAllocation falls back to direct launches and marks the key nocapture, as the
-// single-card path does. --diag-gpu-same and embeds != nullptr keep the serial path:
-// a captured graph would bake the embeds device pointer, which the key does not cover.
+// Delegates to split_forward_impl(captured=true); --diag-gpu-same and embeds != nullptr
+// fall back to the serial path inside the shared implementation.
 bool Session::split_forward_prototype(const int32_t* tokens, int rows, int64_t pos0, int head,
                                       const float* embeds, std::string& err) {
-    SplitShared* sp = m_.split_shared();
-    if (!sp || m_.split_same() || embeds) return split_forward(tokens, rows, pos0, head, embeds, err);
-    adapted_ = adapter_ >= 0;
-    const int n = m_.cards();
-    const int E = g_.n_embd;
-    const int64_t keys = keys_of(pos0 + rows - 1);
-    lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
-    bool all_on_card = true, off_card = false;
-    for (int c = 0; c < n; ++c)
-        if (TierExperts* ex = m_.experts(c)) {
-            all_on_card = all_on_card && ex->all_on_card();
-            off_card = off_card || ex->off_card();
-        }
-    const auto stream_c = [&](int c) -> cudaStream_t { return sp->card(c).stream; };
-    const auto close_begun = [&](int begun) {
-        for (int c = begun - 1; c >= 0; --c) {
-            const core::OnDevice on(m_.card_device(c));
-            if (TierExperts* ex = m_.experts(c)) {
-                ex->abort_window(stream_c(c));
-                (void) cudaGetLastError();
-            }
-        }
-    };
-    for (int c = 0; c < n; ++c) {
-        const core::OnDevice on(m_.card_device(c));
-        TierExperts* ex = m_.experts(c);
-        if (ex && !ex->begin_window(stream_c(c), err)) {
-            close_begun(c);
-            return false;
-        }
-    }
-    for (int c = 0; c < n; ++c)
-        if (!sp->stage(c, tokens, rows, pos0, err, adapter_)) {
-            close_begun(n);
-            return false;
-        }
-    ensure_prototype_caches(split_decode_graphs_, n);
-    const auto run_body = [&](int c, Work& w, const cudaStream_t st, bool finish_head, int head_arg) {
-        const bk::PdlScope pdl(true, true);
-        if (c == 0 && !finish_head) {
-            if (embeds) replicate_streams(embeds, rows, E, w.streams, st);
-            else embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
-        }
-        body_range(w, rows, head_arg, keys, true, finish_head ? m_.block_end(0) : m_.block_begin(c),
-                   finish_head ? m_.block_end(0) : m_.block_end(c), c, finish_head);
-    };
-    bool ok = true;
-    try {
-        for (int c = 0; c < n; ++c) {
-            const core::OnDevice on(m_.card_device(c));
-            SplitShared::Card& cd = sp->card(c);
-            Work& w = cd.work;
-            const cudaStream_t st = cd.stream;
-            if (c > 0 && !sp->recv_window_hop(c - 1, w.streams, rows, st, err))
-                throw std::runtime_error(err);
-            const SplitGraphKey key = split_decode_graph_key(c, keys, all_on_card, off_card, head, rows, 0,
-                                                             adapted_, sp->window_hop_transport(c));
-            if (!capture_or_get_prototype_graph(*split_decode_graphs_[(size_t) c], key, st,
-                                                [&] { run_body(c, w, st, false, 0); }, false, {keys}, err))
-                throw std::runtime_error(err);
-            if (!sp->send_window_hop(c, w.streams, rows, st, err))
-                throw std::runtime_error(err);
-        }
-        {
-            const core::OnDevice on(m_.card_device(0));
-            SplitShared::Card& cd = sp->card(0);
-            Work& w = cd.work;
-            const cudaStream_t st = cd.stream;
-            if (!sp->recv_window_hop(n - 1, w.streams, rows, st, err))
-                throw std::runtime_error(err);
-            const SplitGraphKey key = split_decode_graph_key(0, keys, all_on_card, off_card, head, rows, 0,
-                                                             adapted_, sp->window_hop_transport(0));
-            if (!capture_or_get_prototype_graph(*split_decode_graphs_[0], key, st,
-                                                [&] { run_body(0, w, st, true, head); }, true, {keys}, err))
-                throw std::runtime_error(err);
-        }
-    } catch (const std::exception& e) {
-        err = e.what();
-        ok = false;
-    }
-    for (int c = 0; c < n; ++c) {
-        const core::OnDevice on(m_.card_device(c));
-        TierExperts* ex = m_.experts(c);
-        if (!ex) continue;
-        ex->issue_copies();
-        ex->end_window(rows, stream_c(c));
-    }
-    win_pos_ = pos0;
-    win_rows_ = rows;
-    win_inplace_ = rows == 1;
-    head_exact_ = true;
-    win_row0_ = 0;
-    win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
-    if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
-    if (!ok) return false;
-    if (!check(err)) return false;
-    for (int c = 0; c < n; ++c)
-        if (TierExperts* ex = m_.experts(c))
-            if (ex->failed(err)) return false;
-    return true;
+    return split_forward_impl(tokens, rows, pos0, head, embeds, err, true);
 }
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
