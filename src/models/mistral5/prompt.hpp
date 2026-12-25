@@ -320,7 +320,7 @@ private:
     std::vector<int32_t> cnt_, chosen_, job_of_, order_;
     std::vector<char> quant_;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
-    double copy_ms_ = 0;                            // measured: the link's time an expert, at the start and by each routed layer,
+    double copy_ms_ = 0;                            // measured: the link's time an expert (-1: the probe failed), at the start and by each routed layer,
     cudaEvent_t link_ev_[2] = {nullptr, nullptr};   // around that layer's copies,
     int link_timed_ = 0;                            // so many of them,
     double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),

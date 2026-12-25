@@ -7,6 +7,7 @@
 #include <vector>
 
 namespace {
+using basalt::models::mistral5::chunk_by_chunk;
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
@@ -71,6 +72,15 @@ int main() {
     expect(pass_serves(R + 2000, R, 1, 1, 2000, false), 0, "a short last piece the pass was not asked for");
     expect(pass_serves(R + 2000, R, 1, 1, 2000, true), 1, "asked for with it, given or not");
     expect(pass_serves(R + 5000, R, 1, 1, 0, false), 0, "a longer last piece is a chunk of its own");
+    // a read's chunks go one by one, each a routed read when that pays, only where no pass could share the staging among them
+    const auto alone = [](int rows, int chunk, int held, int asked) { return chunk_by_chunk(rows, chunk, held, pass_serves(rows, chunk, held, asked, 0, false)); };
+    expect(alone(5000, R, 3, 3), 1, "a short read in a pass's buffers");
+    expect(alone(3 * R, R, 1, 1), 0, "a long read after the 16,084 rows up to the grid line: opened for one chunk, a pass of three is due");
+    expect(alone(3 * R, R, 1, 3), 1, "a long read, but there was room for one chunk only");
+    expect(alone(3 * R, R, 3, 3), 0, "a long read in a pass's buffers");
+    expect(alone(R, 8192, 1, 2), 1, "a chunk in halves for want of room");
+    expect(alone(R, 8192, 2, 2), 0, "both halves in one pass");
+    expect(chunk_by_chunk(3 * R, R, 1, false), 0, "a routed read's buffers never serve a longer read");
     // the rows a call brings follow the room the passes find, down and up again
     expect(room_after(3 * R, R, 3 * R, R, 3 * R), R, "room for one chunk only: one a call");
     expect(room_after(3 * R, 2 * R, 3 * R, R, 3 * R), 2 * R, "room for two");

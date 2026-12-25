@@ -41,18 +41,20 @@ void PromptPath::routed_measure() {
         choices_.open(g.n_moe, g.n_expert, g.n_used);
     } else {
         cudaGetLastError();
+        copy_ms_ = -1;
         basalt::log::warn("basalt mistral5", "prompt path: the link was not measured, every read copies all off-card experts in");
     }
 }
 
 bool PromptPath::start_routed(std::string& err) {
-    if (copy_ms_ <= 0) return true;
-    if (routed_open()) {
+    if (copy_ms_ == 0) return true;   // no room, nothing was pinned for them
+    const bool probed = copy_ms_ > 0;   // else its pins may already have been the ones past what the driver backs: on to the check
+    if (probed && routed_open()) {
         const RoutedRoom room = routed_room(m_.geo().n_expert, m_.geo().n_used, m_.geo().n_latent);
         basalt::log::info("basalt mistral5", "prompt path: routed reads hold %llu MiB of the %llu MiB of RAM the experts left",
                           (unsigned long long) ((room.pinned() + room.pageable) >> 20),
                           (unsigned long long) ((m_.tier_ram_room() - m_.tier()->ram_bytes()) >> 20));
-    } else {
+    } else if (probed) {
         cudaGetLastError();
         routed_close();
         basalt::log::warn("basalt mistral5", "prompt path: no page-locked room for routed reads, every read copies all off-card experts in");
@@ -133,9 +135,8 @@ bool PromptPath::write_tables(cudaStream_t st) {
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
 // many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
 bool PromptPath::take_open(cudaStream_t st, int rows) {
-    // narrower chunks than the read: each takes a pass of its own (one chunk a pass) or a routed read of its own
-    const bool routed = staging_ && (rows <= rows_ || pass_slots() == 1) && routed_pays(std::min(rows, rows_));
     const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
+    const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
     if (!routed && !pass) return false;
     // the layers of a routed read before wrote their own entries: a pass reads its tables again
     if (routed_ && !routed && !write_tables(st)) return false;
