@@ -42,6 +42,13 @@ public:
     void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
                  cudaStream_t main_st);
 
+    /// Sums the main card's own experts of layer `l` into a private buffer, so the expert rows can be reused before the
+    /// peer's partial arrives. False (nothing done) when the layer has no peer launch or there was no room for the buffer.
+    bool hold_main(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t main_st);
+    /// After hold_main: waits for the peer's partial and returns the normed latent rows. late_scratch() is free then.
+    const float* merge_held(int rows, const float* norm, float eps, cudaStream_t main_st);
+    uint16_t* late_scratch() const { return reinterpret_cast<uint16_t*>(local_sum_); }
+
 private:
     static constexpr int kMaxSubRows = 4096;
     static constexpr int kMinSubRows = 512;
@@ -88,6 +95,7 @@ private:
     int32_t* ids_local_ = nullptr;
     int32_t* ids_peer_ = nullptr;
     float* partial_main_ = nullptr;
+    float* local_sum_ = nullptr;   // hold_main's [rows][LT]
     uint8_t* host_bounce_ = nullptr;
 
     std::vector<uint8_t> is_peer_host_;

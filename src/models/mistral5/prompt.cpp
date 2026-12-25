@@ -952,38 +952,6 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
-void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
-    const int LT = m_.geo().n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
-}
-
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out,
-                         cudaStream_t st, bool lat_ready) {
-    const Geometry& g = m_.geo();
-    const int NE = g.n_expert;
-    if (!lat_ready) quantize_latent(lat, rows, st);
-    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rw, rows, st) : ids;
-    if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, local_ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
-    if (staging_ && !hold_) {
-        cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
-        // Let the first sort and products launch before another transfer can block their first use.
-        if (l + 1 < g.n_moe) {
-            std::string err;
-            if (!issue(l + 1, rows, err)) throw std::runtime_error(err);
-        }
-    }
-}
-
-void PromptPath::combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps,
-                         float* latn, cudaStream_t st) {
-    if (peer_) peer_->combine(l, ex_rows, rw, rows, norm, eps, latn, st);
-    else latent_combine(ex_rows, rw, rows, m_.geo().n_used, m_.geo().n_latent, norm, eps, latn, st);
-}
-
 bool PromptPath::prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                                     uint32_t*& k_panels, float*& q_panels, cudaStream_t st) {
     k_panels = nullptr;

@@ -70,7 +70,28 @@ __global__ void __launch_bounds__(kThreads) latent_combine_add_kernel(const floa
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
 }
 
+// out[r] = rms(a[r] + b[r]) * norm; out may be a or b.
+__global__ void __launch_bounds__(kThreads) latent_sum_norm_kernel(const float* a, const float* b, int width,
+                                                                   const float* norm, float eps, float* out) {
+    const size_t o = (size_t) blockIdx.x * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = a[o + i] + b[o + i];
+        out[o + i] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) out[o + i] = out[o + i] * inv * norm[i];
+}
+
 }  // namespace
+
+void latent_sum_norm(const float* a, const float* b, int rows, int width, const float* norm, float eps, float* out,
+                     void* stream) {
+    if (rows <= 0) return;
+    latent_sum_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(a, b, width, norm, eps, out);
+    check("latent_sum_norm");
+}
 
 void latent_combine_add(const float* e, const int32_t* ids_local, const float* w, const float* partial, int rows, int k,
                         int width, const float* norm, float eps, float* out, void* stream) {

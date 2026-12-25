@@ -159,6 +159,10 @@ public:
     /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
     void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
                  cudaStream_t st);
+    /// The late form of combine + the projection back (`lat_up`): hold frees the expert rows for the mixer, finish_held
+    /// merges the peer's partial after the shared MLP into `out`. Only the peer path's own buffers are used in between.
+    bool hold(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t st);
+    void finish_held(const uint16_t* lat_up, int rows, const float* norm, float eps, float* out, cudaStream_t st);
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);

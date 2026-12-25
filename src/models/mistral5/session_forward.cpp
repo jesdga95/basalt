@@ -674,6 +674,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
+        bool held = false;
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {
@@ -699,7 +700,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else if (scan_beside) {
                 moe_start(w, b.moe, w.xr, rows, true, true);
             } else {
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                // Release the expert rows for the mixer. With experts on a second card only this card's share is summed
+                // now, and the other's joins after the shared MLP: its trip back over the bus runs beside the mixer.
+                moe_start(w, b.moe, w.xr, rows, true);
+                held = !m_.adapters() && prompt_->hold(b.moe.layer, w.ex_rows, w.rw, rows, stream_);
+                if (!held) moe_finish(w, b.moe, rows, true, w.routed);
             }
         } else {
             step(attn, {}, 1);
@@ -715,6 +720,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
             if (scan_beside) finish();
         });
+        if (held) prompt_->finish_held(b.moe.lat_up.w, rows, b.moe.lat_norm, eps, w.routed, stream_);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams

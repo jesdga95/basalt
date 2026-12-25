@@ -1,9 +1,11 @@
 // src/models/mistral5/peer_prompt.cpp - peer-side routed-expert MoE prefill for Mistral 5.
 #include "models/mistral5/peer_prompt.hpp"
+#include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -11,6 +13,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
 
@@ -126,6 +129,7 @@ void PeerPrompt::free_read_bufs() {
     ids_local_ = nullptr;
     ids_peer_ = nullptr;
     partial_main_ = nullptr;
+    local_sum_ = nullptr;
     if (host_bounce_) {
         cudaFreeHost(host_bounce_);
         host_bounce_ = nullptr;
@@ -279,6 +283,19 @@ bool PeerPrompt::begin(int rows, int total_rows, cudaStream_t main_st) {
         return false;
     }
 
+    static const bool late = [] {
+        const char* s = std::getenv("BASALT_MISTRAL5_PEER_LATE_MERGE");
+        return !(s && std::atoi(s) == 0);
+    }();
+    if (late) {   // optional: without it the peer's partial is merged before the mixer
+        bool room = true;
+        local_sum_ = (float*) core::device_take(main_bufs_, (size_t) rows * LT * sizeof(float), room);
+        if (!room) {
+            cudaGetLastError();
+            local_sum_ = nullptr;
+        }
+    }
+
     // Separate pinned host regions for input (xq_lat + ids + rw) and output (partial) so transfers never alias.
     const size_t in_b = mx::act_bytes(rows, LT) + 2 * (size_t) rows * k * sizeof(int32_t);
     const size_t out_b = (size_t) rows * LT * sizeof(float);
@@ -398,6 +415,70 @@ void PeerPrompt::combine(int l, const float* ex_rows, const float* rw, int rows,
     } else {
         latent_combine(ex_rows, rw, rows, g.n_used, g.n_latent, norm, eps, latn, main_st);
     }
+}
+
+bool PeerPrompt::hold_main(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t main_st) {
+    if (!active_ || last_layer_ != l || !local_sum_) return false;
+    latent_peer_sum(ex_rows, rw, ids_local_, rows, m_.geo().n_used, m_.geo().n_latent, local_sum_, main_st);
+    return true;
+}
+
+const float* PeerPrompt::merge_held(int rows, const float* norm, float eps, cudaStream_t main_st) {
+    const Geometry& g = m_.geo();
+    const int LT = g.n_latent, card = last_card_;
+    const size_t out_off = mx::act_bytes(rows_, LT) + 2 * (size_t) rows_ * g.n_used * sizeof(int32_t) + 64;
+    last_layer_ = -1;
+    last_card_ = -1;
+    cudaError_t ce = cudaStreamWaitEvent(main_st, cards_[(size_t) card].done, 0);
+    if (ce == cudaSuccess)
+        ce = cudaMemcpyAsync(partial_main_, host_bounce_ + out_off, (size_t) rows * LT * sizeof(float), cudaMemcpyHostToDevice,
+                             main_st);
+    if (ce != cudaSuccess) throw std::runtime_error(std::string("mistral5 peer prompt late merge: ") + cudaGetErrorString(ce));
+    latent_sum_norm(local_sum_, partial_main_, rows, LT, norm, eps, partial_main_, main_st);
+    return partial_main_;
+}
+
+void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
+    const int LT = m_.geo().n_latent;
+    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+}
+
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out,
+                         cudaStream_t st, bool lat_ready) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert;
+    if (!lat_ready) quantize_latent(lat, rows, st);
+    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rw, rows, st) : ids;
+    if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
+    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, local_ids, rows,
+                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    if (staging_ && !hold_) {
+        cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
+        // Let the first sort and products launch before another transfer can block their first use.
+        if (l + 1 < g.n_moe) {
+            std::string err;
+            if (!issue(l + 1, rows, err)) throw std::runtime_error(err);
+        }
+    }
+}
+
+bool PromptPath::hold(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t st) {
+    return peer_ && peer_->hold_main(l, ex_rows, rw, rows, st);
+}
+
+void PromptPath::finish_held(const uint16_t* lat_up, int rows, const float* norm, float eps, float* out, cudaStream_t st) {
+    const int E = m_.geo().n_embd, LT = m_.geo().n_latent;
+    const float* x = peer_->merge_held(rows, norm, eps, st);
+    bk::f32_to_bf16_bulk(x, peer_->late_scratch(), (int64_t) rows * LT, st);
+    gemm_xb(lat_up, E, LT, peer_->late_scratch(), rows, out, E, false, st);
+}
+
+void PromptPath::combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps,
+                         float* latn, cudaStream_t st) {
+    if (peer_) peer_->combine(l, ex_rows, rw, rows, norm, eps, latn, st);
+    else latent_combine(ex_rows, rw, rows, m_.geo().n_used, m_.geo().n_latent, norm, eps, latn, st);
 }
 
 }  // namespace basalt::models::mistral5

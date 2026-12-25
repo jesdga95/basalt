@@ -80,8 +80,15 @@ void test_peer_ops() {
     latent_peer_sum(d_e, d_wr, d_pr, R, K, L, d_part, nullptr);
     latent_combine_add(d_e, d_loc, d_wr, d_part, R, K, L, d_nm, eps, d_lca, nullptr);
     expect(rel_err(host(d_lca, lc.size()), lc, 1e-2) < 1e-4, "latent_combine_add");
+    // Late-merge path: hold_main sums local experts into a private buffer, merge_held runs latent_sum_norm (out-of-place and in-place).
+    float *d_loc_sum = zeros<float>((size_t) R * L), *d_lsn = zeros<float>((size_t) R * L);
+    latent_peer_sum(d_e, d_wr, d_loc, R, K, L, d_loc_sum, nullptr);
+    latent_sum_norm(d_loc_sum, d_part, R, L, d_nm, eps, d_lsn, nullptr);
+    expect(rel_err(host(d_lsn, lc.size()), lc, 1e-2) < 1e-4, "latent_sum_norm");
+    latent_sum_norm(d_loc_sum, d_part, R, L, d_nm, eps, d_part, nullptr);
+    expect(rel_err(host(d_part, lc.size()), lc, 1e-2) < 1e-4, "latent_sum_norm in-place");
     for (void* p : {(void*) d_e, (void*) d_wr, (void*) d_nm, (void*) d_ids, (void*) d_loc, (void*) d_pr,
-                    (void*) d_mask, (void*) d_part, (void*) d_lca})
+                    (void*) d_mask, (void*) d_part, (void*) d_lca, (void*) d_loc_sum, (void*) d_lsn})
         cudaFree(p);
 }
 
