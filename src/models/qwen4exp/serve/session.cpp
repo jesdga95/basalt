@@ -121,6 +121,11 @@ bool Session::skip_draft_for_series(int rows) const {
     return rows > max_window() && rows == max_lookup_window();
 }
 
+int Session::solo_copy_rows() const {
+    return e_.ver.wide_copies() && e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ && e_.adapter_of(b_) < 0
+               ? e_.ver.solo_max_t() : 0;
+}
+
 int Session::max_lookup_window() const {
     // Request storage must fit the widest round even if several slots were active at admission.
     if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;

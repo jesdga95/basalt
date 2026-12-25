@@ -102,7 +102,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             w.T = series + 1;
             w.from_sfx = true;
         } else {
-            const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
+            const int tile = lone_round && greedy && !constrained && sl.lp_top < 0 && sl.imgs.empty() && sl.bias.empty()
+                                 ? s.solo_copy_rows() : 0;
+            const int width = tile > lookup && tile <= available ? tile : lookup;
+            if ((size_t) width > sl.sbuf.size()) sl.sbuf.resize((size_t) width);
+            const int proposed = sl.sfx->propose(width - 1, sl.sbuf.data());
+            const int k = std::min(proposed, lookup - 1);
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
@@ -110,7 +115,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                     ? bpolicy->choose(w.T, k, w.match, sampled)
                     : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match, sampled);
                 if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
-                    w.T = std::min(pk.t, lookup);
+                    const bool full = width > lookup && proposed == width - 1 &&
+                                      w.match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER;
+                    w.T = full ? width : std::min(pk.t, lookup);
                     w.from_sfx = true;
                 }
             }

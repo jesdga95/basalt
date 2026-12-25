@@ -65,7 +65,7 @@ void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     const int NB = c.n_embd / 32, pt = c.n_tok;
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
-    float out[basalt::kernels::kVerifyDmMaxRows];
+    float out[basalt::kernels::kVerifyHostMaxT];
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
         for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT)   // (the dot takes MAXT tokens)

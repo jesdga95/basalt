@@ -137,18 +137,30 @@ public:
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
+    static constexpr int kSoloGraphCap = 2 * basalt::kernels::kDecMaxT;
+    static_assert(kSoloGraphCap == 64, "linear copy verifier expects a 64-row solo graph cap");
+    /// With a wide linear copy window only the ordinary widths and the complete 64-row tile need graphs.
+    void set_wide_copies(bool on) { wide_copies_ = on; }
+    bool wide_copies() const { return wide_copies_; }
+    bool solo_width(int t) const {
+        return !wide_copies_ || t <= basalt::kernels::kDecMaxT || t == kSoloGraphCap;
+    }
     /// Additional complete series width, captured on first use in a lone slot.
     void enable_series() { allow_series_ = true; }
     int series_rows() const { return series_rows_; }
-    /// Startup widths 1 through solo_max_t size the split vocabulary head. The series graph is separate.
+    /// Startup widths 1 through solo_max_t size the split vocabulary head (and wide linear copy tiles when enabled).
     int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }
-    /// Maximum rows planned on the device. The host plans larger windows, or all windows if zero.
+    /// Maximum rows of a batch window planned on the device. The host plans larger windows, or all windows if zero.
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
+    /// Maximum rows of a solo window planned on the device (64 for an independent linear copy window, else dm_rows()).
+    int dm_solo_rows() const { return dm_ != nullptr ? dm_solo_rows_ : 0; }
+    /// A solo window of T rows plans its experts on the device-planned MoE tail.
+    bool solo_tail(int T) const { return tail_on() && T <= dm_solo_rows_; }
     // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
     // Solo windows of more rows than the tail holds plan on the host; segmented windows have a device row limit.
     bool loan_cpu_misses(int segmented_rows = 0) const {
         return tail_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
-               (segmented_rows == 0 ? dm_rows_ >= solo_max_t() : (batch_dm_ && segmented_rows <= dm_rows_));
+               (segmented_rows == 0 ? dm_solo_rows_ >= solo_max_t() : (batch_dm_ && segmented_rows <= dm_rows_));
     }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
     /// The base model's R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
@@ -478,7 +490,8 @@ private:
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
-    int dm_rows_ = 0;        // the rows of a window it holds
+    int dm_rows_ = 0;        // the rows of a batch window it holds
+    int dm_solo_rows_ = 0;   // the rows of a solo window it holds (64 for an independent linear copy window)
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.
     static int plan_rows(const ModelGeometry& g, int64_t k, int max_t);
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
@@ -694,7 +707,8 @@ private:
     int batch_seg_max_ = basalt::kernels::kSegMaxT;   // the widest segment a batch window commits (its slot window, at most kSegMaxT)
     bool allow_series_ = false;
     int series_rows_ = 0;
-    int solo_max_t_ = basalt::kernels::kVerifySegMaxT;   // the widest solo window (the session's spec, at most kVerifySegMaxT)
+    int solo_max_t_ = basalt::kernels::kVerifySegMaxT;       // the widest solo window (up to kSoloGraphCap with wide_copies_)
+    bool wide_copies_ = false;
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
     int64_t last_pos0_ = 0;
@@ -714,9 +728,9 @@ private:
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
-    bool ple_side_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_) and row count
-    cudaGraphExec_t exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
-    cudaGraphExec_t exec_nr_[basalt::kernels::kVerifySegMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    bool ple_side_[2][kSoloGraphCap + 1] = {};   // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_) and row count
+    cudaGraphExec_t exec_[kSoloGraphCap + 1] = {};
+    cudaGraphExec_t exec_nr_[kSoloGraphCap + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
     // the commit by its form (every GDN layer, or the first with the later ones lazy) and its row bucket: the commit's
     // kept rows are claimed one at a time, and a bucket's graph holds only that many rows of k/v/g/b per thread
     static constexpr int kCommitBuckets = 3;
@@ -724,8 +738,8 @@ private:
     cudaGraphExec_t commit_exec_[2][kCommitBuckets] = {};
     int last_keep_ = 0;   ///< the last commit's kept rows: the bound of an epoch's commit and its lazy layers
     struct SoloGraphs {
-        cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
-        bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[kSoloGraphCap + 1] = {}, exec_nr[kSoloGraphCap + 1] = {}, commit[2][kCommitBuckets] = {};
+        bool stale[kSoloGraphCap + 1] = {}, stale_nr[kSoloGraphCap + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
         std::vector<uint8_t> in_place[2];   // in_place_
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
@@ -735,7 +749,7 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit_[2][kCommitBuckets] = {};
+    bool stale_[kSoloGraphCap + 1] = {}, stale_nr_[kSoloGraphCap + 1] = {}, stale_commit_[2][kCommitBuckets] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
@@ -827,6 +841,7 @@ private:
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+    float* chain_state_ = nullptr;                            ///< private midpoint for dec_gdn_linear64, never committed by verification
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr;
     float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta

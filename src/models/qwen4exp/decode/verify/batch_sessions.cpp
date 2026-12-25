@@ -212,7 +212,7 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
     for (int f = 0; f < 2; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) commit_exec_[f][k] = nx.commit[f][k];
-    for (int t = 0; t < basalt::kernels::kVerifySegMaxT + 1; ++t) {
+    for (int t = 0; t <= kSoloGraphCap; ++t) {
         stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
         stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
     }
@@ -235,7 +235,8 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     SessionState* home = ss_;
     if (!bind_session(s, err, fresh)) return false;
     bool ok = refresh_ar(err) && capture_commit(solo_max_t(*s), err);   // every bucket up to the widest
-    for (int T = 1; ok && T <= solo_max_t(*s); ++T) ok = capture(T, err);
+    for (int T = 1; ok && T <= solo_max_t(*s); ++T)
+        if (solo_width(T)) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;
@@ -246,7 +247,7 @@ bool Verifier::warm_graphs(std::string& err) {
         const OnDevice on_device(device_);
         if (!refresh_ar(err)) return false;
         for (int T = 1; T <= solo_max_t(); ++T)
-            if (!capture(T, err)) return false;
+            if (solo_width(T) && !capture(T, err)) return false;
     }
     if (tp_peer_ != nullptr && !tp_peer_->warm_graphs(err)) return false;
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made

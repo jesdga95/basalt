@@ -663,7 +663,7 @@ private:
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     int64_t slot_cells(const basalt::core::SessionState& u, int64_t positions) const;
     /// The cells slot state `u` needs for `positions`: the positions and the next window.
-    static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions);
+    int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) const;
     // ---- the KV floor (--kv-pool full|N; kv_pool_floor.cpp): each side's sessions take their pages from that card's pool
     // (kv_pools[side]), which holds the floor from the end of the start
     /// Holds the floor on every side once the start has placed everything else: the pages it lacks beyond the cells backed
@@ -718,7 +718,7 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_out[basalt::core::Verifier::kSoloGraphCap] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};

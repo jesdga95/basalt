@@ -40,7 +40,8 @@ struct CommitPre {
 };
 
 template <int MAXT>
-__device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
+__device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p,
+                                                bool load = true) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
     const float* hbuf = a.h + (size_t) l * a.h_stride;
@@ -59,6 +60,7 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
         p.g[t] = gate[(size_t) t * a.h_v + head];
         p.b[t] = beta[(size_t) t * a.h_v + head];
     }
+    if (!load) return;
     const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
 #pragma unroll
@@ -67,7 +69,8 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
 
 // The step-commit math (gdn_step_commit_block) on registers loaded earlier, every token's inputs up front.
 template <int MAXT>
-__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
+__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p,
+                                               bool store = true) {
     __shared__ float sk[MAXT][S];
     __shared__ float red[2][RG][32];
     const int l = i / per_layer, j = i - l * per_layer;
@@ -97,6 +100,7 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
 #pragma unroll
         for (int r = 0; r < RPG; ++r) p.s[r] = fmaf(gt, p.s[r], sk[t][rg * RPG + r] * delta);
     }
+    if (!store) return;
     float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
 #pragma unroll

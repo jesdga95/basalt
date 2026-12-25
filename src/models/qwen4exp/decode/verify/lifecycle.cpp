@@ -218,6 +218,7 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    chain_state_ = nullptr;
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
@@ -252,6 +253,10 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
     xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
     sh_xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
+    if (N == 2048 && T >= (uint64_t) kSoloGraphCap)
+        chain_state_ = b.take<float>((uint64_t) g.ssm_state_size * HV * g.ssm_state_size + C * (g.ssm_d_conv - 1));
+    else
+        chain_state_ = nullptr;
     qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
     gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
     z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); gab_ = b.take<float>(2 * T * HV);
@@ -404,7 +409,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
-              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
+              mapped((7 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
               mapped(64, (void**) &h_pend_, (void**) &m_pend_, "pend", &err) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, "ple", &err) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, "out", &err) &&
@@ -606,7 +611,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tally_ = nullptr;
         }
     }
+    if (wide_copies_) {
+        wide_copies_ = solo_max_t_ == basalt::kernels::kDecMaxT && max_t_ >= kSoloGraphCap && chain_state_ && !gs_nk0_ && g.ssm_state_size == 128 &&
+                       g.ssm_d_conv == 4 && g.n_expert_used == 8 && !peer_ && xpeers_.empty() && !tp_sync_ &&
+                       basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
+        for (int64_t l = 0; wide_copies_ && l < g.n_layers; ++l) wide_copies_ = tile_type(l) == 40;
+        if (wide_copies_) solo_max_t_ = kSoloGraphCap;
+    }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
+    if (wide_copies_)
+        basalt::log::info("basalt verify", "linear copy window: up to %d rows (ordinary solo up to %d)",
+                          solo_max_t(), int(basalt::kernels::kDecMaxT));
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")

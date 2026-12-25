@@ -15,6 +15,7 @@ struct Options : CommonOptions {
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
     int window_rows = 0;
+    int linear_rows = 0;   ///< extra space for a single unbranched verification
     /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
     int64_t window_graph_bytes = 0;
@@ -137,7 +138,8 @@ struct Options : CommonOptions {
 
 /// The verifier's window rows (Options::window_rows once decided).
 inline int window_rows(const Options& o) {
-    return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
+    const int n = o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
+    return n < o.linear_rows ? o.linear_rows : n;
 }
 
 }  // namespace basalt::models::qwen4exp

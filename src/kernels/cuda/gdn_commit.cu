@@ -28,7 +28,42 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(GdnComm
     commit_layers_body<MAXT>(a, n, conv_blocks);
 }
 
+// The convolution history needs only the last three rows. Each other CTA owns one
+// state item through the whole prefix. Reuse the exact short-window reduction order.
+template <int Tile>
+__global__ void __launch_bounds__(32 * RG) gdn_commit_linear_kernel(GdnCommitLayers a, int n, int per_layer) {
+    const int i = (int) blockIdx.x, l = i / per_layer;
+    const int c = i % per_layer - 4 * a.h_v;
+    if (c >= 0) {
+        gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
+                          a.qkv + (size_t) l * a.h_stride, a.C, n, c * 32 * RG + threadIdx.y * 32 + threadIdx.x);
+        return;
+    }
+    CommitPre<Tile> item;
+    for (int row = 0; row < n; row += Tile) {
+        const int count = min(n - row, Tile);
+        GdnCommitLayers tile = a;
+        tile.h += (size_t) row * a.C;
+        tile.gate += (size_t) row * a.h_v;
+        tile.beta += (size_t) row * a.h_v;
+        commit_pre_load(tile, per_layer, count, i, item, row == 0);
+        commit_pre_run(tile, per_layer, count, i, item, row + count == n);
+    }
+}
+
 }  // namespace
+
+void gdn_commit_linear(const GdnCommitLayers& a, int rows, void* stream) {
+    if (rows <= 0 || a.n_layers <= 0) return;
+    if (rows > 64 || a.conv_only || a.in_place != nullptr) {
+        basalt::log::error("basalt", "gdn_commit_linear: unsupported window");
+        std::exit(1);
+    }
+    const int per_layer = a.h_v * (S / 32) + (a.C + 32 * RG - 1) / (32 * RG);
+    const dim3 grid((unsigned) (per_layer * a.n_layers)), block(32, RG);
+    gdn_commit_linear_kernel<8><<<grid, block, 0, (cudaStream_t) stream>>>(a, rows, per_layer);
+    check("gdn_commit_linear");
+}
 
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
