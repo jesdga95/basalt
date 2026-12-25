@@ -38,5 +38,12 @@ struct alignas(16) MxScreenPartial {
 /// for cross-rank reduction (`tp_draft_screen_reduce`). Capturable.
 void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                             const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream);
+/// Scratch size for `mx_screen_top1_partial_batch` over `ncols` consecutive q8_1 columns.
+size_t mx_screen_scratch_bytes_batch(int64_t n_rows, int ncols);
+/// Weight-stationary batched shard screen over `ncols` consecutive q8_1 activations: reads the 2-bit copy once and
+/// writes `ncols` `MxScreenPartial` entries bit-identical to `ncols` calls of `mx_screen_top1_partial`. Capturable.
+void mx_screen_top1_partial_batch(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in,
+                                  int64_t n_rows, int ncols, const int32_t* map, void* scratch,
+                                  MxScreenPartial* out_partials, void* stream);
 
 }  // namespace basalt::kernels

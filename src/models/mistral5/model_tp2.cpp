@@ -524,6 +524,10 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
             if (bok) cudaMemset(batch_[r]->keep0_d, 0, sizeof(int32_t));
             if (r == 0 && bok && bk::tp_head_striped(pack_.geo.n_vocab))
                 batch_[0]->r0_logits = (float*) core::device_take(batch_[0]->bufs, (size_t) batch_rows_ * (size_t) head_[0].rows * 4, bok);
+            if (mtp_ && bok) {
+                const size_t scr_b = (bk::mx_screen_scratch_bytes_batch(draft_head(r).rows, std::min(slots_, kBatchCap)) + 255) & ~(size_t) 255;
+                batch_[r]->dr.screen = core::device_take(batch_[r]->bufs, scr_b + (size_t) std::min(slots_, kBatchCap) * sizeof(bk::MxScreenPartial), bok);
+            }
             if (!bok) { er = "out of device memory for tensor-mode batch logits"; return false; }
         }
         return true;
