@@ -446,14 +446,16 @@ bool Runtime::batch_round() {
         bool others = false, first = false;   // others wait; one of them for its first token: a turn is half as long then
         for (int b = 0; b < (int) bs.size(); ++b)
             if (b != turn && runs(b)) others = true, first = first || bs[(size_t) b].produced == 0;
-        if (!runs(turn) || (others && bs[(size_t) turn].produced - turn_from >= (first ? turns / 2 : turns))) {
+        // (one that waits for room in the caches does not hold the turn: the room may be another's, who would wait for the turn)
+        if (!runs(turn) || (others && (!slot_ready(turn) || bs[(size_t) turn].produced - turn_from >= (first ? turns / 2 : turns)))) {
             const int was = turn;
             int next = -1;
             for (int b = 0; b < (int) bs.size(); ++b)
-                if (runs(b) && b != was && (next < 0 || line[(size_t) b].since < line[(size_t) next].since)) next = b;
-            if (runs(was)) line[(size_t) was].since = now;
-            turn = next;
-            if (turn >= 0) {
+                if (runs(b) && b != was && slot_ready(b) && (next < 0 || line[(size_t) b].since < line[(size_t) next].since)) next = b;
+            if (next < 0 && runs(was)) next = was;   // nobody else can go on
+            else if (runs(was)) line[(size_t) was].since = now;
+            if (next != turn) turn = next, turn_from = -1;
+            if (turn >= 0 && turn_from < 0) {
                 turn_from = bs[(size_t) turn].produced;
                 if (turn_from > 0) slot_session(turn).turn_begins();
             }
@@ -516,11 +518,14 @@ bool Runtime::batch_round() {
     {
         static const double wait_ms = [] { const char* v = std::getenv("LAB_GROUP_WAIT"); return v != nullptr ? std::atof(v) : 2500.0; }();
         const Clock::time_point now = Clock::now();
-        std::vector<int> rd;
+        static const bool joint = [] { const char* v = std::getenv("LAB_TURNS_READ"); return v != nullptr && v[0] == '1'; }();
+        std::vector<int> rd, also;
         int writing = 0;
         double longest = 0.0, youngest = 1e9;
         for (int b = 0; b < (int) bs.size(); ++b) {
             BSlot& sl = bs[(size_t) b];
+            // lab: LAB_TURNS_READ=1: when the chat whose turn it is has text to read, the others' unread text goes with it in one pass: an expert that several need is fetched once
+            if (sl.active && !sl.stop && waits[(size_t) b] && joint && slot_session(b).prefill_groups() && slot_ready(b) && unread(sl) > slot_session(b).max_window()) also.push_back(b);
             if (!sl.active || waits[(size_t) b]) continue;
             if (sl.stop || !slot_session(b).prefill_groups() || unread(sl) <= slot_session(b).max_window()) {
                 ++writing;
@@ -531,6 +536,7 @@ bool Runtime::batch_round() {
             youngest = std::min(youngest, std::chrono::duration<double, std::milli>(now - sl.waits_from).count());
             rd.push_back(b);
         }
+        if (!rd.empty()) rd.insert(rd.end(), also.begin(), also.end());
         // chats that start together arrive some milliseconds apart: a pass takes seconds, so it begins only when nobody new has come for LAB_GROUP_GATHER ms
         static const double gather_ms = [] { const char* v = std::getenv("LAB_GROUP_GATHER"); return v != nullptr ? std::atof(v) : 8.0; }();
         if (turns <= 0 && !rd.empty() && writing == 0 && rd.size() < bs.size() && youngest < gather_ms && longest < 6 * gather_ms) {
