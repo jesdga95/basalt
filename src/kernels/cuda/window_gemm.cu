@@ -276,7 +276,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
-    if (c.fmt == Format::Mxfp8) return detail::mxfp8(nt);
+    if (c.fmt == Format::Mxfp8) return detail::mxfp8();
     return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4();
 }
 
@@ -284,6 +284,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
 
 int k_chunk(Format f) {
     if (f == Format::F8) return detail::f8(2, 1).ch;   // the fewest warps, the narrowest K an F8 call can take
+    if (f == Format::Mxfp8) return 256;   // the tensor-copy kernels' chunk; the planning kernel's is narrower
     Call c{};
     c.fmt = f;
     return kernel_for(c, 1).ch;
@@ -355,21 +356,23 @@ EncodeFn encode_fn() {
     return f;
 }
 
-// an NVFP4 matrix's codes ([rows][K / 2] bytes) as boxes of 128 bytes x rs rows, swizzled by 128 bytes (cached: the
-// maps of a model's matrices are made once)
-detail::WMap code_map(const Matrix& m, int64_t K, int rs) {
+// a plane of a matrix ([rows][row_bytes]) as boxes of box_bytes x rs rows, those of 128 bytes swizzled by 128 (cached: the maps
+// of a model's matrices are made once)
+detail::WMap plane_map(const uint8_t* base, int64_t rows, int64_t row_bytes, int box_bytes, int rs) {
     static std::mutex mu;
-    static std::map<std::tuple<const void*, int64_t, int64_t, int>, detail::WMap> cache;
-    const auto key = std::make_tuple(m.w, m.rows, K, rs);
+    static std::map<std::tuple<const void*, int64_t, int64_t, int, int>, detail::WMap> cache;
+    const auto key = std::make_tuple((const void*) base, rows, row_bytes, box_bytes, rs);
     std::lock_guard<std::mutex> lk(mu);
     if (auto it = cache.find(key); it != cache.end()) return it->second;
     const EncodeFn f = encode_fn();
     if (f == nullptr) refuse("cuTensorMapEncodeTiled is unavailable", Call{});
     CUtensorMap t;
-    const cuuint64_t dim[2] = {(cuuint64_t) (K / 2), (cuuint64_t) m.rows}, str[1] = {(cuuint64_t) (K / 2)};
-    const cuuint32_t box[2] = {128, (cuuint32_t) rs}, es[2] = {1, 1};
-    if (f(&t, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, (void*) const_cast<uint8_t*>(m.w), dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
-          CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+    const cuuint64_t dim[2] = {(cuuint64_t) row_bytes, (cuuint64_t) rows}, str[1] = {(cuuint64_t) row_bytes};
+    const cuuint32_t box[2] = {(cuuint32_t) box_bytes, (cuuint32_t) rs}, es[2] = {1, 1};
+    const bool codes = box_bytes == 128;
+    if (f(&t, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, (void*) const_cast<uint8_t*>(base), dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+          codes ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
+          codes ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
         refuse("tensor map", Call{});
     detail::WMap d;
     static_assert(sizeof d == sizeof t, "a map argument is the descriptor's size");
@@ -431,7 +434,7 @@ void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* 
 }
 
 void mxfp8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, int32_t* inexact, void* stream) {
-    if (K % 128 != 0) refuse("MXFP8 planes of K not a multiple of 128", Call{});
+    if (K % k_chunk(Format::Mxfp8) != 0) refuse("MXFP8 planes of K not a multiple of 256", Call{});
     const int64_t n = rows * (K / 32);
     mxfp8_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
         (const uint8_t*) blocks, rows, K, (uint8_t*) planes, inexact);
@@ -484,12 +487,8 @@ void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed)
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
     const Plan p = plan_for(c);
     partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
-    tickets = p.ks > 1 ? (size_t) p.tiles : 0;
+    tickets = p.ks > 1 ? (size_t) p.tiles * (c.fmt == Format::Mxfp8 ? 2 : 1) : 0;   // MXFP8 runs blocks of half the plan's rows
 }
-
-// MXFP8's wide instance pays only on the largest products (small ones are slower on it): a call takes it when its
-// matrices hold at least this many weights (sum of rows * K).
-constexpr int64_t kWideWork = int64_t{8} << 20;
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
@@ -513,22 +512,15 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
         if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
+        if (c.fmt == Format::Mxfp8 && c.K % k_chunk(Format::Mxfp8) != 0) refuse("MXFP8 K not a multiple of 256", c);
         if (c.m[i].row_scales && c.fmt != Format::F8) refuse("a scale per row on a matrix other than F8", c);
     }
     const int64_t pr = part_rows(c);
-    if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
-        refuse("workspace too small", c);
     const int nt = T > 48 ? 8 : T > 32 ? 6 : (T + 7) / 8;   // 8-column tiles; a row's sums are the same in any
-    // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
-    const bool wide = c.fmt == Format::Nvfp4;
-    // MXFP8 windows of 64 rows or more with large weights take the wide instance; the plan (mxfp8(1)) sets the grid and slices
-    int64_t work = 0;
-    for (int i = 0; i < c.n; ++i) work += (int64_t) c.m[i].rows * c.K;
-    // 17 to 32 rows: one decode a warp wins from 1,024 rows of weights on
-    const bool mid = c.fmt == Format::Mxfp8 && (nt == 3 || nt == 4) && work >= 1024 * (int64_t) c.K;
-    const Kernel& k = !wide ? (c.fmt == Format::Mxfp8 && T >= 64 && work >= kWideWork ? detail::mxfp8_wide()
-                              : mid                                                    ? detail::mxfp8_mid(nt)
-                                                                                       : kernel_for(c, nt))
+    // an NVFP4 or MXFP8 window runs its own blocks over the plan's slices (the same sums), its tiles their rows'
+    const bool mx = c.fmt == Format::Mxfp8, wide = c.fmt == Format::Nvfp4 || mx;
+    const Kernel& k = !wide ? kernel_for(c, nt)
+                      : mx  ? detail::mxfp8_wide(nt, pr >= 1024)
                       : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, c.m[0].rows, c.K)
                                                   : detail::nvfp4_wide(nt);
     const int64_t R = resident(k);   // (also its smem allowance)
@@ -540,6 +532,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
             for (int i = 0; i < c.n; ++i) tiles += (int) ((c.m[i].rows + k.rs - 1) / k.rs);
         grid = (int) std::min<int64_t>((int64_t) tiles * p.ks * groups, R);
     }
+    if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * tiles > ws.tickets_n))
+        refuse("workspace too small", c);
     Args a{};
     int t0 = 0;
     int64_t off = 0;
@@ -576,7 +570,10 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (k.fn_tm) {
         TmArgs t{};
         t.a = a;
-        for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
+        for (int i = 0; i < c.n; ++i) {
+            t.wmap[i] = plane_map(c.m[i].w, c.m[i].rows, mx ? c.K : c.K / 2, 128, k.rs);
+            if (mx) t.wmap[kMaxMatrices + i] = plane_map(a.sp[i], c.m[i].rows, c.K / 16, 16, k.rs);
+        }
         launch_pdl(k.fn_tm, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, t);
     } else {
         launch_pdl(k.fn, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, a);

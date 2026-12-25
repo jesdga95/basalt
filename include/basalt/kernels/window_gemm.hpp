@@ -32,9 +32,9 @@ enum class Format {
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
 
 /// MXFP8 blocks (rows x K, 132 bytes per 128 values: 4 exponent bytes d[0..3], then 128 E4M3 codes, code v using d[v / 32])
-/// into MXFP8 planes, `planes` distinct from `blocks`.  Adds to *inexact (device int32, the caller clears it) the nonzero
-/// codes whose d is outside 10..246: there the product might leave bf16's normal range.  A block with d 255 (scale inf)
-/// counts all 32 of its codes, since even zero codes give NaN.
+/// into MXFP8 planes, `planes` distinct from `blocks`, K a multiple of k_chunk(Mxfp8).  Adds to *inexact (device int32,
+/// the caller clears it) the nonzero codes whose d is outside 10..246: there the product might leave bf16's normal range.
+/// A block with d 255 (scale inf) counts all 32 of its codes, since even zero codes give NaN.
 void mxfp8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, int32_t* inexact, void* stream);
 
 /// Bytes of a window's activations for K values per row: [16][K] bf16.
@@ -96,7 +96,8 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 /// Runs the call for rows 0..T-1 of `act` (packed for c.K; T up to kRows for F8, any T for the others, each group of kRows
 /// rows with its own workspace part, so the workspace holds ceil(T / kRows) of workspace_need's).  A call of several
 /// groups takes the slices of one group: a row's bits do not depend on how many rows the call holds.  F8: K a multiple of
-/// 128, W 16-byte aligned.  NVFP4: W in planes, rows a multiple of 128.  K a multiple of k_chunk(fmt).
+/// 128, W 16-byte aligned.  NVFP4: W in planes, rows a multiple of 128.  MXFP8: W in planes,
+/// K a multiple of 256.  K a multiple of k_chunk(fmt).
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream);
 
 /// The smallest multiple of K a call in format f can take (its kernels' narrowest chunk).

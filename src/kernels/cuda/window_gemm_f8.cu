@@ -43,25 +43,22 @@ const Kernel& q8(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
-const Kernel& mxfp8(int nt) {
-    constexpr int M = (int) Format::Mxfp8;
-    static const Kernel k1 = make_kernel<M, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<M, RS, 1, CH, ST, 2, MW>(),
-                        k4 = make_kernel<M, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<M, RS, 1, CH, ST, 2, MW, 4>();
-    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
-}
-
-// 17 to 32 columns of a large MXFP8 matrix: a warp decodes its weights once for all of them
-const Kernel& mxfp8_mid(int nt) {
-    constexpr int M = (int) Format::Mxfp8;
-    static const Kernel k3 = make_kernel<M, RS, 1, CH, ST, 3, MW, 1>(), k4 = make_kernel<M, RS, 1, CH, ST, 4, MW, 1>();
-    return nt > 3 ? k4 : k3;
-}
-
-// the wide windows' MXFP8 instance (T >= 64): the planning kernel's rows and slices, the same sums in each column
-const Kernel& mxfp8_wide() {
-    constexpr int M = (int) Format::Mxfp8;
-    static const Kernel k = make_kernel<M, RS, 1, CH, ST, 4, 2, 2>();
+const Kernel& mxfp8() {
+    static const Kernel k = make_kernel<(int) Format::Mxfp8, RS, 1, CH, ST, 1, MW>();
     return k;
+}
+
+// a warp a column tile up to 32 columns; above, two warps share a row tile's columns when the weights are large (fewer decodes),
+// three or four when they are small
+const Kernel& mxfp8_wide(int nt, bool large) {
+    constexpr int M = (int) Format::Mxfp8, RM = 32;
+    static const Kernel k1 = make_kernel<M, RM, 1, CH, ST, 1, 1, 1, true>(), k2 = make_kernel<M, RM, 1, CH, ST, 1, 1, 2, true>(),
+                        k3 = make_kernel<M, RM, 1, CH, ST, 1, 1, 3, true>(), k4 = make_kernel<M, RM, 1, CH, ST, 1, 1, 4, true>(),
+                        k6 = make_kernel<M, RM, 1, CH, ST, 2, 1, 3, true>(), k6l = make_kernel<M, RM, 1, CH, ST, 3, 1, 2, true>(),
+                        k8 = make_kernel<M, RM, 1, CH, ST, 2, 1, 4, true>(), k8l = make_kernel<M, RM, 1, CH, ST, 4, 1, 2, true>();
+    if (nt > 6) return large ? k8l : k8;
+    if (nt > 4) return large ? k6l : k6;
+    return nt > 3 ? k4 : nt > 2 ? k3 : nt > 1 ? k2 : k1;
 }
 
 }  // namespace basalt::kernels::wgemm::detail

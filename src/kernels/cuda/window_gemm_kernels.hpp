@@ -11,11 +11,11 @@ namespace basalt::kernels::wgemm::detail {
 const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
-/// MXFP8 planes: the Q8 kernels with bf16 scales and E4M3 codes.
-const Kernel& mxfp8(int nt);
-/// MXFP8's instance for wide windows (T >= 64): NT 4 over two warps a row tile's columns, MW 2; the same sums
-const Kernel& mxfp8_wide();
-const Kernel& mxfp8_mid(int nt);
+/// MXFP8's planning kernel (Q8's with bf16 scales and E4M3 codes): its rows and residency set a call's slices.
+const Kernel& mxfp8();
+/// MXFP8 windows at every width: tensor-copied stages, 32-row blocks, the slices planned with mxfp8. `large`: at least 1,024 rows
+/// of weights a call.
+const Kernel& mxfp8_wide(int nt, bool large);
 /// NVFP4's planning kernels, alone and as a SwiGLU pair: their rows and residency set a call's slices.
 const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();
@@ -29,7 +29,7 @@ template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, boo
     if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
     else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
     k.threads = C::kThreads * CS / MW;
-    k.smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;
+    k.smem = TM ? ST * NM * kTmStageBytes<F, RS, CH> + 1024 : C::kSmem;
     k.rs = RS;
     k.ch = CH;
     k.nm = NM;
