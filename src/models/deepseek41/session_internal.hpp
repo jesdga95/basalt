@@ -181,6 +181,13 @@ public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
+    /// lab: a stored chat goes on only under the rules its prompt was read with: the part of the weight that prompts leave out, and the start of a chat (LAB_PROMPT_SKIP, LAB_PROMPT_START).
+    bool disk_identity_extra(std::string& out) const override {
+        const char *const skip = std::getenv("LAB_PROMPT_SKIP"), *const start = std::getenv("LAB_PROMPT_START");
+        const auto part = [](const char* v) { return v != nullptr && std::atof(v) > 0 ? std::string(v) : std::string("whole"); };
+        out = "prompts " + part(skip) + " start " + part(start != nullptr ? start : skip);
+        return true;
+    }
     size_t running_bytes() const override;
     // session_state.cpp
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
