@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -72,9 +73,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, cs);
         } else if (!ple_side) {
             if (v_.lb_ == 1) {
-                if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 8, 1, cs);
+                if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 8, 1, cs, wait_abort_device_word());
             } else if (v_.ar_on() || dm) {
-                wait_flag_ge(v_.m_flag_, 1, cs);
+                wait_flag_ge(v_.m_flag_, 1, cs, wait_abort_device_word());
             }
             copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, cs);
         }
