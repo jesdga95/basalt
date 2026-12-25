@@ -5,6 +5,7 @@ The file system names the pack's extents (FIEMAP), and the block devices under i
 partitions, dm-linear and dm-striped. Random pieces are then read both ways and compared. Refused: file systems whose
 extents are not places on the device (btrfs, overlay), compressed or encrypted files, md arrays and dm-crypt.
 """
+import bisect
 import fcntl
 import os
 import random
@@ -40,7 +41,7 @@ def extents(fd, size):
                 fail(f"extent flags {flags:#x} at byte {logical}: compressed, encrypted, shared or not written yet")
             if logical != at:
                 fail(f"the pack has a hole at byte {at}")
-            out.append((logical, physical, length))
+            out.append((logical, physical, -(-length // SECTOR) * SECTOR))   # ntfs3 ends the last one with the file
             at = logical + length
     return out
 
@@ -81,6 +82,7 @@ class Device:
                     fail(f"{self.name} is a dm-{target} device: only linear and striped are followed")
                 legs = [(Device(number(d)), int(o) * SECTOR) for d, o in legs]
                 self.table.append((int(start) * SECTOR, int(length) * SECTOR, chunk, legs))
+            self.starts = [t[0] for t in self.table]   # dmsetup lists them in order
         elif os.path.isdir(self.dir + "/md"):
             fail(f"{self.name} is an md array: only partitions, dm-linear and dm-striped are followed")
         else:
@@ -93,7 +95,7 @@ class Device:
             yield from self.below[0].pieces(self.start + at, length)
         else:
             while length > 0:
-                start, size, chunk, legs = next(t for t in self.table if t[0] <= at < t[0] + t[1])
+                start, size, chunk, legs = self.table[bisect.bisect_right(self.starts, at) - 1]
                 offset = at - start
                 n = min(length, size - offset)
                 if chunk:
@@ -137,6 +139,8 @@ def main():
             logical += n
     if len(drives) > 8:
         fail(f"{len(drives)} drives: at most 8")
+    if any(r[1] % SECTOR or r[3] % SECTOR for r in rows):
+        fail("a piece does not start and end at a sector")
     raw, pick = [os.open("/dev/" + d, os.O_RDONLY) for d in drives], random.Random(1)
     for file, n, d, at in pick.sample(rows, min(300, len(rows))):
         n = min(n, info.st_size - file)
