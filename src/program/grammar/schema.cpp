@@ -86,6 +86,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         } else {
             gbnf = json_schema_to_gbnf(schema, err, reply_form().answer_header);
         }
+        out.unique_json_keys = out.call_names.empty() || tool_form().json_args;
         if (const std::string& header = reply_form().answer_header; !header.empty()) {   // the grammar starts at the answer's header or a call
             out.triggers.words = {header};
             if (!out.call_names.empty()) {
@@ -142,6 +143,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         opt.include_head = out.must_call && !out.think && !tool_form().call_head.empty();
         opt.take_head = !tool_form().call_start.empty();
         gbnf = tool_call_gbnf(list.dump(), opt, err);
+        out.unique_json_keys = tool_form().json_args;
         if (!opt.include_head) {
             if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
             else out.triggers.words = {tool_form().trigger};
