@@ -292,7 +292,34 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l);
-    const int64_t E = g.n_embd, F = g.n_ff, room = (int64_t) kChunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
+    const int64_t E = g.n_embd, F = g.n_ff;
+    if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+        // Keep qp_ exclusively as STQ scratch (non-overlapping with qg_+att_ and mlp_)
+        const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+        const int64_t room = (int64_t) kChunk * (3 * qd + 2 * kd);
+        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) kChunk, room / (2 * F)});
+        float *gate = qg_, *up = qg_ + (size_t) slice * F;
+        StqPromptScratch lsc = stq_;
+        lsc.hi_down = lsc.hi_in;
+        lsc.mlp_pool_bytes = lsc.attn_pool_bytes;
+        lsc.spare = nullptr;
+        lsc.spare_bytes = 0;
+        for (int t0 = 0; t0 < rows; t0 += slice) {
+            const int n = std::min(slice, rows - t0);
+            const float* x = x_ + (size_t) t0 * E;
+            float* y = mlp_ + (size_t) t0 * E;
+            stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, (int) E, tmp_, st);
+            stq_prompt_gemm(dense_of(w.stq_gate), tmp_, false, gate, F, n, lsc, st);
+            stq_prompt_gemm(dense_of(w.stq_up), tmp_, false, up, F, n, lsc, st);
+            const adapter::Step gu[] = {{place_of(l, At::MlpGate), gate, F}, {place_of(l, At::MlpUp), up, F}}, dn{place_of(l, At::Down), y, E};
+            adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
+            bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st);
+            stq_prompt_gemm(dense_of(w.stq_down), gate, false, y, E, n, lsc, st);
+            adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
+        }
+        return;
+    }
+    const int64_t room = (int64_t) kChunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
     const int slice = (int) std::min<int64_t>(kChunk, room / (2 * F));
     float *gate = qp_, *up = qp_ + (size_t) slice * F;
     for (int t0 = 0; t0 < rows; t0 += slice) {
@@ -500,11 +527,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::Product dn = one(w.down, mxh_);
             dn.dst = mlp_, dn.ld_dst = E;
             mx::run(dn, st);
+        } else if (has(l, {At::MlpGate, At::MlpUp, At::Down})) {
+            adapted_mlp(l, rows, adapter, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
-        } else if (has(l, {At::MlpGate, At::MlpUp, At::Down})) {
-            adapted_mlp(l, rows, adapter, st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
             fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
             fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
@@ -518,7 +545,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
         if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);
-        if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
+        // a residual step moves x_ after ffn_end normed it for an STQ layer: its input is made again
+        if (l + 1 < g.n_layers && (!next_stq || has(l, {At::Stream}))) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
