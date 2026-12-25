@@ -281,6 +281,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.pool_affinity_given = tiers_.pool_affinity_given;
     // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
     s.expert_profile = tiers_.expert_profile;
+    s.learn_profile = !tiers_.expert_profile_save.empty();
     if (cards() > 1) {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;

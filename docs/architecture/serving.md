@@ -43,7 +43,7 @@ The minimum is the larger of the configured root boundary and its default. Short
 The Python scheduler records pending prefixes in handle order. A request waits only for an earlier compatible request
 with a longer reusable prefix than any already ready one. Compatibility includes the session and pinning boundary,
 control-vector and thinking keys, and the immutable media bytes. A request at most half its leader's length keeps the
-ordinary shorter-prompt yield priority. Waiting followers own no control lock, busy slot or admission ticket, emit
+ordinary shorter-prompt yield priority, and one that already holds the start itself waits for no one's. Waiting followers own no control lock, busy slot or admission ticket, emit
 keepalive heartbeats, and wake on cancellation, failure, readiness or a new engine generation. A yielded leader keeps
 its prefix claim while unrelated work runs. A shared start is ready once the leader's read has passed it, all of the
 prompt at the first output token; deferred prompt windows can still be pending at admission. Restarting registers fresh
