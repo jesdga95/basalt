@@ -219,7 +219,7 @@ public:
     size_t turn_bytes() const override;
     void turn_regions(std::vector<core::DeviceRegion>& out) const override;
 
-    void turn_restored() override { win_n_ = 0; }
+    void turn_restored() override { win_n_ = 0, undo_n_ = 0; }
     void reset() override;
 
     void begin_token(int64_t, int n_tokens) override {
@@ -260,6 +260,7 @@ public:
     void commit_window(int64_t next_pos, void* stream) override;
     void set_as_window(bool on) override { as_window_ = on; }
     int64_t backed_positions() const override { return backed_positions_; }
+    bool commit_unjudged(void* stream) override;
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
 
     bool shared_expert_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override {
@@ -453,6 +454,10 @@ private:
     int staged_T_ = 1;
     int win_n_ = 0;
     bool as_window_ = false;   // lab: LAB_PIPE: the one row staged is a guess
+    int undo_n_ = 0;           // lab: the rows of the window that commit_unjudged took in last, from undo_pos0_ on; what they brought is in undo_ws_ [layer], laid out as a compressor workspace
+    int64_t undo_pos0_ = 0;
+    int32_t* undo_pos_ = nullptr;
+    std::vector<float*> undo_ws_;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;

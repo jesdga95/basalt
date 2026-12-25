@@ -405,8 +405,8 @@ public:
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
-    /// lab: LAB_PIPE=1: the session runs a drafted token ahead by itself (its first card's layers beside the second card's of the token before), so a lone chat's windows hold one row.
-    virtual bool one_row_windows() const { return false; }
+    /// lab: LAB_PIPE=1: the session runs drafted tokens ahead by itself (its first card's layers beside the second card's of the window before): the rows of the next window, whose first half is under way; 0: the policy decides.
+    virtual int piped_rows() const { return 0; }
     /// For a drafter that sets its windows' length itself (a stop rule in its chain): the rows of the next window over its
     /// drafts `chance[0..n)` (one plus the drafts it keeps); the draft policy then only weighs a lookup proposal against
     /// them. 0: the policy picks the length from the drafts' stated chances.

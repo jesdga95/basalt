@@ -148,6 +148,8 @@ public:
     /// lab: LAB_PIPE: a window of one row whose token is a guess: the compressor takes it in only once the next window shows that it stayed.
     virtual void set_as_window(bool on) { (void) on; }
     virtual int64_t backed_positions() const { return 0; }   ///< the positions the caches have memory for
+    /// lab: LAB_PIPE: takes the last window in whole though some of its rows are still to be judged: the next one stands on them. When the window after that begins earlier, commit_window takes back what did not stay.
+    virtual bool commit_unjudged(void* stream) { (void) stream; return false; }
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
     virtual void end_window() {}

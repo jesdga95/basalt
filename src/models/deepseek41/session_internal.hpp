@@ -165,9 +165,9 @@ public:
         }
     };
     model::Result decode_window(const model::DecodeRequest& r) override;
-    // session_pipe.cpp - lab: LAB_PIPE=1: a lone chat on both cards at once. While the second card runs its layers for a token, the first runs its own for the token the drafter expects next;
-    // if that is what the model says, half of the next window is done. A window holds one row: the text is the one that windows of one row give.
-    bool one_row_windows() const override { return pipe_wanted(); }
+    // session_pipe.cpp - lab: LAB_PIPE=1: a lone chat on both cards at once. While the second card runs its layers for a window, the first runs its own for the token the drafter expects next, and for
+    // those behind it that it is sure of (LAB_PIPE_SURE, LAB_PIPE_ROWS); if the first of them is what the model says, half of the next window is done.
+    int piped_rows() const override { return !pipe_wanted() ? 0 : pipe_ && pipe_->live && pipe_->n > 0 ? pipe_->n : 1; }
     bool pipe_wanted() const;
     model::Result pipe_window(const model::DecodeRequest& r);
     void settle() {   ///< every way into a session but its windows and drafts: no half may be running
@@ -340,16 +340,23 @@ private:
         std::atomic<uint32_t> given{0}, ended{0};   ///< jobs
         std::atomic<bool> stop{false};   ///< the job at work is not wanted any more
         bool quit = false, ok = false, live = false, same = false;   ///< ok: the last job went through; live: the last window ran as two halves; same: the twin's history is this session's
-        int32_t token = -1;   ///< the last job's
+        int32_t token[kMaxWindow] = {};   ///< the last job's rows (n of them; 0: there is none) from `pos` on; `ahead`: the window before it was still to be judged
+        int n = 0;
         int64_t pos = -1;
+        bool ahead = false, no_ahead = false;   ///< no_ahead: the card had no room for what taking rows back needs: windows of one row
+        bool holds(const int32_t* t, int rows, int64_t at) const { return n >= rows && pos == at && std::equal(t, t + rows, token); }
         std::mutex mu;
         std::vector<Foresee::Name> names;   ///< of the first card's map, for the second card's layers: their store is the other thread's
-        long n = 0, right = 0, wrong = 0, none = 0;   ///< windows; whose first half was there, was another's, was not begun
+        long windows = 0, rows = 0, right = 0, wrong = 0, none = 0;   ///< windows and their rows; whose first half was there, was another's, was not begun
         double first = 0, wait = 0, second = 0, between = 0;   ///< ms: the first card's halves, waited for one, the second card's halves, between two windows
         double draft = 0, room = 0;                            ///< of `between`: from the drafter's start to its drafts; waited for a half because the caches had to grow
         double hit[4] = {}, miss[4] = {};                      ///< the same windows by whether their first half was there: number, waited (both ways), the second half, between
         bool was_right = false;
-        int chained = 0;               ///< how many of the drafter's last block the text has gone along with since: the next guess is the one behind them
+        struct Rows {
+            std::vector<uint8_t> raw;
+            std::vector<ngram::PleReader::Ticket> out;
+        } rows_soon[4];   ///< the word table's rows of the drafter's guesses, on their way into the reader's own store
+        int rows_at = 0;
         long chains = 0;               ///< windows whose guess came without the drafter
         std::chrono::steady_clock::time_point last{}, drafts{};
     };
@@ -361,12 +368,14 @@ private:
     std::vector<cudaGraphExec_t> pipe_head_g_, pipe_tail_g_;   ///< [lossy][layer][with previous tail], [layer]: of one card, the one whose half this session runs
     bool pipe_open(std::string& err);
     void pipe_loop();
-    void pipe_start(int32_t token, int64_t pos, const int32_t* before);
+    void pipe_start(const int32_t* tokens, int n, int64_t pos, const int32_t* before = nullptr, int n_before = 0, bool ahead = false);
+    int pipe_along(int64_t pos, int32_t token) const;   ///< the text has gone along with the drafter's last block up to `token` at `pos`: how many of its tokens that is; -1: it has not
     void pipe_wait();
     void pipe_stop();
     void pipe_settle();
-    bool first_half(int32_t token, int64_t pos);
+    bool first_half(const int32_t* tokens, int n, int64_t pos, bool ahead);
     void take_sent(int il);
+    void rows_soon(const DsparkDraft& d);   ///< asks for the word table's rows of a new block's tokens: the windows they are for come later
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }

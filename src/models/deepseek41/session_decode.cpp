@@ -25,22 +25,22 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     // lab: LAB_PIPE: the token is known now: when the first card has guessed another one it begins anew, beside the drafter
     const bool piped = pipe_ && pipe_->live && m_.piper() == this;
     if (!piped) settle();
-    else if (pipe_->token == anchor && pipe_->pos == pos) ++pipe_->right, pipe_->was_right = true;
+    else if (pipe_->holds(&anchor, 1, pos)) ++pipe_->right, pipe_->was_right = true;
     else {
         pipe_stop();
-        ++(pipe_->token >= 0 ? pipe_->wrong : pipe_->none);
-        pipe_start(anchor, pos, nullptr);
+        ++(pipe_->n > 0 ? pipe_->wrong : pipe_->none);
+        pipe_start(&anchor, 1, pos);
     }
     if (piped) pipe_->drafts = std::chrono::steady_clock::now();
     // lab: LAB_PIPE_CHAIN=c (0): the text went along with the drafter's last guess: the one behind it, if it has a chance of c or more, is the next, and the drafter rests
     static const float chain = [] { const char* v = std::getenv("LAB_PIPE_CHAIN"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
-    if (piped && pipe_->was_right && pipe_->chained + 1 < last_block_.n && last_block_.pos + pipe_->chained + 1 == pos && last_block_.token[pipe_->chained] == anchor && last_block_.conf[pipe_->chained + 1] >= chain) {
-        ++pipe_->chained, ++pipe_->chains;
+    if (const int along = piped && pipe_->was_right ? pipe_along(pos, anchor) : -1; along >= 0 && along < last_block_.n && (pipe_->n > 1 || last_block_.conf[along] >= chain)) {
+        ++pipe_->chains;
         if (!flush_features(pos, err)) return {model::Status::Error, err};
         DsparkDraft d = last_block_;
         d.drawn = false;
-        d.pos = pos, d.anchor = anchor, d.n = last_block_.n - pipe_->chained;
-        for (int i = 0; i < d.n; ++i) d.token[i] = last_block_.token[i + pipe_->chained], d.conf[i] = last_block_.conf[i + pipe_->chained];
+        d.pos = pos, d.anchor = anchor, d.n = last_block_.n - along;
+        for (int i = 0; i < d.n; ++i) d.token[i] = last_block_.token[i + along], d.conf[i] = last_block_.conf[i + along];
         held_ = d, holding_ = true, chain_held_ = true;
         for (int c = 1; c < nc_; ++c) {
             ToCard there(*this, c);
@@ -49,9 +49,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         }
         return {};
     }
-    if (pipe_) pipe_->chained = 0;
     if (!flush_features(pos, err) ||
-        !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
+        !drafter_->draft_begin(dwin_, anchor, pos, piped ? cap : std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
         return {model::Status::Error, err};
     const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
     for (int c = piped ? 1 : 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards; lab: the first card's caches are the other thread's)
@@ -151,7 +150,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {model::Status::Error, err};
     }
     last_drawn_ = d;
-    if (!chain_held_) last_block_ = d;   // lab
+    if (!chain_held_) {   // lab
+        last_block_ = d;
+        if (pipe_ && pipe_->live) rows_soon(d);
+    }
     chain_held_ = false;
     if (pipe_ && pipe_->live) pipe_->draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pipe_->drafts).count();
     n = std::min(max_n, d.n);
@@ -272,7 +274,7 @@ void Session::set_care(uint32_t rows, int64_t pos, int lo, int hi) {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     lab::Alt::get().window(r.pos, reply_from_ < 0 || r.pos < reply_from_ ? r.pos : reply_from_);   // lab
-    if (r.n_tokens == 1 && r.pos > 0 && pipe_wanted()) return pipe_window(r);   // lab
+    if (r.pos > 0 && pipe_wanted() && (r.n_tokens == 1 || (pipe_ && pipe_->live && pipe_->holds(r.tokens, r.n_tokens, r.pos)))) return pipe_window(r);   // lab
     settle();
     LossyWindow lossy(*this);
     in_prompt_ = false;

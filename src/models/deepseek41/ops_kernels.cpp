@@ -268,7 +268,7 @@ void KernelOps::turn_regions(std::vector<core::DeviceRegion>& out) const {
 }
 
 void KernelOps::reset() {
-    win_n_ = 0;
+    win_n_ = 0, undo_n_ = 0;
     if (fixed_.backed() < 1) return;   // unmapped: its first position maps it zeroed
     core::OnDevice here(dev_);   // the memsets name no device: they stand where the card's state lives
     for (size_t il = 0; il < st_kv_.size(); ++il) {
@@ -381,7 +381,59 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
     return stage_positions(pos, T, stream);
 }
 
+bool KernelOps::commit_unjudged(void* stream) {
+    undo_n_ = 0;
+    if (win_n_ < 2) return true;   // its one row is the text's: the next window's start takes it in
+    core::OnDevice here(dev_);
+    const auto compressing = [&](int il) { return m_.card_of(il) == card_ && g_.compress_ratio[(size_t) il] && kv_source(il) == il; };
+    if (undo_ws_.empty()) {
+        int n = 0;
+        for (int il = 0; il < g_.n_layers; ++il) n += compressing(il);
+        const size_t floats = (size_t) 2 * kMaxT * kLatent;
+        void* mem = nullptr;
+        if (n == 0 || cudaMalloc(&mem, (size_t) n * floats * 4 + kMaxT * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        allocs_.push_back(mem);
+        undo_ws_.assign((size_t) g_.n_layers, nullptr);
+        float* at = (float*) mem;
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (compressing(il)) undo_ws_[(size_t) il] = at, at += floats;
+        undo_pos_ = (int32_t*) at;
+    }
+    const size_t rows = (size_t) win_n_ * kLatent * 4;
+    for (int il = 0; il < g_.n_layers; ++il) {
+        if (undo_ws_[(size_t) il] == nullptr) continue;
+        const float* const ws = (const float*) cws_l_[(size_t) il];
+        if (cudaMemcpyAsync(undo_ws_[(size_t) il], ws, rows, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess) return false;
+        if (g_.compress_ratio[(size_t) il] > 1 &&
+            cudaMemcpyAsync(undo_ws_[(size_t) il] + kMaxT * kLatent, ws + kMaxT * kLatent, rows, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess)
+            return false;
+    }
+    const int n = win_n_;
+    const int64_t at = win_pos0_;
+    commit_window(at + n, stream);
+    undo_n_ = n, undo_pos0_ = at;
+    return true;
+}
+
 void KernelOps::commit_window(int64_t next_pos, void* stream) {
+    if (undo_n_ > 0) {   // lab: the window before the last one was taken in whole; now it is judged
+        const int64_t kept = next_pos - undo_pos0_;
+        const bool whole = kept >= undo_n_;
+        undo_n_ = 0;
+        if (!whole) {   // the state holds the last rows of a group: those that stayed are written once more, and the window staged behind them never was
+            win_n_ = 0;
+            if (kept < 1) return;
+            int32_t at[kMaxT];
+            for (int i = 0; i < (int) kept; ++i) at[i] = (int32_t) (undo_pos0_ + i);
+            put_words(at, undo_pos_, (int) kept, stream);
+            for (int il = 0; il < g_.n_layers; ++il)
+                if (undo_ws_[(size_t) il] != nullptr) compress_window_commit(compress_args(il), undo_pos_, (int) kept, undo_ws_[(size_t) il], stream);
+            return;
+        }
+    }
     if (!win_n_) return;
     const int q = (int) std::clamp<int64_t>(next_pos - win_pos0_, 0, win_n_);
     win_n_ = 0;

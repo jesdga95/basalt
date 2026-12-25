@@ -81,26 +81,35 @@ void Session::pipe_loop() {
         until(q.given, seen, /*equal=*/false);
         if (q.quit) return;
         const auto t0 = Clock::now();
-        q.ok = t.first_half(q.token, q.pos);
+        q.ok = t.first_half(q.token, q.n, q.pos, q.ahead);
         q.first += ms_between(t0, Clock::now());
         q.ended.store(seen + 1, std::memory_order_release);
         q.ended.notify_all();
     }
 }
 
-// Gives the first card its layers of `token` at `pos`; the job before has ended. `before`: the token at pos - 1 when this session's history does not hold it yet (it is at that window).
-void Session::pipe_start(int32_t token, int64_t pos, const int32_t* before) {
+int Session::pipe_along(int64_t pos, int32_t token) const {
+    const DsparkDraft& d = last_block_;
+    const int64_t k = pos - d.pos;
+    if (d.n < 1 || k < 0 || k > d.n) return -1;
+    return (k == 0 ? d.anchor : d.token[k - 1]) == token ? (int) k : -1;
+}
+
+// Gives the first card its layers of a window of `n` tokens at `pos`; the job before has ended. `before`: the tokens at the positions right before `pos` that this session's history does not hold yet (it is at
+// their window). `ahead`: some of them are still to be judged.
+void Session::pipe_start(const int32_t* tokens, int n, int64_t pos, const int32_t* before, int n_before, bool ahead) {
     Pipe& q = *pipe_;
     Session& t = *q.twin;
-    const size_t known = (size_t) pos - (before != nullptr ? 1 : 0);   // of this session's own tokens
+    const size_t known = (size_t) (pos - n_before);   // of this session's own tokens
     bool same = q.same && t.hist_.size() >= known && hist_.size() >= known;
     for (size_t i = known > 32 ? known - 32 : 0; same && i < known; ++i) same = t.hist_[i] == hist_[i];
     if (!same) t.hist_.assign(hist_.begin(), hist_.begin() + (std::ptrdiff_t) std::min(known, hist_.size()));
     else t.hist_.resize(known);
-    if (before != nullptr) t.hist_.push_back(*before);
+    t.hist_.insert(t.hist_.end(), before, before + n_before);
     q.same = true;
     t.whole_from_ = whole_from_, t.reply_from_ = reply_from_;
-    q.token = token, q.pos = pos, q.ok = false;
+    std::copy_n(tokens, n, q.token);
+    q.n = n, q.pos = pos, q.ahead = ahead, q.ok = false;
     q.stop.store(false, std::memory_order_relaxed);
     m_.piper() = this;
     q.given.fetch_add(1, std::memory_order_release);
@@ -117,7 +126,7 @@ void Session::pipe_stop() {
 void Session::pipe_settle() {
     if (!pipe_) return;
     pipe_stop();
-    pipe_->token = -1, pipe_->live = false, pipe_->same = false, pipe_->last = {};
+    pipe_->n = 0, pipe_->live = false, pipe_->same = false, pipe_->last = {};
     {
         const std::lock_guard<std::mutex> g(pipe_->mu);
         pipe_->names.clear();
@@ -125,13 +134,17 @@ void Session::pipe_settle() {
     if (m_.piper() == this) m_.piper() = nullptr;
 }
 
-// The twin's: layers 0 to the cut for one token, whose rows then wait in a hand-off slot. The caches take it as a window's row that may still be dropped.
-bool Session::first_half(int32_t token, int64_t pos) {
+// The twin's: layers 0 to the cut for a window, whose rows then wait in a hand-off slot. The caches take it as one whose rows may still be dropped, also when it is of one row.
+bool Session::first_half(const int32_t* tokens, int n, int64_t pos, bool ahead) {
     err_.clear();
     LossyWindow lossy(*this, 0, 1);
-    if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(&token, 1, pos), pos, 0, 1);
+    if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(tokens, n, pos), pos, 0, 1);
+    if (ahead && !op_[0]->commit_unjudged(stream_)) {
+        lead_->pipe_->no_ahead = true;
+        return false;
+    }
     op_[0]->set_as_window(true);
-    const bool ok = step_impl(&token, 1, pos, false, nullptr, nullptr, Half::First);
+    const bool ok = step_impl(tokens, n, pos, false, nullptr, nullptr, Half::First);
     op_[0]->set_as_window(false);
     if (!ok) {   // given up, or failed: nothing of it may still run
         for (cudaStream_t s : {stream_, mix_st_, eng_st_, row_st_}) (void) cudaStreamSynchronize(s);
@@ -170,9 +183,35 @@ void Session::take_sent(int il) {
     }
 }
 
+// The reader keeps the rows it has read, so a later window finds them there; the bytes that land here are not looked at. LAB_PIPE_SOON=0: off.
+void Session::rows_soon(const DsparkDraft& d) {
+    static const bool on = [] { const char* v = std::getenv("LAB_PIPE_SOON"); return v == nullptr || v[0] != '0'; }();
+    const EngramInfo& en = m_.pack().engram;
+    const int np = en.hash.n_gram - 1;
+    if (!on || en.layers.empty() || d.n < 1 || np > 7 || d.pos < np || (int64_t) hist_.size() < d.pos) return;
+    Pipe::Rows& r = pipe_->rows_soon[pipe_->rows_at];
+    pipe_->rows_at = (pipe_->rows_at + 1) % 4;
+    std::string e;
+    for (const ngram::PleReader::Ticket& t : r.out) (void) m_.engram_reader().collect(t, e);
+    r.out.clear();
+    int32_t line[8 + kDsparkBlock];   // the tokens before the first guess, then the guesses
+    for (int i = 0; i < np; ++i) line[i] = i + 1 == np ? d.anchor : hist_[(size_t) (d.pos - np + 1 + i)];
+    std::copy_n(d.token, d.n, line + np);
+    const size_t cols = (size_t) en.hash.n_cols(), rows = cols * (size_t) d.n;
+    r.raw.resize(en.layers.size() * rows * en.row_bytes);
+    std::vector<int32_t> ids(rows);
+    std::vector<uint32_t> at(rows);
+    for (size_t k = 0; k < en.layers.size(); ++k) {
+        engram_hash(en.hash, (int) k, line + np, d.n, d.pos + 1, line, ids.data());
+        std::copy(ids.begin(), ids.end(), at.begin());
+        r.out.push_back(m_.engram_reader().issue(at.data(), rows, r.raw.data() + k * rows * en.row_bytes));
+    }
+}
+
 model::Result Session::pipe_window(const model::DecodeRequest& r) {
     std::string err;
-    const int32_t token = r.tokens[0];
+    const int32_t* const tokens = r.tokens;
+    const int T = r.n_tokens;
     const int64_t pos = r.pos;
     if (m_.piper() != nullptr && m_.piper() != this) settle();
     if (!pipe_open(err)) return {model::Status::Error, err};
@@ -183,14 +222,14 @@ model::Result Session::pipe_window(const model::DecodeRequest& r) {
     const auto t0 = Clock::now();
     const double between = q.last != Clock::time_point{} ? ms_between(q.last, t0) : 0.0;
     q.between += between;
-    if (q.token != token || q.pos != pos) {   // no draft came between, or this is the first window
+    if (!q.holds(tokens, T, pos)) {   // no draft came between, or this is the first window
         pipe_stop();
-        pipe_start(token, pos, nullptr);
+        pipe_start(tokens, T, pos);
         ++q.none;
     }
     pipe_wait();
     if (!q.ok) {   // it was given up, or a guess found no room: now it counts
-        pipe_start(token, pos, nullptr);
+        pipe_start(tokens, T, pos);
         pipe_wait();
         if (!q.ok) {
             err = q.twin->err_.empty() ? "deepseek41: the first card's half of a window failed" : q.twin->err_;
@@ -204,17 +243,25 @@ model::Result Session::pipe_window(const model::DecodeRequest& r) {
     Session& t = *q.twin;
     hand_x_ = t.hand_x_, hand_coef_ = t.hand_coef_, hand_m_ = t.hand_m_;
     if (!prepare_draw(r, err)) return {model::Status::Error, err};
-    // the next token's first half, beside this one's second; LAB_PIPE_GUESS=c (0): when the drafter gives its guess a chance of c or more (2: never, for comparisons)
+    // The next window's first half, beside this one's second. LAB_PIPE_GUESS=c (0): when the drafter gives its first token a chance of c or more (2: never, for comparisons); a further one joins it from LAB_PIPE_SURE (0.7) on,
+    // up to LAB_PIPE_ROWS (4) rows: it costs both halves the time of a row, and saves a window when it is right.
     static const float least = [] { const char* v = std::getenv("LAB_PIPE_GUESS"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
-    if (const DsparkDraft& d = last_block_; d.n > q.chained && d.conf[q.chained] >= least && d.pos + q.chained == pos && (q.chained == 0 ? d.anchor : d.token[q.chained - 1]) == token && pos + 2 <= m_.context()) pipe_start(d.token[q.chained], pos + 1, &token);
-    else q.token = -1;
+    static const float sure = [] { const char* v = std::getenv("LAB_PIPE_SURE"); return v != nullptr ? (float) std::atof(v) : 0.7f; }();
+    static const int most = [] { const char* v = std::getenv("LAB_PIPE_ROWS"); return v != nullptr ? std::clamp(std::atoi(v), 1, kMaxWindow) : 4; }();
+    const DsparkDraft& d = last_block_;
+    const int along = pipe_along(pos, tokens[0]), first = along < 0 ? d.n : along + T - 1;   // the block's token for the position behind this window
+    if (first < d.n && d.conf[first] >= least && pos + T + most + 1 <= m_.context() && (T == 1 || !q.no_ahead)) {
+        int n = 1;
+        while (n < most && !q.no_ahead && first + n < d.n && d.conf[first + n] >= sure) ++n;
+        pipe_start(d.token + first, n, pos + T, tokens, T, T > 1);
+    } else q.n = 0;
     bool ok = false;
     {
         LossyWindow lossy(*this, head_, head_ + 1);
         ToCard there(*this, head_);
-        if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(&token, 1, pos), pos, head_, head_ + 1);
+        if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(tokens, T, pos), pos, head_, head_ + 1);
         err_.clear();
-        ok = flush_features(pos, err_) && step_impl(r.tokens, 1, pos, true, r.next_token != nullptr ? r.next_token : r.row_tokens, r.logits, Half::Second);
+        ok = flush_features(pos, err_) && step_impl(tokens, T, pos, true, T == 1 && r.next_token != nullptr ? r.next_token : r.row_tokens, r.logits, Half::Second);
     }
     if (!ok) {
         err = err_.empty() ? "deepseek41: the second card's half of a window failed" : err_;
@@ -223,17 +270,18 @@ model::Result Session::pipe_window(const model::DecodeRequest& r) {
         for (cudaStream_t s : {stream_, mix_st_, eng_st_, row_st_}) (void) cudaStreamSynchronize(s);
         return {model::Status::Error, err};
     }
-    feat_pos0_ = pos, feat_n_ = 1;
+    feat_pos0_ = pos, feat_n_ = T;
     q.last = Clock::now();
     q.second += ms_between(t1, q.last);
     double* const by = q.was_right ? q.hit : q.miss;
     by[0] += 1, by[1] += ms_between(t0, t1), by[2] += ms_between(t1, q.last), by[3] += between;
     q.was_right = false;
-    if (++q.n % 200 == 0) {
-        const double n = (double) q.n;
-        basalt::log::info("basalt deepseek41", "lab pipe: %ld windows, the first half there for %.0f%%, another token's for %.0f%%, none begun for %.0f%%; ms a window: waited for it %.1f, the second half %.1f, between two windows %.1f (the drafter %.1f, waited for room %.1f); the first card worked %.1f; %.0f%% of the guesses without the drafter | it was there: %.1f + %.1f + %.1f, not: %.1f + %.1f + %.1f",
-                          q.n, 100.0 * q.right / n, 100.0 * q.wrong / n, 100.0 * q.none / n, q.wait / n, q.second / n, q.between / n, q.draft / n, q.room / n, q.first / n, 100.0 * q.chains / n,
-                          q.hit[1] / std::max(1.0, q.hit[0]), q.hit[2] / std::max(1.0, q.hit[0]), q.hit[3] / std::max(1.0, q.hit[0]), q.miss[1] / std::max(1.0, q.miss[0]), q.miss[2] / std::max(1.0, q.miss[0]), q.miss[3] / std::max(1.0, q.miss[0]));
+    q.rows += T;
+    if (++q.windows % 200 == 0) {
+        const double n = (double) q.windows, h = std::max(1.0, q.hit[0]), m = std::max(1.0, q.miss[0]);
+        basalt::log::info("basalt deepseek41", "lab pipe: %ld windows of %.2f rows, the first half there for %.0f%%, another token's for %.0f%%, none begun for %.0f%%; ms a window: waited for it %.1f, the second half %.1f, between two windows %.1f (the drafter %.1f, waited for room %.1f); the first card worked %.1f; %.0f%% of the guesses without the drafter | it was there: %.1f + %.1f + %.1f, not: %.1f + %.1f + %.1f",
+                          q.windows, (double) q.rows / n, 100.0 * q.right / n, 100.0 * q.wrong / n, 100.0 * q.none / n, q.wait / n, q.second / n, q.between / n, q.draft / n, q.room / n, q.first / n, 100.0 * q.chains / n,
+                          q.hit[1] / h, q.hit[2] / h, q.hit[3] / h, q.miss[1] / m, q.miss[2] / m, q.miss[3] / m);
     }
     return {};
 }

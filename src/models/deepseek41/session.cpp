@@ -23,6 +23,10 @@ Session::~Session() {
         pipe_->given.fetch_add(1, std::memory_order_release);
         pipe_->given.notify_all();
         pipe_->thread.join();
+        for (Pipe::Rows& r : pipe_->rows_soon) {
+            std::string e;
+            for (const ngram::PleReader::Ticket& t : r.out) (void) m_.engram_reader().collect(t, e);
+        }
         pipe_.reset();
         cudaSetDevice(cs_[(size_t) head_].dev);
         for (const auto* graphs : {&pipe_head_g_, &pipe_tail_g_})
