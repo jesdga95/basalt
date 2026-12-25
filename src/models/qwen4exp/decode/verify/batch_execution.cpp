@@ -484,7 +484,7 @@ int Verifier::batch_head_keep(int S) const {
 bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     // one launch for the sampled rows: each row its own slot's params and position, as its one-row call had
     std::vector<basalt::kernels::SamplerParams> rows((size_t) S);
-    bool any = false, pen_any = false, exact = false;
+    bool pen_any = false, exact = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         exact = exact || needs_exact_head(sp, (int) n_vocab_, !sp.greedy && sp.temperature > 0.0f);
@@ -498,23 +498,8 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         rows[(size_t) t] = sp;
     }
     if (exact && !exact_head_rows(S, err)) return false;
-    const bool batched = basalt::kernels::sample_rows_supported(rows.data(), S, (int) n_vocab_, cs_);
-    if (batched) {
-        basalt::kernels::sample_rows_sorted(head_logits_, S, (int) n_vocab_, pen_any ? bh_d_ : nullptr,
-                                            pen_any ? bh_len_ : 0, rows.data(), m_out_, cs_);
-        any = true;
-    }
-    for (int t = 0; t < S; ++t) {
-        const basalt::kernels::SamplerParams& sp = rows[(size_t) t];
-        const bool pen = sp.penalty_last_n > 0;
-        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        if (greedy && !pen && sp.logit_bias == nullptr) continue;   // the recorded greedy pick stands
-        if (batched && !greedy) continue;
-        basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
-                                       pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
-                                       m_out_ + t, cs_);
-        any = true;
-    }
+    const bool any = basalt::models::qwen4exp::draw_slot_rows(head_logits_, (int) n_vocab_, rows, pen_any ? bh_d_ : nullptr,
+                                                              pen_any ? bh_len_ : 0, m_out_, cs_);
     if (any && sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }
