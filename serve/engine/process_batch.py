@@ -127,11 +127,14 @@ class EngineBatch:
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         ticket, place = None, None
 
+        def owns(index, generation):    # caller holds slot_cv through the slot update
+            return index is not None and self.gen == generation and not getattr(self, "starting", False)
+
         def restarted():
             nonlocal slot, slot_gen, reserved, reserved_gen, ticket, meet, epoch, turns, phase
             with self.slot_cv:
                 for owned, generation in ((slot, slot_gen), (reserved, reserved_gen)):
-                    if owned is not None and generation == self.gen:
+                    if owns(owned, generation):
                         self.slot_busy[owned] = False
                 slot, slot_gen, reserved, reserved_gen = None, None, None, None
                 if ticket is not None:
@@ -247,12 +250,12 @@ class EngineBatch:
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, slot_gen, reserved, reserved_gen = reserved, reserved_gen, None, None
                     elif reserved is not None:              # did not give way: release the slot
-                        if self.gen == reserved_gen:
-                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
-                            if solo_slot is not None:
-                                note(solo_slot)
-                                self.stamp_slot(stamps, solo_slot)
-                            with self.slot_cv:
+                        with self.slot_cv:
+                            if owns(reserved, reserved_gen):
+                                self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                                if solo_slot is not None:
+                                    note(solo_slot)
+                                    self.stamp_slot(stamps, solo_slot)
                                 self.slot_busy[reserved] = False
                                 self.slot_cv.notify_all()
                         reserved, reserved_gen = None, None
@@ -544,13 +547,16 @@ class EngineBatch:
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
-                        self._note_bdone(slot, f)
-                        self._bdone_last(f)
-                        self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
-                        # the slot holds the prompt and every token fed (all but the last)
-                        self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
-                        note(slot)
-                        self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
+                        with self.slot_cv:
+                            if not owns(slot, slot_gen):
+                                raise EngineDied("the engine restarted during the request")
+                            self._note_bdone(slot, f)
+                            self._bdone_last(f)
+                            self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
+                            # the slot holds the prompt and every token fed (all but the last)
+                            self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
+                            note(slot)
+                            self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
                         again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
                                  and not (out and out[-1] in self.eos_ids())
                                  and not (stop_soon is not None and stop_soon.is_set()))
@@ -559,9 +565,9 @@ class EngineBatch:
                             stamp_eff()
                         if again:
                             # continue on the solo path
-                            if self.gen == slot_gen:
-                                self.slot_used[slot] = time.time()
-                                with self.slot_cv:
+                            with self.slot_cv:
+                                if owns(slot, slot_gen):
+                                    self.slot_used[slot] = time.time()
                                     self.slot_busy[slot] = False
                                     self.slot_cv.notify_all()
                             slot, slot_gen = None, None
@@ -605,28 +611,30 @@ class EngineBatch:
                 pass
             if holding:
                 self._release_control()
-            if reserved is not None and self.gen == reserved_gen:
-                if reserved == solo_slot:
-                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
-                with self.slot_cv:
+            with self.slot_cv:
+                if owns(reserved, reserved_gen):
+                    if reserved == solo_slot:
+                        self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
-            if slot is not None and self.gen == slot_gen and not getattr(self, "starting", False):
-                self.slot_used[slot] = time.time()
-                if phase == "slot":
-                    self._hold(slot, 0)
-                    f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                     born=slot_gen, received=received)
-                    if f is not None:
-                        self._bdone_last(f)
-                        self._carry_run(carry, first, last0, True)
-                        stamp_eff()
-                    elif isinstance(self.last, dict):
-                        # the BDONE is still to come: the counts of the DONE before it are not this request's
-                        for k in ("drafts_accepted", "drafts_offered", "windows"):
-                            self.last.pop(k, None)
-                        carry[:] = [0, 0, 0]
-                else:
-                    with self.slot_cv:
+                drain_slot = False
+                if owns(slot, slot_gen):
+                    self.slot_used[slot] = time.time()
+                    if phase == "slot":
+                        self._hold(slot, 0)
+                        drain_slot = True
+                    else:
                         self.slot_busy[slot] = False
                         self.slot_cv.notify_all()
+            if drain_slot:                         # wait outside slot_cv, the reader needs it too
+                f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
+                                                 born=slot_gen, received=received)
+                if f is not None:
+                    self._bdone_last(f)
+                    self._carry_run(carry, first, last0, True)
+                    stamp_eff()
+                elif isinstance(self.last, dict):
+                    # the BDONE is still to come: the counts of the DONE before it are not this request's
+                    for k in ("drafts_accepted", "drafts_offered", "windows"):
+                        self.last.pop(k, None)
+                    carry[:] = [0, 0, 0]
