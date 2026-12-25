@@ -19,7 +19,9 @@
 namespace basalt::models::deepseek41 {
 
 uint64_t staged_stride(const ExpertLayer& e) {
-    uint64_t unit = 1;
+    // Keep every staged expert slot (and its down_off) 16-byte aligned as well as a multiple of both block sizes,
+    // so 16-byte cp.async loads in gate_up never overlap concurrent down-weight H2D writes on mixed-format layers.
+    uint64_t unit = 16;
     auto take = [&](int t) {
         // EXL3 / STQ-Trellis types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
         const uint64_t bs = (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t))

@@ -24,6 +24,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/moe_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -194,6 +195,11 @@ private:
     void stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
+    bool iq_layer(const ExpertLayer& el) const;
+    int iq_vram_slice_tokens(int T) const;
+    bool all_vram_iq(int il, int T) const;
+    bool chunk_all_vram_iq(int T) const;
+    basalt::prefill::iq::Geom iq_geom(int il, const ExpertLayer& el, const kernels::NativeExpertLayout& L) const;
     bool stage_next(int il, std::string& err);
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
@@ -270,6 +276,12 @@ private:
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
+    size_t gu_bytes_ = 0;
+    bool has_iq_ = false;
+    void* iq_scr_ = nullptr;
+    int32_t* iq_src_ = nullptr;
+    const void** iq_blobs_d_ = nullptr;
+    const void** iq_blobs_h_[2] = {nullptr, nullptr};
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t h_done_[2] = {nullptr, nullptr};

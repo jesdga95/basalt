@@ -410,7 +410,7 @@ bool PrefillFfnImpl::ahead_buffers() {
     const size_t E = (size_t) cap_ * g_.n_used;
     if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
     for (Stage& b : dstage_) {
-        if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts)) ||
+        if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts + (has_iq_ ? 16 : 0))) ||
             (!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
             (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
             (!b.h_w_gu && !pin(b.h_w_gu, kStageExperts * sizeof(void*))) ||
@@ -431,7 +431,8 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
-    const bool zero_copy = direct_weights(el, g_);
+    const bool use_iq = iq_layer(el);
+    const bool zero_copy = use_iq || direct_weights(el, g_);
     int64_t last = -1;   // the group's last ring piece
     if (pf_on_)
         for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
@@ -471,7 +472,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     }
     if (zero_copy && nq > 0) {
         cudaMemcpyAsync(D.w_gu, D.h_w_gu, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
-        cudaMemcpyAsync(D.w_dn, D.h_w_dn, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
+        if (!use_iq) cudaMemcpyAsync(D.w_dn, D.h_w_dn, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(D.copied, copy_);
     if (last >= 0) {
@@ -575,8 +576,13 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     if (bnd_total > 0) cudaMemcpyAsync(bnd_all_, h_bnd_[buf], bnd_total * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[buf], st);
 
-    const bool zero_copy = direct_weights(el, g_);
-    if (tok_n > 0) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    namespace iq = basalt::prefill::iq;
+    const bool use_iq = iq_layer(el);
+    const bool zero_copy = use_iq || direct_weights(el, g_);
+    if (tok_n > 0) {
+        if (use_iq) iq::quantize_act(x, T, g_.n_embd, xq_tok_, st);
+        else mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    }
 
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
@@ -593,6 +599,12 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             uint8_t* blobs = D.blobs + staged_stride(el) * (size_t) (q0 - e0);
             const void* const* w_gu = zero_copy ? (D.w_gu + (q0 - e0)) : nullptr;
             const void* const* w_dn = zero_copy ? (D.w_dn + (q0 - e0)) : nullptr;
+            if (use_iq) {
+                iq::group_from_bounds(bnd_d, q1 - q0, iq_scr_, st);
+                iq::run(iq_geom(il, el, L), q1 - q0, rows, w_gu, iq_scr_, xq_tok_, tk, gu_,
+                        rows_ + (size_t) start[(size_t) q0] * g_.n_embd, nullptr, st);
+                continue;
+            }
             mmq::gather_q8(xq_tok_, T, tk, xq1_, rows, g_.n_embd, st);
             mmq::Product p;
             p.w = zero_copy ? nullptr : blobs;
