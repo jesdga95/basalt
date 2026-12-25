@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
+#include "basalt/models/qwen4exp/decode/slot_draws.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -382,14 +383,7 @@ public:
         if (next_) next_->set_slot_adapter(slot, adapter);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
-        if (slot >= 0 && slot < (int) slot_sp_.size()) {
-            basalt::kernels::SamplerParams& s = slot_sp_[(size_t) slot];
-            s = sp;
-            // a slot in its thinking block draws at its own thinking temperature; the other slots keep theirs
-            basalt::models::qwen4exp::PhaseSampler phase;
-            phase.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
-            if (phase.active()) { s.temperature = phase.think_temperature; s.greedy = false; }
-        }
+        basalt::models::qwen4exp::set_slot_params(slot_sp_, slot, sp);
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
