@@ -59,7 +59,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     // the host buffers were allocated with the tier, before it took the free RAM
     tier_tried_ = true;
-    tier_ = ops_.expert_tier(err);
+    tier_ = ops_->expert_tier(err);
     if (!tier_) {
         if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
         return false;
@@ -211,6 +211,59 @@ bool PrefillFfnImpl::init(std::string& err) {
     return true;
 }
 
+void PrefillFfnImpl::detach() {
+    core::OnDevice here(device_);
+    stop_prefetch();
+    if (stq_reads_.busy()) {
+        std::string ignored;
+        stq_reads_.wait(ignored);
+    }
+    primed_.clear();
+    if (copy_) cudaStreamSynchronize(copy_);
+    for (auto ev : file_free_)
+        if (ev) cudaEventSynchronize(ev);
+    if (dq_st_) cudaStreamSynchronize(dq_st_);
+    if (ids_st_) cudaStreamSynchronize(ids_st_);
+    for (int i = 0; i < 2; ++i)
+        if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+    for (const auto& o : pf_out_) pf_events_.push_back(o.first);
+    pf_out_.clear();
+    pf_ready_ = 0;
+    pf_released_ = 0;
+    pf_failed_ = false;
+    pf_stop_ = false;
+    issued_ = 0;
+    consumed_ = 0;
+    ops_ = nullptr;
+    tier_ = nullptr;
+    tier_tried_ = false;
+    split_share_ = nullptr;
+    split_rates_ = {};
+    split_stq_ = nullptr;
+    split_stq_rates_ = {};
+    ahead_ = false;
+    ahead_primed_ = false;
+    ids_staged_layer_ = -1;
+    ids_staged_tokens_ = 0;
+    ids_x_f16_ready_ = false;
+    early_layer_ = -1;
+    for (auto& s : early_.slots) s = {};
+}
+
+bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
+    detach();
+    ops_ = &ops;
+    tier_tried_ = true;
+    tier_ = ops_->expert_tier(err);
+    if (!tier_) {
+        if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
+        ops_ = nullptr;
+        tier_tried_ = false;
+        return false;
+    }
+    return true;
+}
+
 void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     core::OnDevice here(device_);
     if (ids_staged_layer_ >= 0) {
@@ -306,10 +359,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const int K = g_.n_used;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     cudaStream_t st = (cudaStream_t) stream;
-    if (!tier_ && !tier_tried_) {
+    if (!tier_ && !tier_tried_ && ops_) {
         tier_tried_ = true;
         std::string terr;
-        tier_ = ops_.expert_tier(terr);
+        tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
     // All three paths consume the same host IDs and reuse a map from two layers ago.
@@ -542,16 +595,18 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         dense(gt, nf, n, xq1_, nc, sg, stream);
         if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
         dense(up, nf, n, xq1_, nc, su, stream);
-        ops_.adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
-        ops_.adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+        if (ops_) {
+            ops_->adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
+            ops_->adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+        }
         mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
         dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
-        if (ops_.adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+        if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
             float* h = su + (size_t) kSharedRows * nf;
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
-            ops_.adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
+            ops_->adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
         }
-        ops_.adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
+        if (ops_) ops_->adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
     }
     return true;
 }
