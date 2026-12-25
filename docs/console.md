@@ -16,8 +16,8 @@ the icons: Chat, Share, the cogwheel and the `...` menu.
   the reason, while the model has a request running or queued. With several loaded, the control counts them.
 - **The cogwheel** opens the [config editor](#the-config-editor). A yellow arrow beside it says that the config file sets something
   the server did not start with; it goes with the next restart, or when the file is changed back.
-- **`...`:** the server's address, with a copy button, and the language, one of the console's languages. The choice
-  changes every label, the chat's included, and nothing the model reads.
+- **`...`:** the server's address, with a copy button, Show Salty (he stands in the [chat](#salty)), and the language, one of the
+  console's languages. The choice changes every label, the chat's included, and nothing the model reads.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
@@ -77,8 +77,11 @@ round the request offers no tools and asks him to answer from what he has; a cal
 calls fold into a Worked row above the answer, each with its argument and, opened, its result.
 
 With Salty on, the header reads `Salty on · ~N tokens`: what his prompt and tools add to every request. He needs the `docs/`
-folder the server ships beside `serve/`; without it his toggle is off and says why. With Salty on and the chat empty, he
-waits at the foot of the drawer with a tip; click him for the next one.
+folder the server ships beside `serve/`; without it his toggle is off and says why.
+
+He stands on the chat's message field and shows what goes on there: thinking, reading the docs, writing, a change that waits for Apply.
+In an empty chat with Salty on he has a tip in a bubble, the next one on a click. Drag him to another place; right click or hold him to
+hide him, and Show Salty in the `...` menu brings him back.
 
 ### Changing the config
 

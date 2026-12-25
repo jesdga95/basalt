@@ -239,6 +239,15 @@ int main(int argc, char** argv) {
         check(mg::packed_layer_weight_bytes(p)[0] == unpacked_proj + layer_misc,
               "non-packable layer falls back to per-tensor cudaMalloc accounting");
 
+        // --adapter's rule for an STQ pack: each layer's MLP in one format, the layers and the attention in any
+        check(mg::mlp_formats_mixed(p), "an STQ gate beside NVFP4 up and down is a mixed MLP");
+        p.tensors["blk.0.ffn_up.weight"].type = kTypeStqMin;
+        check(mg::mlp_formats_mixed(p), "an STQ gate and up beside an NVFP4 down is a mixed MLP");
+        p.tensors["blk.0.ffn_down.weight"].type = kTypeStqMin;
+        check(!mg::mlp_formats_mixed(p), "an all-STQ MLP is not mixed, other layers' NVFP4 ones notwithstanding");
+        p.tensors["blk.1.attn_output.weight"].type = kTypeStqMin;
+        check(!mg::mlp_formats_mixed(p), "an STQ attention projection does not mix the MLP");
+
         p.mx8 = true;
         check(!mg::layer_nvfp4_packable(p, 1), "MXFP8 pack does not use NVFP4 layer slabs");
         const mg::SingleCardPlacement mx8_tight =
