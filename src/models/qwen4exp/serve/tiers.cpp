@@ -506,11 +506,12 @@ bool Engine::xq_round(bool defer_copies) {
         if (!plan(swaps[i])) { rollback_xq(); return false; }
     // rounds of shared slots come one or more windows apart and the counts keep the same rate by window: a round decays them by
     // its share of the three windows a round otherwise takes, and adds that share to `heat`
-    const float thirds = xq_pools > 0 ? (float) std::clamp<int64_t>(ba_win - xq_win_, 1, 3) / 3.0f : 1.0f;
-    const float keep = thirds == 1.0f ? fast_decay : std::pow(fast_decay, thirds);
+    const double thirds = xq_pools > 0 ? (double) std::clamp<int64_t>(ba_win - xq_win_, 1, 3) / 3.0 : 1.0;
+    const double decay = fast_decay, kept = thirds == 1.0 ? decay : std::pow(decay, thirds);   // (in double: near 1 the share divides small differences)
+    const float keep = (float) kept;
     xq_win_ = ba_win;
     // (without a decay the share's limit is the windows' own)
-    const double share = thirds == 1.0f ? 1.0 : fast_decay == 1.0f ? thirds : (1.0 - keep) / (1.0 - fast_decay);
+    const double share = thirds == 1.0 ? 1.0 : decay == 1.0 ? thirds : (1.0 - kept) / (1.0 - decay);
     for (size_t i = 0; i < heat.size(); ++i) heat[i] += share * (double) drive.d.usage[i];
     std::vector<size_t> peer_takes;
     if (peer.valid()) {   // the peer tiers take the next most-routed CPU misses (not the ones moving to CUDA0)
