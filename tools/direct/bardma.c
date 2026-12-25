@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 the SSDamn authors. The licence's text: COPYING, beside this file.
 // bardma: exports a user mapping of a PCI BAR (PFNMAP) as a dma-buf, so another PCI device can write into it directly.
 #include <linux/module.h>
 #include <linux/miscdevice.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <linux/fdtable.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -94,7 +96,11 @@ static long kd_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	if (IS_ERR(d)) { kvfree(b); return PTR_ERR(d); }
 	r.fd = dma_buf_fd(d, O_CLOEXEC | O_RDWR);
 	if (r.fd < 0) { dma_buf_put(d); return r.fd; }
-	return copy_to_user((void __user *)arg, &r, sizeof(r)) ? -EFAULT : 0;
+	if (copy_to_user((void __user *)arg, &r, sizeof(r))) {
+		close_fd(r.fd);
+		return -EFAULT;
+	}
+	return 0;
 }
 static const struct file_operations kd_fops = { .owner = THIS_MODULE, .unlocked_ioctl = kd_ioctl };
 static struct miscdevice kd_dev = { .minor = MISC_DYNAMIC_MINOR, .name = "bardma", .fops = &kd_fops, .mode = 0600 };
