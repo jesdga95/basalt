@@ -205,7 +205,8 @@ bool pool_checks(const Fixture& f, int pools, size_t cap, size_t saturation) {
     for (size_t k = 0; ok && k < got.size(); ++k) {
         const Swap& s = got[k];
         const size_t in = (size_t) s.layer * f.experts + s.in, out = (size_t) s.lout * f.experts + s.out;
-        ok = s.gain == gains[k] && pool_of[(size_t) s.layer] == pool_of[(size_t) s.lout] && f.res[in] < 0 && f.res[out] >= 0 &&
+        ok = s.gain == gains[k] && s.gain == f.usage[in] - f.usage[out] && s.gain >= SwapRanker::kPoolGain &&
+             pool_of[(size_t) s.layer] == pool_of[(size_t) s.lout] && f.res[in] < 0 && f.res[out] >= 0 &&
              !input.reserved(in) && !input.reserved(out) && !seen[in]++ && !seen[out]++;
     }
     if (!ok) std::printf("tier rank by pool: wrong (%d pools, cap %zu): %zu swaps of %zu, saturated %d\n", pools, cap, got.size(), gains.size(), (int) sat);
