@@ -818,6 +818,13 @@ target_include_directories(kv_stream_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_stream_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
+# Elastic idx_pooled/RoPE and lazy batch slots under --kv-resident (GPU, synthetic, no model).
+add_executable(elastic_kv_resident_test tests/models/qwen4exp/elastic_kv_resident_test.cpp)
+target_include_directories(elastic_kv_resident_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(elastic_kv_resident_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME elastic_kv_resident_test COMMAND elastic_kv_resident_test)
+set_tests_properties(elastic_kv_resident_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Disk-backed INT8 KV streaming vs resident attention, full verify window and error abort (GPU, synthetic, no model).
 add_executable(kv_stream_disk_parity tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp)
 target_include_directories(kv_stream_disk_parity PRIVATE ${_gpu_include_directories})
