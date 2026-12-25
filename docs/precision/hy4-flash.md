@@ -55,8 +55,9 @@ A decode row's arithmetic does not depend on how many rows share its window.
   64 BF16 rotary values. Each sparse row occupies 704 bytes.
 - **`--kv nvfp4` (experimental)** packs 512 E2M1 values into 256 bytes, even indices in the low nibble,
   followed by 32 E4M3 scales (one per 16 values) and 64 BF16 rotary values. Each sparse row occupies 416 bytes.
-  Both formats encode the computed latent directly. They leave the Q6_K expert weights, FP16 window rings
+  Both formats encode the computed latent directly. They leave the expert weights, FP16 window rings
   and FP16 pooled keys unchanged. DFly expands the selected rows to FP16 for draft attention.
+  Their cost against BF16 is measured on [Hy4.1-flash](hy41-flash.md#cache-precision) only.
 - **`--kv fp8`:** vLLM's `fp8_ds_mla` row of 656 bytes for the sparse layers. Bytes 0 to 511 are E4M3 codes of the 512 latent
   values, rounded to BF16 first; bytes 512 to 527 four fp32 scales, one per 128 values, each
   `2^ceil(log2(max(amax / 448, 1e-4)))`; bytes 528 to 655 the 64 roped values in BF16. A code is `E4M3(v / scale)`, to nearest

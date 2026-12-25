@@ -25,8 +25,9 @@ what the [smaller drafter](#drafting) saves. Decoding speed at long context has 
 ## Convert from BF16
 
 **The default keeps routed experts at Q6_K in layers 17–33 and stores the other 24 expert layers as Q5_K.** On an RTX 5090
-with an 8 GB RTX 5060 Ti it decoded [about 13 to 17% faster](hy41-flash-benchmarks.md#q5_k-experts) than all Q6_K, with
-[top-1 agreement within noise](../precision/hy41-flash.md#against-the-bf16-reference) and slightly higher KLD. Dense projections stay Q8_0,
+with an 8 GB RTX 5060 Ti it decoded [about 13 to 17% faster](hy41-flash-benchmarks.md#q5_k-experts) than all Q6_K. The two ran in
+different sessions, and one pack's speed moved by up to 15% within the later one. Top-1 agreement stayed
+[within noise](../precision/hy41-flash.md#against-the-bf16-reference), with slightly higher KLD. Dense projections stay Q8_0,
 Engram tables use E4M3 and the DFly2.1 drafter stays BF16 in the file. The engine rounds it to
 [Q4_0 and Q8_0 as it loads](#drafting), so it needs no conversion option. The standard pack takes about 172.8 GiB
 on disk and loads 110.3 GiB of weights. It loaded 111.3 GiB, with a BF16 drafter, in the [WikiText-2 comparison](../precision/hy41-flash.md#against-the-bf16-reference).
