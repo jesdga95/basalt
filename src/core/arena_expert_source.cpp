@@ -266,7 +266,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     }
     blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
-    reads_ = 0;
+    reads_.store(0, std::memory_order_relaxed);
     note_ = filled ? a->note + "; filled by another engine, nothing read" : a->note;
     gib_per_s_ = arena_s > 0 ? (double) want / 1073741824.0 / arena_s : 0.0;
     return true;
@@ -323,7 +323,7 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
-    ++reads_;
+    reads_.fetch_add(1, std::memory_order_relaxed);
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
     return base_ + basalt::kernels::cpu::expert_layout().blob_offset(layer, expert);
