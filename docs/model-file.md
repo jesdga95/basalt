@@ -22,7 +22,10 @@ that fits in one file stays a plain `NAME.basalt`; the engine reads it as a pack
   each section's part and offset in that part's file, and every later part's size and the pack's id. Every other part has a short
   header of its own (its number, the pack's id and its own sections), so the engine tells a file of another pack from a part
   of this one. A missing part fails with `NAME-02.basalt: missing`, a part of another pack with `NAME-02.basalt: not this pack`,
-  a short one with `NAME-02.basalt: truncated`. The layout is in [model_format.hpp](../include/basalt/core/model_format.hpp).
+  a short one with `NAME-02.basalt: truncated`. A file longer than the header's size fails the same way, and when the
+  engine opens the pack it checks every section's bytes against the SHA-256 the header records for it; a section that
+  does not match is refused with the section's name and both hashes. The layout is in
+  [model_format.hpp](../include/basalt/core/model_format.hpp).
 - **Convert.** `tools/convert/convert.py --max-part-gb N` (default 480, in GB of 10^9 bytes) cuts a pack larger than N at section
   boundaries into parts, filling each part in section order. One section larger than N is an error naming it.
 - **Re-split an existing pack** without reconverting; every section arrives byte for byte and is checked against its hash:
