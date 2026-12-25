@@ -385,6 +385,10 @@ uint64_t tp_batch_aux_bytes(const Geometry& g, bool mtp) {
     count((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
     count((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     count((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    count(sizeof(int32_t));
+    count((size_t) kBatchCap * sizeof(int32_t));
+    count((size_t) kSoloRows * sizeof(int32_t));
+    count((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
     if (mtp) {
         const int64_t E = g.n_embd, rows = kTpMaxSlots;
         b.dr.io = (int32_t*) count((size_t) (2 * kMaxDrafts + 1) * rows * 4);

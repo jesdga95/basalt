@@ -254,7 +254,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                           : b0.tp_draft_nocapture.count(dkey) != 0 ? DMode::Direct
                                                                    : DMode::Capture;
             if (dmode == DMode::Capture) {
-                if (b0.tp_draft_graphs.size() >= 8) {
+                if (b0.tp_draft_graphs.size() >= 32) {
                     bool pruned = false;
                     for (auto it = b0.tp_draft_graphs.begin(); it != b0.tp_draft_graphs.end();)
                         if ((it->first >> 12) != (uint64_t) most_keys) { it = b0.tp_draft_graphs.erase(it); pruned = true; }
@@ -265,7 +265,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                                 if ((it->first >> 12) != (uint64_t) most_keys) it = b1.tp_draft_graphs.erase(it); else ++it;
                         });
                 }
-                if (b0.tp_draft_graphs.size() >= 16) {
+                if (b0.tp_draft_graphs.size() >= 32) {
                     b0.tp_draft_graphs.clear();
                     m_.tp_worker().run([&] { b1.tp_draft_graphs.clear(); });
                 }

@@ -496,31 +496,19 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
         }
     }
 
-    constexpr size_t kMaxTpBatchGraphs = 32;
+    constexpr size_t kMaxTpBatchGraphs = 64;
     if (mode == Mode::Capture) {
         const auto cap_t0 = std::chrono::steady_clock::now();
-        if (b0.tp_batch_graphs.size() >= 12) {
-            bool pruned = false;
-            for (auto it = b0.tp_batch_graphs.begin(); it != b0.tp_batch_graphs.end();)
-                if ((it->first >> 25) != (uint64_t) keys) {
-                    b0.tp_batch_lru.erase(it->first);
-                    it = b0.tp_batch_graphs.erase(it);
-                    pruned = true;
-                } else ++it;
-            if (pruned)
-                m_.tp_worker().run([&] {
-                    for (auto it = b1.tp_batch_graphs.begin(); it != b1.tp_batch_graphs.end();)
-                        if ((it->first >> 25) != (uint64_t) keys) it = b1.tp_batch_graphs.erase(it); else ++it;
-                });
-        }
         if (b0.tp_batch_graphs.size() >= kMaxTpBatchGraphs) {
             std::vector<uint64_t> evict;
             while (b0.tp_batch_graphs.size() >= kMaxTpBatchGraphs) {
                 auto best = b0.tp_batch_graphs.begin();
+                bool best_stale = (best->first >> 25) != (uint64_t) keys;
                 uint64_t best_use = b0.tp_batch_lru.count(best->first) ? b0.tp_batch_lru[best->first] : 0;
                 for (auto it = std::next(best); it != b0.tp_batch_graphs.end(); ++it) {
+                    const bool stale = (it->first >> 25) != (uint64_t) keys;
                     const uint64_t u = b0.tp_batch_lru.count(it->first) ? b0.tp_batch_lru[it->first] : 0;
-                    if (u < best_use) { best = it; best_use = u; }
+                    if (stale != best_stale ? stale : u < best_use) { best = it; best_stale = stale; best_use = u; }
                 }
                 evict.push_back(best->first);
                 b0.tp_batch_lru.erase(best->first);
