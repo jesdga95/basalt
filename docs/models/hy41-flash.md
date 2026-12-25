@@ -8,7 +8,8 @@ and tools work as on [Hy4-flash](hy4-flash.md). This page covers what differs: t
 
 ## Choosing a pack
 
-Pick the largest pack whose experts your GPUs can mostly hold. Experts that do not fit run from system RAM, which is slower.
+Experts that do not fit in GPU memory run from system RAM, which is slower. If NVFP4 fits on your card, it avoids that. If experts
+run from RAM with either pack, the standard one keeps more quality.
 
 | Your machine | Pack | Conversion option | Loaded weights | Top-1 against BF16 |
 | --- | --- | --- | ---: | ---: |
