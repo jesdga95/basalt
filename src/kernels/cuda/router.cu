@@ -819,22 +819,30 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
                     logits + (size_t) t0 * a.n_expert);
             continue;
         }
+        const auto launch_rows = [&](auto kernel, int rows) {
+            const dim3 grid(a.n_expert / rows, (nt + kMaxTok - 1) / kMaxTok);
+            launch_pdl(kernel, grid, dim3(kLogitThreads), 0, st, x + (size_t) t0 * a.n_embd, gate,
+                       a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+        };
+        auto kernel = router_logits_kernel<W>;
         if constexpr (std::is_same_v<W, uint16_t>) {
-            if (a.n_embd == 3072 && nt >= 2 && a.n_expert % 4 == 0) {
-                launch_pdl(router_logits_3072_bf16_kernel<4>, dim3(a.n_expert / 4, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
-                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+            if (fast_3072_bf16) {
+                if (nt == 1) launch_rows(router_logits_3072_bf16_kernel<2>, 2);
+                else launch_rows(router_logits_3072_bf16_kernel<4>, 4);
                 continue;
             }
-            if (a.n_embd == 3072 && nt == 1 && a.n_expert % 2 == 0) {
-                launch_pdl(router_logits_3072_bf16_kernel<2>, dim3(a.n_expert / 2, 1), dim3(kLogitThreads), 0, st,
-                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+            if (xreg3) kernel = router_logits_kernel<W, 3>;
+        } else if constexpr (std::is_same_v<W, float>) {
+            if (rows2_2304) {
+                if (nt >= kWideTok && a.n_expert % 8 == 0) launch_rows(router_logits_2304_kernel<8>, 8);
+                else launch_rows(router_logits_2304_kernel<2>, 2);
                 continue;
             }
-        }
-        if constexpr (std::is_same_v<W, float>) {
-            if (a.n_embd == 5120 && nt >= 2 && nt <= 6 && a.n_expert % 3 == 0) {
+            if (xreg5 && nt >= 2 && nt <= 8 &&
+                (nt <= 6 ? a.n_expert % 3 == 0 : a.n_expert >= 64 && a.n_expert % 4 == 0)) {
                 const auto go = [&]<int NT>() {
-                    launch_pdl(router_logits_5120_kernel<3, NT>, dim3(a.n_expert / 3), dim3(kLogitThreads), 0, st,
+                    constexpr int G = NT <= 6 ? 3 : 4;
+                    launch_pdl(router_logits_5120_kernel<G, NT>, dim3(a.n_expert / G), dim3(kLogitThreads), 0, st,
                                x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
                 };
                 switch (nt) {
@@ -842,34 +850,12 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
                     case 3: go.template operator()<3>(); break;
                     case 4: go.template operator()<4>(); break;
                     case 5: go.template operator()<5>(); break;
-                    default: go.template operator()<6>(); break;
+                    case 6: go.template operator()<6>(); break;
+                    case 7: go.template operator()<7>(); break;
+                    default: go.template operator()<8>(); break;
                 }
                 continue;
             }
-            if (a.n_embd == 5120 && nt >= 7 && nt <= 8 && a.n_expert >= 64 && a.n_expert % 4 == 0) {
-                if (nt == 7)
-                    launch_pdl(router_logits_5120_kernel<4, 7>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
-                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
-                else
-                    launch_pdl(router_logits_5120_kernel<4, 8>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
-                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
-                continue;
-            }
-            if (rows2_2304 && nt >= kWideTok && a.n_expert % 8 == 0) {
-                launch_pdl(router_logits_2304_kernel<8>, dim3(a.n_expert / 8, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
-                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
-                continue;
-            }
-            if (rows2_2304) {
-                launch_pdl(router_logits_2304_kernel<2>, dim3(a.n_expert / 2, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
-                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
-                continue;
-            }
-        }
-        auto kernel = router_logits_kernel<W>;
-        if constexpr (std::is_same_v<W, uint16_t>) {
-            if (xreg3) kernel = router_logits_kernel<W, 3>;
-        } else if constexpr (std::is_same_v<W, float>) {
             if (xreg5) kernel = router_logits_kernel<W, 5>;
         }
         launch_pdl(kernel, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
