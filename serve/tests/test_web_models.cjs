@@ -122,6 +122,9 @@ async function main() {
     assert.equal((html.match(/<details class="mcard"/g) || []).length, 4, "each card is a details that folds");
     assert.ok(!html.includes(' open>'), "cards start folded");
     assert.ok(html.includes('class="msub"'), "the header carries the compact facts line");
+    assert.ok(html.includes('class="minputs"') && html.includes('aria-label="Image"') && html.includes('aria-label="Video"'),
+      "the facts line marks image and video inputs with the model list's icons");
+    assert.equal((html.match(/class="minput"/g) || []).length, 2, "only the image and video inputs get an icon; text stays off the line");
     assert.equal((html.match(/class="mcard-body"/g) || []).length, 4, "the body sits under the header band");
     assert.equal((html.match(/class="mcell"/g) || []).length, 4 * 4 + 2, "each spec field is its own cell");
 

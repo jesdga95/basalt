@@ -16,6 +16,11 @@ const POLL_MS = 15000;
 const DOWNLOAD_POLL_MS = 1000;
 const KIND = { moe: 'models.kindMoe', dense: 'models.kindDense' };
 const INPUT = { text: 'models.inputText', image: 'models.inputImage', video: 'models.inputVideo' };
+/* the image and video marks of the facts line: the model list's own icons (topbar.js), text is the default and stays off it */
+const INPUT_ICON = {
+  image: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="m4 17 5-4 4 3 3-2.5 4 3.5"/></svg>`,
+  video: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="m16 10.5 5-3v9l-5-3z"/></svg>`,
+};
 const DOCS_BLOB = "https://github.com/jesdga95/basalt/blob/main/docs/";
 /* the card's status and action icons: 16 px, stroke currentColor, decorative (the badge carries the label) */
 const ICON = {
@@ -107,8 +112,11 @@ function card(model) {
     : `<span class="mstate" role="img" aria-label="${esc(BTI18N.t('models.badgeNotDownloaded'))}" title="${esc(BTI18N.t('models.badgeNotDownloaded'))}">${ICON.notDownloaded}</span>`;
   const isLive = packs.some(p => loaded.has(p.alias));
   const live = isLive ? `<span class="mstate hot" role="img" aria-label="${esc(BTI18N.t('ui.loaded'))}" title="${esc(BTI18N.t('ui.loaded'))}">${ICON.loaded}</span>` : "";
-  const sub = [kind, context, model.drafter].filter(Boolean)
-    .map(v => `<span>${esc(v)}</span>`).join(`<i class="msep" aria-hidden="true">·</i>`);
+  const subParts = [kind, context, model.drafter].filter(Boolean).map(v => `<span>${esc(v)}</span>`);
+  const inputIcons = (model.input || []).filter(i => INPUT_ICON[i]);
+  if (inputIcons.length) subParts.push(`<span class="minputs">${inputIcons.map(i =>
+    `<span class="minput" role="img" aria-label="${esc(BTI18N.t(INPUT[i]))}" title="${esc(BTI18N.t(INPUT[i]))}">${INPUT_ICON[i]}</span>`).join("")}</span>`);
+  const sub = subParts.join(`<i class="msep" aria-hidden="true">·</i>`);
   const spec = [[BTI18N.t('models.fType'), esc(kind)], [BTI18N.t('models.fContext'), esc(context)]];
   if (model.drafter) spec.push([BTI18N.t('models.fDrafter'), esc(model.drafter)]);
   if (inputs) spec.push([BTI18N.t('models.fInputs'), esc(inputs)]);
