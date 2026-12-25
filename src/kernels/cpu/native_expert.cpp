@@ -303,7 +303,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.down_off = f.up_off + f.up_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
     if (!native_scales_supported(gu_type, up_type, d_type)) {
-        err = "native experts: NVFP4 projections can share an expert with Q8_0 only";
+        err = "native experts: NVFP4 projections can share an expert with Q8_0 or i-quant gate/up only";
         return false;
     }
     f.tail = native_scale_bytes(gu_type, d_type);
