@@ -39,6 +39,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
+        if (!m_.experts()->all_on_card()) prompt_->windows_ran();
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";

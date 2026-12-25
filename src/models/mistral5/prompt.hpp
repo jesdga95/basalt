@@ -76,7 +76,8 @@ public:
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
-    /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
+    /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide and no window
+    /// ran since (windows_ran).
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
@@ -107,6 +108,9 @@ public:
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
+    /// Decode windows ran while the path was open: they can move the experts its tables point at, on the card and in RAM, so
+    /// begin() opens it anew.
+    void windows_ran() { aged_ = began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
@@ -161,6 +165,7 @@ private:
     int banks_ = 2;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
+    bool aged_ = false;                 // windows_ran()
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
