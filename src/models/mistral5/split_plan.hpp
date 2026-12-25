@@ -170,6 +170,12 @@ struct SplitOptionalCardPlan {
     uint64_t batch_scratch = 0, prefill_pass_bytes = 0;
 };
 
+/// Transport selected independently for each adjacent hop and the return hop.
+enum class SplitHopTransport { kLegacyMapped, kAsyncMapped, kPeer };
+
+SplitHopTransport split_hop_transport(int src_dev, int dst_dev, bool same, bool src_peer, bool dst_peer);
+
+
 struct SplitOptionalPlan {
     std::vector<SplitOptionalCardPlan> cards;
     int prompt_rows = 0;
@@ -191,6 +197,8 @@ struct SplitOptionalPlanInput {
     std::vector<bool> sector_resident;  ///< per card: exactly one private VRAM or pinned-RAM home per expert
     bool shared_pool = true;
     bool shared_cluster = true;
+    std::vector<SplitHopTransport> hop_transport; ///< one per card: outgoing hop, with the return hop last
+
     bool fixed_tier = false;
     bool sector_capable = false;
 };

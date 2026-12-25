@@ -1323,13 +1323,76 @@ bool required_kv_matches(const OptionalTestCase& f, const SplitPlan& required, i
     const int state_slots = (f.req.diag_tier_frozen && slots > 1) ? slots : 1;
     if (required.spec.layer.size() != f.g.blocks.size()) return false;
     for (size_t i = 0; i < f.g.blocks.size(); ++i) {
-        const uint64_t expert = i < required.layer_experts.size() ? required.layer_experts[i] : 0;
+        const int moe = f.g.blocks[i].moe;
+        const uint64_t expert = moe >= 0 && moe < (int) f.pack.experts.size()
+                                    ? f.pack.experts[(size_t) moe].blob_bytes * (uint64_t) f.g.n_expert
+                                    : 0;
         const uint64_t want = block_weight_bytes(f.pack, f.g.blocks[i]) + expert +
                               block_kv_state_bytes(f.g, KvFmt::Fp8, f.g.blocks[i], ctx, state_slots, kRows);
         if (required.spec.layer[i] != want) return false;
     }
     return true;
 }
+
+struct RequiredObservation {
+    SplitPlan plan;
+    int64_t context;
+    int slots;
+    int state_slots;
+    int verify_rows;
+    int prompt_rows;
+};
+
+RequiredObservation observe_required(const OptionalTestCase& f, const SplitPlan& plan, int64_t ctx, int slots,
+                                     int verify_rows, int prompt_rows) {
+    return {plan, ctx, slots, (f.req.diag_tier_frozen && slots > 1) ? slots : 1, verify_rows, prompt_rows};
+}
+
+bool same_required_observation(const RequiredObservation& a, const RequiredObservation& b) {
+    return same_required_plan(a.plan, b.plan) && a.context == b.context && a.slots == b.slots &&
+           a.state_slots == b.state_slots && a.verify_rows == b.verify_rows && a.prompt_rows == b.prompt_rows;
+}
+
+void test_optional_hop_transport() {
+    OptionalTestCase f = make_optional_test_case(true);
+    f.pack.experts[0].blob_bytes = 4096;   // a real, nonzero expert allocation without threshold drift
+    const int64_t ctx = 1024;
+    const int slots = 2, batch_rows = 64;
+    const std::vector<uint64_t> free = equal_free(2, 64 * kGiB);
+    const SplitPlan required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, false, free,
+                                                      f.cards, false, 256);
+    check(required.ok(), "the per-hop fixture has a valid required split");
+    if (!required.ok()) return;
+    SplitOptionalPlanInput in = optional_input(2);
+    const uint64_t window_b = (uint64_t) in.window_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
+
+    in.p2p = false;   // the per-hop vector, not an all-pairs P2P flag, drives both pipelines
+    in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kAsyncMapped};
+    const SplitOptionalPlan mixed = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
+    check(mixed.prefill_pipeline && mixed.batch_pipeline,
+          "peer and async-mapped hops both retain prefill and the usable-transport batch pipeline");
+    check(mixed.cards[0].window_transport == 4 * window_b && mixed.cards[1].window_transport == 4 * window_b,
+          "each eligible hop gets its own transport allocation");
+
+    in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kLegacyMapped};
+    const SplitOptionalPlan partial = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
+    check(!partial.prefill_pipeline && !partial.batch_pipeline,
+          "a legacy hop defers the atomic pipelines without disabling other hops' transport plan");
+    check(partial.cards[0].window_transport == 4 * window_b && partial.cards[1].window_transport == 0,
+          "partial mesh accounting follows each hop rather than an all-pairs gate");
+
+    in.hop_transport = {SplitHopTransport::kAsyncMapped, SplitHopTransport::kAsyncMapped};
+    const SplitOptionalPlan mapped = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
+    check(mapped.prefill_pipeline && mapped.batch_pipeline,
+          "async-mapped-only hops support both pipelines without requiring peer access");
+
+    in.hop_transport = {SplitHopTransport::kLegacyMapped, SplitHopTransport::kLegacyMapped};
+    const SplitOptionalPlan serial = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
+    check(!serial.prefill_pipeline && !serial.batch_pipeline && serial.cards[0].window_transport == 0 &&
+              serial.cards[1].window_transport == 0,
+          "legacy-only hops retain the serial path and admit no optional transport buffers");
+}
+
 
 void test_optional_plan_preserves_required_state() {
     OptionalTestCase f = make_optional_test_case(true);
@@ -1340,7 +1403,7 @@ void test_optional_plan_preserves_required_state() {
     const std::vector<uint64_t> free = equal_free(2, free_bytes);
     const SplitPlan required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, free,
                                                       f.cards, false, 256);
-    const SplitPlan required_off = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp,
+    const SplitPlan required_off = split_spec_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp,
                                                           free, f.cards, false, 256);
     check(required.ok() && required_off.ok(), "the optional fixture has a valid required split");
     if (!required.ok() || !required_off.ok()) return;
@@ -1352,7 +1415,14 @@ void test_optional_plan_preserves_required_state() {
     off_input.enabled = false;
     const SplitOptionalPlan on = optional_plan_for(f, required, free, ctx, slots, batch_rows, mtp, input);
     const SplitOptionalPlan off = optional_plan_for(f, required_off, free, ctx, slots, batch_rows, mtp, off_input);
-    check(same_required_plan(required, required_off) && required_kv_matches(f, required, ctx, slots) &&
+    const RequiredObservation on_required_state = observe_required(f, required, ctx, slots, kRows, input.prompt_rows);
+    const RequiredObservation off_required_state = observe_required(f, required_off, ctx, slots, kRows, input.prompt_rows);
+    check(on_required_state.context == 1024 && on_required_state.slots == 2 && on_required_state.state_slots == 1 &&
+              on_required_state.verify_rows == kRows && on_required_state.prompt_rows == 4096 &&
+              off_required_state.context == 1024 && off_required_state.slots == 2 && off_required_state.state_slots == 1 &&
+              off_required_state.verify_rows == kRows && off_required_state.prompt_rows == 4096,
+          "required context, slots, state slots, verify rows and prompt rows are explicit and unchanged");
+    check(same_required_observation(on_required_state, off_required_state) && required_kv_matches(f, required, ctx, slots) &&
               required_kv_matches(f, required_off, ctx, slots),
           "optional-on and optional-off required plans have identical KV and expert state");
     check(on.prompt_rows == input.prompt_rows && off.prompt_rows == input.prompt_rows && input.prompt_rows != PromptPath::kHomeChunk,
@@ -1387,7 +1457,8 @@ void test_optional_plan_preserves_required_state() {
 }
 
 void test_optional_plan_sheds_in_priority_order() {
-    OptionalTestCase f = make_optional_test_case(false);
+    OptionalTestCase f = make_optional_test_case(true);
+    f.pack.experts[0].blob_bytes = 4096;   // real expert bytes, small enough to keep threshold residency fixed
     const int64_t ctx = 1024;
     const int slots = 2, batch_rows = 64;
     const bool mtp = false;
@@ -1440,19 +1511,33 @@ void test_optional_plan_sheds_in_priority_order() {
         at_free[(size_t) card] = required.cut.need[(size_t) card] + keep[(size_t) card] + spare;
         SplitPlan on_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, at_free,
                                                        f.cards, false, 256);
-        SplitPlan off_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, at_free,
-                                                        f.cards, false, 256);
-        check(on_required.ok() && off_required.ok() && same_required_state(required, on_required) &&
-                  same_required_plan(on_required, off_required),
+        SplitPlan off_required = split_spec_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, mtp, at_free,
+                                               f.cards, false, 256);
+        const RequiredObservation on_state = observe_required(f, on_required, ctx, slots, kRows, input.prompt_rows);
+        const RequiredObservation off_state = observe_required(f, off_required, ctx, slots, kRows, input.prompt_rows);
+        check(on_state.context == 1024 && on_state.slots == 2 && on_state.state_slots == 1 &&
+                  on_state.verify_rows == kRows && on_state.prompt_rows == 4096 &&
+                  off_state.context == 1024 && off_state.slots == 2 && off_state.state_slots == 1 &&
+                  off_state.verify_rows == kRows && off_state.prompt_rows == 4096,
+              "each threshold keeps explicit context, slots, state, verify and prompt rows");
+        check(on_required.ok() && off_required.ok() && same_required_observation(on_state, off_state) &&
+                  same_required_state(required, on_required),
               "each threshold has independent optional-on and optional-off required state");
-        const SplitPlan before = on_required;
+        const uint64_t expected_free = required.cut.need[(size_t) card] + keep[(size_t) card] + spare;
+        check(at_free[(size_t) card] == expected_free &&
+                  on_required.room[(size_t) card] == required.cut.need[(size_t) card] + spare &&
+                  off_required.room[(size_t) card] == required.cut.need[(size_t) card] + spare,
+              "each threshold preserves the requested room and spare exactly");
         SplitOptionalPlanInput off_input = input;
         off_input.enabled = false;
         const SplitOptionalPlan got = optional_plan_for(f, on_required, at_free, ctx, slots, batch_rows, mtp, input);
         const SplitOptionalPlan off = optional_plan_for(f, off_required, at_free, ctx, slots, batch_rows, mtp, off_input);
-        check(same_required_plan(before, on_required) && got.prompt_rows == input.prompt_rows &&
-                  off.prompt_rows == input.prompt_rows && optional_max_bytes(off) == 0,
-              "optional planning preserves required state, prompt rows, and the optional-off baseline");
+        const RequiredObservation after_on = observe_required(f, on_required, ctx, slots, kRows, input.prompt_rows);
+        const RequiredObservation after_off = observe_required(f, off_required, ctx, slots, kRows, input.prompt_rows);
+        check(same_required_observation(on_state, after_on) && same_required_observation(off_state, after_off) &&
+                  got.prompt_rows == input.prompt_rows && off.prompt_rows == input.prompt_rows &&
+                  optional_max_bytes(off) == 0,
+              "optional planning preserves every required input and the optional-off baseline");
         return got;
     };
 
@@ -1505,11 +1590,25 @@ void test_optional_plan_sheds_in_priority_order() {
     check(release_required.ok(), "the release-geometry optional fixture plans");
     if (!release_required.ok()) return;
     SplitOptionalPlanInput sector = optional_input(2);
+    // This positive predicate is deliberately scoped to a future private, non-split tier with Task 11 capability.
+    sector.shared_pool = false;
+    sector.shared_cluster = false;
     const SplitOptionalPlan positive = optional_plan_for(release, release_required, free, ctx, 1, 0, true, sector);
-    check(positive.sector_packing, "eligible private residents enable sector packing without a synthesized one-card request");
+    check(positive.sector_packing, "the post-Task-11 private-tier predicate admits eligible sector packing");
     const auto sector_off = [&](SplitOptionalPlanInput in, const char* what) {
         check(!optional_plan_for(release, release_required, free, ctx, 1, 0, true, in).sector_packing, what);
     };
+    SplitOptionalPlanInput unwired;
+    unwired.window_rows = sector.window_rows;
+    unwired.prompt_rows = sector.prompt_rows;
+    unwired.sector_resident.assign(2, true);
+    unwired.sector_capable = true;
+    check(!optional_plan_for(release, release_required, free, ctx, 1, 0, true, unwired).sector_packing,
+          "default inputs keep sector packing disabled until the real tier capability is wired");
+    SplitOptionalPlanInput wired = sector;
+    wired.shared_pool = true;    // model_tier.cpp joins split tiers to split_pool_
+    wired.shared_cluster = true; // profile_layers makes each split tier an ExpertTier split stage
+    sector_off(wired, "the real split-tier wiring keeps sector packing disabled before Task 11");
     SplitOptionalPlanInput bad = sector;
     bad.shared_pool = true;
     sector_off(bad, "a shared expert pool disables sector packing");
@@ -1565,6 +1664,8 @@ int main() {
     test_dry_run_one_peer_and_refusals();
     test_multi_slot_split_sizing();
     test_mxfp4_sector_layers();
+    test_optional_hop_transport();
+
     test_optional_plan_preserves_required_state();
     test_optional_plan_sheds_in_priority_order();
     return fail ? 1 : 0;

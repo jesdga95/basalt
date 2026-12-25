@@ -56,7 +56,11 @@ uint64_t tp_slot_bytes(const Geometry&, bool, int) { std::abort(); }
 uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { std::abort(); }
 
 // Split dry-run cases use these fixed workspace sizes.
-uint64_t PromptPath::reserve_bytes(const Geometry&, int64_t) { return 64 * kMiB; }
+uint64_t PromptPath::reserve_bytes(const Geometry&, int64_t context) {
+    // The reservation test uses a literal 64 MiB home buffer plus the real 256 MiB launch margin.
+    // Other dry-run cases retain the original 64 MiB stub.
+    return context == 0x5eed ? 320 * kMiB : 64 * kMiB;
+}
 uint64_t PromptPath::buffer_bytes(const Geometry&, int64_t, int rows) { return (uint64_t) rows * 4096 + 32 * kMiB; }
 uint64_t card_window_bytes(const Geometry&, int, int, int64_t) { return 4 * kMiB; }
 uint64_t batch_card_bytes(const Geometry&, int, int64_t, int) { return 0; }
@@ -103,22 +107,19 @@ int test_prefill_reserve_matches_existing() {
     g.n_used = 2;
     g.n_expert = 8;
     g.n_moe = 2;
-    const int64_t ctx = 4096;
+    // This context selects the literal reservation fixture above.  The expected values are hand-computed:
+    // buffer_bytes(kHomeChunk) = 64 MiB, reserve_bytes = 320 MiB, and one pass row is 24,584 bytes.
+    const int64_t ctx = 0x5eed;
     const int rows = m5::PromptPath::kHomeChunk;
-    const uint64_t one = m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 1);
-    const uint64_t existing = m5::PromptPath::reserve_bytes(g, ctx);
-    check(one == existing, "pass_count=1 must equal the real one-chunk reservation");
-    const uint64_t margin = existing - m5::PromptPath::buffer_bytes(g, ctx, rows);
     const int short_rows = 1024;
+    const uint64_t one = m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 1);
     const uint64_t short_one = m5::PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 1);
-    check(short_one == m5::PromptPath::buffer_bytes(g, ctx, short_rows) + margin,
-          "a different row count must preserve the real reservation margin");
-    check(m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 3) ==
-              existing + 2 * (uint64_t) rows * m5::PromptPath::pass_row_bytes(g),
-          "three passes must equal the real single-card multi-chunk allocation path");
-    check(m5::PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 2) ==
-              short_one + (uint64_t) short_rows * m5::PromptPath::pass_row_bytes(g),
-          "multi-pass storage must use the actual planned rows");
+    const uint64_t multi = m5::PromptPath::reserve_bytes_for_rows(g, ctx, rows, 3);
+    const uint64_t short_multi = m5::PromptPath::reserve_bytes_for_rows(g, ctx, short_rows, 2);
+    check(one == 335544320ULL, "the real PromptPath one-chunk home reservation is 320 MiB");
+    check(short_one == 306184192ULL, "the real PromptPath different-row reservation keeps the 256 MiB margin");
+    check(multi == 738328576ULL, "three real PromptPath chunks add two hand-computed pass rows");
+    check(short_multi == 331358208ULL, "two real PromptPath chunks use the actual different-row pass width");
     return failures;
 }
 

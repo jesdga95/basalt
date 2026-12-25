@@ -521,12 +521,23 @@ bool Mistral5Model::shared_init(std::string& err) {
         const core::OnDevice on(card_device(c));
         prompts_[(size_t) c] = std::make_unique<PromptPath>(*this, c);
         if (!prompts_[(size_t) c]->init(err)) return false;
-        if (!prompts_[(size_t) c]->init(err)) return false;
+    }
+    {
+        const core::OnDevice on(card_device(0));
+        batch_ = std::make_unique<BatchScratch>();
+        if (!batch_init(*batch_, *this, batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
+    }
+    if (split()) {
+        split_shared_ = std::make_unique<SplitShared>();
+        if (!split_shared_->init(*this, stream_, err)) {
+            split_shared_.reset();
+            return false;
+        }
     }
     if (split() && !split_optional_ready_ && !split_required_free_.empty() && !split_cards_.empty()) {
-        // Required-then-optional: recompute the required plan from the placement-time free bytes, then
-        // sample the free VRAM left after attachment and add the required need back, so the optional
-        // budget is measured against the spare room rather than counting required state twice.
+        // The required serial allocations above are unconditional.  Recompute the required plan from
+        // placement-time free bytes, then sample post-allocation VRAM.  The planner subtracts required
+        // need from this input, so add it back to measure only the memory left for optional state.
         const Geometry& g = geo();
         const SplitPlan required = split_spec_required_of(pack_, g, flags(), kv_, ctx_, slots_, batch_rows_, mtp_, split_required_free_, split_cards_, split_same(), reserve_mib_, adapter_dense_bytes_);
         std::vector<uint64_t> budget;
@@ -540,20 +551,31 @@ bool Mistral5Model::shared_init(std::string& err) {
         SplitOptionalPlanInput in;
         in.enabled = true;
         in.window_rows = window_rows();
-        in.prompt_rows = PromptPath::kMaxChunk;   // the widest chunk a prompt may take; runtime caps it per read
-        in.p2p = !split_same();
-        for (int a = 0; a < cards() && in.p2p; ++a)
-            for (int b = 0; b < cards(); ++b)
-                if (a != b && !core::can_access_peer(card_device(a), card_device(b))) in.p2p = false;
+        std::vector<int> planned_prompt_rows;
+        planned_prompt_rows.reserve((size_t) cards());
+        for (int c = 0; c < cards(); ++c)
+            planned_prompt_rows.push_back(prompts_[(size_t) c]->planned_chunk_rows());
+        in.prompt_rows = split_prompt_chunk_rows(PromptPath::kMaxChunk, planned_prompt_rows);
+        // Each adjacent hop (including the return hop) selects its own transport; no all-pairs P2P gate.
+        in.hop_transport.assign((size_t) cards(), SplitHopTransport::kLegacyMapped);
+        for (int c = 0; c < cards(); ++c) {
+            const int dst = (c + 1) % cards();
+            const bool src_peer = !split_same() && core::can_access_peer(card_device(c), card_device(dst));
+            const bool dst_peer = !split_same() && core::can_access_peer(card_device(dst), card_device(c));
+            in.hop_transport[(size_t) c] = split_hop_transport(card_device(c), card_device(dst), split_same(), src_peer, dst_peer);
+        }
         in.vram_resident.assign((size_t) cards(), false);
         in.sector_resident.assign((size_t) cards(), false);
         in.fixed_tier = flags().diag_tier_frozen;
-        in.sector_capable = g.n_embd == 768 && g.n_ff_exp == 4096 && g.n_moe == 28 && g.n_expert == 512 && g.n_used == 10;
+        in.shared_pool = true;    // model_tier.cpp joins every split tier to split_pool_
+        in.shared_cluster = true; // profile_layers makes each split tier an ExpertTier split stage
+        // Task 11 has not made split tiers eligible for MXFP4 sector packing; keep both hard gates and
+        // the runtime capability false rather than advertising a fast path the tier rejects.
+        in.sector_capable = false;
         for (int c = 0; c < cards(); ++c) {
             core::ExpertTier* t = tier(c);
             if (!t) continue;
             in.vram_resident[(size_t) c] = t->all_on_main();
-            in.shared_pool = in.shared_pool || t->pool_shared() != nullptr;
             bool sector = true;
             for (int l = 0; l < tier_layers(c) && sector; ++l)
                 for (int e = 0; e < g.n_expert; ++e) {
@@ -564,18 +586,6 @@ bool Mistral5Model::shared_init(std::string& err) {
         }
         split_optional_ = split_optional_plan_of(required, pack_, g, flags(), kv_, ctx_, slots_, batch_rows_, mtp_, budget, split_cards_, split_same(), reserve_mib_, adapter_dense_bytes_, &in);
         split_optional_ready_ = true;
-    }
-    {
-        const core::OnDevice on(card_device(0));
-        batch_ = std::make_unique<BatchScratch>();
-        if (!batch_init(*batch_, *this, batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
-    }
-    if (split()) {
-        split_shared_ = std::make_unique<SplitShared>();
-        if (!split_shared_->init(*this, stream_, err)) {
-            split_shared_.reset();
-            return false;
-        }
     }
     return true;
 }

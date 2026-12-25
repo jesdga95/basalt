@@ -95,12 +95,16 @@ public:
         return one + (uint64_t) (passes - 1) * (uint64_t) rows * pass_row_bytes(g);
     }
 
+
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
+    /// Rows represented by the current prompt reservation (the home reservation before the first read).
+    int planned_chunk_rows() const { return rows_ > 0 ? rows_ : kHomeChunk; }
+
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
     /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.

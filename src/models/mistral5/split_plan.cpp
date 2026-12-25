@@ -538,6 +538,12 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
                                   reserve_mib, adapter_dense);
 }
 
+SplitHopTransport split_hop_transport(int src_dev, int dst_dev, bool same, bool src_peer, bool dst_peer) {
+    if (same || src_dev == dst_dev) return SplitHopTransport::kLegacyMapped;
+    return src_peer && dst_peer ? SplitHopTransport::kPeer : SplitHopTransport::kAsyncMapped;
+}
+
+
 uint64_t reserve_bytes_for_rows(const Geometry& g, int64_t context, int rows, int pass_count) {
     return PromptPath::reserve_bytes_for_rows(g, context, rows, pass_count);
 }
@@ -593,9 +599,15 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
     const bool sector_geometry = split && slots == 1 && mtp && g.n_moe == 28 && g.n_expert == 512 && g.n_used == 10 &&
                                  g.n_latent == 768 && g.n_ff_exp == 4096 && pack.experts.size() == (size_t) g.n_moe + 1;
 
+    std::vector<SplitHopTransport> hops((size_t) std::max(n, 0), SplitHopTransport::kLegacyMapped);
+    if (in.hop_transport.size() == hops.size()) hops = in.hop_transport;
+    else if (in.p2p) std::fill(hops.begin(), hops.end(), SplitHopTransport::kPeer);
+    const bool transport_hops = n > 0 && std::all_of(hops.begin(), hops.end(), [](SplitHopTransport t) {
+        return t != SplitHopTransport::kLegacyMapped;
+    });
     const int window_rows = in.window_rows > 0 ? in.window_rows : (batch_rows > 0 ? batch_rows : kRows);
-    const bool batch = split && n == 2 && slots > 1 && batch_rows >= 2 * kRows && in.p2p && all_vram;
-    const bool prefill = split && in.p2p && g.n_embd > 0 && out.prompt_rows > 0;
+    const bool batch = split && n == 2 && slots > 1 && batch_rows >= 2 * kRows && transport_hops && all_vram;
+    const bool prefill = split && transport_hops && g.n_embd > 0 && out.prompt_rows > 0;
     out.batch_pipeline = batch;
     out.prefill_pipeline = prefill;
     out.prefill_pass_count = prefill ? 3 : 1;
@@ -616,9 +628,11 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
 
     for (int c = 0; c < n; ++c) {
         SplitOptionalCardPlan& card = out.cards[(size_t) c];
-        if (split) card.window_transport = 4 * window_b;
+        if (split && c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped)
+            card.window_transport = 4 * window_b;
         if (prefill) {
-            card.prompt_transport = 4 * prompt_b;
+            if (c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped)
+                card.prompt_transport = 4 * prompt_b;
             card.prefill_pass_bytes = extra_prefill;
         }
         if (batch) {
