@@ -41,3 +41,18 @@ inline void CUDART_CB tick(void* p) {
 }
 
 }  // namespace basalt::models::deepseek41::prefill_detail
+
+namespace basalt::kernels {
+struct RouterArgs;
+}
+
+namespace basalt::models::deepseek41 {
+
+class DsModel;
+
+// --low-ram: the next layer's router over this layer's normed input names most of its experts; sets `ahead` to the
+// rows forecast for `prepare_routed`.
+void forecast_next_router(DsModel& m, prefill_detail::Card& cd, int il, int yl, int cut, int T, int n_run, int cap,
+                          const basalt::kernels::RouterArgs& ra, cudaStream_t st, int& ahead);
+
+}  // namespace basalt::models::deepseek41

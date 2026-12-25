@@ -171,4 +171,26 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
 }
 
+// On a small card the experts are worth more than the drafter: below this many copies a layer it stays out.
+constexpr uint64_t kLeastCopiesDrafting = 8;
+
+uint64_t DsModel::prompt_keep(uint64_t room) const {
+    const auto bytes = [&](int chunk) { return prefillp::chunk_bytes(prompt_dims(), chunk, chunk) + prefillp::kMargin; };
+    int chunk = prefillp::kGridChunk;
+    if (low_ram())
+        for (const uint64_t whole = kv_floor_shape(0).plan.conv(context()); chunk > prefillp::kShortChunk && bytes(chunk) + whole > room;) chunk /= 2;
+    return bytes(chunk);
+}
+
+bool DsModel::drafter_fits(uint64_t free_b, uint64_t weights) const {
+    const uint64_t taken = weights + kDrafterScratch / 2 + session_bytes();   // one session's scratch: 0.4 GiB
+    const uint64_t left = free_b > taken ? free_b - taken : 0;
+    const uint64_t reserve = (uint64_t) tiers_.vram_reserve_mib << 20;
+    const uint64_t keep = reserve + prompt_keep(left > reserve ? left - reserve : 0) + (uint64_t) (sessions() - 1) * slot_buffer_bytes(0);
+    if (left < keep + kv_floor_shape(0).plan.conv(1)) return false;
+    uint64_t one_each = 0;
+    for (const ExpertLayer& e : pack_.experts) one_each += e.blob_bytes;
+    return left >= reserve + tier_reserve(0).copies + kLeastCopiesDrafting * one_each;
+}
+
 }  // namespace basalt::models::deepseek41

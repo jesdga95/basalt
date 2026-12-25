@@ -241,8 +241,8 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
-  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/expert_tier_share.cpp src/core/tier_reports.cpp
-  src/core/expert_tier_low_ram.cpp src/core/card_window.cpp src/core/card_reads.cpp
+  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/expert_tier_scratch.cpp src/core/expert_tier_share.cpp
+  src/core/tier_reports.cpp src/core/expert_tier_low_ram.cpp src/core/card_window.cpp src/core/card_reads.cpp
   src/core/card_reads_$<IF:$<BOOL:${WIN32}>,windows,linux>.cpp)
 # the card's memory as the drives see it (card_window.cpp) needs the Vulkan headers; without them the build leaves that path out
 find_path(BASALT_VULKAN_INCLUDE vulkan/vulkan.h HINTS $ENV{VULKAN_SDK}/Include $ENV{VULKAN_SDK}/include)

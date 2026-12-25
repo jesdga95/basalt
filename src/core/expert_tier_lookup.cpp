@@ -24,13 +24,6 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     return file_.data() + blob_off_at(layer, e);
 }
 
-const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
-    const int64_t nb = base_slots();
-    if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
-    const int32_t i = (int32_t) (slot - nb);
-    return ext_.device_slot(direct_phys_.empty() ? i : direct_phys_[(size_t) i]);
-}
-
 void ExpertTier::apply(const Pending& p) {
     const size_t in = (size_t) p.layer * n_expert_ + p.expert;
     res_[in] = p.slot;
@@ -240,18 +233,6 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
     for (const auto& p : peers_)
         if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
     return out;
-}
-
-uint64_t ExpertTier::ram_bytes() const {
-    if (ram_.empty() || cover_ <= 0) return 0;
-    uint64_t n = 0;
-    for (int l = 0; l < n_layers_; ++l)
-        n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                 ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + ((!spare_.empty() && spare_[(size_t) l] >= 0) ? 1 : 0) +
-                               (late_e_.empty() ? 0 : s_.late_places)) *
-                       s_.layers[(size_t) l].blob_bytes;
-    return n;
 }
 
 int64_t ExpertTier::gpu_slots() const {

@@ -1,8 +1,31 @@
 // src/models/deepseek41/prefill_ffn_ahead.cpp - PrefillFfnImpl peer share, expert read-ahead and the prefetch loop.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "models/deepseek41/prefill_internal.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/ggml/ggml.h"
 
 namespace basalt::models::deepseek41 {
+
+void forecast_next_router(DsModel& m, prefill_detail::Card& cd, int il, int yl, int cut, int T, int n_run, int cap,
+                          const basalt::kernels::RouterArgs& ra, cudaStream_t st, int& ahead) {
+    ahead = 0;
+    if (!cd.ids_next || il + 1 >= n_run || il + 1 >= (cut == T ? yl : m.geo().n_layers)) return;
+    const int n = m.geo().n_embd;
+    const int rn = yl > 0 && il + 1 >= yl ? cut : 0;
+    ahead = T - rn;
+    const float* const xn = cd.normed + (size_t) rn * n;
+    const DevTensor* wt = m.tensor(il + 1, "ffn_gate_inp.weight");
+    const DevTensor* bt = m.tensor(il + 1, "exp_probs_b.bias");
+    const float* const wn = wt ? (const float*) wt->ptr : nullptr;
+    const float* const bn = bt ? (const float*) bt->ptr : nullptr;
+    float* const unused = (float*) cd.ids_next + (size_t) cap * 8;
+    if (ahead >= 256 && n % 32 == 0) {
+        kernels::f32_rows_dot(xn, wn, cd.rlogits, ahead, m.geo().n_expert, (int64_t) n, st);
+        router_select(cd.rlogits, bn, ahead, ra, cd.ids_next, unused, st);
+    } else {
+        router(xn, wn, bn, ahead, ra, cd.rlogits, cd.ids_next, unused, st);
+    }
+}
 
 // The second card that computes layer `tl`'s peer experts in --gpu-mode peer or --gpu-mode split, or null without one.
 StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl) const {

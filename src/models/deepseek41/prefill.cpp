@@ -858,21 +858,8 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    int ahead = 0;   // --low-ram: the next layer's router over this layer's input names most of its experts
-                    if (cd.ids_next && il + 1 < n_run && il + 1 < (cut == T ? yl : g_.n_layers)) {
-                        const int rn = yl > 0 && il + 1 >= yl ? cut : 0;
-                        ahead = T - rn;
-                        const float* const xn = cd.normed + (size_t) rn * n;
-                        const float* const wn = wf(il + 1, "ffn_gate_inp.weight");
-                        const float* const bn = wf(il + 1, "exp_probs_b.bias");
-                        float* const unused = (float*) cd.ids_next + (size_t) cap_ * 8;
-                        if (ahead >= 256 && n % 32 == 0) {
-                            kernels::f32_rows_dot(xn, wn, cd.rlogits, ahead, g_.n_expert, (int64_t) n, st);
-                            router_select(cd.rlogits, bn, ahead, ra, cd.ids_next, unused, st);
-                        } else {
-                            router(xn, wn, bn, ahead, ra, cd.rlogits, cd.ids_next, unused, st);
-                        }
-                    }
+                    int ahead = 0;
+                    forecast_next_router(m_, cd, il, yl, cut, T, n_run, cap_, ra, st, ahead);
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err, cd.ids_next, ahead)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
