@@ -50,8 +50,8 @@ The server and the engine put every offload card into `CUDA_VISIBLE_DEVICES` aft
 again itself. An offloaded image encoder encodes on a worker beside the decode slots, so a picture does not pause them; when
 the worker's queue is full (twice `max-running`, at least four jobs in flight) the engine answers `ENC ERR image encoder queue
 full (... pending); retry` instead of growing the queue without bound. An offloaded Muse Glimmer drafter runs its batch rounds
-through the measured round policy: from four concurrent slots, a class of rounds that gives more tokens a millisecond without
-drafting turns drafting off for that class (the solo window and two to three slots keep drafting).
+through the measured round policy: with four or more concurrent slots, a slot class whose plain rounds give more tokens per
+millisecond skips the proposal rows (the solo window and two to three slots keep them).
 
 ### What fits: the plan's memory section
 
