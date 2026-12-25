@@ -148,6 +148,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     const uint64_t vram_floor = unified ? std::max(asked_free, eff_ram_reserve) : asked_free;
+    if (n_layers_ <= 0) {   // an empty tier (a split card with no MoE layers): nothing to place or load
+        start_floor_ = free_floor_ = vram_floor;
+        return true;
+    }
     auto copies_in = [&](uint64_t room) {
         int n = slots_in(room, reserve.copies + vram_floor);
         if (any_per_expert)

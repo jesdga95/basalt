@@ -105,7 +105,9 @@ TierFit plan_tier(const TierAsk& a) {
     total_hm.cgroup_limit = a.cgroup_limit;
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
-    const uint64_t cap_places = whole / f.one_each_ram;
+    const int slice_layers = a.slice_layers > 0 ? a.slice_layers : (int) a.blob.size();
+    const uint64_t slice_room = core::policy::split_ram_share(whole, slice_layers, a.profile_layers);
+    const uint64_t cap_places = slice_room / f.one_each_ram;
     const int ram_cap = a.diag_tier_ram >= 0 ? a.diag_tier_ram
                         : ram_given          ? -1
                                              : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);

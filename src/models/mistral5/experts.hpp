@@ -31,7 +31,9 @@ class TierExperts {
 public:
     ~TierExperts();
     /// `rows`: mapped host rows [m.window_rows() * n_used][n_latent] the host's pairs land in.
-    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic, std::string& err);
+    /// `card`: the model card whose tier this is (0 with one card).
+    static std::unique_ptr<TierExperts> make(const Mistral5Model& m, int card, core::ExpertTier& tier, float* rows,
+                                             bool automatic, std::string& err);
 
     /// Decode-only copies. Their source tier still accounts for the permanent homes.
     uint64_t copy_bytes() const;
@@ -79,6 +81,9 @@ public:
     void issue_copies();
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
+    /// A window that began but whose kernels never launched: settle a posted peer chain and drop its state without
+    /// touching the pending choice log, so no stale rows are learned.
+    void abort_window(cudaStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
     /// the rows of a window nobody settles are never learned.
     void settle_rows(int row0, int kept);

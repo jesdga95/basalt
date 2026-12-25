@@ -10,6 +10,22 @@
 
 namespace basalt::models::mistral5 {
 
+/// Share of `total` routed experts held off the cards from the slots resident on them: 0 with no total, clamped to [0, 1].
+inline double off_card_share(int64_t total, int64_t on_card) {
+    if (total <= 0) return 0.0;
+    return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
+}
+
+/// The same over a list of tiers (a split's card tiers; null entries are cards with none), summing their GPU slots.
+template <class Tier>
+inline double off_card_share(int64_t total, const std::vector<Tier*>& tiers) {
+    if (total <= 0) return 0.0;
+    int64_t on_card = 0;
+    for (const Tier* t : tiers)
+        if (t != nullptr) on_card += t->gpu_slots();
+    return off_card_share(total, on_card);
+}
+
 // Single-slot Nano. Finish the drafter first, then the early layers most often
 // waiting for the CPU. A layer must fit in full, including its read-ahead pad.
 struct DecodePlan {

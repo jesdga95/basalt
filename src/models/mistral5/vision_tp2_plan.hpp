@@ -3,6 +3,7 @@
 
 #include "models/mistral5/kv_ensure.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -50,5 +51,14 @@ inline TpVisionCheck tp_vision_check_admit(int64_t pos, int n_rows, int64_t cont
     }
     return {TpVisionStatus::Ok, pos + n_rows, {}};
 }
+
+/// The positional-validity extent while a TP=2 picture's rows are being read: it never claims past the
+/// picture's start, matching the non-tensor path's cells_valid_ update.
+inline int64_t tp_vision_cells_begin(int64_t cells_valid, int64_t pos) noexcept {
+    return std::min(cells_valid, pos);
+}
+
+/// The positional-validity extent once both ranks have synchronized all of the picture's rows.
+inline int64_t tp_vision_cells_committed(int64_t pos, int n_rows) noexcept { return pos + n_rows; }
 
 }  // namespace basalt::models::mistral5

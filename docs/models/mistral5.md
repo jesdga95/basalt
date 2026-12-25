@@ -64,14 +64,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
-  (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
-  more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
-  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
-  again at that width.
+  of up to 16,384 rows. On one card or in peer mode, a pass takes the rows of up to three full chunks, in as many chunks as the room
+  beside the buffers (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk
+  cannot fit, more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
+  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit
+  the extra streams again at that width.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
-  A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
-  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+  A last piece above that, of up to 4,096 rows, is not counted among the three chunks: on one card or in peer mode it joins the read's last pass as one more
+  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own. A split prompt pass reads one chunk per pass and drops the 4,096-row rider: a final tail at or below `chunk_from()` rows is peeled to decode windows, while a 321..4,096-row final piece can still read as its own prompt pass/chunk.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -85,7 +85,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
-tier can give some experts a permanent home on the card.
+tier can give some experts a permanent home on the card. With a layer split, each card keeps its own KV pool (the cells
+and slot state of its layers) and its own expert tier.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
@@ -187,11 +188,12 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
-page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
-when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
-gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
-pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card (GPU 0 in tensor mode), with its
+weights (3.1 GiB) staged in page-locked RAM, or in a 2-layer streaming ring when RAM is tight; a picture borrows up to
+0.85 GiB of the card from the expert copies while it is encoded and gives them back when the answer starts. `--vision cpu`
+and a GPU number (the sidecar) are refused; without `--vision` a request with an image gets a 400. A picture is read at its own
+aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28 pixel cell, so a 448 x 336 picture is
+192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
@@ -211,7 +213,15 @@ rate that falls with the length.
 
 `--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
 one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
-bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
+bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. `--gpu-mode split` divides the blocks
+of layers between two and six cards: card 0 keeps the embedding, head, MTP drafter and vision tower, each card holds its layers'
+weights, KV and DeltaProduct state and its own expert tier, and decode and batch windows cross between cards through mapped
+page-locked memory, while a prompt chunk copies each card's stream rows to the next card at every layer through a verified device
+copy when peer access is available, or through mapped page-locked host memory otherwise, and a split prompt pass reads one
+chunk per pass, with no tail rider. A start that asks for a seventh card is refused. A split's precision is unchanged.
+Split is opt-in and favors short-prompt prefill: on six cards at 176 W a 16K-token prompt read about 24% faster than peer
+while decoding 17-27% slower, and 65K/524K reads were about 15%/9% slower; two-card split read about 17% faster at 16K and
+decoded 3-9% slower. Per-card decode graph capture and long-prompt staging are follow-ups.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
@@ -223,7 +233,9 @@ draft head is split the same way, its spare context rows on the second card. Eac
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+and no `--kv-pool`; `--vision` stages the image encoder in page-locked RAM (the 2-layer ring when RAM is tight), which the
+memory plan counts in host RAM, and a picture borrows its work buffers on GPU 0 from the expert copies; with the drafter
+it needs the subset draft vocabulary (not `--draft-vocab none`).
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
