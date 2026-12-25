@@ -200,7 +200,8 @@ class DflyAttachTest(unittest.TestCase):
             if checked or Path(f.name) != self.pack or self.pack.stat().st_size == original_size:
                 return
             checked = True
-            for flag, source in (("--dfly", self.st), ("--dmtp", self.t), ("--drafter", self.t)):
+            for flag, source in (("--dfly", self.st), ("--dmtp", self.t), ("--drafter", self.t),
+                                 ("--dspark", self.st)):
                 with self.subTest(flag=flag):
                     cmd = [sys.executable, "-B", convert.__file__, flag, str(source),
                            "--into", str(self.pack), "--undo-dir", str(undo)]

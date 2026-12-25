@@ -379,6 +379,36 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(pack.read_bytes(), original)
         self.assertFalse((self.t / "undo").exists())
 
+    def test_adding_refuses_corrupt_target_metadata_before_draft_preflight(self):
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        offset, _ = ModelFile(str(pack)).section("meta")
+        with pack.open("r+b") as f:
+            f.seek(offset)
+            f.write(b"[")
+        with patch.object(convert_splice, "dspark_source") as preflight:
+            with self.assertRaisesRegex(SystemExit, "section meta does not match its SHA-256"):
+                convert.add_dspark(self.into_args(dspark=str(self.t / "draft.gguf")))
+            preflight.assert_not_called()
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_adding_reports_a_split_started_after_checking_the_journal(self):
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        journal = Path(model_file.split_journal(str(pack)))
+
+        def open_during_split(path, *, one_file):
+            self.assertFalse(journal.exists())
+            journal.touch()
+            with pack.open("r+b") as f:
+                f.truncate(SECTION_ALIGN)
+            return ModelFile(path, one_file=one_file)
+
+        with patch.object(convert_job, "ModelFile", side_effect=open_during_split):
+            with self.assertRaisesRegex(SystemExit, "finish the active split"):
+                convert.add_dspark(self.into_args(dspark=str(self.t / "draft.gguf")))
+        self.assertFalse((self.t / "undo").exists())
+
     def test_append_detects_changed_drafter_before_committing(self):
         draft = self.drafter()
         pack = self.t / "out.basalt"

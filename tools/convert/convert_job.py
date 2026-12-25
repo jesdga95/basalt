@@ -28,7 +28,7 @@ def die(msg: str):
 
 
 def attachment_target(pack: Path) -> tuple[ModelFile, dict]:
-    """Read the pack metadata before staging a drafter. The writer rechecks it under lock."""
+    """Verify the single-file pack's metadata before staging a drafter. The writer rechecks it under lock."""
     journal = Path(split_journal(str(pack)))
     hint = (f"{pack}: finish the active split or rerun tools/resplit.py with --in-place "
             "and the original arguments to resume it")
@@ -37,8 +37,11 @@ def attachment_target(pack: Path) -> tuple[ModelFile, dict]:
     if not pack.is_file():
         die(f"missing input: {pack}")
     try:
-        model = ModelFile(str(pack))
-        meta = json.loads(model.read("meta"))
+        model = ModelFile(str(pack), one_file=True)
+        raw = model.read("meta")
+        if hashlib.sha256(raw).digest() != model.sections["meta"][2]:
+            raise ValueError("section meta does not match its SHA-256")
+        meta = json.loads(raw)
         if not isinstance(meta, dict):
             die(f"{pack}: invalid pack metadata")
         return model, meta

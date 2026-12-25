@@ -19,7 +19,7 @@ import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 from arch import deepseek41  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_append  # noqa: E402
-from convert_job import Job, die, source_record  # noqa: E402
+from convert_job import Job, attachment_target, die, source_record  # noqa: E402
 
 
 def add_dense_i8(a) -> None:
@@ -618,9 +618,9 @@ def dspark_record(size: int) -> dict:
 def add_dspark(a) -> None:
     """--dspark with --into: the drafter joins a pack that exists, whose other sections stay where and as they are."""
     pack = Path(a.into)
-    if not pack.is_file():
-        die(f"missing input: {pack}")
     if a.roll_back:
+        if not pack.is_file():
+            die(f"missing input: {pack}")
         try:
             restored_bytes = undo_append(str(pack), a.undo_dir)
         except (ValueError, OSError) as e:
@@ -628,15 +628,11 @@ def add_dspark(a) -> None:
         print(f"done: {pack} is back to {restored_bytes} bytes")
         return
     dspark = Path(a.dspark)
+    m, meta = attachment_target(pack)
     try:
-        m = ModelFile(str(pack), one_file=True)
         if "dspark/gguf" in m.sections:
             raise ValueError("pack already has a dspark/gguf section")
-        raw = m.read("meta")
-        if hashlib.sha256(raw).digest() != m.sections["meta"][2]:
-            raise ValueError("section meta does not match its SHA-256")
-        meta = json.loads(raw)
-        if not isinstance(meta, dict) or meta.get("arch") != "deepseek41":
+        if meta.get("arch") != "deepseek41":
             raise ValueError("expected a deepseek41 pack")
         draft, digest = dspark_source(dspark, deepseek41.dspark_target(meta))
         sources = meta.setdefault("sources", [])
