@@ -280,8 +280,8 @@ public:
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
-    /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
-    bool partial_lend() const { return !live_.empty(); }
+    /// Whether lend() can give up part of the base or ext arena (ExpertTierSpec::lend_segment, segmented VMM arena).
+    bool partial_lend() const { return !live_.empty() || !ext_live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
@@ -298,7 +298,7 @@ public:
     uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
     /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
     /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
-    int64_t mapped_base() const { return cache_.mapped_bytes(); }
+    int64_t mapped_base() const { return cache_.mapped_bytes() + (ext_partial_lend() ? ext_.mapped_bytes() : 0); }
     bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     bool reclaim_to(int64_t boundary, std::string& err);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
@@ -455,7 +455,11 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + ext_live_total(); }
+    /// Logical elastic copy slots per layer beside the base arena.
+    int64_t ext_per_layer() const { return ext_per_layer_; }
+    /// Currently mapped elastic copy slots across all layers (equals n_layers * ext_per_layer unless partially lent).
+    int64_t ext_live_slots() const { return ext_live_total(); }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -665,12 +669,30 @@ private:
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
-    core::ExpertCache ext_;                 ///< extra slots; a direct prompt may keep a mapped prefix
-    int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    core::ExpertCache ext_;                 ///< extra slots; VMM-segmented when lend_segment > 0, or direct prompt prefix
+    int64_t ext_per_layer_ = 0;             ///< logical slots each layer owns in `ext_`
     // During a prompt: pair -> retained physical slot. During decode: logical extension slot -> physical slot.
     std::vector<int32_t> kept_direct_, direct_phys_;
     void shrink_ext(int64_t keep_bytes);
     bool open_extension(const std::vector<int64_t>& sizes, std::string& err);
+    /// [ext slot] physical slot index in segmented `ext_` (k-major across layers); empty when unsegmented.
+    std::vector<int32_t> ext_phys_;
+    /// [layer] currently mapped `ext_` slots (a prefix of ext_per_layer_); empty when unsegmented.
+    std::vector<int64_t> ext_live_;
+    int64_t ext_live_n(int layer) const {
+        return ext_per_layer_ == 0 ? 0 : (ext_live_.empty() ? ext_per_layer_ : ext_live_[(size_t) layer]);
+    }
+    int64_t ext_live_total() const {
+        if (ext_per_layer_ == 0) return 0;
+        if (ext_live_.empty()) return (int64_t) n_layers_ * ext_per_layer_;
+        int64_t n = 0;
+        for (int64_t v : ext_live_) n += v;
+        return n;
+    }
+    bool ext_partial_lend() const { return ext_per_layer_ > 0 && !ext_live_.empty(); }
+    void count_ext_live();
+    /// Moves the most recently used `ext_` experts of each layer into its first keep_ext[layer] `ext_` slots and clears the rest.
+    void keep_hottest_ext(const std::vector<int64_t>& keep_ext);
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass

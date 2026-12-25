@@ -173,7 +173,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         res_upload();
         if (!shrunk) { release_quota_homes(); return false; }
-    } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
+    } else if (mapped < xcache.full_mapped_bytes() || !vram_evicted.empty()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();

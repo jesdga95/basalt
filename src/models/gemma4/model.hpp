@@ -118,6 +118,7 @@ public:
     /// and the bytes of each.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
+    uint64_t pool_spare() const { return pool_spare_; }
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
     /// its conversation grows, its rings and logits while it holds one.
     /// Each layer's projection bytes on the card (the server's weight map of a dense pack).

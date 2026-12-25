@@ -271,11 +271,11 @@ int64_t ExpertCache::mapped_bytes() const {
 }
 
 int64_t ExpertCache::slots_within(int64_t bytes) const {
-    if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
-    if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
-    // off_[i + 1] is slot i's end: count the slots whose end is at most `bytes`
-    return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
+    if (off_.empty()) return bytes >= full_bytes() ? slots_ : (blob_ > 0 ? bytes / blob_ : 0);
+    // open_sized() reserves kReadPast bytes after the last slot for kernels' final loads:
+    // every live slot must keep kReadPast mapped bytes behind it after a partial shrink too.
+    return sized_slots_within(off_, bytes);
 }
 
 int64_t ExpertCache::Segments::kept_after_shrink(int64_t keep_bytes, int64_t mapped) const {
