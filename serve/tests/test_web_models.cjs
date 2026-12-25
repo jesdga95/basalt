@@ -99,7 +99,10 @@ async function main() {
     const html = els.grid.innerHTML;
     assert.equal((html.match(/class="mcard"/g) || []).length, 4);
     for (const name of ["Alpha Model", "Beta 27B", "Gamma"]) assert.ok(html.includes(">" + name + "<"), name);
-    assert.ok(html.includes(">Downloaded<") && html.includes(">Not downloaded<"));
+    assert.ok(html.includes('aria-label="Downloaded"') && html.includes('aria-label="Not downloaded"'),
+      "the download state is an icon badge labelled for assistive tech");
+    assert.ok(html.includes('class="mstate done" role="img" aria-label="Downloaded"'), "a downloaded model shows the check badge");
+    assert.ok(html.includes('class="mstate" role="img" aria-label="Not downloaded"'), "a model without a pack shows the download badge");
     assert.ok(html.includes(">MoE<") && html.includes(">256K<") && html.includes(">Text \u00b7 Image \u00b7 Video<"));
     assert.ok(html.includes(">Drafter<") && html.includes(">DFlash 2<"));
     assert.ok(html.includes(">Dense<") && html.includes(">512K<"));
@@ -136,7 +139,8 @@ async function main() {
     // the top bar stream marks the pack whose runtime name is loaded
     view.start(); await tick();
     view.state({ models: [{ id: "Alpha-NVFP4", status: { value: "loaded" } }, { id: "Beta", status: { value: "loading" } }] });
-    assert.ok(els.grid.innerHTML.includes(">Loaded<"));
+    assert.ok(els.grid.innerHTML.includes('aria-label="Loaded"'), "the loaded state is an icon badge labelled for assistive tech");
+    assert.ok(els.grid.innerHTML.includes('class="mstate hot" role="img" aria-label="Loaded"'));
     assert.ok(els.grid.innerHTML.includes('data-live="1"'), "the loaded card is marked");
     assert.equal((els.grid.innerHTML.match(/data-live="1"/g) || []).length, 1, "only the loaded card is marked");
     view.stop();

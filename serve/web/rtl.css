@@ -37,6 +37,7 @@ html[dir="rtl"] .sb-tbl .h, html[dir="rtl"] .sb-tbl .t, html[dir="rtl"] .sb-tbl 
 html[dir="rtl"] .sb-tbl .h.l, html[dir="rtl"] .sb-tbl .t { text-align: right; }
 html[dir="rtl"] .ticker, html[dir="rtl"] .mon-row { text-align: right; }
 html[dir="rtl"] .heart { margin-right: 0; margin-left: -4px; }
+html[dir="rtl"] .mprog i { transform-origin: right center; }
 html[dir="rtl"] .support-link svg { margin-left: 0; margin-right: auto; }
 html[dir="rtl"] .mon-idx { border-right: 0; border-left: 1px solid var(--line-soft); padding-right: 0; padding-left: 16px; }
 html[dir="rtl"] .mon-caret { margin-left: 0; margin-right: 2px; }

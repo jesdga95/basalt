@@ -17,6 +17,19 @@ const DOWNLOAD_POLL_MS = 1000;
 const KIND = { moe: 'models.kindMoe', dense: 'models.kindDense' };
 const INPUT = { text: 'models.inputText', image: 'models.inputImage', video: 'models.inputVideo' };
 const DOCS_BLOB = "https://github.com/jesdga95/basalt/blob/main/docs/";
+/* the card's status and action icons: 16 px, stroke currentColor, decorative (the badge carries the label) */
+const ICON = {
+  downloaded: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.2 8.2l2 2 3.6-4.2"/></svg>`,
+  notDownloaded: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5M5 7.2 8 10.2l3-3M3 13.5h10"/></svg>`,
+  loaded: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8.8 1.8 3.6 8.8h3.4l-.8 5.4 5.2-7h-3.4z"/></svg>`,
+  download: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5M5 7.2 8 10.2l3-3M3 13.5h10"/></svg>`,
+  unload: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 10.2V2.7M5 5.5 8 2.5l3 3M3 13.5h10"/></svg>`,
+  spinner: `<svg class="ic spin" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2a5.8 5.8 0 1 0 5.8 5.8"/></svg>`,
+  pause: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5v9M10 3.5v9"/></svg>`,
+  play: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.2 12 8l-7 4.8z"/></svg>`,
+  cancel: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`,
+  warn: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8z"/><path d="M8 6.4v3.2M8 11.3v.1"/></svg>`,
+};
 let active = false, catalog = null, error = "", timer = null, loaded = new Set(), expanded = new Set();
 let downloads = {}, pending = new Set(), progressTimer = null;
 let servePend = new Set(), serveErr = {};
@@ -40,17 +53,18 @@ function serveCell(pack) {
   const s = pack.serve, alias = pack.alias || "";
   if (!s || !alias) return "";
   if (s.loading || servePend.has(alias)) {
-    return `<span class="mserve"><button type="button" class="btn q sm" disabled>${esc(BTI18N.t('ui.loading'))}</button></span>`;
+    return `<span class="mserve"><button type="button" class="btn q sm" disabled>${ICON.spinner}<span>${esc(BTI18N.t('ui.loading'))}</span></button></span>`;
   }
   const act = s.loaded ? "unload" : "load";
-  return `<span class="mserve"><button type="button" class="btn sm" data-act="${act}" data-serve="${esc(alias)}">${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</button></span>`;
+  return `<span class="mserve"><button type="button" class="btn sm" data-act="${act}" data-serve="${esc(alias)}">${act === "unload" ? ICON.unload : ICON.download}<span>${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</span></button></span>`;
 }
 
 function downloadBlock(model) {
   if (model.downloaded || !model.pack) return "";
   const rec = downloads[model.id];
+  const name = esc(model.name || model.id);
   if (pending.has(model.id) && !rec) {
-    return `<div class="mdown"><p class="mprogline"><span>${esc(BTI18N.t('models.starting'))}</span></p></div>`;
+    return `<div class="mdown"><p class="mprogline"><span class="mstat">${ICON.spinner}<span>${esc(BTI18N.t('models.starting'))}</span></span></p></div>`;
   }
   if (rec && (rec.state === "resolving" || rec.state === "downloading")) {
     const total = rec.total || 0, done = rec.done || 0;
@@ -60,8 +74,8 @@ function downloadBlock(model) {
       : BTI18N.t('models.progress', { percent: pct, done: gib(done), total: total ? gib(total) : "?" });
     const speed = rec.state === "downloading" && rec.speed > 0 ? BTI18N.t('models.speed', { n: rate(rec.speed) }) : "";
     return `<div class="mdown">
-      <div class="mprog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>
-      <div class="mprogline"><span>${esc(line)}</span>${speed ? `<span>${esc(speed)}</span>` : ""}<button type="button" class="btn q sm" data-act="pause" data-model="${esc(model.id)}">${esc(BTI18N.t('models.pause'))}</button></div>
+      <div class="mprog" role="progressbar" aria-label="${name}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="transform:scaleX(${pct / 100})"></i></div>
+      <div class="mprogline"><span class="mstat">${rec.state === "resolving" ? ICON.spinner : ICON.download}<span>${esc(line)}</span></span>${speed ? `<span>${esc(speed)}</span>` : ""}<button type="button" class="btn q sm" data-act="pause" data-model="${esc(model.id)}">${ICON.pause}<span>${esc(BTI18N.t('models.pause'))}</span></button></div>
     </div>`;
   }
   if (rec && rec.state === "paused") {
@@ -71,16 +85,16 @@ function downloadBlock(model) {
       ? BTI18N.t('models.progress', { percent: pct, done: gib(done), total: gib(total) })
       : BTI18N.t('models.paused');
     return `<div class="mdown">
-      <div class="mprog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>
-      <div class="mprogline"><span>${esc(BTI18N.t('models.paused'))}</span><span>${esc(line)}</span>
-        <span class="macts"><button type="button" class="btn sm" data-act="resume" data-model="${esc(model.id)}">${esc(BTI18N.t('models.resume'))}</button><button type="button" class="btn q sm" data-act="cancel" data-model="${esc(model.id)}">${esc(BTI18N.t('models.cancel'))}</button></span></div>
+      <div class="mprog" role="progressbar" aria-label="${name}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="transform:scaleX(${pct / 100})"></i></div>
+      <div class="mprogline"><span class="mstat">${ICON.pause}<span>${esc(BTI18N.t('models.paused'))}</span></span><span>${esc(line)}</span>
+        <span class="macts"><button type="button" class="btn sm" data-act="resume" data-model="${esc(model.id)}">${ICON.play}<span>${esc(BTI18N.t('models.resume'))}</span></button><button type="button" class="btn q sm" data-act="cancel" data-model="${esc(model.id)}">${ICON.cancel}<span>${esc(BTI18N.t('models.cancel'))}</span></button></span></div>
     </div>`;
   }
   if (rec && rec.state === "failed") {
-    return `<div class="mdown"><p class="mfail">${esc(BTI18N.t('models.downloadFailed', { why: rec.error || "" }))}</p>` +
-      `<button type="button" class="btn sm" data-act="download" data-model="${esc(model.id)}">${esc(BTI18N.t('models.download'))}</button></div>`;
+    return `<div class="mdown"><p class="mfail" role="alert">${ICON.warn}<span>${esc(BTI18N.t('models.downloadFailed', { why: rec.error || "" }))}</span></p>` +
+      `<button type="button" class="btn sm" data-act="download" data-model="${esc(model.id)}">${ICON.download}<span>${esc(BTI18N.t('models.download'))}</span></button></div>`;
   }
-  return `<div class="mdown"><button type="button" class="btn sm" data-act="download" data-model="${esc(model.id)}">${esc(BTI18N.t('models.download'))}</button></div>`;
+  return `<div class="mdown"><button type="button" class="btn sm" data-act="download" data-model="${esc(model.id)}">${ICON.download}<span>${esc(BTI18N.t('models.download'))}</span></button></div>`;
 }
 
 function card(model) {
@@ -89,10 +103,10 @@ function card(model) {
   const context = ctx(model.maxContext);
   const inputs = (model.input || []).map(i => INPUT[i] ? BTI18N.t(INPUT[i]) : i).join(" · ");
   const badge = model.downloaded
-    ? `<span class="mstate done">${esc(BTI18N.t('models.badgeDownloaded'))}</span>`
-    : `<span class="mstate">${esc(BTI18N.t('models.badgeNotDownloaded'))}</span>`;
+    ? `<span class="mstate done" role="img" aria-label="${esc(BTI18N.t('models.badgeDownloaded'))}" title="${esc(BTI18N.t('models.badgeDownloaded'))}">${ICON.downloaded}</span>`
+    : `<span class="mstate" role="img" aria-label="${esc(BTI18N.t('models.badgeNotDownloaded'))}" title="${esc(BTI18N.t('models.badgeNotDownloaded'))}">${ICON.notDownloaded}</span>`;
   const isLive = packs.some(p => loaded.has(p.alias));
-  const live = isLive ? `<span class="mstate hot">${esc(BTI18N.t('ui.loaded'))}</span>` : "";
+  const live = isLive ? `<span class="mstate hot" role="img" aria-label="${esc(BTI18N.t('ui.loaded'))}" title="${esc(BTI18N.t('ui.loaded'))}">${ICON.loaded}</span>` : "";
   const sub = [kind, context, model.drafter].filter(Boolean)
     .map(v => `<span>${esc(v)}</span>`).join(`<i class="msep" aria-hidden="true">·</i>`);
   const spec = [[BTI18N.t('models.fType'), esc(kind)], [BTI18N.t('models.fContext'), esc(context)]];
@@ -129,10 +143,10 @@ function dirLine() {
   if (dirEditing) {
     const off = dirBusy ? ' disabled' : '';
     const reset = catCustom ? `<button type='button' class='btn q sm' data-dir-act='reset'${off}>${esc(BTI18N.t('models.dirReset'))}</button>` : '';
-    const err = dirError ? `<span class='mdir-err'>${esc(dirError)}</span>` : '';
+    const err = dirError ? `<span class='mdir-err' role='alert'>${esc(dirError)}</span>` : '';
     return `<div class='mdir-edit'>
       <label class='mdir-lab' for='mcat-dir-input'>${label}</label>
-      <input id='mcat-dir-input' type='text' autocomplete='off' spellcheck='false' value='${esc(dirInput)}'${off}>
+      <input id='mcat-dir-input' name='model-dir' type='text' autocomplete='off' spellcheck='false' value='${esc(dirInput)}'${off}>
       <button type='button' class='btn sm' data-dir-act='save'${off}>${esc(BTI18N.t(dirBusy ? 'models.dirSaving' : 'models.dirSave'))}</button>
       <button type='button' class='btn q sm' data-dir-act='cancel'${off}>${esc(BTI18N.t('models.dirCancel'))}</button>
       ${reset}${err}
