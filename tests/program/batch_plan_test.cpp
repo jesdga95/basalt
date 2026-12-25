@@ -770,7 +770,7 @@ int run_batch_plan_test() {
             for (int i = 0; i < 700; ++i) {
                 bool d = p.draft(4); if (d && p.recovering(4) && !phase) { phase = true; low = 12; }
                 double r = !d ? 0.35 : (phase && low > 0 ? 0.10 : (phase ? 0.55 : 0.28));
-                if (d && phase && low > 0) --low; stp(p, d, r, 4); if (i >= 500 && d) ++late; }
+                if (d && phase && low > 0) { --low; } stp(p, d, r, 4); if (i >= 500 && d) ++late; }
             auto sc = p.switch_cost(4); check(phase && p.state(4) == State::DRAFTED_STABLE && sc.transition_rounds + sc.recovery_rounds >= 12 && sc.recoveries >= 1 && late > 180, "SpecPolicy recovery: slow recovery is held and does not leave the policy stuck in plain"); }
         {   // fast recovery completes in its first round
             SpecPolicy p; bool phase = false; int done_at = 0;
@@ -782,7 +782,7 @@ int run_batch_plan_test() {
         {   // naturally low acceptance is steady, not recovery
             SpecPolicy p; bool phase = false, first = false;
             for (int i = 0; i < 200; ++i) {
-                bool d = p.draft(4); if (d && p.recovering(4) && !phase) phase = true; bool was = d && p.recovering(4);
+                bool d = p.draft(4); if (d && p.recovering(4) && !phase) { phase = true; } bool was = d && p.recovering(4);
                 if (d) p.observe(100, 100.0 / 0.28, 0.0, 12, 4, 4, 28, 4); else p.observe(100, 100.0 / 0.35, 0.0, 0, 0, 4, 0, 0);
                 if (phase && was && !p.recovering(4)) first = true; }
             auto sc = p.switch_cost(4); check(phase && first && sc.transition_rounds == 1 && sc.recovery_rounds == 0 && sc.last_rounds == 1 && p.state(4) == State::PLAIN_STABLE, "SpecPolicy recovery: low natural acceptance is not mistaken for recovery"); }
@@ -797,9 +797,10 @@ int run_batch_plan_test() {
                 bool d4 = p.draft(4); if (!(d4 && p.recovering(4))) { stp(p, d4, d4 ? 0.28 : 0.35, 4); continue; } low = 5;
                 for (;;) {
                     bool rec4 = d4 && p.recovering(4); double r = d4 ? 0.45 : 0.35;
-                    if (rec4) { r = low > 0 ? 0.10 : 0.45; if (low > 0) --low; exp_ms += 100.0 / r; ++exp; }
-                    stp(p, d4, r, 4); bool d8 = p.draft(8); if (p.recovering(8)) clean = false; stp(p, d8, d8 ? 0.45 : 0.30, 8);
-                    if (!p.recovering(4)) break; d4 = p.draft(4); }
+                    if (rec4) { r = low > 0 ? 0.10 : 0.45; if (low > 0) { --low; } exp_ms += 100.0 / r; ++exp; }
+                    stp(p, d4, r, 4); bool d8 = p.draft(8); if (p.recovering(8)) { clean = false; } stp(p, d8, d8 ? 0.45 : 0.30, 8);
+                    if (!p.recovering(4)) break;
+                    d4 = p.draft(4); }
                 break; }
             auto c4 = p.switch_cost(4), c8b = p.switch_cost(8);
             clean = clean && p.state(8) == State::DRAFTED_STABLE && c8b.recoveries == c8.recoveries &&
@@ -819,7 +820,7 @@ int run_batch_plan_test() {
         {   // overhead is counted once in switch and recovery cost
             SpecPolicy sep, fold; bool seen = false, prev = true, same = true; int low = 0; double exp_ms = 0.0;
             for (int i = 0; i < 200; ++i) {
-                bool ds = sep.draft(4), df = fold.draft(4); same = same && ds == df; if (!ds) seen = true; if (ds && seen && !prev) low = 2; prev = ds;
+                bool ds = sep.draft(4), df = fold.draft(4); same = same && ds == df; if (!ds) { seen = true; } if (ds && seen && !prev) { low = 2; } prev = ds;
                 double r = ds ? (low > 0 ? 0.12 : 0.40) : 0.30; if (ds && low > 0) --low;
                 if (ds && sep.recovering(4)) exp_ms += 100.0 / r;
                 const double total = 100.0 / r; const int off = ds ? 8 : 0, acc = ds ? 4 : 0, dl = ds ? 28 : 0, dw = ds ? 4 : 0;
