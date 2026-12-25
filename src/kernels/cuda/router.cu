@@ -23,6 +23,7 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "router_warp_sum.cuh"
 #include "sm_count_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -43,13 +44,9 @@ constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch take
 constexpr int kXregWindowTok = 17;  // tokens from which a BF16 gate's batch window takes the register-cached path
 constexpr int kBatchRows = 128;     // the rows of the widest batch window
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-    return v;
+__device__ __forceinline__ float4 load_w4(const float* __restrict__ p, int i) {
+    return reinterpret_cast<const float4*>(p)[i];
 }
-
-__device__ __forceinline__ float4 load_w4(const float* __restrict__ p, int i) { return reinterpret_cast<const float4*>(p)[i]; }
 __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i) {
     const uint2 u = reinterpret_cast<const uint2*>(p)[i];
     return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
@@ -58,7 +55,8 @@ __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i)
 
 __device__ __forceinline__ float4 ld_cs_f4(const void* p) {
     float4 v;
-    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
     return v;
 }
 
@@ -66,7 +64,8 @@ __device__ __forceinline__ float4 ld_cs_f4(const void* p) {
 // loads so each activation float4 is read once for G rows and each weight float4 once for NT tokens. Stages the first
 // column group of immutable gate weights ahead of pdl_wait() so weight fetches overlap the producer's tail. Preserves
 // router_logits_row's exact per-thread/warp summation order bit-for-bit.
-template <int G, int NT> __global__ void __launch_bounds__(kLogitThreads)
+template <int G, int NT>
+__global__ void __launch_bounds__(kLogitThreads)
 router_logits_5120_kernel(const float* x, const float* __restrict__ gate, int n_expert, float* __restrict__ logits) {
     constexpr int n_embd = 5120;
     constexpr int kWarps = kLogitThreads / 32;
@@ -75,7 +74,8 @@ router_logits_5120_kernel(const float* x, const float* __restrict__ gate, int n_
     const int r0 = (int) blockIdx.x * G;
     float4 w0[G];
 #pragma unroll
-    for (int g = 0; g < G; ++g) w0[g] = ld_cs_f4(reinterpret_cast<const float4*>(gate + (size_t) (r0 + g) * n_embd) + tid);
+    for (int g = 0; g < G; ++g)
+        w0[g] = ld_cs_f4(reinterpret_cast<const float4*>(gate + (size_t) (r0 + g) * n_embd) + tid);
     pdl_wait();
     pdl_launch_dependents();
     float acc[G][NT] = {};
@@ -162,7 +162,8 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* _
     }
 }
 
-template <typename W, int NV = 0> __global__ void __launch_bounds__(kLogitThreads)
+template <typename W, int NV = 0>
+__global__ void __launch_bounds__(kLogitThreads)
 router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
                      int n_tokens, float* __restrict__ logits) {
     __shared__ float red[kMaxTok * (kLogitThreads / 32)];
@@ -176,7 +177,8 @@ router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, in
 // router_logits_row<uint16_t, 3> for 3072-wide BF16 rows, one to four tokens, 512 experts: three packed uint2 groups a
 // lane cover a gate row exactly. Only these immutable weights are staged across the launch dependency (plain
 // ld.global, issued before the wait); the token reads stay after it, and each sum keeps router_logits_row's order.
-template <int NT> __global__ void __launch_bounds__(kLogitThreads, 2)
+template <int NT>
+__global__ void __launch_bounds__(kLogitThreads, 2)
 router_early_3072_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate, float* __restrict__ logits) {
     __shared__ float red[NT * (kLogitThreads / 32)];
     const int row = blockIdx.x;
@@ -222,33 +224,12 @@ router_early_3072_kernel(const float* __restrict__ x, const uint16_t* __restrict
 }
 
 // One gate row a block for 3072-wide BF16 rows: router_logits_row without ragged bounds, the token count specialized.
-template <int NT> __global__ void __launch_bounds__(kLogitThreads, 2)
+template <int NT>
+__global__ void __launch_bounds__(kLogitThreads, 2)
 router_logits_3072_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate, float* __restrict__ logits) {
     __shared__ float red[NT * (kLogitThreads / 32)];
     const int row = blockIdx.x;
     router_logits_row<uint16_t, 3>(gate + (size_t) row * 3072, x, 3072, NT, logits, 512, row, red);
-}
-
-// The sums of 32 values across a warp's lanes, one value left a lane: lane l ends with the sum over the lanes of a[l].
-// Each stage pairs the lanes xor 16, 8, 4, 2, 1 like warp_sum does and adds the same two numbers, so the bits are warp_sum's,
-// but a lane trades half of its values for the partner's other half instead of shuffling all of them: 31 shuffles for the 32
-// values where warp_sum takes 160.
-__device__ __forceinline__ void warp_sums32(float (&a)[32], int lane) {
-#define BASALT_SUMS_STAGE(N, MASK)                                        \
-    {                                                                      \
-        const bool hi = (lane & (MASK)) != 0;                              \
-        _Pragma("unroll") for (int i = 0; i < (N); ++i) {                  \
-            const float send = hi ? a[i] : a[i + (N)];                     \
-            const float keep = hi ? a[i + (N)] : a[i];                     \
-            a[i] = keep + __shfl_xor_sync(0xffffffffu, send, (MASK));      \
-        }                                                                  \
-    }
-    BASALT_SUMS_STAGE(16, 16)
-    BASALT_SUMS_STAGE(8, 8)
-    BASALT_SUMS_STAGE(4, 4)
-    BASALT_SUMS_STAGE(2, 2)
-    BASALT_SUMS_STAGE(1, 1)
-#undef BASALT_SUMS_STAGE
 }
 
 // The same logits, MT token vectors held in registers per thread while sweeping e_per_block gate rows from L2:
@@ -325,7 +306,8 @@ __device__ void router_logits_xreg_stage(const float* __restrict__ x, const W* _
     }
 }
 
-template <typename W, int NV, int MT> __global__ void __launch_bounds__(kLogitThreads)
+template <typename W, int NV, int MT>
+__global__ void __launch_bounds__(kLogitThreads)
 router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
                           int n_tokens, int e_per_block, float* __restrict__ logits) {
     __shared__ float red[2][kLogitThreads / 32][MT][32];
@@ -484,7 +466,8 @@ __device__ __forceinline__ float route_mac(float a, float b, float c) {
     return v;
 }
 
-template <int NT, int R, int Tiles> __global__ void __launch_bounds__(512, 2)
+template <int NT, int R, int Tiles>
+__global__ void __launch_bounds__(512, 2)
 router_latent_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int nt, float scale,
                      int32_t* __restrict__ ids, float* __restrict__ weights, const float* __restrict__ x,
                      const uint16_t* __restrict__ w, float* __restrict__ y) {
@@ -560,7 +543,8 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
 // activations once for G rows (2 for a decode window, 8 for a batch window, where those reads bound the launch) while
 // preserving router_logits_row's exact FP32 summation order bit-for-bit, whatever G.
-template <int G> __global__ void __launch_bounds__(kLogitThreads)
+template <int G>
+__global__ void __launch_bounds__(kLogitThreads)
 router_logits_2304_kernel(const float* __restrict__ x, const float* __restrict__ gate, int n_expert, int n_tokens,
                           float* __restrict__ logits) {
     constexpr int n_embd = 2304, n4 = n_embd >> 2;
@@ -623,7 +607,8 @@ router_logits_2304_kernel(const float* __restrict__ x, const float* __restrict__
 // G gate rows per block for BF16 gates of n_embd == 3072 (768 packed uint2s = 3 * 256: no bounds checks): the rows' 24
 // bytes a thread held packed in registers before the wait, a block's tokens read once for its G rows (2 for one token,
 // 4 for a window), each (row, token) sum in router_logits_row's exact order, so router_logits_kernel<uint16_t>'s bits.
-template <int G> __global__ void __launch_bounds__(kLogitThreads)
+template <int G>
+__global__ void __launch_bounds__(kLogitThreads)
 router_logits_3072_bf16_kernel(const float* __restrict__ x, const uint16_t* __restrict__ gate, int n_expert,
                                int n_tokens, float* __restrict__ logits) {
     constexpr int n_embd = 3072;
@@ -674,7 +659,8 @@ router_logits_3072_bf16_kernel(const float* __restrict__ x, const uint16_t* __re
 
 // Warp-register Top-k router selection for NE in {128, 256} (4 warps = 4 tokens per block, zero barriers): bitwise identical to
 // router_select_kernel, with or without a bias, the softmax gate included.
-template <int NE> __global__ void __launch_bounds__(128)
+template <int NE>
+__global__ void __launch_bounds__(128)
 router_select_warp_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_tokens, int k,
                           float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights) {
     constexpr int EP = NE / 32;
