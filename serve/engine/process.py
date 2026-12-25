@@ -28,8 +28,8 @@ Protocol (one line each):
     A held prompt or an id continuation also carries `clip=1` when its cap can follow a longer spelling in the cache.
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
-    `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
-    <handle> <match>:<held>[:turn] ...`, one entry per slot: the tokens of the prompt the slot's idle conversation continues
+    `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle> [adapter=<name>]` ->
+    `PMATCH <handle> <match>:<held>[:turn] ...`, one entry per slot (a slot of another adapter matches 0): the tokens of the prompt the slot's idle conversation continues
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
     and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several

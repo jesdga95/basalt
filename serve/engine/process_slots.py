@@ -481,10 +481,10 @@ class EngineSlots:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
         return line, gen
 
-    def _meet(self, handle: int, born: int) -> tuple[list[int], set[int]]:
+    def _meet(self, handle: int, born: int, adapter: str = "") -> tuple[list[int], set[int]]:
         """The tokens each slot covers and the slots whose latest turn this prompt keeps. The caller holds the
         control lines. The engine's counts of what each idle slot holds also correct ours."""
-        self._send(f"PMATCH {handle}")
+        self._send(f"PMATCH {handle} adapter={adapter}" if adapter else f"PMATCH {handle}")
         line = self._drain_control("PMATCH", born=born)
         if line is None:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
