@@ -210,16 +210,14 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
 
 def add_dflash2(a, source_record=None) -> None:
     """--drafter with --into: the drafter joins a qwen4exp pack that exists, whose other sections stay where and as they are."""
-    from model_file import ModelFile, append_section
+    from convert_job import attachment_target
+    from model_file import append_section
     pack = Path(a.into)
-    if not pack.is_file():
-        die(f"missing input: {pack}")
+    m, meta = attachment_target(pack)
     d = Path(a.drafter)
     src, cfg_path = d / "model.safetensors", d / "config.json"
     if not src.is_file() or not cfg_path.is_file():
         die(f"{d}: expected model.safetensors and config.json")
-    m = ModelFile(str(pack))
-    meta = json.loads(m.read("meta"))
     kv = meta.get("gguf_kv") or {}
     if kv.get("general.architecture") != "qwen4exp":
         die(f"{pack} is no qwen4exp pack")

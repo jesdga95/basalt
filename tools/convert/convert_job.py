@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import struct
 import sys
@@ -15,7 +16,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
+from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, split_journal  # noqa: E402
 
 
 FINGERPRINT_BYTES = 64 << 20
@@ -24,6 +25,26 @@ MTP_LAYER_SECTIONS = ("mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/expert
 
 def die(msg: str):
     raise SystemExit(f"convert: {msg}")
+
+
+def attachment_target(pack: Path) -> tuple[ModelFile, dict]:
+    """Read the pack metadata before staging a drafter. The writer rechecks it under lock."""
+    journal = Path(split_journal(str(pack)))
+    hint = (f"{pack}: finish the active split or rerun tools/resplit.py with --in-place "
+            "and the original arguments to resume it")
+    if journal.exists():
+        die(hint)
+    if not pack.is_file():
+        die(f"missing input: {pack}")
+    try:
+        model = ModelFile(str(pack))
+        meta = json.loads(model.read("meta"))
+        if not isinstance(meta, dict):
+            die(f"{pack}: invalid pack metadata")
+        return model, meta
+    except (ValueError, KeyError, OSError, struct.error) as e:
+        # A splitter may have started moving sections since the journal check.
+        die(hint if journal.exists() else f"cannot read {pack}: {e}")
 
 
 # ------------------------------------------------------------------ helpers
