@@ -28,9 +28,17 @@ struct LabLaps {
         lab::PromptClock& c = lab::PromptClock::get();
         basalt::log::info("basalt deepseek41", "lab prompt of %d tokens, ms: %s; of it waiting for the routing %.0f, for a stage %.0f, for the drive %.0f (%ld of %ld experts, %.1f GB at %.2f GB/s; read ahead %ld, used %ld)", n, text.c_str(),
                           c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.read > 0 ? c.mb / c.read : 0.0, c.ahead, c.ahead_used);
+        static const char* const path = std::getenv("LAB_LOG");   // the same numbers in a file: the server keeps an engine's lines to itself
+        if (std::FILE* const f = path != nullptr && *path != 0 ? std::fopen(path, "a") : nullptr; f != nullptr) {
+            std::fprintf(f, "%d tokens: %s | routing %.0f, stage %.0f, drive %.0f ms: %ld of %ld experts, %.1f GB; read ahead %ld, used %ld; crossed ahead %ld, used %ld\n", n, text.c_str(), c.ids, c.stage, c.read, c.blobs, c.used, 1e-3 * c.mb, c.ahead, c.ahead_used, c.up, c.up_used);
+            std::fclose(f);
+        }
         c = {};
     }
 };
+
+static std::string lab_closed;   // lab: the parts of the last prompt's end
+void lab_trace_mark(int tokens);   // lab: ops_kernels_routed.cpp
 
 // lab: LAB_PROMPT_TIGHT=MiB: a prompt's workspaces hold its own rows instead of the next power of two, and this much stays free beside
 // them instead of 1.25 GiB. The cards' experts give up that much less, which the reply would read again. -1: as before
@@ -44,7 +52,7 @@ static int lab_step_prompt() {
     static const int n = [] { const char* v = std::getenv("LAB_STEP_PROMPT"); return v != nullptr ? std::atoi(v) : 0; }();
     return n;
 }
-static int lab_own_chunk(int tokens) { return std::clamp((tokens + 63) / 64 * 64, prefillp::kMinChunk, prefillp::kMaxChunk); }
+static int lab_own_chunk(int tokens) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::kMaxChunk); }
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
@@ -92,7 +100,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {};
         }
         {
+            const auto hand = [&] {   // lab: the different experts at hand on each card and in its RAM
+                std::string t, he;
+                for (int c = 0; c < nc_; ++c)
+                    if (const core::ExpertTier* tc = op_[(size_t) c]->expert_tier(he)) {
+                        int hot = 0;
+                        const int64_t n = tc->lab_at_hand(&hot);
+                        t += (t.empty() ? "" : "+") + std::to_string(n) + " (" + std::to_string(hot) + "%)";
+                    }
+                return t;
+            };
             LabLaps laps;
+            laps.text = "at hand " + hand();
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             open_prompt_path(plan_tokens);
             laps.lap("open");
@@ -121,19 +140,21 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 err.clear();
                 short_prompt_ = false;
                 lend_tiers(prefill_lend_bytes(plan_tokens));
-                if (!make_prefill_fit(plan_tokens, err)) {
+                if (!make_prefill_fit(plan_tokens, err, /*lent=*/true)) {
                     err.clear();
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    if (!make_prefill_fit(plan_tokens, err, /*lent=*/true)) return prompt_no_room(err);
                 }
             }
             laps.lap("workspace");
+            laps.text += " at hand " + hand();
             laps.room(m_, nc_);
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             take_soon(false);
             laps.lap("shares");
             laps.room(m_, nc_);
+            lab_trace_mark(r.n_tokens);
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             laps.lap("run");
@@ -149,6 +170,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 close_prompt_path(/*reset_prompt=*/false);
             }
             laps.lap("close");
+            if (!lab_closed.empty()) laps.text += " (" + lab_closed + ")", lab_closed.clear();
+            laps.text += " at hand " + hand();
             laps.room(m_, nc_);
             laps.say(r.n_tokens);
         }
@@ -237,10 +260,10 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
         err.clear();
         short_prompt_ = false;
         lend_tiers(prefill_lend_bytes(total));
-        if (!make_prefill_fit(total, err)) {
+        if (!make_prefill_fit(total, err, /*lent=*/true)) {
             err.clear();
             lend_tiers();
-            if (!make_prefill_fit(total, err)) return prompt_no_room(err);
+            if (!make_prefill_fit(total, err, /*lent=*/true)) return prompt_no_room(err);
         }
     }
     laps.lap("workspace");
@@ -436,10 +459,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         err.clear();
         short_prompt_ = false;
         lend_tiers(prefill_lend_bytes(n_rows));
-        if (!make_prefill_fit(n_rows, err)) {
+        if (!make_prefill_fit(n_rows, err, /*lent=*/true)) {
             err.clear();
             lend_tiers();
-            if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
+            if (!make_prefill_fit(n_rows, err, /*lent=*/true)) return prompt_no_room(err);
         }
     }
     if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
@@ -465,7 +488,7 @@ model::Result Session::kv_back(int64_t positions) {
 // which it gives back before the next prompt allocates them again.
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-bool Session::make_prefill_fit(int tokens, std::string& err) {
+bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
     // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
@@ -500,11 +523,13 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     if (const int own = lab_own_chunk(tokens); lab_tight() >= 0 && tokens <= own && (!fit.chunk || own < fit.chunk || fit.chunk < tokens) &&   // one pass, where it has room: a second one reads most experts again
                                                prefillp::chunk_bytes(d, own, tokens) + margin <= free_b)
         fit.chunk = own, plan_t = tokens;
+    else if (prefillp::small() && !lent && tokens <= own && fit.chunk < tokens)   // the tiers are asked for the rest of the room first: every further pass brings its RAM experts over the bus again
+        fit.chunk = 0, fit.error = "no room for the prompt in one pass";
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    for (int cap = fit.chunk; cap >= prefillp::least_chunk(); cap /= 2) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
@@ -522,7 +547,11 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
             return true;
         }
         prefill_.reset();
+        const cudaError_t left = cudaGetLastError();   // it must not be taken for a fault of the next try's first kernel, which ended the engine
         if (!e.empty()) err = e;
+        basalt::log::warn("basalt deepseek41", "the workspaces of a prompt of %d tokens did not fit in chunks of %d: %s (%s), %lld MiB were free", tokens, cap, e.empty() ? "too little stays free" : e.c_str(),
+                          cudaGetErrorString(left), (long long) (free_b >> 20));
+        if (prefillp::small() && !lent && tokens <= lab_own_chunk(tokens)) break;   // the tiers are asked first, as above
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
@@ -639,10 +668,14 @@ void Session::close_prompt_path(bool reset_prompt) {
         for (int c = 0; c < nc_; ++c) {
             if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
         }
+        if (prefillp::small()) release_short_prompt();   // lab: made for that prompt's size
         return;
     }
+    LabLaps laps;
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    laps.lap("wait");
     prefill_.reset();
+    laps.lap("free");
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
@@ -650,11 +683,14 @@ void Session::close_prompt_path(bool reset_prompt) {
         tc->release_peer_reduce();
         if (!tc->reclaim(e, /*restore=*/core::ExpertTier::lab_refill())) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tc->grow_start();
+        laps.lap(c ? "card 1" : "card 0");
     }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->grow_finish();
     }
+    laps.lap("rest");
+    lab_closed = laps.text;
 }
 
 // A chunk hands the drafter the target features of its last rows: the window a draft after it attends. Each card

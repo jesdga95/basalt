@@ -49,6 +49,11 @@ public:
         static std::atomic<int> n{0};
         return n;
     }
+    /// Who asks for quiet: a lone window (1), or the drafts of one of two windows in flight and the start of the next (2): the other window's layers run meanwhile and must not end it.
+    static void quiet(int who, bool on) {
+        if (on) quiet().fetch_or(who, std::memory_order_relaxed);
+        else quiet().fetch_and(~who, std::memory_order_relaxed);
+    }
     /// LAB_LOW_DEPTH=N: pieces of low reads in flight at once (2): a read that is needed all of a sudden waits behind them
     static int low_depth() {
         static const int n = [] { const char* v = std::getenv("LAB_LOW_DEPTH"); return v != nullptr ? std::max(1, std::atoi(v)) : 2; }();

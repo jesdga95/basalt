@@ -74,7 +74,7 @@ struct WindowRowPtrs {
 /// lab (LAB_PLAN): the window's experts that the card holds as native_expert_grouped takes them, made on the card from the routing's own words: entry
 /// t * k + j computes ids[t * k + j] (-1: left out) where `held` says the card has it, its bytes at addr[expert]. Groups in the order of their first entry.
 struct CardPlan {
-    static constexpr int kMax = 64;   ///< entries
+    static constexpr int kMax = 96;   ///< entries (a window of 16 tokens)
     unsigned long long ptr[kMax];
     int32_t start[kMax + 1], ng, dst[kMax], tok[kMax];
 };
@@ -97,7 +97,7 @@ inline bool comes_late(const float* w, int r, int n_rows, float most) {
 }
 
 /// lab: a window's late rows (LAB_LATE_RAM): x[t][i] += sum_k r.w[t * n_rows + k] * r.p[t * n_rows + k][i] over the entries with a pointer.
-constexpr int kLateRows = 64;
+constexpr int kLateRows = 96;
 struct LateRows {
     const float* p[kLateRows];
     float w[kLateRows];

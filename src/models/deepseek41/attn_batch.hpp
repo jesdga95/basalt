@@ -33,6 +33,8 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// lab: the next calls are for conversation `part` of a chunk that several share: its rows begin at row `r0` of the chunk, its caches are `c`.
     virtual void part(int part, int r0, const AttnCaches& c) = 0;
+    /// lab: the candidate lists of the chunk's rows and their lengths
+    virtual void lists(int32_t*& ids, int32_t*& n) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
 };
@@ -41,7 +43,7 @@ public:
 /// released with the others, and counted with them (attn_batch_fixed_bytes + attn_batch_token_bytes per token).
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
                                            std::string& err);
-uint64_t attn_batch_fixed_bytes(CacheFormat format);
+uint64_t attn_batch_fixed_bytes(CacheFormat format, int sub = 1024);   ///< for sub-chunks of `sub` tokens (prefillp::attn_sub)
 uint64_t attn_batch_token_bytes();
 
 }  // namespace basalt::models::deepseek41

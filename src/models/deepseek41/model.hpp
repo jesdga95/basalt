@@ -184,6 +184,9 @@ public:
     int card_device(int card) const { return card == 0 || second_ < 0 ? device_ : second_; }
     /// The layer card 1's part starts at (0: no split).
     int split_at() const { return cut_; }
+    /// lab: the kv-source layer whose caches the second card keeps a copy of (ctxp::mirrored_source), -1 none; and whether `card` holds caches of `il`, its own or that copy
+    int mirrored() const { return ctxp::mirrored_source(cut_); }
+    bool keeps_cache(int card, int il) const { return ctxp::owns_cache(il, pack_.geo.compress_ratio[(size_t) il]) && (card_of(il) == card || (card == 1 && il == mirrored())); }
     /// The card that runs the output head, the logits and the sampling: the second one with a split.
     int head_card() const { return cut_ > 0 ? 1 : 0; }
     /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger

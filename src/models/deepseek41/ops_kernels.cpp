@@ -50,6 +50,13 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     st_sc_.assign((size_t) nl, nullptr);
     cws_l_.assign((size_t) nl, nullptr);
     for (int il = 0; il < nl; ++il) {
+        if (card_ == 1 && il == m_.mirrored()) {   // lab: the copy of the first card's last caches (mirror_rows)
+            const int ratio = g_.compress_ratio[(size_t) il];
+            const int64_t cap = (int64_t) ctx_ / ratio + 1;
+            comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err));
+            comp_ik_[il] = comp_kv_[il] ? static_cast<uint8_t*>(pk_[il].add(idx_b_, cap, err)) : nullptr;
+            if (!comp_ik_[il]) return false;
+        }
         if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
         // the ring and the compressor's state live with the conversation (fixed regions of the pool)
         ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
@@ -490,7 +497,7 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     const uint64_t lat_b = ctxp::latent_row_bytes(cache_format()), idx_b = ctxp::index_row_bytes(cache_format());
     std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (keeps_cache(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
     const int64_t ctx = context();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
@@ -507,6 +514,50 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     // the expert tier, opened after the floor, keeps its least placement beside the staging the session makes first
     s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card), tier_reserve(card));
     return s;
+}
+
+// lab: LAB_CUT behind the last kv source. A window's or a chunk's rows of its caches leave the first card (`out`) into pinned memory and enter the second one's copy of them, in the streams' order.
+bool KernelOps::mirror_rows(bool out, int64_t pos, int n, uint8_t*& host, void* stream, std::string& err) {
+    const int s = m_.mirrored();
+    if (s < 0 || n < 1) return true;
+    const uint64_t ratio = (uint64_t) g_.compress_ratio[(size_t) s], r0 = (uint64_t) pos / ratio, rows = (uint64_t) (pos + n - 1) / ratio - r0 + 1;
+    const auto st = (cudaStream_t) stream;
+    for (int q = 0; q < 2; ++q) {
+        const uint64_t b = q ? idx_b_ : lat_b_;
+        uint8_t* const dev = (q ? comp_ik_ : comp_kv_)[(size_t) s] + r0 * b;
+        if (cudaMemcpyAsync(out ? host : dev, out ? dev : host, rows * b, out ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            err = "deepseek41: the last cache's rows did not cross the cut";
+            return false;
+        }
+        host += rows * b;
+    }
+    return true;
+}
+
+// The candidate lists that the first card's last index source left for `rows` rows, which end at position `end`: `ids` [rows][kMaxCandBlocks] and their lengths. No list is longer than the blocks there are.
+bool mirror_lists(bool out, int32_t* ids, int32_t* n, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) {
+    const size_t wide = (size_t) std::min<int64_t>(kMaxCandBlocks, end / IndexerArgs{}.block_size + 2) * 4, pitch = (size_t) kMaxCandBlocks * 4;
+    const auto st = (cudaStream_t) stream;
+    const cudaMemcpyKind kind = out ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+    if (cudaMemcpyAsync(out ? (void*) host : n, out ? (const void*) n : host, (size_t) rows * 4, kind, st) != cudaSuccess ||
+        cudaMemcpy2DAsync(out ? (void*) (host + (size_t) rows * 4) : ids, out ? wide : pitch, out ? (const void*) ids : host + (size_t) rows * 4, out ? pitch : wide, wide, (size_t) rows, kind, st) != cudaSuccess) {
+        err = "deepseek41: the candidate lists did not cross the cut";
+        return false;
+    }
+    host += (size_t) rows * (4 + wide);
+    return true;
+}
+
+bool KernelOps::mirror_window_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) {
+    return m_.mirrored() < 0 || mirror_lists(out, sc_->cand, sc_->cand_n, rows, end, host, stream, err);
+}
+
+bool KernelOps::mirror_chunk_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) {
+    int32_t *ids = nullptr, *n = nullptr;
+    if (m_.mirrored() < 0) return true;
+    if (!batch_open(err)) return false;
+    batch_->lists(ids, n);
+    return mirror_lists(out, ids, n, rows, end, host, stream, err);
 }
 
 void KernelOps::trim_to(int64_t keep) {

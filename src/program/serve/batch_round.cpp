@@ -480,7 +480,7 @@ bool Runtime::batch_round() {
         const Clock::time_point now = Clock::now();
         std::vector<int> rd;
         int writing = 0;
-        double longest = 0.0;
+        double longest = 0.0, youngest = 1e9;
         for (int b = 0; b < (int) bs.size(); ++b) {
             BSlot& sl = bs[(size_t) b];
             if (!sl.active) continue;
@@ -490,7 +490,14 @@ bool Runtime::batch_round() {
             }
             if (sl.waits_from == Clock::time_point{}) sl.waits_from = now;
             longest = std::max(longest, std::chrono::duration<double, std::milli>(now - sl.waits_from).count());
+            youngest = std::min(youngest, std::chrono::duration<double, std::milli>(now - sl.waits_from).count());
             rd.push_back(b);
+        }
+        // chats that start together arrive some milliseconds apart: a pass takes seconds, so it begins only when nobody new has come for LAB_GROUP_GATHER ms
+        static const double gather_ms = [] { const char* v = std::getenv("LAB_GROUP_GATHER"); return v != nullptr ? std::atof(v) : 8.0; }();
+        if (!rd.empty() && writing == 0 && rd.size() < bs.size() && youngest < gather_ms && longest < 6 * gather_ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return true;
         }
         if (!rd.empty() && (writing == 0 || longest >= wait_ms)) {
             if (split_pipe_ && split_pipe_->has_inflight() && !drain_split_pipeline()) return false;

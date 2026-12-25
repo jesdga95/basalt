@@ -38,6 +38,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 // prefetch, and run the drafter in batched GPU passes. Each session's draft_end returns the drafts stored in held_.
 model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (count <= 0) return {};
+    if (split_ && batch_stage0_capable()) core::LabQueueReads::quiet(2, true);   // lab: the next window's rows of the word table come right behind the drafts (batch_layers_range ends it)
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
     std::vector<Session*> ss((size_t) count);
     DsparkDrafter* d0 = nullptr;

@@ -17,6 +17,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/cpu/many_rows.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -131,6 +132,10 @@ private:
 
     struct Share {
         CpuRows cpu;
+        std::vector<kernels::cpu::ManyRows::Expert> many;   // lab: LAB_CPU_MANY: whole experts, all their rows at once
+        std::vector<float> many_w;                          // their weights, [T][k], where the rows come back summed by token
+        size_t many_rows = 0;                               // the rows that come back
+        bool many_sum = false, many_ok = true;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -182,7 +187,7 @@ private:
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
-    bool finish_share(Share& s, void* stream, std::string& err);
+    bool finish_share(Share& s, void* stream, std::string& err, void* rows_over = nullptr);
     void plan_peer();
     bool start_ahead();
     void release_done(bool wait_oldest);
@@ -230,8 +235,30 @@ private:
         const void **w_gu = nullptr, **w_dn = nullptr;
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
+        cudaEvent_t back = nullptr;   // lab: what goes from it to RAM has left it
     };
     Stage stage_[2];
+    kernels::cpu::ManyRows many_;     // lab: LAB_CPU_MANY
+    // lab: LAB_EARLY_UP=N: while the next layer's attention and router run, up to N experts that RAM holds and that this layer's rows would weigh the heaviest there cross into the two stages
+    struct Up {
+        int expert, stage, slot;
+        const uint8_t* src;
+    };
+    std::vector<Up> up_;
+    int up_layer_ = -1;
+    bool early_up(int il, std::string& err);
+    const Up* crossed(int il, int e) const {
+        if (up_layer_ != il) return nullptr;
+        for (const Up& u : up_)
+            if (u.expert == e && tier_->locate(il - tier_lo_, e).pinned == u.src) return &u;
+        return nullptr;
+    }
+    bool votes_there() const;
+    std::vector<float> many_hw_;      // the layer's weights on the host, when the part that leaves out light experts has read them
+    cudaStream_t back_ = nullptr;     // lab: LAB_COLDEST: the copies from the card to RAM: the bus carries both directions at once
+    cudaEvent_t sum_done_ = nullptr;   // lab: LAB_EARLY_UP: the layer's sum has read the map and the rows
+    double link_rate() const;          // bytes a second over the card's bus, asked for once: it opens the driver's library
+    cudaEvent_t out_ev_ = nullptr, in_ev_ = nullptr;   // lab: experts that change places: their slots are read, and written before
     prefillp::EarlyExperts early_;
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
@@ -275,6 +302,7 @@ private:
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
+    int stage_n_ = prefillp::kStageExperts;   // experts a launch stages (prefillp::stage_experts)
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;

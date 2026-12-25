@@ -1,7 +1,7 @@
 // src/models/deepseek41/attn_batch.cpp - attention of a chunk of prompt tokens for one layer.
 //
-// The dense projections (wkv, wq_a, wq_b, wo_a, wo_b) run over sub-chunks of kSub tokens as MMQ GEMMs. Between them
-// the window, compressor and indexer run over the whole sub-chunk and the sparse attention in groups of kMqaT tokens,
+// The dense projections (wkv, wq_a, wq_b, wo_a, wo_b) run over sub-chunks of up to kSub tokens as MMQ GEMMs. Between them
+// the window, compressor and indexer run over the whole sub-chunk and the sparse attention in one launch,
 // with the positions, window bounds and top-k ids of the whole chunk held on the device. The window rows of a
 // sub-chunk are staged in a larger ring than the decode ring, which still receives the rows decode will read.
 #include "models/deepseek41/attn_batch.hpp"
@@ -15,6 +15,7 @@
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,18 +33,17 @@ int kv_source(int il) {
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
-constexpr int kSub = 1024;   // tokens per dense sub-chunk
-constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
-constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
-constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
+constexpr int kSub = 1024;   // tokens per dense sub-chunk, at most (prefillp::attn_sub); a sub-chunk is a single fused sparse-attention launch (zero workspace)
+constexpr int stage_slots(int sub) { return sub + kWindow; }   // staged window ring: a sub-chunk plus the rows before it
+constexpr size_t index_budget(int sub) { return ((size_t) 160 * (size_t) sub / 1024 + (sub < kSub ? 8 : 0)) << 20; }   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
     size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
 };
-Sizes sizes(CacheFormat f) {
+Sizes sizes(CacheFormat f, int sub) {
     namespace mmq = basalt::prefill::mmq;
-    const size_t S = kSub;
+    const size_t S = (size_t) sub;
     Sizes z;
     z.xq = std::max({mmq::q8_bytes((int64_t) S, kAttnEmbd), mmq::q8_bytes((int64_t) S, kAttnQRank),
                      mmq::q8_bytes((int64_t) S * kAttnGroups, kAttnGroupIn),
@@ -53,10 +53,10 @@ Sizes sizes(CacheFormat f) {
     z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
     z.oa = S * kAttnGroups * kAttnOutRank * 4;
     z.ident = S * 4;
-    z.stage = (size_t) kStageSlots * win_row_bytes(f);
+    z.stage = (size_t) stage_slots(sub) * win_row_bytes(f);
     z.mws = 256;
-    z.cws = compress_batch_workspace_bytes(kSub);
-    z.iws = kIndexBudget;
+    z.cws = compress_batch_workspace_bytes(sub);
+    z.iws = index_budget(sub);
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
     return z;
 }
@@ -65,7 +65,7 @@ constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
-    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos) : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {}
+    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos) : m_(m), g_(m.geo()), c_(c), cap_(cap), sub_(prefillp::attn_sub(cap)), max_pos_(max_pos) {}
     ~Impl() override {
         core::OnDevice g(m_.device());
         if (pos_copied_) {
@@ -96,8 +96,8 @@ public:
                 !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
                 !fits("attn_output_b.weight", kAttnEmbd)) return false;
         }
-        const size_t C = (size_t) cap_, S = kSub;
-        const Sizes z = sizes(c_.format);
+        const size_t C = (size_t) cap_, S = (size_t) sub_;
+        const Sizes z = sizes(c_.format, sub_);
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
                   alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
@@ -133,8 +133,8 @@ public:
             return false;
         }
         place(il == 0, pos0, T, st);
-        for (int s0 = 0; s0 < T; s0 += kSub) {
-            const int S = std::min(kSub, T - s0);
+        for (int s0 = 0; s0 < T; s0 += sub_) {
+            const int S = std::min(sub_, T - s0);
             const float* xs = x + (size_t) s0 * kAttnEmbd;
             if (!select_fixed(S, stream)) {
                 err = "out of memory for the batched attention's index arrays";
@@ -153,11 +153,12 @@ public:
             return false;
         }
         place(false, pos0, T, (cudaStream_t) stream);
-        for (int s0 = 0; s0 < T; s0 += kSub)
-            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
+        for (int s0 = 0; s0 < T; s0 += sub_)
+            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(sub_, T - s0), stream, err)) return false;
         return true;
     }
 
+    void lists(int32_t*& ids, int32_t*& n) override { ids = cand_, n = cand_n_; }
     void part(int part, int r0, const AttnCaches& c) override {
         if ((size_t) part >= parts_.size()) parts_.resize((size_t) part + 1);
         part_ = (size_t) part;
@@ -213,8 +214,8 @@ private:
 
     // Points wo_ids_ / bounds_ at the arrays for S tokens, uploading them the first time S is seen.
     bool select_fixed(int S, void* stream) {
-        Fixed& f = S != kSub && part_ > 0 ? parts_[part_].tail : fixed_[S == kSub ? 0 : 1];
-        const size_t bytes = (size_t) (kAttnGroups * kSub + 16) * 4;
+        Fixed& f = S != sub_ && part_ > 0 ? parts_[part_].tail : fixed_[S == sub_ ? 0 : 1];
+        const size_t bytes = (size_t) (kAttnGroups * sub_ + 16) * 4;
         if (f.dev == nullptr && !alloc(&f.dev, bytes)) return false;
         if (f.host == nullptr && cudaMallocHost((void**) &f.host, bytes) != cudaSuccess) return false;
         if (f.S != S) {
@@ -349,8 +350,8 @@ private:
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
         const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
-        window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
-        kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
+        window_stage_copy(ring, (uint8_t*) stage_, stage_slots(sub_), lo, (int) (p0 - lo), c_.format, stream);
+        kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, stage_slots(sub_), ring,
                         std::max(0, S - kWindowSlots), c_.format, stream);
 
         int sel = 0;
@@ -367,7 +368,7 @@ private:
                 }
                 // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside the workspace
                 const size_t rows = (size_t) ((p0 + S) / ratio) + 1;
-                const int index_tokens = (int) std::max<size_t>(16, std::min<size_t>(kSub, (kIndexBudget - 4096) /
+                const int index_tokens = (int) std::max<size_t>(sub_ < kSub ? 1 : 16, std::min<size_t>((size_t) sub_, (index_budget(sub_) - 4096) /
                     ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * 9)));
                 for (int g0 = 0; g0 < S; g0 += index_tokens) {
                     const int n = std::min(index_tokens, S - g0);
@@ -393,13 +394,13 @@ private:
         }
         (void) pos_last;
 
-        for (int l0 = 0; l0 < S; l0 += kMqaT) {
+        for (int l0 = 0; l0 < S; l0 += sub_) {
             MqaArgs a;
-            a.n_tokens = std::min(kMqaT, S - l0);
+            a.n_tokens = std::min(sub_, S - l0);
             a.q = q_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
             a.win = stage_;
             a.win_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
-            a.win_cap = kStageSlots;
+            a.win_cap = stage_slots(sub_);
             a.win_start = d_start + l0;
             a.win_n = d_n + l0;
             if (ratio) {
@@ -431,7 +432,7 @@ private:
     const DsModel& m_;
     const Geometry& g_;
     AttnCaches c_;
-    int cap_, max_pos_;
+    int cap_, sub_, max_pos_;
     std::vector<Part> parts_ = std::vector<Part>(1);
     size_t part_ = 0;
     int r0_ = 0;
@@ -450,8 +451,8 @@ private:
 
 }  // namespace
 
-uint64_t attn_batch_fixed_bytes(CacheFormat format) {
-    const Sizes z = sizes(format);
+uint64_t attn_batch_fixed_bytes(CacheFormat format, int sub) {
+    const Sizes z = sizes(format, sub);
     return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
 }
 

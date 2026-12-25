@@ -387,7 +387,10 @@ public:
     /// lab: LAB_PROMPT_HEAT=H: a prompt's own choices of experts count (half forgotten after H of its tokens), and the RAM tier takes
     /// the experts that have the most of it while the prompt reads them from the file anyway, so that the reply finds them. 0: off.
     static double prompt_heat();
-    void heat_add(int layer, const int32_t* ids, int n_tokens, int k);
+    int64_t lab_at_hand(int* hottest = nullptr) const;   ///< lab: how many different experts the card and RAM hold; `hottest`: how many % of them the prompts' heat would choose
+    void heat_add(int layer, const int32_t* ids, int n_tokens, int k, const uint8_t* marks = nullptr);   ///< `marks` [token]: a chat's mark
+    static bool heat_all();
+    void heat_age(int layer);
     float heat_of(int layer, int e) const { return heat_.empty() ? 0.0f : heat_[(size_t) layer * n_expert_ + e]; }
     /// The exchange that is worth it: `in` are file experts, `out` as many RAM experts with less heat that make room (one a card
     /// holds as well first), the hottest and the coldest first.
@@ -397,6 +400,15 @@ public:
     /// The same for the card's slots: `in` are experts that are not on the card, in RAM or not; heat_take_card gives the slot's device address.
     void heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
     uint8_t* heat_take_card(int layer, int in, int out);
+    /// lab (LAB_COLDEST): the expert that leaves memory for a new one: the coldest of card and RAM together, among those `free` allows. One that both hold leaves RAM first (twice).
+    struct Coldest {
+        int expert = -1;
+        bool on_card = false, twice = false;
+        float heat = 0.0f;
+    };
+    Coldest heat_coldest(int layer, const std::vector<uint8_t>& free, bool card_only) const;
+    /// lab: `in` (in RAM) and `out` (on the card) change places: out's bytes go from `slot` to `place`, then in's into `slot`. False: not possible.
+    bool heat_swap(int layer, int in, int out, uint8_t*& slot, uint8_t*& place);
     /// The held experts' recency follows the heat, so the coldest leave first when the reply starts.
     void heat_stamp(int layer);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
@@ -798,6 +810,10 @@ private:
         int32_t slot = -1;
     };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    bool bulk_late_ = false;                ///< lab: LAB_BULK_LATE: the refill behind a prompt is on its way while the reply runs
+    cudaEvent_t bulk_ev_ = nullptr;         ///< lab: behind its last copy
+    std::vector<uint8_t> bulk_src_;         ///< lab: [layer * n_expert + e] its RAM place is the source of such a copy
+    void poll_bulk();
     struct D2dPending {
         int layer = 0;
         int expert = 0;
@@ -923,6 +939,8 @@ private:
     std::vector<uint64_t> sq_at_;
     static float old(int half, uint64_t tokens);   ///< what a count is worth after `tokens`: half: 0, 1, 2 for a half-life of 32, 128, 512
     float worth(size_t id) const;
+    float least_gain_ = 0.0f;   ///< lab: take_place gives up nothing worth this or more (0: whatever is worth the least)
+    int64_t not_worth_ = 0;
     bool earns_card(int layer, int e) const;
 
 public:
@@ -953,6 +971,7 @@ private:
     void guests_close();
     /// The place that holds the expert, landed (with `keep` it stays until the token is through its layer); null: none.
     const uint8_t* guest_at(int layer, int expert, bool keep);
+    std::vector<uint64_t> heat_at_;         ///< lab: [layer] the token its heat stands at (LAB_HEAT_ALL)
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
     int64_t heated_ = 0, heated_card_ = 0;
     void later_land(bool wait);

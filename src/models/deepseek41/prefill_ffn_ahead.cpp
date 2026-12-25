@@ -1,7 +1,9 @@
 // src/models/deepseek41/prefill_ffn_ahead.cpp - PrefillFfnImpl peer share, expert read-ahead and the prefetch loop.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace basalt::models::deepseek41 {
@@ -218,7 +220,69 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
     const bool skip_cpu = split_share_ != nullptr && T >= 512;
     std::vector<int32_t> tok_row((size_t) T, -1);
-    for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
+    // lab: LAB_CPU_SHARE=MS: a RAM expert of c rows costs the processor 0.2 ms (its bytes out of RAM) and MS ms a row, the card's bus its bytes: the processor takes the smallest jobs until both are done at the same time.
+    // (As it was: never more rows than experts left on the bus, 15 experts a layer at most. A PCIe 4.0 x4 link needs 1.1 ms for each expert, and with fewer reads from the drive it was what short prompts waited for.)
+    static const double cpu_row_ms = [] { const char* v = std::getenv("LAB_CPU_SHARE"); return v != nullptr ? std::atof(v) : 0.0; }();
+    if (cpu_row_ms > 0.0 && !skip_cpu) {
+        const double link = link_rate();
+        const double blob_ms = 1e3 * (double) m_.pack().experts[(size_t) il].blob_bytes / link;
+        double bus = 0.0, busy = 0.0;
+        std::vector<std::pair<int, int>> jobs;   // rows, expert
+        for (int e : used) {
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
+            if (src.dev || src.peer || crossed(il, e) != nullptr) continue;   // (what has crossed already costs the bus nothing)
+            bus += blob_ms;
+            if (src.pinned) jobs.push_back({(int) by[(size_t) e].size(), e});
+        }
+        std::sort(jobs.begin(), jobs.end());
+        // lab: LAB_CPU_MANY=MS: whole experts through a kernel for many rows (ManyRows), MS ms a row (0.009 measured) beside the 0.2 ms its bytes take out of RAM. Before that the chunk's inputs come over,
+        // behind it the rows go back: a row a pair, or summed by token where that is less
+        static const double many_ms = [] { const char* v = std::getenv("LAB_CPU_MANY"); return v != nullptr ? std::atof(v) : 0.0; }();
+        const kernels::cpu::NativeFmt& fmt = tier_->fmt(tl);
+        if (many_ms > 0.0 && T <= 3072 && !active_share(tl) && kernels::cpu::ManyRows::fits(fmt)) {
+            const double row_ms = 1e3 * (double) n * 4.0 / link;
+            busy = (double) T * row_ms + 0.1;
+            int rows = 0;
+            for (const auto& [c, e] : jobs) {
+                const double cost = 0.2 + many_ms * c, home = (double) std::min(T, rows + c) * row_ms;
+                if (busy + cost + home > bus - blob_ms) break;
+                s.many.push_back({tier_->locate(tl, e).pinned, by[(size_t) e]});
+                stays[(size_t) e] = 1;
+                rows += c, busy += cost, bus -= blob_ms;
+            }
+            float* const room = s.many.empty() ? nullptr : host.many((size_t) T, n);
+            if (!room) {
+                for (const auto& x1 : s.many)
+                    for (int e : used)
+                        if (tier_->locate(tl, e).pinned == x1.blob) stays[(size_t) e] = 0;
+                s.many.clear();
+            } else {
+                s.many_sum = rows >= T;
+                s.many_rows = (size_t) (s.many_sum ? T : rows);
+                if (s.many_sum) {
+                    s.many_w = many_hw_;
+                    if (s.many_w.size() != (size_t) T * K) {
+                        s.many_w.resize((size_t) T * K);
+                        if (cudaMemcpy(s.many_w.data(), w, s.many_w.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            err = "deepseek41: the experts' weights did not reach the host";
+                            return false;
+                        }
+                    }
+                }
+            }
+            jobs.clear();
+        }
+        for (const auto& [c, e] : jobs) {
+            const double cost = 0.2 + cpu_row_ms * c;
+            if (busy + cost > bus - blob_ms || (int) cpu.pair.size() + c > host.share_rows) break;
+            const std::vector<int32_t>& pairs = by[(size_t) e];
+            for (int i = 0; i < c; i += kCpuRows)   // a job of the pool holds that many rows
+                cpu.add(g_, host, tier_->locate(tl, e).pinned, std::vector<int32_t>(pairs.begin() + i, pairs.begin() + std::min(c, i + kCpuRows)), tok_row);
+            stays[(size_t) e] = 1;
+            busy += cost, bus -= blob_ms;
+        }
+    }
+    for (int c = 1; cpu_row_ms <= 0.0 && !skip_cpu && c <= kCpuRows; ++c) {
         for (int e : used) {
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
@@ -256,7 +320,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         peer.insert(peer.end(), ram.begin(), ram.begin() + take);
         for (int e : peer) stays[(size_t) e] = 1;
     }
-    if (cpu.pair.empty() && peer.empty()) return true;
+    if (cpu.pair.empty() && peer.empty() && s.many.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
@@ -268,6 +332,19 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.peer_stream = stream;
     }
     s.cpu_at = at;
+    if (!s.many.empty()) {
+        int64_t i = at;
+        for (const auto& x1 : s.many)
+            for (int32_t p : x1.pairs) map_h[(size_t) p] = s.many_sum ? -1 : (int32_t) i++;
+        s.cpu_thread = std::thread([this, tl, T, K, n, x, &s, &host] {
+            core::OnDevice here(device_);
+            float* const room = host.many((size_t) T, n);
+            // the ids came after these rows on the layers' stream: they are whole
+            s.many_ok = cudaMemcpyAsync(room, x, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess && cudaStreamSynchronize(ids_st_) == cudaSuccess;
+            if (s.many_ok) many_.run(tier_->fmt(tl), s.many, K, room, T, s.many_w.data(), s.many_sum, room, *tier_->pool());
+        });
+        return true;
+    }
     for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
     if (cpu.pair.empty()) return true;
     if (!host.read_cpu_inputs(x, n, cpu.act_tokens, ids_st_)) {
@@ -281,16 +358,33 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
 }
 
 // The rows of the CPU and the second card join the others'.
-bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
+double PrefillFfnImpl::link_rate() const {
+    static double links[8] = {};
+    double& link = links[device_ & 7];
+    if (link == 0.0) link = std::max(1e9, 0.85 * (double) core::device_rates(device_).link_bytes);   // what a copy of an expert reaches: 27 of 31.5, 6.4 of 7.9 GB/s
+    return link;
+}
+
+bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err, void* rows_over) {
+    if (rows_over == nullptr) rows_over = stream;   // the stream that carries the processor's rows
     s.join();
     if (s.peer) {
         s.peer = false;
         if (!active_share(s.layer)->join(stream, err)) return false;
     }
+    if (!s.many.empty()) {
+        float* const to = rows_ + (size_t) s.cpu_at * (size_t) g_.n_embd;
+        if (!s.many_ok || cudaMemcpyAsync(to, m_.prompt_host().many(s.many_rows, (size_t) g_.n_embd), s.many_rows * (size_t) g_.n_embd * sizeof(float), cudaMemcpyHostToDevice, (cudaStream_t) rows_over) != cudaSuccess) {
+            err = "deepseek41: the processor's rows of a prompt did not cross";
+            return false;
+        }
+        if (s.many_sum) s.peer_acc = to;
+        return true;
+    }
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
     if (cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, m_.prompt_host().hrows, rows * n * sizeof(float),
-                        cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
+                        cudaMemcpyHostToDevice, (cudaStream_t) rows_over) != cudaSuccess) {
         err = "deepseek41: copying CPU expert outputs to the GPU failed";
         return false;
     }

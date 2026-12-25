@@ -139,6 +139,7 @@ bool Session::init(std::string& err) {
         for (int k = 0; ok && k < 2; ++k) {
             if (!wr.hand_x[k]) ok = on_dev ? wr.buf(wr.hand_x[k], xn) : wr.host(wr.hand_x[k], xn);
             if (ok && !wr.hand_coef[k]) ok = on_dev ? wr.buf(wr.hand_coef[k], cn) : wr.host(wr.hand_coef[k], cn);
+            if (ok && m_.mirrored() >= 0 && !wr.hand_m[k]) ok = wr.host(wr.hand_m[k], (size_t) m_.batch_rows() * LayerOps::kMirrorRow);
         }
         if (!ok) {
             err = "out of memory for the split hand-off";
@@ -332,7 +333,20 @@ void Session::set_card(int to) {
 // Card-0 half of a split hand-off (called with card 0 current): copies x_ and coef_f_ into the next hand-off slot and
 // drains card 0's stream. x_ and coef_f_ are every session's, and in the 2-stage pipeline the next window's stage 0
 // writes them while this window's stage 1 is still to read its rows: it reads the slot, never the live rows.
-bool Session::hand_off_out(int R) {
+bool Session::mirror(bool out, int R, const std::vector<Crossing>& of, void* stream) {
+    if (m_.mirrored() < 0) return true;
+    const size_t card = out ? 0 : (size_t) head_;
+    uint8_t* at = hand_m_;
+    int64_t end = 0;
+    std::string err;
+    for (const Crossing& c : of) {
+        if (!c.s->op_[card]->mirror_rows(out, c.pos, c.n, at, stream, err)) return fail(err);
+        end = std::max(end, c.pos + c.n);
+    }
+    return op_[card]->mirror_window_lists(out, R, end, at, stream, err) || fail(err);
+}
+
+bool Session::hand_off_out(int R, const std::vector<Crossing>& of) {
     const size_t n = (size_t) g_.n_embd;
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (xcut_ - 1) & 1;
@@ -341,7 +355,9 @@ bool Session::hand_off_out(int R) {
     const cudaMemcpyKind kind = on_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
     hand_x_ = wr.hand_x[wr.hand_next];
     hand_coef_ = wr.hand_coef[wr.hand_next];
+    hand_m_ = wr.hand_m[wr.hand_next];
     wr.hand_next ^= 1;
+    if (!mirror(true, R, of, stream_)) return false;
     if (cudaMemcpyAsync(hand_x_, x_, xb, kind, stream_) != cudaSuccess ||
         cudaMemcpyAsync(hand_coef_, coef_f_[pf], czb, kind, stream_) != cudaSuccess)
         return fail("the rows' copy to the hand-off slot failed");
@@ -351,7 +367,8 @@ bool Session::hand_off_out(int R) {
 
 // Card-1 half of a split hand-off (called with card 1 / head_ current): pulls card 0's finished rows over the
 // peer link or from pinned host staging onto card 1's own stream without touching card 0's stream.
-bool Session::hand_off_in(int R) {
+bool Session::hand_off_in(int R, const std::vector<Crossing>& of) {
+    if (!mirror(false, R, of, stream_)) return false;
     const size_t n = (size_t) g_.n_embd;
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (xcut_ - 1) & 1;
@@ -373,9 +390,13 @@ bool Session::hand_off_in(int R) {
     return true;
 }
 
-bool Session::hand_off_rows(int R) {
-    if (!hand_off_out(R)) return false;
+bool Session::hand_off_rows(int R, const std::vector<Crossing>& of) {
+    if (!hand_off_out(R, of)) return false;
     CardState& o = cs_[(size_t) head_];
+    if (m_.mirrored() >= 0) {
+        core::OnDevice there(o.dev);
+        if (!mirror(false, R, of, o.stream)) return false;
+    }
     const size_t n = (size_t) g_.n_embd;
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (xcut_ - 1) & 1;

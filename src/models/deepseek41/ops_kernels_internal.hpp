@@ -268,6 +268,9 @@ public:
 
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
+    bool mirror_rows(bool out, int64_t pos, int n, uint8_t*& host, void* stream, std::string& err) override;
+    bool mirror_window_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) override;
+    bool mirror_chunk_lists(bool out, int rows, int64_t end, uint8_t*& host, void* stream, std::string& err) override;
     uint64_t kv_backing() const override;
     uint64_t kv_pool_held() const override;
     uint64_t kv_growth(int64_t positions) const override;

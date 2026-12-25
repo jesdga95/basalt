@@ -13,8 +13,17 @@ namespace basalt::models::deepseek41 {
 
 // lab: LAB_TRACE names a file; every layer of every decode window appends {layer, rows, k, width or 0} int32, the ids int32 and, with LAB_TRACE_X set,
 // the experts' input rows as fp16 (with LAB_TRACE_L the router's logits of all experts instead)
-static void lab_trace(int il, int rows, int k, int width, const int32_t* ids, const float* x, int n_expert = 0, const float* logits = nullptr) {
+static std::FILE* lab_trace_file() {
     static std::FILE* f = [] { const char* p = std::getenv("LAB_TRACE"); std::FILE* o = p != nullptr ? std::fopen(p, "wb") : nullptr; if (o != nullptr) std::setvbuf(o, nullptr, _IOFBF, 1 << 24); return o; }();
+    return f;
+}
+// a prompt of `tokens` tokens stands between the windows here: {-1, tokens, 0, 0}
+void lab_trace_mark(int tokens) {
+    const int32_t head[4] = {-1, tokens, 0, 0};
+    if (std::FILE* const f = lab_trace_file(); f != nullptr) std::fwrite(head, sizeof head, 1, f), std::fflush(f);
+}
+static void lab_trace(int il, int rows, int k, int width, const int32_t* ids, const float* x, int n_expert = 0, const float* logits = nullptr) {
+    std::FILE* const f = lab_trace_file();
     static const bool with_l = std::getenv("LAB_TRACE_L") != nullptr, with_x = std::getenv("LAB_TRACE_X") != nullptr || with_l;
     if (f == nullptr) return;
     if (with_l) width = logits != nullptr ? n_expert : 0, x = logits;
@@ -805,7 +814,8 @@ void KernelOps::learn_wants(int tl, int T, const int32_t* ids, int k) {
 // LAB_QUIET=N: the last layers it goes for (what is out has to land by then: one, and one more for every 3 pieces in flight).
 void KernelOps::lab_quiet(int il) const {
     static const int last = [] { const char* v = std::getenv("LAB_QUIET"); return v != nullptr ? std::atoi(v) : 1 + core::LabQueueReads::low_depth() / 3; }();
-    core::LabQueueReads::quiet().store(il == 0 || il >= g_.n_layers - last, std::memory_order_relaxed);
+    core::LabQueueReads::quiet(1, !two_windows_ && (il == 0 || il >= g_.n_layers - last));
+    if (!two_windows_ && il > 0) core::LabQueueReads::quiet(2, false);   // nothing stays behind of two windows in flight
 }
 
 void KernelOps::take_choices(int T) {
@@ -967,13 +977,22 @@ bool KernelOps::launch_share(int il, const kernels::NativeExpertLayout& L, const
             err = "deepseek41: cannot capture a layer's experts";
             return false;
         }
-        copy_words(d_plan_host_, ex_plan_, (int) (sizeof(ExpertPlan) / 4), stream);
-        ExpertPlan* dp = (ExpertPlan*) ex_plan_;
-        kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, m, m, act,
-                                               ex_scr_, ex_rows_, stream);
+        const auto body = [&] {
+            copy_words(d_plan_host_, ex_plan_, (int) (sizeof(ExpertPlan) / 4), stream);
+            ExpertPlan* dp = (ExpertPlan*) ex_plan_;
+            kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, m, m, act,
+                                                   ex_scr_, ex_rows_, stream);
+        };
+        body();
         const cudaError_t ce = cudaStreamEndCapture(st, &g);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
         if (g) cudaGraphDestroy(g);
+        if (ci == cudaErrorMemoryAllocation) {   // lab: a full card has no room for one more graph: the same kernels one by one
+            (void) cudaGetLastError();
+            exec = nullptr;
+            body();
+            return true;
+        }
         if (ci != cudaSuccess) {
             err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
             return false;

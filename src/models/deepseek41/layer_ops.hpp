@@ -101,6 +101,12 @@ public:
         (void) positions; (void) err;
         return true;
     }
+    /// lab: LAB_CUT behind the last kv source (DsModel::mirrored): its caches' rows of `n` positions from `pos`, and the candidate lists of a window's or a chunk's `rows` rows before position `end`, from the first card into
+    /// `host` (`out`) or from there into the second card's copy. `host` moves on by what was used, at most kMirrorRow bytes a row.
+    static constexpr size_t kMirrorRow = 10240;
+    virtual bool mirror_rows(bool, int64_t, int, uint8_t*&, void*, std::string&) { return true; }
+    virtual bool mirror_window_lists(bool, int, int64_t, uint8_t*&, void*, std::string&) { return true; }
+    virtual bool mirror_chunk_lists(bool, int, int64_t, uint8_t*&, void*, std::string&) { return true; }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it

@@ -45,7 +45,8 @@ void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, voi
     bool grouped = true;
     const int step = w.wo_a_type == 46 ? n_tokens : kAttnMaxTokens;
     const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
-    for (int t0 = 0; grouped && t0 < n_tokens; t0 += step)
+    const bool streamed = kernels::native_mmvq_streamed(w.wo_a_type, w.wo_a, attn_q8, oa_scratch, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream);   // lab: LAB_KW, all tokens at once
+    for (int t0 = streamed ? n_tokens : 0; grouped && t0 < n_tokens; t0 += step)
         grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) attn_q8 + (size_t) t0 * tile_q8,
                                oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(step, n_tokens - t0), stream);
     if (!grouped) {

@@ -10,7 +10,7 @@
 namespace iq1w {
 
 constexpr int kTok = 6, kCalls = 160;   // tokens a block stages, calls of 32 values a gate row
-constexpr int kTokWide = 10;            // ... with more shared memory than a kernel gets unasked (a window that chats share)
+constexpr int kTokWide = 12;            // ... with more shared memory than a kernel gets unasked (a window that chats share)
 constexpr int kWarps = 24;              // warps of the one block a SM
 
 template<int TOK>

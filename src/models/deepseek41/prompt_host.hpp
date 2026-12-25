@@ -43,6 +43,8 @@ public:
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
     int share_rows = 0;                 ///< capacity of the CPU expert buffers
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
+    /// lab: LAB_CPU_MANY: pinned room for `rows` rows of n_embd floats, a chunk's inputs and then its sums; grows, nullptr when there is none
+    float* many(size_t rows, size_t n) const;
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs
     std::vector<float> embed;           ///< [kEmbedRows][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
@@ -57,6 +59,8 @@ public:
     Image* take_image();
 
 private:
+    mutable float* many_ = nullptr;
+    mutable size_t many_bytes_ = 0;
     std::vector<Image> images_;
     int images_taken_ = 0;
     uint64_t pinned_ = 0, bytes_ = 0;

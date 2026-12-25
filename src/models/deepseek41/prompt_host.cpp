@@ -54,8 +54,23 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
     return submitted == cudaSuccess && completed == cudaSuccess;
 }
 
+float* PromptHost::many(size_t rows, size_t n) const {
+    const size_t want = rows * n * sizeof(float);
+    if (want > many_bytes_) {
+        if (many_) cudaFreeHost(many_);
+        many_ = nullptr, many_bytes_ = 0;
+        void* v = nullptr;
+        if (cudaHostAlloc(&v, want + want / 4, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        many_ = static_cast<float*>(v), many_bytes_ = want + want / 4;
+    }
+    return many_;
+}
+
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows, (void*) many_})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }

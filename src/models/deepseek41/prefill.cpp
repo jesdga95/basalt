@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -106,6 +107,7 @@ public:
         }
         if (h_x_) cudaFreeHost(h_x_);
         if (h_c_) cudaFreeHost(h_c_);
+        if (h_m_) cudaFreeHost(h_m_);
     }
 
     bool init(std::string& err) {
@@ -121,6 +123,10 @@ public:
                     return false;
                 }
             }
+        }
+        if (nc_ > 1 && m_.mirrored() >= 0 && cudaMallocHost((void**) &h_m_, C * LayerOps::kMirrorRow) != cudaSuccess) {
+            err = "out of pinned memory for the last cache's rows";
+            return false;
         }
         const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
         host_ = &m_.prompt_host();
@@ -434,9 +440,19 @@ public:
             if (cd_[c].ffn) cd_[c].ffn->set_split_share(split_share_[c].get(), rates[c]);
             return true;
         };
-        for (int c = 0; c < 2; ++c) {
+        // lab: LAB_HELPER=1: the helper that counts stands on the card with the faster link and computes RAM experts for the card whose own link is slow (6.4 against 27 GB/s here: in a prompt of
+        // 2,400 tokens that card copied for 1.9 of 3.1 s). Without this it opened only where some 300 MiB happened to be free. Its tier gives it the room; the helper the other way round is left out
+        static const bool lab_helper = [] { const char* v = std::getenv("LAB_HELPER"); return v != nullptr && v[0] == '1'; }();
+        for (int k = 0; k < (lab_helper ? 1 : 2); ++k) {
+            const int c = lab_helper ? (rates[0].link0 < rates[1].link0 ? 0 : 1) : k;
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
+            if (lab_helper) {
+                const int p = 1 - c;
+                core::OnDevice there(dev_[p]);
+                const uint64_t need = prefill::PeerShare::peer_bytes(make_dims(6, 2048, 3, 3)) + ahead_need[p] + kSplitShareHeadroom + (uint64_t) max_t_c[c] * (uint64_t) g_.n_embd * 4 + (32ull << 20);
+                if (core::ExpertTier* t = op_[p] ? op_[p]->expert_tier(te) : nullptr) (void) t->lend(need);
+            }
             if (!try_open(c, 6, 2048, 3)) (void) try_open(c, 6, 1024, 2);
         }
         split_share_skip_ = allow_skip;
@@ -692,7 +708,28 @@ private:
     // peer link where the cards reach each other's memory, or on one device (--diag-gpu-same) as a plain
     // device-to-device copy behind card 0's stream, or through pinned staging when neither works. Card 0's part is
     // whole before the copy starts; the chunk syncs both streams at its end, so the staging is free again next chunk.
-    bool hand_off(int T, float*& pre_prev) {
+    /// lab: DsModel::mirrored: the chunk's rows of the first card's last caches, and the candidate lists if the rows go on to the second card, leave (`out`) or enter
+    bool mirror(bool out, int T, int64_t pos0, bool lists) {
+        if (nc_ < 2 || m_.mirrored() < 0) return true;
+        const size_t c = out ? 0 : 1;
+        core::OnDevice here(dev_[c]);
+        uint8_t* at = h_m_;
+        int64_t end = pos0 + T;
+        std::string err;
+        if (segs_.empty() && !op_[c]->mirror_rows(out, pos0, T, at, st_[c], err)) return fail(err);
+        for (const Seg& s : segs_) {
+            if (!s.p->ops[c]->mirror_rows(out, s.pos0(), s.n, at, st_[c], err)) return fail(err);
+            end = std::max(end, s.pos0() + s.n);
+        }
+        return !lists || op_[c]->mirror_chunk_lists(out, T, end, at, st_[c], err) || fail(err);
+    }
+
+    bool hand_off(int T, int64_t pos0, float*& pre_prev) {
+        if (!mirror(true, T, pos0, true)) return false;
+        if (m_.mirrored() >= 0) {   // whole before the second card reads them
+            DS_CUDA(cudaStreamSynchronize(st_[0]));
+            if (!mirror(false, T, pos0, true)) return false;
+        }
         const size_t n = (size_t) g_.n_embd;
         const size_t xb = (size_t) T * kHcMult * n * sizeof(float), czb = (size_t) T * kHcCoef * sizeof(float);
         Card& a = cd_[0];
@@ -868,7 +905,7 @@ private:
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
             cudaStream_t st = st_[(size_t) card];
-            if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
+            if (nc_ > 1 && il == xcut_ && !hand_off(T, pos0, pre_prev)) return false;   // the layers from here run on card 1
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
             if (!embd && !stage_ahead(il)) return false;
@@ -975,6 +1012,12 @@ private:
             core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);
             DS_CUDA(cudaStreamSynchronize(st_[c]));
         }
+        if (nc_ > 1 && m_.mirrored() >= 0 && n_run > m_.mirrored() && n_run <= xcut_) {   // lab: no row went on to the second card: its copy of the last caches gets the chunk's rows here
+            if (!mirror(true, T, pos0, false)) return false;
+            DS_CUDA(cudaStreamSynchronize(st_[0]));
+            if (!mirror(false, T, pos0, false)) return false;
+            DS_CUDA(cudaStreamSynchronize(st_[1]));
+        }
         core::progress_at("deepseek41 prefill: finishing chunk from token", pos0);
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
             float ms = 0.f;
@@ -1064,6 +1107,7 @@ private:
     cudaEvent_t ev_in_ = nullptr;     // card 1's part: its span's start (recorded and timed on card 1)
     float* h_x_ = nullptr;   // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
     float* h_c_ = nullptr;
+    uint8_t* h_m_ = nullptr;   // lab: mirror
     std::string err_;
     std::string dump_dir_;
 };

@@ -43,6 +43,26 @@ inline int ring_most() {
     static const int n = lab_int("LAB_RING", 2 * kStageExperts, kRingPieces);
     return n;
 }
+// lab: LAB_PROMPT_SMALL=1: a short prompt takes scratch for its own size. As it was, 60 tokens took what 1,024 need, 1.1 GiB a card: the cards gave up a tenth of their experts for it and filled the places again afterwards.
+inline bool small() {
+    static const bool on = [] { const char* v = std::getenv("LAB_PROMPT_SMALL"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+inline int least_chunk() { return small() ? 64 : 256; }
+// lab: LAB_STAGE=N (4 to 32) and LAB_PROMPT_SUB=256: a launch stages N experts at most and rows for one of them, the attention goes in steps of 256 tokens. The cards' experts make room for the scratch and are lost by
+// that, so its size is what the next prompt has to read again: ten experts a layer fewer at hand are 40 to 50% more reads (research-moe/math/agentmem.py). As it was: 1.1 GiB a card for 600 tokens, 2.1 for 2,400
+inline int most_stage() {
+    static const int n = lab_int("LAB_STAGE", 4, kStageExperts);
+    return n;
+}
+inline int most_sub() {
+    static const int n = lab_int("LAB_PROMPT_SUB", 128, 1024) >= 1024 ? 1024 : lab_int("LAB_PROMPT_SUB", 128, 1024) >= 512 ? 512 : lab_int("LAB_PROMPT_SUB", 128, 1024) >= 256 ? 256 : 128;
+    return n;
+}
+/// The attention's sub-chunk for chunks of `chunk` tokens (its buffers hold one).
+inline int attn_sub(int chunk) { return std::min(most_sub(), !small() || chunk > 512 ? 1024 : chunk > 256 ? 512 : chunk > 128 ? 256 : 128); }
+/// The experts a launch stages.
+inline int stage_experts(int chunk) { return std::min(most_stage(), !small() || chunk > 512 ? kStageExperts : chunk > 256 ? 16 : chunk > 128 ? 8 : 4); }
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
@@ -135,6 +155,11 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    uint64_t attn_small_bytes[3] = {0, 0, 0};   // lab: attn_fixed_bytes for sub-chunks of 128, 256 and 512 tokens
+    uint64_t attn_bytes(int chunk) const {
+        const int s = attn_sub(chunk);
+        return s >= 1024 ? attn_fixed_bytes : attn_small_bytes[s == 128 ? 0 : s == 256 ? 1 : 2];
+    }
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
@@ -152,7 +177,8 @@ inline uint64_t per_token_bytes(const Dims& d) {
 
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk) {
-    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
+    if (most_stage() < kStageExperts) return std::clamp<int64_t>(chunk, 1024, kStageRows);   // lab: an expert that every token uses fits, and the shared expert's step of 1,024
+    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) (small() ? std::min(chunk, kShortChunk) : kShortChunk) * n_used;
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
@@ -161,8 +187,8 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
-    const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) stage_experts(chunk);
+    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_bytes(chunk) +
            d.stq_dq_bytes;
 }
 

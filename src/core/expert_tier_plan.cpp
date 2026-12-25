@@ -155,6 +155,7 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
 }
 
 bool ExpertTier::finish_bulk() {
+    if (bulk_late_) std::fill(bulk_src_.begin(), bulk_src_.end(), 0), bulk_late_ = false;
     const bool base_ok = base_ready();
     if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) return base_ok;
     const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
@@ -316,10 +317,32 @@ bool ExpertTier::restore(bool ranked_too) {
     if (lab_refill()) {
         restore_enqueue(false);
         refill_enqueue();
+        // lab: LAB_BULK_LATE=1: nobody waits for these copies (a slow link takes 0.2 s for a prompt's 200 places). Until they have landed the processor computes these experts from RAM, where
+        // their places stay (take_place); begin_token takes them in, settle() waits for them
+        static const bool late = [] { const char* v = std::getenv("LAB_BULK_LATE"); return v != nullptr && v[0] == '1'; }();
+        if (late && !bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_ && !bulk_submit_failed_ && base_ready() && token_ > 0 &&
+            (bulk_ev_ != nullptr || cudaEventCreateWithFlags(&bulk_ev_, cudaEventDisableTiming) == cudaSuccess) && cudaEventRecord(bulk_ev_, copy_stream_) == cudaSuccess) {
+            bulk_src_.resize((size_t) n_layers_ * n_expert_);
+            for (const BulkPending& b : bulk_pending_) bulk_src_[(size_t) b.layer * n_expert_ + b.expert] = 1;
+            bulk_late_ = true;
+            return true;
+        }
     } else {
         restore_enqueue(ranked_too);
     }
     return finish_bulk();
+}
+
+void ExpertTier::poll_bulk() {
+    if (!bulk_late_ || cudaEventQuery(bulk_ev_) != cudaSuccess) return;
+    for (const BulkPending& b : bulk_pending_) {
+        const size_t i = (size_t) b.layer * n_expert_ + b.expert;
+        res_[i] = b.slot;
+        busy_[(size_t) b.slot] = 0;
+        bulk_src_[i] = 0;
+    }
+    bulk_pending_.clear();
+    bulk_late_ = false;
 }
 
 bool ExpertTier::lab_refill() {
@@ -793,8 +816,11 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
             return false;
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
-        const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
+        // lab: LAB_KEEP_FREE=MiB: at least this much stays free behind a prompt. A chat's windows make their graphs when a size first comes up (80 MiB for its first replies), the desktop comes and
+        // goes with 50 to 150 MiB, and a chat's caches grow: with the floor alone a card was full after some thirty turns, and the engine ended at the next graph
+        static const uint64_t lab_keep = [] { const char* v = std::getenv("LAB_KEEP_FREE"); return v != nullptr ? (uint64_t) std::max(0, std::atoi(v)) << 20 : (uint64_t) 0; }();
+        const bool all = free_b >= std::max(free_floor_, lab_keep) + (uint64_t) lent;
+        const uint64_t keep = std::max(lab_keep, (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_));
         const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
@@ -1007,7 +1033,7 @@ void ExpertTier::grow_start() {
     else seed_copies_enqueue(n, /*base_shares=*/false);
 }
 
-bool ExpertTier::grow_finish() { return finish_bulk(); }
+bool ExpertTier::grow_finish() { return bulk_late_ ? true : finish_bulk(); }
 
 void ExpertTier::grow() {
     grow_start();

@@ -48,6 +48,14 @@ inline bool owns_cache(int layer, int ratio) {
     return false;
 }
 
+/// lab: the kv-source layer whose caches a cut at `cut` leaves on the first card while layers of the second read them (a cut behind the last source, LAB_CUT=24, 28, ...): the second card keeps a copy. -1: none
+inline int mirrored_source(int cut) {
+    int s = -1;
+    for (int b : kSplitCuts)
+        if (b <= cut) s = b;
+    return cut > 0 && s != cut ? s : -1;
+}
+
 /// The layer split's valid cuts (gpu-mode split): every layer reads its kv source's caches through device pointers, and
 /// those stand on the card that runs the layer that owns them, so the cut can only fall ON a kv-source layer - and it
 /// must leave the second card a layer. The only exception-free 50/50 cut of a 40-layer pack is 20: the first card keeps

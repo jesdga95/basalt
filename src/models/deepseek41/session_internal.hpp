@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,6 +85,7 @@ struct WindowRows {
     // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
     // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
     float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
+    uint8_t* hand_m[2] = {nullptr, nullptr};   // lab: DsModel::mirrored: pinned always
     int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
@@ -290,7 +292,7 @@ protected:
 public:
 private:
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
+    bool make_prefill_fit(int tokens, std::string& err, bool lent = false);
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
@@ -353,6 +355,13 @@ private:
             }
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
             cudaGraphDestroy(g);
+            if (ci == cudaErrorMemoryAllocation) {   // lab: a full card has no room for one more graph: the same kernels one by one
+                (void) cudaGetLastError();
+                exec = nullptr;
+                static std::atomic<int> said{0};
+                if (said++ < 20) basalt::log::warn("basalt deepseek41", "no room on the card for a window's graph: its kernels are launched one by one");
+                return body();
+            }
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
@@ -429,9 +438,18 @@ private:
     float* ekv_on(size_t k, int c) const { return !split_ || c == card_ ? ekv_[k] : cs_[(size_t) c].ekv[k]; }
     float* erow_d_on(size_t k, int c) const { return !split_ || c == card_ ? erow_d_[k] : cs_[(size_t) c].erow_d[k]; }
     void* eq8_on(size_t k, int c) const { return !split_ || c == card_ ? eq8_[k] : cs_[(size_t) c].eq8[k]; }
-    bool hand_off_out(int R);
-    bool hand_off_in(int R);
-    bool hand_off_rows(int R);
+    /// lab: the conversations of a window that crosses the cut, for DsModel::mirrored
+    struct Crossing {
+        Session* s;
+        int64_t pos;
+        int n;
+    };
+    static std::vector<Crossing> crossing(const model::BatchView& v);
+    bool hand_off_out(int R, const std::vector<Crossing>& of);
+    bool hand_off_in(int R, const std::vector<Crossing>& of);
+    bool hand_off_rows(int R, const std::vector<Crossing>& of);
+    bool mirror(bool out, int R, const std::vector<Crossing>& of, void* stream);
+    uint8_t* hand_m_ = nullptr;
     bool carry_feature_slots(Session& s, int T, int src_card, int dst_card);
 
     DsModel& m_;
