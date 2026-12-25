@@ -16,10 +16,88 @@ MEDIA_NEEDED = "media rows needed "             # the engine's refusal of a requ
 MEDIA_READ_MAX = 4096                           # pictures and videos the engine has read, remembered by key
 
 
-def trim_raw_keys(raw_keys: dict[str, str]) -> None:
-    """Keep the latest raw image keys. Caller holds the vision lock."""
-    while len(raw_keys) > 256:
+def trim_raw_keys(raw_keys: dict[str, str], max_entries: int = 512) -> None:
+    """Keep the latest raw image keys (LRU order). Caller holds the vision lock."""
+    while len(raw_keys) > max_entries:
         raw_keys.pop(next(iter(raw_keys)))
+
+
+class DataUriHashCache:
+    """Bounded LRU caching decoded bytes + SHA-256 prefix for exact `data:` URIs.
+
+    `max_bytes` counts both the UTF-8 size of each retained URI key and the decoded
+    raw image bytes (`len(source.encode("utf-8")) + len(raw)`). Small fixed per-entry
+    object overhead and the 32-char hash prefix are bounded by `max_entries`.
+    """
+
+    def __init__(self, max_entries: int = 64, max_bytes: int = 64 << 20):
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._cache: OrderedDict[str, tuple[bytes, str, int]] = OrderedDict()
+        self._bytes = 0
+
+    def get(self, source: str) -> tuple[bytes, str] | None:
+        hit = self._cache.get(source)
+        if hit is not None:
+            self._cache.move_to_end(source)
+            return hit[0], hit[1]
+        return None
+
+    def put(self, source: str, raw: bytes, rkey: str) -> None:
+        entry_bytes = len(source.encode("utf-8")) + len(raw)
+        if entry_bytes > (16 << 20) or entry_bytes > self._max_bytes:
+            return
+        old = self._cache.pop(source, None)
+        if old is not None:
+            self._bytes -= old[2]
+        self._cache[source] = (raw, rkey, entry_bytes)
+        self._bytes += entry_bytes
+        while len(self._cache) > self._max_entries or self._bytes > self._max_bytes:
+            _, evicted = self._cache.popitem(last=False)
+            self._bytes -= evicted[2]
+
+
+def read_cached_raw(obj, source: str, allowed, load_fn) -> tuple[bytes, str | None]:
+    """Read raw image bytes, reusing decoded bytes and SHA-256 prefix for exact `data:` URIs."""
+    lock = getattr(obj, "lock", None)
+    if not (isinstance(source, str) and source.startswith("data:") and lock is not None):
+        raw = load_fn(source, allowed)
+        has_cache = lock is not None and getattr(obj, "raw_keys", None) is not None and getattr(obj, "cache", None) is not None
+        return raw, (hashlib.sha256(raw).hexdigest()[:32] if has_cache else None)
+    with lock:
+        uc = getattr(obj, "_uri_cache", None)
+        if uc is None:
+            uc = DataUriHashCache()
+            obj._uri_cache = uc
+        hit = uc.get(source)
+    if hit is not None:
+        return hit
+    raw = load_fn(source, allowed)
+    rkey = hashlib.sha256(raw).hexdigest()[:32]
+    with lock:
+        uc.put(source, raw, rkey)
+    return raw, rkey
+
+
+def rkey_of(obj, data: bytes) -> str:
+    """SHA-256 prefix for `data`, reusing a per-request memo when already computed by read()."""
+    local = getattr(obj, "_hash_local", None)
+    memo = getattr(local, "memo", None) if local is not None else None
+    if memo is not None:
+        hit = memo.get(id(data))
+        if hit is not None and hit[0] is data:
+            return hit[1]
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def note_rkey(obj, data: bytes, rkey: str) -> None:
+    local = getattr(obj, "_hash_local", None)
+    if local is None:
+        local = threading.local()
+        obj._hash_local = local
+    memo = getattr(local, "memo", None)
+    if memo is not None:
+        memo[id(data)] = (data, rkey)
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -129,6 +207,7 @@ class MediaFile(os.PathLike):
         with self.vision.lock:            # an image whose bytes are still as they came has to be normalized: its key says so,
             for (kind, data, _), m in zip(self.jobs, self.media):       # and the bounded map may have dropped it since
                 if kind == "image" and (raw := hashlib.sha256(data).hexdigest()[:32]) != m.key:
+                    raw_keys.pop(raw, None)
                     raw_keys[raw] = m.key
         try:
             self._write(self.vision._gather(self.jobs, pins, need))

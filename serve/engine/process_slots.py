@@ -367,7 +367,9 @@ class EngineSlots:
             body = ids.text
             payload = f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}"
         else:
-            payload = "PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids) + "\n"
+            cached = getattr(ids, "geni_str", None)
+            id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
+            payload = "PROMPTI" + (" img" if embeddings else "") + " " + id_text + "\n"
         line, born = self._prompt_exchange(payload, expected_gen=expected_gen)
         f = line.split()
         if f[1:2] == ["ERR"]:
