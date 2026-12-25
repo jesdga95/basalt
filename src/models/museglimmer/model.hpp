@@ -154,6 +154,9 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable);
 
+/// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram);
+
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
                                                uint64_t adapter_bytes = 0);
