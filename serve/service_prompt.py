@@ -8,6 +8,7 @@ from pathlib import Path
 
 from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
+from serve.engine.vision_debug import ImageDetailError, check_area, reporting
 from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
                             mark_think_literals, media_of, unmark_think_literals)
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
@@ -365,6 +366,8 @@ class ServicePrompt:
         if media:
             try:
                 results, ms = self._encode_media(media, images, videos, image_access)
+            except ImageDetailError:
+                raise  # An explicit detail floor also protects earlier images from silent omission.
             except ValueError as e:                     # a refused image or video: the client gets the 400
                 kept = self._without_unreadable(messages, image_access) if retry else None
                 if kept is None:
@@ -629,10 +632,17 @@ class ServicePrompt:
         (self.embeddings.path); per item its result (an image's token count, a video's VideoRows), and the ms the
         encode took. A refusal is raised for the caller to log."""
         from serve import service
-        if service.DEBUG and images:
-            from serve.engine.vision_debug import reporting
-            with reporting(len(images)):
-                return self._encode_items(media, images, videos, image_access)
+        minimum = getattr(getattr(self, "request_ctx", None), "min_image_area", 0)
+        if images and (service.DEBUG or minimum):
+            with reporting(len(images), verbose=service.DEBUG) as report:
+                result = self._encode_items(media, images, videos, image_access)
+            if minimum:
+                try:
+                    check_area(report, len(images), minimum)
+                except ImageDetailError:
+                    self.drop_embeddings()
+                    raise
+            return result
         return self._encode_items(media, images, videos, image_access)
 
     def _encode_items(self, media, images, videos, image_access):

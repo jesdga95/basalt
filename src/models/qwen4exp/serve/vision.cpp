@@ -281,6 +281,12 @@ void Engine::size_tp_vision() {
     const auto geo = vision_geometry();
     const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
     const int fit = tensor_image_tokens(room, geo.min_tokens, geo.max_tokens, bytes);
+    // A square of equivalent area is not the canvas. The encoder fits each aspect ratio to this token limit.
+    vision_budget_info = " image_max_tokens=" + std::to_string(fit)
+                       + " image_token_stride=" + std::to_string(geo.patch * geo.merge)
+                       + " image_room_mib=" + std::to_string(room >> 20)
+                       + " image_full_mib=" + std::to_string(bytes(geo.max_tokens) >> 20)
+                       + " image_device=" + std::to_string(tp.dev);
     if (fit == geo.max_tokens) return;
     if (!fit) {
         basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB for images, even a %d-token "
@@ -289,11 +295,10 @@ void Engine::size_tp_vision() {
         return;
     }
     vis_max_tokens = fit;
-    const int side = (int) std::sqrt((double) fit) * geo.patch * geo.merge;
     basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB for images, %zu MiB needed for "
-                      "%d image tokens. Larger images are scaled to %d tokens (%dx%d square). Lower --max-running or "
+                      "%d image tokens. Larger images fit within %d tokens. Lower --max-running or "
                       "--max-context for more",
-                      tp.dev, room >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
+                      tp.dev, room >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit);
 }
 
 // Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked

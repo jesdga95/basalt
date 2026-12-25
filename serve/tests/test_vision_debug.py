@@ -104,3 +104,59 @@ class VisionDebugTests(unittest.TestCase):
                     mock.patch("serve.engine.vision.load_image", side_effect=[img, bad, img]), self.assertRaises(ValueError):
                 svc._encode_media([media[1]] * 3, ["a", "b", "c"], [], None)
             self.assertEqual([s.split()[2] for s in out.getvalue().splitlines() if "refused" in s], ["2"])
+
+    def test_minimum_area_is_exact_per_image_and_rejects_unknown_sizes(self):
+        info = debug.encoded("OK 99 9 11 5 fit=99x50")
+        report = debug.Report([picture(100, 100)], [info])
+        debug.check_area(report, 1, 49)
+        with self.assertRaisesRegex(debug.ImageDetailError, "image 1: 100x100 fits 99x50"):
+            debug.check_area(report, 1, 50)  # 49.5% must not round up
+        with self.assertRaisesRegex(debug.ImageDetailError, "image 2"):
+            debug.check_area(debug.Report([picture(10, 10), *report.data], [info, info]), 2, 50)
+        for data, entry in ((b"bad", info), (picture(10, 10), None),
+                            (picture(10, 10), debug.encoded("OK 4 2 2 1"))):
+            with self.assertRaisesRegex(debug.ImageDetailError, "cannot verify"):
+                debug.check_area(debug.Report([data], [entry]), 1, 1)
+
+    def test_minimum_after_unmonitored_encode_reuses_canvas_with_no_debug_output(self):
+        v = sidecar()
+        self.addCleanup(v._close_workdir)
+        svc = service.Service.__new__(service.Service)
+        svc.fifo, svc.images_lock, svc.images_waiting = contextlib.nullcontext(), threading.Lock(), 0
+        svc.vision, svc.embeddings, svc.request_ctx = v, SimpleNamespace(), threading.local()
+        svc._vision_down = lambda: False
+        img = picture(128, 64)
+
+        def encode(src, out):
+            out.write_bytes(b"sve")
+            return "OK 4 2 2 5 fit=64x64"
+
+        v._enc = mock.Mock(side_effect=encode)
+        def run():
+            svc._encode_media([{"type": "image", "source": "a"}], ["a"], [], None)
+
+        with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(service, "DEBUG", False), \
+                mock.patch("serve.engine.vision.load_image", return_value=img):
+            run()
+            svc.drop_embeddings()
+            svc.request_ctx.min_image_area = 51
+            with self.assertRaisesRegex(debug.ImageDetailError, "51"):
+                run()
+            self.assertIsNone(svc.embeddings.path)
+            self.assertIsNone(debug.current.get())
+            self.assertEqual(svc.images_waiting, 0)
+            svc.request_ctx.min_image_area = 50
+            run()
+            svc.drop_embeddings()
+        v._enc.assert_called_once()
+        self.assertEqual(out.getvalue(), "")
+
+    def test_detail_geometry_uses_the_same_jpeg_orientation_as_normalization(self):
+        from serve.engine.vision import Vision
+        upright = picture(240, 120)
+        rotated = picture(120, 240, True)
+        self.assertEqual(debug.image_geometry(upright), ((240, 120), False))
+        self.assertEqual(debug.image_geometry(rotated), ((240, 120), True))
+        self.assertEqual(debug.image_geometry(upright, jpeg_only=True), (None, False))
+        self.assertEqual(debug.image_geometry(Vision.normalize(rotated)), ((240, 120), False))
+        self.assertEqual(debug.image_geometry(b"bad header"), (None, False))
