@@ -175,7 +175,8 @@ The CLI's `--diag-logits` forces single-row decoding, so adding it to both comma
 drafted side of the test.
 
 With Q6_K at `f1b3a4c4eb`, the first 4,108 and 14,163 WikiText-2 tokens each gave 256 identical greedy
-picks with 3,526 frozen copies. A separate diagnostic build copied logits for each accepted row with
+picks with 3,526 frozen copies. The standard pack with the Q4_0 and Q8_0 drafter did the same at both lengths with 3,700
+copies. For Q6_K, a separate diagnostic build copied logits for each accepted row with
 drafting enabled. All 120,832 FP32 values matched bitwise on every emitted row at both lengths.
 
 On the NVFP4 variant at `f1b3a4c4eb`, both the 4,108- and 14,163-token WikiText-2 prefixes gave 256 identical picks with matched

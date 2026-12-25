@@ -30,7 +30,7 @@ bin/basalt-bench --model models/Hy4.1-flash-Q6_K-Q5_K.basalt --gpu 0,1 --gpu-mod
 ## Benchmarking DFly2.1
 
 To benchmark DFly2.1 alone, disable prompt lookup. Use the same fixtures and placement for plain decode.
-The drafter takes about 1.59 GiB of GPU memory. Check the expert counts in both logs and set `--expert-cache`
+The drafter takes about 0.56 GiB of GPU memory. Check the expert counts in both logs and set `--expert-cache`
 to the smaller total in both runs. Freezing promotions alone leaves the initial capacities different.
 
 ```sh
@@ -88,7 +88,7 @@ figures](hy4-flash.md#speed) use a warmed server, so use the same benchmark and 
 Smaller experts leave more of them in GPU memory and cost less RAM bandwidth per miss. These runs at `b39626760` used an
 RTX 5090 (475 W), an 8 GB RTX 5060 Ti (180 W, PCIe 4.0 x4) and a Core Ultra 9 285K. The command is the two-fixture
 one below (`-t conv,prose --spec 8 --seed 1`, FP16 KV, 15 workers, 768 MiB reserved on each GPU) with automatic cache sizes
-and promotions enabled. Window time covers both fixtures.
+and promotions enabled. The drafter was still BF16; [Q4_0 and Q8_0](#drafter-precision) is faster. Window time covers both fixtures.
 
 | Routed experts | Expert slots | Conversation tok/s (runs 1, 2) | Prose tok/s (runs 1, 2) | ms/window |
 | --- | ---: | ---: | ---: | ---: |
@@ -100,6 +100,25 @@ Q6_K and Q5_K ran as Q6_K, Q5_K, Q5_K, Q6_K. The mix ran later between two Q5_K 
 185 GB pack finished writing and gave 55.3 and 62.5 tok/s; the second gave 63.0 and 71.7. With Q5_K, INT8 KV averaged
 63.2 and 70.5 tok/s against 64.5 and 70.2 for FP16 (two runs each, FP16 first and last). Quality is on the
 [precision page](../precision/hy41-flash.md#against-the-bf16-reference).
+
+### Drafter precision
+
+The engine rounds the BF16 drafter as it loads. These runs compare three roundings on the standard pack with the hardware and
+settings above and `-t conv,struct,prose`. Q4_0 covers the attention's gate and output and the MLP, with Q8_0 for the other
+projections. Each set has eight fresh processes in the order A B B A A B B A. Values are means of four runs with their
+standard deviation.
+
+| Set | Drafter | GPU memory | Expert slots | Conversation tok/s | Structured tok/s | Prose tok/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 A | BF16 | 1.59 GiB | 5,084 | 57.6 ± 0.9 | 90.6 ± 0.3 | 63.2 ± 0.7 |
+| 1 B | Q8_0 | 0.88 GiB | 5,207 | 61.0 ± 1.4 | 94.4 ± 0.2 | 65.9 ± 1.1 |
+| 2 A | Q8_0 | 0.88 GiB | 5,207 | 59.6 ± 0.5 | 94.3 ± 0.4 | 65.7 ± 0.6 |
+| 2 B | **Q4_0 and Q8_0** | 0.56 GiB | 5,289 | **60.8 ± 1.2** | **96.7 ± 0.2** | **67.5 ± 0.8** |
+
+Mean acceptance for conversation, structured output and prose was 70.2, 99.4 and 64.8% with BF16, 72.0, 99.4 and 64.0% with
+Q8_0 in set 2, and 72.3, 99.5 and 64.3% with Q4_0 and Q8_0. Conversation text differs between runs, so its tok/s also moves
+with the text. BF16 and Q4_0 were not run in the same set. On synthetic inputs BF16 matches the reference drafter's picks
+most closely, which did not show up as better acceptance here.
 
 ### Q6_K CPU scheduling with DFly2.1
 

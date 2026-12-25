@@ -128,10 +128,13 @@ void test_logit_correction_record() {
     CHECK(parse(meta_text(tensors, extra), p, err));
     CHECK(dfly_check_shapes(p.tensors, p.dims, err));
     CHECK(p.dims.max_drafts() == 7 && p.dims.query_rows(7) == 7 && dfly_specs(p.dims).size() == 91);
-    for (const auto& s : dfly_specs(p.dims)) {
-        CHECK(!s.q4 && !s.q8);
-        CHECK(s.bytes() == s.elems() * (s.f32 ? 4 : 2));
+    int q4_count = 0;
+    for (const auto& s : dfly_specs(p.dims)) {   // rounded as DFly2's: the attention's gate and output and the MLP to Q4_0
+        q4_count += s.q4;
+        if (s.name == "0.mlp.down_proj.weight" || s.name == "0.self_attn.o_proj.weight") CHECK(s.q4 && !s.q8);
+        if (s.name == "0.self_attn.q_a_proj.weight" || s.name == "logit_correction.out_proj.weight") CHECK(s.q8 && !s.q4);
     }
+    CHECK(q4_count == 5 * p.dims.layers);
     CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":64,\"vocab_size\":120832,"), p, err));
     CHECK(parse(meta_text(tensors), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
     for (const char* name : {"mtp_fusion.gate2", "logit_correction.slot_scale", "confidence_head.proj.weight",
