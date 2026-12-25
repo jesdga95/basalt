@@ -12,6 +12,7 @@
 namespace basalt::models::deepseek41 {
 
 static double prompt_skip();   // lab: LAB_PROMPT_SKIP
+static int lab_tiles();        // lab: LAB_TILES
 
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
@@ -100,7 +101,10 @@ bool PrefillFfnImpl::init(std::string& err) {
                                               has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
     const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                               has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
-    bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
+    const int64_t tiles_most = prefill::iq1s::most_tiles((int64_t) R, kStageExperts);
+    tiles_on_ = lab_tiles() >= 2 && tiles_.reserve();
+    bool ok = dev(xq1_, tiles_on_ ? std::max(xq1_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_embd)) : xq1_bytes) &&
+              dev(xq2_, tiles_on_ ? std::max(xq2_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_ff_exp)) : xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
@@ -148,6 +152,7 @@ bool PrefillFfnImpl::init(std::string& err) {
              pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
              cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess;
+        if (tiles_on_) ok = ok && dev(b.plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts)) && pin(b.h_plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts));
     }
     ok = ok && cudaStreamCreateWithFlags(&back_, cudaStreamNonBlocking) == cudaSuccess;
     for (cudaEvent_t* e : {&out_ev_, &in_ev_, &sum_done_, &stage_[0].back, &stage_[1].back}) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
@@ -354,6 +359,28 @@ bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     return true;
 }
 
+// lab: LAB_TILES=1: a launch's tiles as wide as costs least; 2: that, and IQ1_S experts through their own kernels (iq1s_tiles.hpp), with those the card holds beside the staged ones of a launch
+static int lab_tiles() {
+    static const int n = [] { const char* v = std::getenv("LAB_TILES"); return v != nullptr ? std::atoi(v) : 0; }();
+    return n;
+}
+// the width of the tiles (moe_mmq.hpp, Product::opt_rows) that costs least for a launch's experts: a tile costs a fixed part, its weights unpacked, and a part for each column, filled or not
+// (us measured on an RTX 5060 Ti, research-moe/gpu/mmqb.cpp; only their ratio counts)
+static int64_t best_tile(const std::vector<int>& rows) {
+    static const std::pair<double, double> c = [] {
+        double a = 20.0, b = 1.0;
+        if (const char* v = std::getenv("LAB_TILE_COST")) std::sscanf(v, "%lf,%lf", &a, &b);
+        return std::make_pair(a, b);
+    }();
+    int64_t best = 0;
+    double least = 0.0;
+    for (int64_t w : {8, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128}) {
+        double all = 0.0;
+        for (int r : rows) all += (double) ((r + w - 1) / w) * (c.first + c.second * (double) w);
+        if (best == 0 || all < least) best = w, least = all;
+    }
+    return best;
+}
 static int early_up_most() {
     static const int n = [] { const char* v = std::getenv("LAB_EARLY_UP"); return v != nullptr ? std::atoi(v) : 0; }();
     return n;
@@ -568,6 +595,25 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         for (int e : used) stays[(size_t) e] = 0;
     }
 
+    // lab: LAB_TILES=1: a launch computes tiles of one width for all of its experts, as wide as the most used one asked for: with 42 rows an expert on average and one of 120 among eight, two thirds of the
+    // columns were empty. The experts go by use, so that those of a launch are alike, card and RAM mixed evenly as before (the bus is busy all the time), and each launch takes the width that costs least
+    if (lab_tiles() > 0 && tier_) {
+        std::vector<int> there, here, later;   // on the card; to be copied to it; still to come from the drive: with LAB_TILES=2 those go last, so that the drive reads while the card computes the others
+        for (int e : used) {
+            const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
+            const int k = src.dev || src.pinned || src.peer || lab_tiles() < 2 ? -1 : next_piece(il, e);
+            const bool waits = lab_tiles() >= 2 && !src.dev && !src.pinned && !src.peer && (k < 0 || next_[(size_t) k]->job.state.load(std::memory_order_acquire) == 0);
+            (src.dev ? there : waits ? later : here).push_back(e);
+        }
+        const auto more = [&](int a, int b) { const size_t x = by[(size_t) a].size(), y = by[(size_t) b].size(); return x != y ? x > y : a < b; };
+        for (std::vector<int>* v : {&there, &here, &later}) std::sort(v->begin(), v->end(), more);
+        used.clear();
+        for (size_t i = 0, k = 0; i < there.size() || k < here.size();) {
+            const bool card = k == here.size() || (i < there.size() && i * here.size() <= k * there.size());
+            used.push_back(card ? there[i++] : here[k++]);
+        }
+        used.insert(used.end(), later.begin(), later.end());
+    }
     // lab: LAB_EARLY_UP: the experts that have crossed already come first, those of a stage in the group that takes it; the rest behind them in their order
     const bool ups = up_layer_ == il && !up_.empty();
     if (ups) {
@@ -598,8 +644,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                                     used.begin() + std::min<size_t>(used.size(), prefillp::EarlyExperts::kSlots));
     const uint64_t first = launch_;
     const size_t stride = staged_stride(el);
-    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
+    // lab: LAB_TILES=2: the IQ1_S kernels read an expert where it lies, so only those that are copied to the card count against the stage's places
+    const bool tiled = tiles_on_ && zero_copy && tier_ && prefill::iq1s::fits(el.gu_type, 2 * (int64_t) g_.n_ff_exp, g_.n_embd);
+    const bool tiled_down = tiled && prefill::iq1s::fits(el.d_type, g_.n_embd, g_.n_ff_exp);
+    const bool wide = tiled && !early;
+    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, tiled ? prefill::iq1s::kRowsType : el.gu_type, g_.n_embd, g_.n_embd, T, st);
     // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
     int swaps = 0;   // lab: LAB_COLDEST
     std::vector<uint8_t> moved;   // lab: experts that a swap has just sent to RAM: their bytes are on their way on another stream than the file experts', so their places stay until the layer's end
@@ -607,11 +657,19 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     size_t bnd_off = 0;
     for (size_t b0 = 0; b0 < used.size();) {
         // experts of this launch: up to kStageExperts, up to max_rows_ rows
-        int nb = 0;
+        int nb = 0, staged = 0;
         int64_t rows = 0, max_rows = 0;
-        while (b0 + (size_t) nb < used.size() && nb < stage_n_) {
-            const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
+        bool on_card[kStageExperts] = {};
+        while (b0 + (size_t) nb < used.size() && nb < (wide ? kStageExperts : stage_n_)) {
+            const int e = used[b0 + (size_t) nb];
+            const int64_t c = (int64_t) by[(size_t) e].size();
             if (nb > 0 && rows + c > max_rows_) break;
+            if (wide) {
+                on_card[nb] = tier_->locate(il - tier_lo_, e).dev != nullptr;
+                if (!on_card[nb] && staged == stage_n_) break;
+                if (const Up* const u = ups && !on_card[nb] ? crossed(il, e) : nullptr; nb > 0 && u != nullptr && u->stage != (int) (launch_ & 1)) break;   // it lies in the other stage
+                staged += !on_card[nb];
+            }
             rows += c;
             max_rows = std::max(max_rows, c);
             ++nb;
@@ -628,12 +686,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         const auto* slots = early ? early_.slots + (group & 1) * kStageExperts : nullptr;
         int place[kStageExperts];
         bool here[kStageExperts] = {}, full[kStageExperts] = {};
-        for (int q = 0; q < nb; ++q) place[q] = q;
+        for (int q = 0, k = 0; q < nb; ++q) place[q] = on_card[q] ? 0 : k++;
         if (ups && group < 2) {
             for (int q = 0; q < nb; ++q)
                 if (const Up* const u = crossed(il, used[b0 + (size_t) q]); u != nullptr && u->stage == (int) (&B - stage_)) place[q] = u->slot, here[q] = full[u->slot] = true, ++pc.up_used;
             for (int q = 0, k = 0; q < nb; ++q)
-                if (!here[q]) {
+                if (!here[q] && !on_card[q]) {
                     while (full[k]) ++k;
                     place[q] = k++;
                 }
@@ -735,6 +793,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
         int32_t* const bnd_d = bnd_all_ + bnd_off;
         bnd_off += (size_t) (nb + 1);
+        const prefill::iq1s::Plan plan = tiled ? prefill::iq1s::plan(bnd_h, nb, B.h_plan) : prefill::iq1s::Plan{};
+        if (tiled && !stage_ok(cudaMemcpyAsync(B.plan, B.h_plan, plan.bytes(), cudaMemcpyHostToDevice, copy_), err)) return false;
         // Queue the row indices before the down weights so the gather need only wait for gate/up.
         if (!stage_ok(cudaMemcpyAsync(B.tok, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, copy_), err) ||
             !stage_ok(cudaMemcpyAsync(bnd_d, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, copy_), err) ||
@@ -742,11 +802,15 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             return false;
         for (int k : took) next_[(size_t) k]->expert = -1, next_[(size_t) k]->drain = parity;   // free again once that event is through
         if (rolling) next_pump();
-        mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
+        if (tiled) tiles_.gather(xq_tok_, T, B.tok, plan, B.plan, g_.n_embd, xq1_, st);
+        else mmq::gather_q8(xq_tok_, T, B.tok, xq1_, rows, g_.n_embd, st);
         for (int i = 0; i < nd; ++i)
             if (!stage_ok(cudaMemcpyAsync(down[i].dst, down[i].src, L.bytes - L.down_off, cudaMemcpyHostToDevice, copy_),
                           err)) return false;
         if (nd && !stage_ok(cudaEventRecord(B.copied, copy_), err)) return false;
+        const mmq::ClampedTails tails = clamped_tails_of(el, zero_copy ? B.w_gu : nullptr, B.blobs, bnd_d, nb);   // NVFP4's scale tails reach the activation with the down rows
+        std::vector<int> each((size_t) nb);
+        for (int q = 0; q < nb; ++q) each[(size_t) q] = (int) by[(size_t) used[b0 + (size_t) q]].size();
         mmq::Product p;
         p.w = zero_copy ? nullptr : B.blobs;
         p.w_ptrs = zero_copy ? B.w_gu : nullptr;
@@ -762,30 +826,29 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         p.max_rows = max_rows;
         p.dst = gu_;
         p.ld_dst = p.w_rows;
-        ctx_.run(p, st);
-        // NVFP4 scale tails reach the activation with the down rows.
+        if (lab_tiles() > 0) p.opt_rows = best_tile(each);
+        if (tiled) tiles_.product(el.gu_type, B.w_gu, plan, B.plan, p.w_rows, p.w_cols, xq1_, gu_, p.ld_dst, st);
+        else ctx_.run(p, st);
         if (nd && !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err)) return false;
-        const mmq::ClampedTails tails = clamped_tails_of(el, zero_copy ? B.w_gu : nullptr, B.blobs, bnd_d, nb);
-        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
-        mmq::Product d;
-        d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
-        d.w_ptrs = zero_copy ? B.w_dn : nullptr;
-        d.type = el.d_type;
-        d.w_rows = g_.n_embd;
-        d.w_cols = g_.n_ff_exp;
-        d.expert_bytes = stride;
-        d.n = nb;
-        d.xq = xq2_;
-        d.bounds = bnd_d;
-        d.ids = ident_ + pos;
-        d.total_rows = rows;
-        d.max_rows = max_rows;
-        d.dst = rows_;
-        d.ld_dst = g_.n_embd;
-        ctx_.run(d, st);
+        if (tiled_down) {
+            tiles_.gate(gu_, plan, B.plan, g_.n_ff_exp, g_.clamp_exp[(size_t) il], xq2_, st);
+            tiles_.product(el.d_type, B.w_dn, plan, B.plan, g_.n_embd, g_.n_ff_exp, xq2_, rows_ + pos * g_.n_embd, g_.n_embd, st);
+        } else {
+            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st, &tails);
+            mmq::Product d = p;
+            d.w = zero_copy ? nullptr : (B.blobs + L.down_off);
+            d.w_ptrs = zero_copy ? B.w_dn : nullptr;
+            d.type = el.d_type;
+            d.w_rows = g_.n_embd;
+            d.w_cols = g_.n_ff_exp;
+            d.xq = xq2_;
+            d.ids = ident_ + pos;
+            d.dst = rows_;
+            d.ld_dst = g_.n_embd;
+            ctx_.run(d, st);
+        }
         // the hottest go from the stage into slots of the card's coldest whose products are queued (this stream keeps the order);
         // then RAM takes the next ones from the file, planned anew because the experts gone to the card count as held twice
-        const int last = used[b0 + (size_t) nb - 1];
         // lab: LAB_COLDEST=N: a new expert takes the place of the coldest that card and RAM hold together. As it was, the hottest went to the card and what left the card was gone, however cold RAM's own were: 40% more reads
         // for the prompts of an agent (research-moe/math). Then up to N experts of a layer that RAM holds change places with much colder ones of the card, so that the reply finds the hot ones there
         static const int coldest = [] { const char* v = std::getenv("LAB_COLDEST"); return v != nullptr ? std::atoi(v) : -1; }();
@@ -843,7 +906,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             for (int q = 0; q < nb; ++q) {
                 const int e = used[b0 + (size_t) q];
                 if (std::find(card_in.begin(), card_in.end(), e) == card_in.end()) continue;
-                const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && (v <= last || by[(size_t) v].empty()); });
+                const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && (passed[(size_t) v] || by[(size_t) v].empty()); });
                 if (o == card_out.end()) break;
                 uint8_t* const to = tier_->heat_take_card(tl, e, *o);
                 *o = -1;
@@ -854,7 +917,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             for (int q : from_file) {
                 const int e = used[b0 + (size_t) q];
                 if (std::find(heat_in.begin(), heat_in.end(), e) == heat_in.end()) continue;
-                const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && !stays[(size_t) v] && (v <= last || by[(size_t) v].empty()); });
+                const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && !stays[(size_t) v] && (passed[(size_t) v] || by[(size_t) v].empty()); });
                 if (o == heat_out.end()) break;
                 uint8_t* const to = tier_->heat_take(tl, e, *o);
                 *o = -1;
@@ -890,6 +953,11 @@ int PrefillFfnImpl::next_piece(int il, int e) const {
     return -1;
 }
 
+// lab: LAB_GUESS_DEPTH=N: the reads for the next layer's guessed experts wait behind the needed ones, with N pieces of 1 MB in flight at most: an expert that is needed all of a sudden stood behind up to 48 MB of guesses, 16 ms (0: as it was, one queue)
+static int guess_depth() {
+    static const int n = [] { const char* v = std::getenv("LAB_GUESS_DEPTH"); return v != nullptr ? std::atoi(v) : 0; }();
+    return n;
+}
 static int next_most() {
     static const int n = [] { const char* v = std::getenv("LAB_NEXT"); return v != nullptr ? std::atoi(v) : -1; }();
     return n;
@@ -908,6 +976,7 @@ bool PrefillFfnImpl::next_open() {
         return false;
     }
     for (int k = 0; k < host.ring_pieces; ++k) next_.push_back(std::make_unique<Next>());
+    if (guess_depth() > 0) next_reads_->low_most(guess_depth());
     return true;
 }
 
@@ -916,8 +985,12 @@ void PrefillFfnImpl::next_routed(int il, const std::vector<std::vector<int32_t>>
     need_.clear(), guess_.clear();
     need_at_ = guess_at_ = 0;
     need_layer_ = il;
-    for (auto& n : next_)
-        if (n->expert >= 0 && (n->layer != il || next_reads_->drop(&n->job) || by[(size_t) n->expert].empty())) n->expert = -1;
+    for (auto& n : next_) {
+        if (n->expert < 0) continue;
+        const bool wanted = n->layer == il && !by[(size_t) n->expert].empty();
+        if (wanted && guess_depth() > 0) next_reads_->raise(&n->job, false);   // the guess was right: with the needed ones now
+        else if (n->layer != il || next_reads_->drop(&n->job) || !wanted) n->expert = -1;
+    }
 }
 
 // LAB_PROMPT_VOTES=N: while the cards work on a layer the drive reads the N experts of the next one, at most, that this layer's rows would weigh the heaviest there. More would stand in
@@ -1010,8 +1083,9 @@ void PrefillFfnImpl::next_pump() {
     for (size_t k = 0; k < next_.size(); ++k) {
         Next& n = *next_[k];
         if (n.expert >= 0 || n.drain >= 0 || n.job.state.load(std::memory_order_acquire) == 0) continue;
+        n.job.low = false;
         if (need_at_ < need_.size()) n.layer = need_layer_, n.expert = need_[need_at_++];
-        else if (guess_at_ < guess_.size()) n.layer = need_layer_ + 1, n.expert = guess_[guess_at_++], ++lab::PromptClock::get().ahead;
+        else if (guess_at_ < guess_.size()) n.layer = need_layer_ + 1, n.expert = guess_[guess_at_++], n.job.low = guess_depth() > 0, ++lab::PromptClock::get().ahead;
         else return;
         const ExpertLayer& el = m_.pack().experts[(size_t) n.layer];
         n.job.off = m_.pack().experts_range.offset + el.offset + (uint64_t) n.expert * el.blob_bytes;

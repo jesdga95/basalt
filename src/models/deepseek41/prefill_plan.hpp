@@ -188,7 +188,9 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) stage_experts(chunk);
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_bytes(chunk) +
+    // lab: LAB_TILES=2: the rows lie in tiles of eight with fp32 scales (iq1s_tiles.hpp), an expert's last one half empty
+    const uint64_t tiles = lab_int("LAB_TILES", 0, 2) == 2 && std::getenv("LAB_TILES") != nullptr ? (R / 8 + kStageExperts) * ((uint64_t) (d.n_embd + d.n_ff_exp) * 73 / 8 + 80) : 0;
+    return std::max(q8, tiles) + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_bytes(chunk) +
            d.stq_dq_bytes;
 }
 

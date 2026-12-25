@@ -25,6 +25,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/iq1s_tiles.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -237,6 +238,7 @@ private:
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
         cudaEvent_t back = nullptr;   // lab: what goes from it to RAM has left it
+        void *plan = nullptr, *h_plan = nullptr;   // lab: LAB_TILES=2: the launch's chunks and tiles
     };
     Stage stage_[2];
     kernels::cpu::ManyRows many_;     // lab: LAB_CPU_MANY
@@ -306,6 +308,8 @@ private:
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
+    basalt::prefill::iq1s::Context tiles_;   // lab: LAB_TILES=2, the IQ1_S experts' own kernels
+    bool tiles_on_ = false;
     int stage_n_ = prefillp::kStageExperts;   // experts a launch stages (prefillp::stage_experts)
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;

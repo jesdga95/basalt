@@ -92,6 +92,8 @@ public:
         thread_ = std::thread([this] { run(); });
         return true;
     }
+    /// Pieces of this reader's low jobs in flight at once, in place of LAB_LOW_DEPTH.
+    void low_most(int n) { low_most_ = std::clamp(n, 1, kMost); }
     /// The job stays the caller's and lives until its state is no longer 0.
     void push(Job* j) {
         j->state.store(0, std::memory_order_relaxed);
@@ -184,7 +186,7 @@ private:
         while (!q_.empty() && q_.front()->next >= q_.front()->bytes) q_.pop_front();
         if (!q_.empty()) return q_.front();
         while (!low_.empty() && low_.front()->next >= low_.front()->bytes) low_.pop_front();
-        const bool held = low_out_ >= low_depth() || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0 ||
+        const bool held = low_out_ >= (low_most_ > 0 ? low_most_ : low_depth()) || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0 ||
                           platform::lab_small_reads().load(std::memory_order_relaxed) > 0;
         return low_.empty() || held ? nullptr : low_.front();
     }
@@ -238,6 +240,7 @@ private:
     std::condition_variable cv_;
     std::deque<Job*> q_, low_;
     int low_out_ = 0;   // the reader's own: pieces of low jobs in flight
+    int low_most_ = 0;
     Job* urgent_ = nullptr;
     bool quit_ = false;
 };
