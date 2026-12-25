@@ -103,8 +103,9 @@ public:
     /// 2. Recorded inside Rank 0 window/graph BEFORE fork_ev on main stream: rings doorbell iff any expert is CPU-only.
     void ring_r0(int l, int rows, const float* x, const int32_t* ids, cudaStream_t st0);
 
-    /// 2b. Recorded on Rank 0 side stream: copies choices to d_log for deferred LRU promotion.
-    void log_ids_r0(int l, int rows, const int32_t* ids, cudaStream_t side0);
+    /// 2b. The off-card choice log doubles as the Rank 0 window router's output: layer l's rows * k IDs, for deferred LRU
+    ///     promotion.
+    int32_t* choices_r0(int l) const;
 
     /// 3. Recorded on Rank 0 or Rank 1 side stream right after moe_local: records done_ev[rank][l/4] on 4-layer group boundaries.
     void mark_done(int rank, int l, cudaStream_t side);
