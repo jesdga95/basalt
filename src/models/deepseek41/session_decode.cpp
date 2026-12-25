@@ -227,7 +227,7 @@ uint32_t Session::careful_tokens(const int32_t* tokens, int n, int64_t pos) cons
         rows |= (uint32_t) before << i, results |= (uint32_t) result << i;
     }
     // LAB_CARE_SURE=c[:d]: no care for a row whose next token the drafter names with a chance of c or more (d, when it names one with a digit): the form of a list, of a tool call. What
-    // follows an equals sign keeps it always: with c = 0.9 alone turbo wrote 4 + 20 + 7 + 8 = 35 (Dec 25).
+    // follows an equals sign keeps it always: with c = 0.9 alone turbo wrote 4 + 20 + 7 + 8 = 35.
     static const std::pair<float, float> sure = [] {
         const char* v = std::getenv("LAB_CARE_SURE");
         char* end = nullptr;
@@ -307,7 +307,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         }
     }
     // LAB_ROW_WAIT=1: what is lost by an expert left out grows with the third power of its part of the row (the KLD with the fourth), with how open the row's next token is (one the drafter is sure of can hardly
-    // change) and with the chance that the row counts at all: the limit of a row is LAB_WAIT times the inverse cube root of the last two (research-moe/math/README.md, section 1, point 4)
+    // change) and with the chance that the row counts at all: the limit of a row is LAB_WAIT times the inverse cube root of the last two
     if (lossy_ && core::ExpertTier::by_row()) {
         float f[8], reach = 1.0f;
         const bool told = d.n > 0 && d.pos == r.pos && d.anchor == r.tokens[0];

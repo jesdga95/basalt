@@ -517,4 +517,7 @@ private:
     void* overlap_ctx_ = nullptr;
 };
 
+/// lab: LAB_TRACE (ops_kernels_lab.cpp): the experts of a layer of a decode window, written down
+void lab_trace(int il, int rows, int k, int width, const int32_t* ids, const float* x, int n_expert, const float* logits);
+
 }  // namespace basalt::models::deepseek41

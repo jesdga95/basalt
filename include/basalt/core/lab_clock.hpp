@@ -1,6 +1,8 @@
 // include/basalt/core/lab_clock.hpp - lab: LAB_CLOCK=N prints every N decode windows where the host's time went, in ms a window; LAB_WLOG=file: a line for every window of a lone chat (Session::decode_window).
 #pragma once
 
+#include "basalt/log.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -44,7 +46,7 @@ struct Alt {
         if (last_pos >= 0 && pos > last_pos && pos - last_pos <= 32) {
             ms[now] += std::chrono::duration<double, std::milli>(t - last).count(), tokens[now] += (long) (pos - last_pos);
             if (++windows % 200 == 0)
-                std::fprintf(stderr, "lab alt: A %.2f ms a token (%ld), B %.2f (%ld)\n", ms[0] / (tokens[0] > 0 ? tokens[0] : 1), tokens[0], ms[1] / (tokens[1] > 0 ? tokens[1] : 1), tokens[1]);
+                basalt::log::info("basalt", "lab alt: A %.2f ms a token (%ld), B %.2f (%ld)", ms[0] / (tokens[0] > 0 ? tokens[0] : 1), tokens[0], ms[1] / (tokens[1] > 0 ? tokens[1] : 1), tokens[1]);
         }
         last_pos = pos, last = t;
         now = (int) ((pos - from) / every & 1);
@@ -81,7 +83,7 @@ struct Clock {
             const double n = (double) windows, all = std::chrono::duration<double, std::milli>(now - began).count();
             double sum = 0;
             for (double x : ms) sum += x;
-            std::fprintf(stderr, "lab clock: %.1f ms a window of %.2f rows: ids %.1f, launch %.1f, processor %.1f, drive %.1f, its experts %.1f, rest %.1f, outside %.1f | %.1f experts read in %.1f+%.1f+%.1f layers (1, 2, more), processor in %.1f, its experts %.1f and %.1f late\n",
+            basalt::log::info("basalt", "lab clock: %.1f ms a window of %.2f rows: ids %.1f, launch %.1f, processor %.1f, drive %.1f, its experts %.1f, rest %.1f, outside %.1f | %.1f experts read in %.1f+%.1f+%.1f layers (1, 2, more), processor in %.1f, its experts %.1f and %.1f late",
                          all / n, rows / n, ms[kIds] / n, ms[kLaunch] / n, ms[kCpu] / n, ms[kReadWait] / n, ms[kReadCpu] / n, ms[kRest] / n, (all - sum) / n,
                          reads / n, layer_reads[1] / n, layer_reads[2] / n, layer_reads[3] / n, cpu_layers / n, now_ / n, late / n);
             for (double& x : ms) x = 0;

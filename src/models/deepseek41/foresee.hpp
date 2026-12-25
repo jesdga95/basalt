@@ -1,4 +1,4 @@
-// src/models/deepseek41/foresee.hpp - lab: LAB_FORESEE=file: a learned map (research-moe/topic/fit5.py) from what the experts of an early layer read to "expert e of a later layer carries a fifth of the
+// src/models/deepseek41/foresee.hpp - lab: LAB_FORESEE=file: a learned map from what the experts of an early layer read to "expert e of a later layer carries a fifth of the
 // token or more". It is asked once a window, on the card that runs the early layer; what it names and nobody holds is read from the drive while the layers in between run.
 #pragma once
 
@@ -23,7 +23,7 @@ public:
         uint32_t rows;    ///< the rows that leaned on it
     };
 
-    /// A map that is asked before a step begins, while the drafter runs (research-moe/topic/fit7.py): it reads the next token's row of the token table and what some layers read for the token before.
+    /// A map that is asked before a step begins, while the drafter runs: it reads the next token's row of the token table and what some layers read for the token before.
     static bool before_step(const std::string& path);
     /// ... what it reads: 0, 1, 2: the row of the next token, of the one before it, ...; 1000 + K: what layer K's experts read for the last token.
     const std::vector<int32_t>& reads() const { return reads_; }

@@ -39,7 +39,7 @@ struct LabLaps {
 };
 
 static std::string lab_closed;   // lab: the parts of the last prompt's end
-void lab_trace_mark(int tokens);   // lab: ops_kernels_routed.cpp
+void lab_trace_mark(int tokens);   // lab: ops_kernels_lab.cpp
 
 // lab: LAB_PROMPT_TIGHT=MiB: a prompt's workspaces hold its own rows instead of the next power of two, and this much stays free beside
 // them instead of 1.25 GiB. The cards' experts give up that much less, which the reply would read again. -1: as before

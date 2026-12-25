@@ -435,13 +435,6 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
 }
 
 // The rows of the CPU and the second card join the others'.
-double PrefillFfnImpl::link_rate() const {
-    static double links[8] = {};
-    double& link = links[device_ & 7];
-    if (link == 0.0) link = std::max(1e9, 0.85 * (double) core::device_rates(device_).link_bytes);   // what a copy of an expert reaches: 27 of 31.5, 6.4 of 7.9 GB/s
-    return link;
-}
-
 bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err, void* rows_over) {
     if (rows_over == nullptr) rows_over = stream;   // the stream that carries the processor's rows
     auto& pc = lab::PromptClock::get();
@@ -954,26 +947,6 @@ void PrefillFfnImpl::stop_prefetch() {
         pf_th_.join();
     }
     pf_on_ = false;
-}
-
-bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
-    static const bool cached = std::getenv("LAB_CACHED_READS") != nullptr;   // lab: as before, for comparisons
-    if (cached) {
-        std::atomic<bool> ok{true};
-        std::atomic<size_t> next{0};
-        auto worker = [&] {
-            for (size_t i; (i = next.fetch_add(1)) < blobs.size();)
-                if (!platform::pread_all(m_.experts_fd(), blobs[i].dst, blobs[i].bytes, blobs[i].off)) ok = false;
-        };
-        std::vector<std::thread> th;
-        for (int i = 1; i < std::min<int>(kReadThreads, (int) blobs.size()); ++i) th.emplace_back(worker);
-        worker();
-        for (std::thread& t : th) t.join();
-        return ok;
-    }
-    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
-    blob_reads_.start(blobs);
-    return blob_reads_.wait(err);
 }
 
 void PrefillFfnImpl::prefetch_loop(int nl) {

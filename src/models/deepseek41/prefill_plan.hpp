@@ -55,7 +55,7 @@ inline bool small() {
 }
 inline int least_chunk() { return small() ? 64 : 256; }
 // lab: LAB_STAGE=N (4 to 32) and LAB_PROMPT_SUB=256: a launch stages N experts at most and rows for one of them, the attention goes in steps of 256 tokens. The cards' experts make room for the scratch and are lost by
-// that, so its size is what the next prompt has to read again: ten experts a layer fewer at hand are 40 to 50% more reads (research-moe/math/agentmem.py). As it was: 1.1 GiB a card for 600 tokens, 2.1 for 2,400
+// that, so its size is what the next prompt has to read again: ten experts a layer fewer at hand are 40 to 50% more reads. As it was: 1.1 GiB a card for 600 tokens, 2.1 for 2,400
 inline int most_stage() {
     static const int n = lab_int("LAB_STAGE", 4, kStageExperts);
     return n;
