@@ -193,9 +193,17 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     return unpark(err);
 }
 
+std::span<uint8_t> PromptPath::vision_scratch() const {
+    if (!base_) return {};
+    auto* first = static_cast<uint8_t*>(base_);
+    // The cached product plan and the drafter's beta must survive across chunks. The plan comes first when both exist.
+    if (plan_) return {first, reinterpret_cast<uint8_t*>(plan_)};
+    if (zero_) return {first, reinterpret_cast<uint8_t*>(zero_)};
+    return {first, base_bytes_};
+}
+
 void PromptPath::park() {
     if (!base_ && !kv_k_ && !kv_v_) return;
-    cudaDeviceSynchronize();   // every chunk's stream has finished with them
     free_kv_prefetch();
     if (base_) {
         cudaFree(base_);
@@ -222,6 +230,7 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
+    base_bytes_ = c.at;
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
