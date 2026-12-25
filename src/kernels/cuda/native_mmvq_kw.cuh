@@ -54,9 +54,9 @@ struct Shape {
 
 // `rows` rows a group (a multiple of 16), `groups` groups: group i's matrix behind that of i - 1, its values a token at [token][group][NB * 256], its sums at
 // y[token * stride + group * rows + row]. T tokens, at most 8 NT.
+// (launched through launch_pdl: x comes from the kernel before and is read after pdl_wait, so it is not __restrict__: the compiler would move those reads above the wait)
 template<typename F, int NB, int NW, int NT, int D>
-__global__ void __launch_bounds__(NW * WARP, 1) stream_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int rows, int groups, int T,
-                                                              long long stride) {
+__global__ void __launch_bounds__(NW * WARP, 1) stream_kernel(const uint8_t* __restrict__ w, const Q81Block* x, float* y, int rows, int groups, int T, long long stride) {
     using S = Shape<F, NB, NW, NT, D>;
     constexpr int BS = S::BS, KB = S::KB, RB = NB * BS, E = BS / 16, CALLS = (M * E + WARP - 1) / WARP, Q = Fmt<F>::kCodes;
     extern __shared__ __align__(16) uint8_t smem[];
