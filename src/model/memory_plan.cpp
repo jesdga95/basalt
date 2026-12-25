@@ -85,8 +85,8 @@ TierFit plan_tier(const TierAsk& a) {
     avail_hm.cgroup_available = a.cgroup_available;
     avail_hm.cgroup_limit = a.cgroup_limit;
     avail_hm.available = avail_hm.pinnable = std::min(a.host_available, a.cgroup_available);
-    const uint64_t plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve;
-    const uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
+    const uint64_t plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve + a.ram_beside;
+    uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
     platform::HostMemory phys_hm = avail_hm;   // the same room without the commit bound, for the file cache's keep
     if (a.host_physical > a.host_available) phys_hm.host_available = phys_hm.host_pinnable = a.host_physical;
     phys_hm.available = phys_hm.pinnable = std::min(phys_hm.host_available, a.cgroup_available);
@@ -113,7 +113,8 @@ TierFit plan_tier(const TierAsk& a) {
     if (h.file > 0 && a.diag_tier_ram < 0) {   // size beside the file cache before applying the resident cap
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
-        tier_extra = core::file_cache_keep(usable, usable_phys, plan_extra, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
+        if (a.around_cache) usable -= std::min(usable, a.file_ring);
+        else tier_extra = core::file_cache_keep(usable, usable_phys, plan_extra, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
         h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     }
     f.room = main_homes;

@@ -313,6 +313,7 @@ void ExpertTier::shrink_ext(int64_t keep_bytes) {
     }
     if (ext_per_layer_ == 0) return;
     settle();
+    save_copies();
     const int64_t nb = base_slots();
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
     int64_t kept = 0;

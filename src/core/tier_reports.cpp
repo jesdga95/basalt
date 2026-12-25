@@ -91,6 +91,9 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (late_read_ > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: the CPU share read %lld file experts, found %lld read before, %lld joined the RAM tier", tag,
+                          (long long) late_read_, (long long) late_hit_, (long long) late_kept_);
     if (late_n_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: waited %.0f ms for file experts over %lld layers; ahead: %lld read, %lld used, "
                           "%lld of them still on their way, %lld times every reader was busy", tag, late_wait_ms_, (long long) late_n_,

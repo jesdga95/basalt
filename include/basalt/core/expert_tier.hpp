@@ -145,8 +145,13 @@ struct ExpertTierSpec {
     bool keep_direct = false;
     /// --low-ram: the file holds experts a decode window needs. The card computes them (their bytes cross as they land), the
     /// bus takes RAM experts beside them and the next layer's forecast ahead of its lookup, and refills land in page-padded
-    /// RAM places around the file cache. One card, copies only.
+    /// RAM places around the file cache. One card, copies only. With late_places the CPU computes the file's experts instead.
     bool low_ram = false;
+    /// RAM places a layer keeps beside its RAM tier for the file experts a window's CPU share reads (read_late), 0: none. An
+    /// expert read there joins the RAM tier in place at its window's lookup, and the one it replaces takes its place here.
+    int late_places = 0;
+    /// RAM a tier that sizes itself leaves free on top of --ram-reserve-mib, for the programs the user opens later.
+    uint64_t ram_spare = 0;
     /// --drive-map: with low_ram, the file's experts go from the drives straight into the card (CardReads). Empty: through RAM.
     std::string drive_map;
     bool diag_check_experts = false;   ///< at the end, compare every expert RAM and the card hold with the file
@@ -399,6 +404,17 @@ public:
     /// place up first. Never waits. Off while the drives reach the card.
     void read_ahead(int layer, const int32_t* ids, int n);
     bool reads_ahead() const { return ahead_on_; }
+    /// late_places: one file expert of a window's CPU share. `state` null: its bytes are at `at` already, else once it is Ready.
+    struct LateRead {
+        int expert = 0;
+        const uint8_t* at = nullptr;
+        const FileReads::ReadState* state = nullptr;
+    };
+    bool late_reads() const { return !late_e_.empty(); }
+    /// Finds or starts reading the first of the `n` distinct experts of `x`; how many it took (at most late_places, the rest
+    /// after wait_late). From the thread that computes the CPU share, while no lookup of `layer` runs.
+    int read_late(int layer, LateRead* x, int n);
+    bool wait_late(std::string& err);
     /// Sends the experts `ids` (best first) a forecast names for `layer`, held in RAM but not on the card, over the bus
     /// into a bank of their own before the layer asks for them; its lookup finds them there, landed or on their way. A
     /// wrong forecast costs the copy only. Never waits. `main` has queued all its reads of the layer before's bank.
@@ -820,6 +836,18 @@ private:
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
+    core::FileReads late_file_;                   ///< read_late's
+    std::vector<core::FileReads::Blob> late_blobs_;
+    FileReads::ReadState late_states_[kMaxK] = {};
+    std::vector<int> late_slots_;                 ///< blob -> its entry below
+    std::vector<int32_t> late_e_, late_at_;       ///< [layer * late_places + i] the expert held (-1: none), its RAM place
+    std::vector<uint64_t> late_use_;              ///< [layer * late_places + i] the visit that last used it
+    uint64_t late_visit_ = 0;
+    int64_t late_read_ = 0, late_hit_ = 0, late_kept_ = 0;
+    uint8_t* place_ptr(int layer, int place) const { return ram_[(size_t) layer] + (size_t) place * (size_t) s_.layers[(size_t) layer].blob_bytes; }
+    bool take_late(int layer, int e, int victim);
+    int spare_copy(int layer, const int32_t* ids, int k) const;
+    void save_copies();
     struct Ahead {                                ///< one forecast's reads
         core::FileReads reads;
         std::vector<core::FileReads::Blob> blobs;

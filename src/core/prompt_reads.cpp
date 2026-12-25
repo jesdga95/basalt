@@ -1,9 +1,9 @@
-// src/models/deepseek41/prompt_reads.cpp - see prompt_reads.hpp.
-#include "models/deepseek41/prompt_reads.hpp"
+// src/core/prompt_reads.cpp - see prompt_reads.hpp.
+#include "basalt/core/prompt_reads.hpp"
 
 #include <algorithm>
 
-namespace basalt::models::deepseek41 {
+namespace basalt::core {
 namespace {
 
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
@@ -236,4 +236,4 @@ void PromptReads::run() {
     }
 }
 
-}  // namespace basalt::models::deepseek41
+}  // namespace basalt::core

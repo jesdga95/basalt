@@ -1,7 +1,7 @@
 // src/models/deepseek41/prompt_host.hpp - the host memory prompts and images take at their peak, allocated once at start.
 #pragma once
 
-#include "models/deepseek41/prompt_reads.hpp"
+#include "basalt/core/prompt_reads.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
 
@@ -11,6 +11,8 @@
 #include <vector>
 
 namespace basalt::models::deepseek41 {
+
+using core::PromptReads;
 
 class DsModel;
 

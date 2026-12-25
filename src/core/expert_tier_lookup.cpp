@@ -248,7 +248,8 @@ uint64_t ExpertTier::ram_bytes() const {
     for (int l = 0; l < n_layers_; ++l)
         n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                  ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + ((!spare_.empty() && spare_[(size_t) l] >= 0) ? 1 : 0)) *
+                 : (uint64_t) (cover_ + ((!spare_.empty() && spare_[(size_t) l] >= 0) ? 1 : 0) +
+                               (late_e_.empty() ? 0 : s_.late_places)) *
                        s_.layers[(size_t) l].blob_bytes;
     return n;
 }
@@ -509,8 +510,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+            int v = spare_copy(layer, ids, k);
+            if (v < 0) v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+            if (take_late(layer, e, v)) continue;
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;
         }
@@ -652,9 +655,10 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const uint64_t bytes = blob_bytes_at(layer, e);
     const int32_t slot = oldest_slot(layer, homes_too, best, bytes);
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
-    const bool home = homes_.main > 0 && slot < base_slots();
-    if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
+    const bool only = !late_e_.empty() && o >= 0 && !pinned(layer, o);   // a copy whose RAM place spare_copy gave away
+    const bool home = (homes_.main > 0 && slot < base_slots()) || only;
+    if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;

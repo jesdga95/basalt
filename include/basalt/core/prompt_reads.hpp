@@ -1,4 +1,4 @@
-// src/models/deepseek41/prompt_reads.hpp - the experts only the file holds, read for a prompt's layers with --low-ram.
+// include/basalt/core/prompt_reads.hpp - the experts only the file holds, read for a prompt's layers with --low-ram.
 //
 // A layer of a prompt needs a good part of its file experts, and which ones is known only when its routing is. The drives
 // are the slowest part, so they never wait here: the layer's experts are read first, and while there are none left to
@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-namespace basalt::models::deepseek41 {
+namespace basalt::core {
 
 class PromptReads {
 public:
@@ -88,4 +88,4 @@ private:
     std::condition_variable cv_;
 };
 
-}  // namespace basalt::models::deepseek41
+}  // namespace basalt::core

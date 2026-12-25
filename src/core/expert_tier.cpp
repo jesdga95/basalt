@@ -144,7 +144,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!load_rank(err)) return false;
     const bool unified = core::current_device_unified_memory();
     const uint64_t ram_reserve = platform::ram_reserve();
-    const uint64_t plan_extra = core::plan_reserve(ram_reserve) - ram_reserve;
+    const uint64_t plan_extra = core::plan_reserve(ram_reserve) - ram_reserve + (uint64_t) s_.late_places * one_each_ram +
+                                (s_.resident_budget == 0 && s_.diag_tier_ram < 0 ? s_.ram_spare : 0);
     uint64_t eff_ram_reserve = ram_reserve;
     if (unified) {
         platform::HostMemory hm0;
@@ -373,8 +374,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // reads, so only the layers count)
         core::FileCache cache;
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        // A resident budget caps the RAM tier, but need not leave enough room for the cache.
-        if (s_.diag_tier_ram < 0 && (!unified || !ram_given)) {
+        // A resident budget caps the RAM tier, but need not leave enough room for the cache; the late places' reads go
+        // around the OS file cache.
+        if (s_.diag_tier_ram < 0 && s_.late_places == 0 && (!unified || !ram_given)) {
             const uint64_t ram_avail = ram_avail_for(usable, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, main_homes), plan_extra, true,
@@ -693,7 +695,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const bool refill_around_cache = s_.low_ram || (!ram_given && (split_stage() || !peers_.empty()));
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
-        if (s_.low_ram && peers_.empty()) {
+        if (!late_e_.empty() && !late_file_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/false)) return false;
+        if (s_.low_ram && homes_.main == 0 && peers_.empty()) {
             for (Ahead& a : ahead_)
                 if (!a.reads.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/false)) return false;
             ahead_on_ = true;

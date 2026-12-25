@@ -1,6 +1,6 @@
-// src/models/deepseek41/prompt_reads_test.cpp - PromptReads against a file of random bytes: wanted experts, right and wrong
+// tests/core/prompt_reads_test.cpp - PromptReads against a file of random bytes: wanted experts, right and wrong
 // guesses, copies to the card before a place is read again, a read past the end of the file, and a prompt that stops midway.
-#include "models/deepseek41/prompt_reads.hpp"
+#include "basalt/core/prompt_reads.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,7 +15,7 @@
 #include <thread>
 #include <vector>
 
-using namespace basalt::models::deepseek41;
+using namespace basalt::core;
 
 namespace {
 int bad = 0;

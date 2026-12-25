@@ -34,9 +34,10 @@ void ExpertTier::map_late() const {
 }
 
 // A copies-only tier never swaps a GPU home out. Spend its spare on padding the RAM
-// places instead, so an unbuffered refill can land a whole number of pages in place.
+// places instead, so an unbuffered refill can land a whole number of pages in place. With late_places the spare swaps the
+// card's only copies out, and those places share the tier's stride.
 uint64_t ExpertTier::refill_stride(int layer) const {
-    if (!s_.low_ram || !homes_.file || homes_.main || homes_.peer || !cover_) return 0;
+    if (!s_.low_ram || s_.late_places > 0 || !homes_.file || homes_.main || homes_.peer || !cover_) return 0;
     constexpr uint64_t a = platform::DirectFile::alignment();
     const auto& el = s_.layers[(size_t) layer];
     if (has_per_expert(layer) || (s_.range.offset + el.offset) % a || el.blob_bytes % 256) return 0;
@@ -66,6 +67,107 @@ bool ExpertTier::await_layer_reads(int layer, std::string& err) {
     for (Ahead& a : ahead_)
         if (a.layer == layer) ok = finish_ahead(a, err) && ok;
     return ok;
+}
+
+// With late_places RAM and the card's copies need not hold the same experts: the first to leave RAM for a file expert is one
+// the card holds too (-1: none). A promotion that replaces the card's copy later brings it back, as it does a home.
+int ExpertTier::spare_copy(int layer, const int32_t* ids, int k) const {
+    if (late_e_.empty()) return -1;
+    const size_t base = (size_t) layer * n_expert_;
+    int best = -1;
+    for (int e = 0; e < n_expert_; ++e) {
+        const int32_t s = res_[base + e];
+        if (s < 0 || ram_idx_[base + e] < 0 || busy_[(size_t) s] || std::find(ids, ids + k, e) != ids + k) continue;
+        if (best < 0 || stamp_[base + e] > stamp_[base + best]) best = e;   // the card keeps its most recent longest
+    }
+    return best;
+}
+
+// Before the slots beside the base arena close: what only they hold goes to RAM, over the experts used longest ago.
+void ExpertTier::save_copies() {
+    if (late_e_.empty() || tier_failed_) return;
+    const int64_t nb = base_slots();
+    bool ok = true;
+    for (int l = 0; l < n_layers_ && ok; ++l) {
+        const size_t base = (size_t) l * n_expert_;
+        std::vector<std::pair<uint64_t, int>> old;   // RAM's by age
+        for (int e = 0; e < n_expert_; ++e)
+            if (ram_idx_[base + e] >= 0) old.push_back({stamp_[base + e], e});
+        std::sort(old.begin(), old.end());
+        size_t at = 0;
+        for (int64_t s = nb + (int64_t) l * ext_per_layer_; s < nb + (int64_t) (l + 1) * ext_per_layer_ && ok; ++s) {
+            const int32_t e = owner_[(size_t) s];
+            if (e < 0 || ram_idx_[base + e] >= 0) continue;
+            if (at >= old.size() || old[at].first >= stamp_[base + e]) continue;   // RAM's are all more recent
+            const int out = old[at++].second;
+            ram_idx_[base + e] = std::exchange(ram_idx_[base + out], -1);
+            ok = cudaMemcpyAsync(ram_ptr(l, e), slot_ptr((int32_t) s), (size_t) blob_bytes_at(l, e), cudaMemcpyDeviceToHost, out_stream_) == cudaSuccess;
+        }
+    }
+    if (cudaStreamSynchronize(out_stream_) != cudaSuccess || !ok) {
+        basalt::log::error(s_.area.c_str(), "cannot bring the card's experts back to RAM");
+        tier_failed_ = true;
+    }
+}
+
+int ExpertTier::read_late(int layer, LateRead* x, int n) {
+    const int places = s_.late_places;
+    const size_t base = (size_t) layer * places;
+    ++late_visit_;
+    late_blobs_.clear();
+    late_slots_.clear();
+    n = std::min({n, places, (int) kMaxK});
+    std::vector<int> missing;
+    for (int i = 0; i < n; ++i) {
+        x[i].at = nullptr;
+        x[i].state = nullptr;
+        for (int p = 0; p < places && !x[i].at; ++p)
+            if (late_e_[base + p] == x[i].expert) {
+                late_use_[base + p] = late_visit_;
+                x[i].at = place_ptr(layer, late_at_[base + p]);
+            }
+        if (x[i].at) ++late_hit_;
+        else missing.push_back(i);
+    }
+    for (int i : missing) {
+        int p = 0;
+        for (int q = 1; q < places; ++q)
+            if (late_use_[base + q] < late_use_[base + p]) p = q;
+        const int e = x[i].expert;
+        uint8_t* at = place_ptr(layer, late_at_[base + p]);
+        late_e_[base + p] = e;
+        late_use_[base + p] = late_visit_;
+        FileReads::ReadState* state = &late_states_[late_blobs_.size()];
+        late_blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), at, state});
+        late_slots_.push_back((int) base + p);
+        x[i].at = at;
+        x[i].state = state;
+    }
+    late_read_ += (int64_t) late_blobs_.size();
+    if (!late_blobs_.empty()) late_file_.start(late_blobs_);
+    return n;
+}
+
+bool ExpertTier::wait_late(std::string& err) {
+    if (late_file_.wait(err)) return true;
+    for (int p : late_slots_) late_e_[(size_t) p] = -1;
+    return false;
+}
+
+// An expert the CPU share read joins the RAM tier where it lies; `victim` leaves the tier for the same kind of place.
+bool ExpertTier::take_late(int layer, int e, int victim) {
+    if (late_e_.empty()) return false;
+    const size_t lo = (size_t) layer * s_.late_places, base = (size_t) layer * n_expert_;
+    for (size_t p = lo; p < lo + (size_t) s_.late_places; ++p) {
+        if (late_e_[p] != e) continue;
+        std::swap(ram_idx_[base + victim], late_at_[p]);
+        ram_idx_[base + e] = std::exchange(ram_idx_[base + victim], -1);
+        late_e_[p] = victim;
+        late_use_[p] = 0;   // the first to go
+        ++late_kept_;
+        return true;
+    }
+    return false;
 }
 
 void ExpertTier::read_ahead(int layer, const int32_t* ids, int n) {
