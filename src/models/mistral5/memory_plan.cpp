@@ -215,13 +215,15 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want - kv_b * (uint64_t) offload +
                            (uint64_t) slots * (8ull << 20);
     const uint64_t tail_cache = sz.resident < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
-    const uint64_t slots_fixed = (uint64_t) slots * (tp_slot_bytes(lg, mtp, vr) + (4ull << 20));
+    const int rec_rows = slots > 1 ? kRows : vr;
+    const uint64_t slots_fixed = (uint64_t) slots * (tp_slot_bytes(lg, mtp, rec_rows) + (4ull << 20));
     const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) V * 4 +
                                     (V % 256 ? 0ull : (uint64_t) vr * (uint64_t) (V / 2) * 4),
                                 (uint64_t) vr * (uint64_t) (V / 2) * 4};
     const uint64_t aux_b = slots > 1 ? tp_batch_aux_bytes(lg, mtp) : 0;
-    const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false) + aux_b,
-                                 batch_bytes(lg, 0, vr, want, false, true, false) + aux_b};
+    const bool solo_dscreen = slots <= 1;
+    const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, solo_dscreen, false, true) + aux_b,
+                                 batch_bytes(lg, 0, vr, want, false, solo_dscreen, false, true) + aux_b};
     const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);

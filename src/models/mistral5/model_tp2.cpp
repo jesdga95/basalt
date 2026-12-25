@@ -755,7 +755,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want - kv_bytes * (uint64_t) offload +
                            (uint64_t) slots_ * (8ull << 20);
     const uint64_t tail_cache = resident_ < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv_, mtp_) : 0;
-    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
+    const int rec_rows = slots_ > 1 ? kRows : verify_rows_;
+    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, rec_rows);
     const uint64_t slots_fixed = (uint64_t) slots_ * (slot_fixed + (4ull << 20));
     kv_pool_[0].pool.set_budget(cells + slots_fixed);
     kv_pool_[1].pool.set_budget(cells + slots_fixed);
@@ -763,10 +764,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                                (V % 256 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4);
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t aux_b = batch_rows_ > 0 ? tp_batch_aux_bytes(local_geo_, mtp_) : 0;
-    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false) + aux_b;
-    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false) + aux_b;
+    const bool solo_dscreen = batch_rows_ == 0;
+    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, true, solo_dscreen, false, true) + aux_b;
+    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, false, solo_dscreen, false, true) + aux_b;
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
     const uint64_t need0 = cells + slots_fixed + tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
     const uint64_t need1 = cells + slots_fixed + tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
@@ -850,7 +850,7 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
         batch_[r] = std::make_unique<BatchScratch>();
         bk::moe_plan_warm(pack_.geo.n_expert);
         if (!batch_init(*batch_[r], local_geo_, 0, verify_rows_, ctx_, slots_, mtp_, er, /*need_lp=*/r == 0,
-                        /*need_draft_screen=*/true, /*need_draft_logits=*/false))
+                        /*need_draft_screen=*/batch_rows_ == 0, /*need_draft_logits=*/false, /*share_draft_work=*/true))
             return false;
         bool mem_ok = true;
         if (r == 0)

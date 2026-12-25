@@ -349,7 +349,7 @@ uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or
 /// logits (a tensor-mode card that never reads them).
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp = true,
-                     bool need_draft_screen = true, bool need_draft_logits = true);
+                     bool need_draft_screen = true, bool need_draft_logits = true, bool share_draft_work = false);
 
 /// --gpu-mode tensor: a card's bytes of a session's fixed region (its DeltaProduct states and records, its window's final
 /// states and picks, its drafter's own rows) for windows of `rows` rows.

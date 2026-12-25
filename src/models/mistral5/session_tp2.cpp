@@ -108,7 +108,8 @@ bool Session::init_tp2(std::string& err) {
     w_ = m_.batch(0).solo, r1_.w = m_.batch(1).solo;
     const bool mtp = m_.mtp(0) != nullptr;
     const int R = w_.R;   // the verification window's rows (both cards' scratch have as many)
-    const uint64_t fixed_b = tp_fixed_bytes(g_, mtp, R);
+    rec_rows_ = m_.slots() > 1 ? kRows : R;
+    const uint64_t fixed_b = tp_fixed_bytes(g_, mtp, rec_rows_);
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     lp_ = m_.batch(0).lp;
 
@@ -123,7 +124,7 @@ bool Session::init_tp2(std::string& err) {
         if (!fixed) return false;
         TpBump b{fixed, 0};
         TpOwn o;
-        lay_tp_own(o, g_, R, b);
+        lay_tp_own(o, g_, rec_rows_, b);
         if (mtp) {
             const Drafts& d = m_.batch(rank).draft;
             ds.w = d.w, ds.cat = d.cat, ds.x = d.x, ds.res = d.res, ds.logits = d.logits,
@@ -425,10 +426,10 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
         if (full_win) {
             cudaMemcpyAsync(rgs, rgs_win, gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
         } else {
-            gdp_scan_layers(rrec_conv, (int64_t) rw.R * cc, rrec_ab, (int64_t) rw.R * abw, abw, rgs, (int64_t) sf,
+            gdp_scan_layers(rrec_conv, (int64_t) rec_rows_ * cc, rrec_ab, (int64_t) rec_rows_ * abw, abw, rgs, (int64_t) sf,
                             g_.gdp_layers(), n, gs, st);
         }
-        gdp_conv_commit(rrec_in, cc, (int64_t) rw.R * cc, rgconv, g_.gdp_layers(), n, gs, st);
+        gdp_conv_commit(rrec_in, cc, (int64_t) rec_rows_ * cc, rgconv, g_.gdp_layers(), n, gs, st);
         if (m_.mtp(rank)) {
             if (m > 0) {
                 if (starts_hlast) {
@@ -519,7 +520,7 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
     mx8_tp2(b.gdp.in, w, w.xq, rows, w.proj, st);
     const bool batch = !segs_.empty();
     float* rrec_ab = rank == 0 ? rec_ab_ : r1_.rec_ab;
-    float* ab = (window && !batch) ? rrec_ab + (size_t) b.state * w.R * abw : w.ab;
+    float* ab = (window && !batch) ? rrec_ab + (size_t) b.state * rec_rows_ * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();
     bk::bf16_gemv_fp32_mmvf_multi(w.xa, E, b.gdp.ab.w, ab, lab, E, abw, rows, st);
     float* rgs = rank == 0 ? gs_ : r1_.gs;
@@ -529,15 +530,15 @@ void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool w
     float* cst = rgconv + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
         if (batch) {
-            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * w_.R * cc,
-                             (int64_t) b.state * w_.R * abw, (int64_t) b.state * (int64_t) sf};
+            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * rec_rows_ * cc,
+                             (int64_t) b.state * rec_rows_ * abw, (int64_t) b.state * (int64_t) sf};
             const int nseg = (int) segs_.size();
             gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias,
                                m_.batch(rank).gseg, nseg, off, st);
             gdp_scan_segs(abw, s, w.go, m_.batch(rank).gseg, nseg, off, st);
         } else {
-            float* in = (rank == 0 ? rec_in_ : r1_.rec_in) + (size_t) b.state * w.R * cc;
-            float* conv = (rank == 0 ? rec_conv_ : r1_.rec_conv) + (size_t) b.state * w.R * cc;
+            float* in = (rank == 0 ? rec_in_ : r1_.rec_in) + (size_t) b.state * rec_rows_ * cc;
+            float* conv = (rank == 0 ? rec_conv_ : r1_.rec_conv) + (size_t) b.state * rec_rows_ * cc;
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, st);
             gdp_scan(conv, ab, abw, st_ptr, rgs_win + (size_t) b.state * sf, rows, s, w.go, st);
         }

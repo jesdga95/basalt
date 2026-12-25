@@ -938,7 +938,7 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
         if (windows || tail) {
             // End the prompt path (reclaiming VRAM slots) before decode tail windows run promotions.
             if (!prompt_end(err)) return false;
-            n = std::min(w_.R, n);
+            n = std::min(rec_rows_, n);
             if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err)) return false;
         } else {
             if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r.stop, windows, err)) {

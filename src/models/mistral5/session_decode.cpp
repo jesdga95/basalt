@@ -22,7 +22,8 @@ void Session::end_prompt() {
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
-    if (m_.tp2() && m_.slots() > 1 && m_.batch_rows() > 0 && r.n_tokens >= 1 && r.n_tokens <= m_.batch_rows())
+    const int step = m_.tp2() ? rec_rows_ : w_.R;
+    if (m_.tp2() && m_.slots() > 1 && m_.batch_rows() > 0 && r.n_tokens >= 1 && r.n_tokens <= step)
         return decode_single_batch_tp2(r);
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
@@ -37,8 +38,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
-    for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
-        const int n = std::min(w_.R, r.n_tokens - t0);
+    for (int t0 = 0; t0 < r.n_tokens; t0 += step) {
+        const int n = std::min(step, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));

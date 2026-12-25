@@ -232,9 +232,9 @@ bool Session::settle_batch_tp2(Session* const* peers, const int64_t* pos, int co
             float* rrec_conv = rank == 0 ? s.rec_conv_ : s.r1_.rec_conv;
             float* rrec_ab = rank == 0 ? s.rec_ab_ : s.r1_.rec_ab;
             if (pl.full_win) cudaMemcpyAsync(rgs, rgs_win, s.gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
-            else gdp_scan_layers(rrec_conv, (int64_t) rw.R * cc, rrec_ab, (int64_t) rw.R * abw, abw, rgs, (int64_t) sf,
+            else gdp_scan_layers(rrec_conv, (int64_t) s.rec_rows_ * cc, rrec_ab, (int64_t) s.rec_rows_ * abw, abw, rgs, (int64_t) sf,
                                  g_.gdp_layers(), pl.n, gs, st);
-            gdp_conv_commit(rrec_in, cc, (int64_t) rw.R * cc, rgconv, g_.gdp_layers(), pl.n, gs, st);
+            gdp_conv_commit(rrec_in, cc, (int64_t) s.rec_rows_ * cc, rgconv, g_.gdp_layers(), pl.n, gs, st);
         }
         if (m_total > 0) {
             KvRows* h = br.row_kv_h + (size_t) aslot * L * kBatchCap + (size_t) (L - 1) * kBatchCap;
@@ -307,6 +307,11 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
         err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(m_.batch_rows()) + ")";
         return false;
     }
+    for (int i = 0; i < v.n; ++i)
+        if (v.w.segs[(size_t) i].rows > static_cast<Session*>(v.ss[i])->rec_rows_) {
+            err = "a batch segment exceeds its slot record width";
+            return false;
+        }
     if (!prompt_end(err)) return false;
     std::vector<int64_t> saved_exact((size_t) v.n, -1);
     std::vector<int32_t> saved_anchor((size_t) v.n, -1);

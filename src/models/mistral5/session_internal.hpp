@@ -175,7 +175,8 @@ struct BatchScratch {
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
 /// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
+                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true,
+                bool share_draft_work = false);
 /// --gpu-mode tensor: initialize fused batch auxiliary tables (gseg, row_kv, shared head outputs, and multi-slot draft rows).
 bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_rows, int64_t draft_rows, bool mtp,
                        std::string& err);
@@ -239,7 +240,7 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
-    int max_verify_window() const override { return w_.R; }
+    int max_verify_window() const override { return m_.tp2() ? rec_rows_ : w_.R; }
     int max_lookup_window() const override {
         return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
     }
@@ -305,8 +306,8 @@ public:
                                   core::ConversationSegmentPool* pool) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
-    /// A tensor pair's lone slot runs its own window (decode_window): its full verification rows.
-    int round_rows(int slots) const override { return m_.tp2() && slots <= 1 ? w_.R : batch_rows(); }
+    /// A tensor pair's lone slot runs its own window (decode_window): its full record width.
+    int round_rows(int slots) const override { return m_.tp2() && slots <= 1 ? rec_rows_ : batch_rows(); }
     model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
 
     // session_mtp.cpp
@@ -584,6 +585,7 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    int rec_rows_ = kRows;                   // per-slot GDP/tap record stride (kRows in multi-slot TP=2, w_.R solo)
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     uint64_t win_log_ = 0;                   // tensor mode: its window's choice log (TpExpertStore::end_window_r0)

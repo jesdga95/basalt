@@ -171,8 +171,9 @@ struct Bump {
 // The MTP chain's scratch (one row), shared by the sessions.
 // Without `need_logits` no head logits or their log probabilities' scratch, without `need_screen` no head screen scratch.
 template <class A>
-void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_screen = true, bool need_logits = true) {
-    lay_work(d.w, g, 1, context, a);
+void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_screen = true, bool need_logits = true,
+                bool share_work = false) {
+    if (!share_work) lay_work(d.w, g, 1, context, a);
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t E = g.n_embd;
     d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E);
@@ -253,7 +254,7 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
 }
 
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp, bool need_draft_screen,
-                     bool need_draft_logits) {
+                     bool need_draft_logits, bool share_draft_work) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -263,7 +264,7 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
     Work w;
     lay_work(w, g, verify_rows, context, count, true);   // a session window's
     Drafts d;
-    lay_drafts(d, g, context, count, need_draft_screen, need_draft_logits);
+    lay_drafts(d, g, context, count, need_draft_screen, need_draft_logits, share_draft_work);
     if (need_lp) count(lp_floats(g, verify_rows) * 4);
     if (rows > 0) {
         lay_work(w, g, rows, context, count, true);
@@ -321,12 +322,15 @@ BatchScratch::~BatchScratch() {
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp, bool need_draft_screen, bool need_draft_logits) {
+                bool need_lp, bool need_draft_screen, bool need_draft_logits, bool share_draft_work) {
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     lay_work(b.solo, g, verify_rows, context, a, true);
-    if (mtp) lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits);
+    if (mtp) {
+        lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits, share_draft_work);
+        if (share_draft_work) b.draft.w = b.solo;
+    }
     if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
     if (ok && rows > 0) {
         lay_work(b.w, g, rows, context, a, true);
