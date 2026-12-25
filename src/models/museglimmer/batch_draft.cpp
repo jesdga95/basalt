@@ -54,6 +54,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
         act.push_back({i, drafts, total});
+        note_written(ds, pos[i] + B);   // the block's own keys go into the ring
         total += tree ? B - 1 : drafts;
     }
     if (act.empty()) return {};

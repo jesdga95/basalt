@@ -75,8 +75,10 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     keep_before(pos);
     mirrored_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    const bool was_stale = stale_;
     stale_ = false;
-    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
+    if (was_stale) draft_reset(pos);
+    else draft_rewind(pos);   // keep the live ring span that has not wrapped past `pos` (parked/swapped restore_cells already reset)
     return {};
 }
 
