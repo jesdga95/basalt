@@ -316,9 +316,11 @@ private:
     bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1);
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 
+    bool no_graph_room_ = false;   // a graph did not fit on the card: no more are made
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
+        if (!exec && no_graph_room_) return body();
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
@@ -331,6 +333,13 @@ private:
             }
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
             cudaGraphDestroy(g);
+            if (ci == cudaErrorMemoryAllocation) {   // the card is full: these kernels run one by one from here on
+                basalt::log::warn("basalt deepseek41", "no room on the card for another graph: decoding goes on, a little slower");
+                no_graph_room_ = true;
+                (void) cudaGetLastError();
+                exec = nullptr;
+                return body();
+            }
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));

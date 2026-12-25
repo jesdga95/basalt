@@ -39,8 +39,8 @@ namespace basalt::models::deepseek41 {
 namespace ops_kernels_detail {
 
 constexpr uint64_t kModuleRoom = 7ull << 27;    // kernel modules still to load when the tier opens
-constexpr uint64_t kLowRamModuleRoom = 1ull << 27;   // --low-ram: kernel modules, beside the caches of a full context
-constexpr uint64_t kLowRamRoom = 9ull << 25;         // ... and modules and graphs, beside its banks and a short context's
+constexpr uint64_t kLowRamModuleRoom = 7ull << 26;   // --low-ram: the modules, graphs and forecast bank a long chat adds (366 MiB measured), beside a full context's caches
+constexpr uint64_t kLowRamRoom = 22ull << 25;        // ... and modules and graphs, beside its banks and a short context's
 constexpr uint64_t kStqModuleRoom = 4ull << 27; // smaller module reserve for STQ/EXL3 packs (no MMQ instances)
 constexpr uint64_t kVisionRoom = 3ull << 29;    // what the homes leave beside them when the pack carries a projector, whether or not vision is on: it sets the homes-or-copies plan, so the plan is the same in both; the encoder borrows the copies per picture and holds no memory of its own at rest
 // One layer's GPU plan for the grouped expert kernel, uploaded with a single copy.
