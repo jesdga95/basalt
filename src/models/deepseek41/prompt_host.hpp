@@ -1,10 +1,12 @@
 // src/models/deepseek41/prompt_host.hpp - the host memory prompts and images take at their peak, allocated once at start.
 #pragma once
 
+#include "models/deepseek41/prompt_reads.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -67,6 +69,9 @@ public:
         vision::Image picture;          ///< the decoded image
         std::vector<float> patches;     ///< its patch rows
     };
+    std::vector<float> file_use;        ///< [layer][expert] how often the last chunks routed there (--low-ram)
+    std::unique_ptr<PromptReads> reads;  ///< with --low-ram: the file experts of a prompt's layers, read into the ring
+
     /// The next slot's image buffers (each session takes one), nullptr when there are none left.
     Image* take_image();
 

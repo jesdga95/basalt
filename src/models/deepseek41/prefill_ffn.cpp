@@ -10,6 +10,8 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (p) p->close();
     stop_prefetch();
     if (copy_) cudaStreamSynchronize(copy_);
+    if (files_) files_->clear();
+    close_pool();
     for (auto ev : file_free_) if (ev) cudaEventDestroy(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
@@ -70,6 +72,17 @@ bool PrefillFfnImpl::init(std::string& err) {
         return false;
     }
     PromptHost& host = m_.prompt_host();
+    if (host.ring && pooled_prompts(m_)) {
+        const int NE = g_.n_expert, nl = g_.n_layers;
+        if (!host.reads) {
+            host.reads = std::make_unique<PromptReads>();
+            host.file_use.assign((size_t) nl * NE, 0.f);
+            std::string e;
+            if (!host.reads->open(m_.pack().experts_range.path, host.ring, (size_t) host.ring_pieces * host.slot, host.slot, nl * NE, device_, e))
+                basalt::log::warn("basalt deepseek41", "prompts read file experts through the file cache: %s", e.c_str());
+        }
+        if (host.reads->is_open()) files_ = host.reads.get();
+    }
     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
     if (all_stq_ && host.ring && m_.cards() == 1 && !tier_->peer() && core::current_device_integrated()) {
         const auto stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
@@ -118,7 +131,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
     }
-    ok = ok && pin(h_ids_, E * 4);
+    ok = ok && pin(h_ids_, E * 4) && (!files_ || pin(h_next_, E * 4));
     for (int i = 0; i < 2; ++i) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
@@ -143,6 +156,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         err = "out of memory for the prefill expert buffers";
         return false;
     }
+    if (files_ && !open_pool(err)) return false;
     mmq::iota(ident_, (int64_t) E, nullptr);
     cudaDeviceSynchronize();
     // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait
@@ -227,6 +241,7 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     layer_tokens_ = tokens;
     early_layer_ = -1;
     if (!has_stq_) recent_.resize(tokens.size());
+    if (files_ && !tokens.empty()) guess_layer(0, 0);
 }
 
 static bool stage_ok(cudaError_t rc, std::string& err) {
@@ -235,7 +250,8 @@ static bool stage_ok(cudaError_t rc, std::string& err) {
     return false;
 }
 
-bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) {
+bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err,
+                                    const int32_t* next_ids, int next_tokens) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
@@ -245,9 +261,11 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     if (!stage_ok(cudaEventRecord(ids_ev_in_, st), err) ||
         !stage_ok(cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0), err) ||
         !stage_ok(cudaMemcpyAsync(h_ids_, ids, bytes, cudaMemcpyDeviceToHost, ids_st_), err) ||
+        (files_ && next_tokens > 0 && !stage_ok(cudaMemcpyAsync(h_next_, next_ids, (size_t) next_tokens * g_.n_used * sizeof(*ids), cudaMemcpyDeviceToHost, ids_st_), err)) ||
         !stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
+    next_tokens_ = files_ ? next_tokens : 0;
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
         stq_peer_for(il - tier_lo_) != nullptr) {
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
@@ -258,7 +276,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         stop_prefetch();
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+        if (!has_stq_ && !files_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int lim =
@@ -320,6 +338,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     // All three paths consume the same host IDs and reuse a map from two layers ago.
     const bool staged = ids_staged_layer_ == il && ids_staged_tokens_ == T;
+    if (files_ && !await_ids(err)) return false;
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
     ids_staged_layer_ = -1;
     if (!staged) {
@@ -343,7 +362,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         stop_prefetch();
         ahead_ = false;
-        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (!has_stq_ && !files_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
@@ -363,6 +382,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
 
+    if (files_) {
+        int64_t rows = 0;
+        if (!routed_low_ram(il, T, x, by, used, staged ? next_tokens_ : 0, rows, st, err) || !finish_share(share, stream, err)) return false;
+        weighted_sum_tokens(rows_, map_h, w, T, K, g_.n_embd, out, st, share.peer_acc);
+        return stage_ok(cudaEventRecord(h_done_[buf], st), err);
+    }
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
     early_layer_ = -1;

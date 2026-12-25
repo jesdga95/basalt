@@ -193,6 +193,13 @@ int main() {
     const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
     CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
     CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
+    {   // --low-ram: no staged groups, a pool of slots in a long chunk's workspaces instead
+        Dims l = d;
+        l.low_ram = true;
+        CHECK(chunk_bytes(l, 16384, 20000) == workspace_bytes(l, 16384));
+        CHECK(workspace_bytes(l, 16384) == workspace_bytes(d, 16384) + (uint64_t) kPoolExperts * d.expert_blob_bytes);
+        CHECK(workspace_bytes(l, kShortChunk) == workspace_bytes(d, kShortChunk));
+    }
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short
     // read (the short chunk's workspaces and kShortMargin) holds it, and a chunk is never planned without it
     {

@@ -147,7 +147,7 @@ public:
             bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
-                      buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
+                      buf(cd.rw, C * 8) && buf(cd.ids, C * 8) && (!m_.low_ram() || buf(cd.ids_next, C * 16)) &&
                       buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
             if (ok) {
                 cd.x2 = cd.kv_dev;
@@ -858,7 +858,22 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
+                    int ahead = 0;   // --low-ram: the next layer's router over this layer's input names most of its experts
+                    if (cd.ids_next && il + 1 < n_run && il + 1 < (cut == T ? yl : g_.n_layers)) {
+                        const int rn = yl > 0 && il + 1 >= yl ? cut : 0;
+                        ahead = T - rn;
+                        const float* const xn = cd.normed + (size_t) rn * n;
+                        const float* const wn = wf(il + 1, "ffn_gate_inp.weight");
+                        const float* const bn = wf(il + 1, "exp_probs_b.bias");
+                        float* const unused = (float*) cd.ids_next + (size_t) cap_ * 8;
+                        if (ahead >= 256 && n % 32 == 0) {
+                            kernels::f32_rows_dot(xn, wn, cd.rlogits, ahead, g_.n_expert, (int64_t) n, st);
+                            router_select(cd.rlogits, bn, ahead, ra, cd.ids_next, unused, st);
+                        } else {
+                            router(xn, wn, bn, ahead, ra, cd.rlogits, cd.ids_next, unused, st);
+                        }
+                    }
+                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err, cd.ids_next, ahead)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {

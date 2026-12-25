@@ -117,7 +117,8 @@ public:
     bool init(std::string& err);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
-    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
+    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err,
+                        const int32_t* next_ids, int next_tokens) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -199,6 +200,27 @@ private:
                       std::string& err, cudaEvent_t input_ready);
     void stop_prefetch();
     void prefetch_loop(int nl);
+    // prefill_ffn_low_ram.cpp
+    struct PoolSlot { uint8_t* at; int key; int64_t batch; };   // the expert in it (layer * n_expert + e), the copy batch that brought it
+    struct PoolExpert { int e, slot; const uint8_t* dev; };     // slot -1: at `dev`, its VRAM slot
+    static constexpr int kLaunches = 32, kBatches = 64;
+    struct Launch {
+        uint8_t *host = nullptr, *dev = nullptr;   // its table, page-locked and on the card
+        cudaEvent_t done = nullptr;
+        std::vector<int> slots;
+    };
+    bool open_pool(std::string& err);
+    void close_pool();
+    PromptReads::Blob file_blob(int tl, int e) const;
+    void guess_layer(int tl, int forecast);
+    int free_slot(bool wait);
+    bool copy_batch(int tl, const int* e, const uint8_t* const* src, const int* slot, int n, std::string& err);
+    bool copy_guesses(bool& started, std::string& err);
+    bool await_ids(std::string& err);
+    bool launch_pool(int il, const std::vector<PoolExpert>& run, const std::vector<std::vector<int32_t>>& by, int64_t& pos,
+                     cudaStream_t st, std::string& err);
+    bool routed_low_ram(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used,
+                        int forecast, int64_t& pos, cudaStream_t st, std::string& err);
     // prefill_ffn.cpp
     bool stage_next(int il, std::string& err);
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
@@ -259,6 +281,17 @@ private:
     int64_t ahead_blob_issued_ = 0;
     int64_t ahead_slot_owner_[kAheadBlobs] = {};
     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;
+    // with --low-ram (null without): a prompt's file experts, and the card slots its RAM and file experts pass through
+    PromptReads* files_ = nullptr;
+    int32_t* h_next_ = nullptr;      // [cap * n_used] the next layer's routing, forecast from the input of the one in h_ids_
+    int next_tokens_ = 0;            // ... over so many tokens; 0: none
+    std::vector<PoolSlot> pool_;
+    std::vector<int> free_slots_, guessed_slots_, guess_ram_;
+    int guess_layer_ = -1;           // the layer guessed_slots_ and guess_ram_ are of
+    Launch launches_[kLaunches];
+    int64_t launch_n_ = 0, launch_done_ = 0, batch_n_ = 0;
+    cudaEvent_t batch_ev_[kBatches] = {};
+    int layer_rows_ = 0;
     // read-ahead of the experts that only the file has
     std::thread pf_th_;
     std::mutex pf_mu_;

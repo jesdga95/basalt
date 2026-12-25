@@ -20,7 +20,7 @@ struct Card {
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr, *moe = nullptr,
           *sh = nullptr, *sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr;
-    int32_t* ids = nullptr;
+    int32_t *ids = nullptr, *ids_next = nullptr;   // the layer's routing; with --low-ram a forecast of the next one's
     uint8_t* q8 = nullptr;
     cudaStream_t stage_st = nullptr;          // the Engram H2D copies of the layer ahead, beside this card's stream
     cudaEvent_t stage_host[2] = {nullptr, nullptr};   // a host piece's copy is done, so its slot may be refilled

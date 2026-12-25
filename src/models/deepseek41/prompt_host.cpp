@@ -56,6 +56,7 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
 }
 
 PromptHost::~PromptHost() {
+    reads.reset();   // they land in the ring
     for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
@@ -139,6 +140,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
 
 bool PromptHost::set_ring(int pieces, std::string& err) {
     if (pieces == ring_pieces) return true;
+    reads.reset();
     if (ring) cudaFreeHost(ring);
     pinned_ -= (uint64_t) ring_pieces * slot;
     bytes_ -= (uint64_t) ring_pieces * slot;

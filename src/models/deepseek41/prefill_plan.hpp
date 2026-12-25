@@ -23,6 +23,7 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr int kPoolExperts = 96;                   // --low-ram: card slots a long chunk gets beside its two launches'
 constexpr int kLowRamRing = 2;                     // those layers with --low-ram: the RAM tier takes the rest of the ring
 constexpr int kLowRamScratch = 10;                 // experts a fetch bank holds with --low-ram: bus copies and file reads together
 constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
@@ -133,6 +134,7 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    bool low_ram = false;             // the pool of prefill_ffn_low_ram.cpp in place of the staged groups
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
@@ -158,6 +160,9 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
+/// With --low-ram: card slots beside the two launch buffers for the experts a long chunk brings before its routing is known.
+inline int pool_experts(int chunk) { return chunk > kShortPrompt ? kPoolExperts : 0; }
+
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
@@ -165,6 +170,7 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
     return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+           (d.low_ram ? (uint64_t) pool_experts(chunk) * d.expert_blob_bytes : 0) +
            d.stq_dq_bytes;
 }
 
@@ -181,6 +187,7 @@ struct Fit {
 /// What a chunk of `chunk` tokens takes on the device for a prompt of `tokens`: its workspaces and, in a long one, the staged groups.
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
+    if (d.low_ram) return workspace_bytes(d, chunk);
     // STQ/EXL3 packs do not run the MMQ read-ahead ring, so they do not allocate ahead_bytes(d).
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }

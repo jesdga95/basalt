@@ -54,6 +54,9 @@ void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_
 /// (the layout exl3_dequant_gu_f16 produces). When limit <= 0, plain SwiGLU.
 void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
 
+/// Whether prompts take the pool of prefill_ffn_low_ram.cpp: --low-ram, and a pack whose products read an expert where it lies.
+bool pooled_prompts(const DsModel& m);
+
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
@@ -61,8 +64,9 @@ public:
     virtual bool prime_files(int layer, int rows, std::string& err) = 0;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
     /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
+    /// `next_ids`, when the caller has it, is a forecast of the next layer's routing over `next_tokens` tokens.
     virtual bool prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream, const float* x,
-                                std::string& err) = 0;
+                                std::string& err, const int32_t* next_ids = nullptr, int next_tokens = 0) = 0;
     /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
     /// [T][k] device). The router selects the experts. An early weight copy is usable only for its matching expert.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
