@@ -301,12 +301,12 @@ void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& l
 /// them must send something before the next one leaves (an inbox holds two generations).
 void tp_partial_send(const float* y, int rows, int width, const TpLink& link, void* stream);
 void tp_partial_add(float* y, int rows, int width, const TpLink& link, void* stream);
-/// Both ways at once, packed (kernels/tp_rows.hpp: 10-bit codes, a BF16 scale per 32 values), with the norm and the residual add:
+/// Both ways at once, packed (kernels/tp_rows10.hpp: 10-bit codes, a BF16 scale per 32 values), with the norm and the residual add:
 /// add_norm_pack and ffn_end over the two cards' partials, the same bits on both.
 void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
                                 void* act, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
 /// x += rms_norm(y0 + y1, eps) * w: y0 card 0's packed partial
-/// rows (kernels/tp_rows.hpp), y1 card 1's, both in this card's VRAM. The same bits on both.
+/// rows (kernels/tp_rows10.hpp), y1 card 1's, both in this card's VRAM. The same bits on both.
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream);
 void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream, const TpEarly& early = {});
 

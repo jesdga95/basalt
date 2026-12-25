@@ -76,7 +76,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (stride * prefillp::kFileBanks * prefillp::kFileBatch <= slot_ * host.ring_pieces) file_stride_ = stride;
     }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
-    max_rows_ = prefillp::stage_rows(K, cap_);
+    max_rows_ = prefillp::stage_rows(K, cap_, g_.n_expert);
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
@@ -261,9 +261,9 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
             ahead_ = start_ahead();
             if (ahead_) {
-                const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
-                while (issued_ < target)
+                const int lim =
+                    (has_share() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20)) ? 0 : -1;
+                while (can_issue_next(lim))
                     if (!issue_next(err)) return false;
             }
         }

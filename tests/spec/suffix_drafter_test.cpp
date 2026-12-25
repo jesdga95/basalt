@@ -612,12 +612,14 @@ void unit_tests() {
         check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
         check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
         check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
-        // a copy that was taken to its end goes on wide, sampled or under a grammar too
-        check(S::lookup_rows(16, 64, 100, false, false, 16) == 64, "a sampled copy widens once a whole window was taken");
-        check(S::lookup_rows(16, 64, 100, true, true, 16) == 64, "so does one under a grammar");
-        check(S::lookup_rows(16, 64, 100, true, true, 15) == 16, "a window cut short does not prove the copy");
-        check(S::lookup_rows(16, 64, 40, false, true, 64) == 40, "a proven copy respects the remaining room");
-        check(S::lookup_rows(1, 64, 100, false, false, 64) == 1, "a proven copy leaves disabled drafting disabled");
+        check(S::lookup_rows(4, 32, 100, false, false, 8) == 8, "a sampled copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, true, true, 32) == 32, "a constrained copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, false, true, 64) == 32, "a cap past the verifier's rows is cut to them");
+        check(S::lookup_rows(4, 32, 11, false, true, 16) == 11, "a capped copy respects the remaining output budget");
+        check(S::lookup_rows(4, 32, 4, false, false, 16) == 4, "a capped copy keeps the normal width at a KV boundary");
+        check(S::lookup_rows(4, 32, 100, false, false, 3) == 4, "a cap under the normal width does not narrow it");
+        check(S::lookup_rows(4, 32, 100, true, false, 8) == 32, "a greedy, unconstrained copy does not ask the cap");
+        // past the policy's 32 rows a copy goes on wide only behind one that was taken to its end
         check(S::copy_rows(32, 63, 64, 32) == 64, "past the policy's widths a copy takes the whole lookup window");
         check(S::copy_rows(32, 62, 64, 32) == 32, "only if the proposals fill it");
         check(S::copy_rows(32, 63, 64, 16) == 32 && S::copy_rows(24, 63, 64, 64) == 24, "and only after a whole window that wide");

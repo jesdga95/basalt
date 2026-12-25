@@ -153,6 +153,30 @@ class ParserTest(unittest.TestCase):
                     self.assertTrue(all(e.kind in ("reasoning", "content") for e in evs), evs)
                     self.assertEqual(split(evs), (reasoning, content, []), cuts)
 
+    def test_a_value_that_quotes_a_call_end_streams_whole(self):
+        end = "\n</parameter>\n</function>\n</tool_call>"
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"}, "note": {"type": ["string", "null"]}}}}]
+        for value in ("old" + end + "\nmore", "old" + end,
+                      "a" + end + "\n<tool_call>\n<function=f>\n<parameter=p>\nb" + end + "\nc"):
+            for name in ("text", "note"):                       # streamed as it arrives, and once it is whole
+                # the call's own tags are control tokens, the quoted ones ordinary text
+                text = (MARK["<tool_call>"] + f"\n<function=write>\n<parameter={name}>\n" + value +
+                        "\n</parameter>\n</function>\n" + MARK["</tool_call>"])
+                for step in (1, 3, len(text)):
+                    with self.subTest(value=value, name=name, step=step):
+                        parser = Qwen4().parser(False, tools)
+                        evs = [e for i in range(0, len(text), step) for e in parser.feed(text[i:i + step])]
+                        evs += parser.finish()
+                        self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{name: value}])
+                        self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), {name: value})
+
+        # cut inside the value: no call that holds only its beginning
+        text = (MARK["<tool_call>"] + "\n<function=write>\n<parameter=text>\nold" + end + "\nmore")
+        parser = Qwen4().parser(False, tools)
+        evs = parser.feed(text) + parser.finish(capped=True)
+        self.assertEqual([e.call for e in evs if e.kind == "tool_call"], [])
+
     def test_a_call_straight_after_the_thinking(self):
         text = ("need the file</think><tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n"
                 "<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>")
