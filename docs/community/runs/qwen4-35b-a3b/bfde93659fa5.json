@@ -1,0 +1,38 @@
+{
+  "submitter": "LANKA",
+  "date": "2026-12-25",
+  "commit": "f2f99efbe7",
+  "engine_version": "Basalt-RTX40-v0.3.17",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 4080 SUPER",
+      "vram_gib": 16,
+      "power_w": 320,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 12.5,
+      "sm_mhz": 2730,
+      "mem_mhz": 11251
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "Intel Core i9-14900KF, 24 cores",
+  "ram_gbps": 26.2,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7405.0,
+  "prefill_64k_tps": 8570.3,
+  "decode_tps": 339.5,
+  "decode_conv_tps": 214.7,
+  "decode_struct_tps": 452.6,
+  "decode_prose_tps": 175.7,
+  "accept_conv_pct": 59.5,
+  "accept_struct_pct": 93.4,
+  "accept_prose_pct": 48.7,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
