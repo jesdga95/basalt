@@ -578,12 +578,16 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 const cudaError_t ce = cudaStreamEndCapture(st, &g);
                 const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
                 if (g) cudaGraphDestroy(g);
-                if (ci != cudaSuccess) {
+                if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+                    (void) cudaGetLastError();
+                    exec = nullptr;
+                    gpu_share();
+                } else if (ci != cudaSuccess) {
                     err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
                     return false;
                 }
             }
-            if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
+            if (exec && core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
                 err = "deepseek41: launching a layer's experts failed";
                 return false;
             }
