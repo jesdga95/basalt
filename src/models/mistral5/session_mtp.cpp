@@ -13,6 +13,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
+#include "models/mistral5/capture_or_direct.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -339,19 +340,13 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
                 if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
             if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
-            if (gr.end(stream_, err) && gr.launch(stream_, err)) {
-                ds_.graphs.emplace(key, std::move(gr));
-            } else if (gr.status() == cudaErrorMemoryAllocation) {   // no device memory for the graph and nothing ran: run it direct
+            const CaptureRun ran = capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); }, [&] {
                 (void) cudaGetLastError();
-                err.clear();
                 (void) cudaStreamSynchronize(stream_);
-                ds_nocapture_.insert(key);
-                draft_chain(n, keys);
-            } else {
-                return {model::Status::Error, "mistral5: the drafter: " + err};
-            }
+            }, err);
+            if (ran == CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
+            if (ran == CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
+            else ds_nocapture_.insert(key);
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
