@@ -227,7 +227,7 @@ class EngineLines(unittest.TestCase):
                             eng.lines.put("DONE 1 3 1.0 1.0 length 0 0 0")
 
                 eng._hold_prompt, eng._send = hold, send
-                gen = eng.generate_batched([1, 2, 3], 2, {}, threading.Event())
+                gen = eng.generate_held([1, 2, 3], 2, {}, threading.Event())
                 self.assertIsNone(next(gen))
                 self.assertEqual(seen, [("hold", (1, 4), 100.0), (command, None, None)])
                 self.assertEqual((eng.progress, eng.prefill_tok_s_mean), ((2, 3), 200.0))
@@ -263,7 +263,7 @@ class EngineLines(unittest.TestCase):
         eng._hold_prompt, eng._send = hold, send
         for n in (6000, 5000):
             svc.live_reqs[1] = ({"busy": True, "first_token": None, "prompt_tokens": n}, [])
-            gen = eng.generate_batched([1] * n, 2, {}, threading.Event())
+            gen = eng.generate_held([1] * n, 2, {}, threading.Event())
             self.assertIsNone(next(gen))
             self.assertEqual(svc._prefill_tok_s_mean(), n / 2)
             self.assertEqual(list(gen), [65])
@@ -293,7 +293,7 @@ class EngineLines(unittest.TestCase):
             return real_hold(ids, embeddings, expected_gen=expected_gen)
 
         eng._hold_prompt = hold
-        gen = eng.generate_batched([1, 2, 3], 2, {}, threading.Event())
+        gen = eng.generate_held([1, 2, 3], 2, {}, threading.Event())
         with self.assertRaises(EngineDied) as ctx:
             next(gen)
         self.assertIn("restarted", str(ctx.exception))

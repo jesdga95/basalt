@@ -162,7 +162,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
             self.status["queued"] += 1
             if not par:
                 self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
-                                              "model": getattr(self.request_ctx, "model", None) or self.model,
+                                              "model": self.request_model,
                                               "prompt_tokens": len(ids), "started": time.time()}
         try:
             turn = contextlib.ExitStack()

@@ -24,7 +24,7 @@ class ServiceFinish:
                       window_tokens=None, pass_counts={},
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
-                      model=getattr(self.request_ctx, "model", None) or self.model)
+                      model=self.request_model)
             if par:
                 self.live_reqs[id(st)] = (st, rate)
                 self.status.update(st)

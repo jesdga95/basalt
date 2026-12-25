@@ -180,6 +180,21 @@ class StreamSession(unittest.TestCase):
         self.assertEqual("".join(e.get("text", "") for e in events), "on")
         self.assertEqual(self.post(ndjson({}, {"prompt_tokens": [65, 66, 67]}))[0], 400)
 
+    def test_context_alias_limits_every_chunk_and_preserves_the_name(self):
+        self.svc.context_aliases = {"Short": 32}
+        for chunk in ({"prompt": "A" * 32}, {"prompt_tokens": [65] * 32}):
+            with self.subTest(chunk=chunk):
+                status, _, rest = self.post(ndjson({"model": "Short"}, chunk))
+                self.assertEqual(status, 400, rest)
+                self.assertIn(b"(32)", rest)
+        status, _, rest = self.post(ndjson({"model": "Short", "stream": False}, {"prompt": "A"}))
+        self.assertEqual(status, 200, rest)
+        self.assertEqual(json.loads(rest)["model"], "Short")
+        status, _, rest = self.post(ndjson({"model": "Short", "stream": False},
+                                         {"prompt": "A"}, {"prompt": "B" * 32}))
+        self.assertEqual(status, 400, rest)
+        self.assertIn(b"(32)", rest)
+
     def test_a_bad_request_line_is_a_400(self):
         self.assertEqual(self.post(b"not json\n")[0], 400)
         self.assertEqual(self.post(b"")[0], 400)

@@ -48,11 +48,12 @@ class Slot:
     svc: object | None = None
     names: list[str] = field(default_factory=list)
     max_context: int = 0
+    context_aliases: dict[str, int] = field(default_factory=dict)
     adapted: list[str] = field(default_factory=list)    # the names of the adapter entries on this model
     views: list = field(default_factory=list)           # their services (serve/adapted.py), once this one is ready
 
     def answers_to(self, name: str) -> bool:
-        return name == self.name or name == self.file or name in self.names or name in self.adapted
+        return name == self.name or name == self.file or name in self.names or name in self.adapted or name in self.context_aliases
 
 
 class Registry:

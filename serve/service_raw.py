@@ -50,7 +50,7 @@ class ServiceRaw:
         with self.status_lock:
             self.status["queued"] += 1
             if not par:
-                self.waiting[id(wait_key)] = {"api": "completions", "model": self.model,
+                self.waiting[id(wait_key)] = {"api": "completions", "model": self.request_model,
                                               "prompt_tokens": len(ids), "started": time.time()}
         try:
             try:
@@ -103,7 +103,7 @@ class ServiceRaw:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
-                                  model=self.model)
+                                  model=self.request_model)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)

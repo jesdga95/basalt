@@ -473,6 +473,9 @@ engine-bin.flag = {scope = "command-line", hidden = true, by_hand = true}
 alias.flag = {scope = "model-entry"}
 alias.help = "the model name the API reports (default: the name stored in the model file)"
 alias.doc = {type = "string", default = "name in the file", text = "The model name the API reports."}
+context-alias.flag = {value = "NAME=TOKENS", type = "context-alias", action = "append", scope = "model-entry"}
+context-alias.help = "another model name with a smaller context, sharing this model's loaded engine (repeatable)"
+context-alias.doc = {type = "`NAME=TOKENS`, repeatable", default = "none", text = "Additional API model names backed by this model's engine. Each name enforces its own context, at most `max-context`; weights, slots, sampling, conversations and counters are shared. In a config entry, use a list of strings. See [context aliases](models.md#context-aliases)."}
 max-running.flag = {value = "N", type = "running-count", max = 64, scope = "entry"}
 max-running.help = "the most requests that run at once, 1..{max} (default 1); the rest queue and are admitted as the pool has room, beside one conversation of the whole --max-context that the pool always holds. The batch windows are sized for N at start, so more costs more memory. With --kv-pool full: the slots, each with the whole context's cache held from start. A model of one slot refuses it"
 max-running.doc = {type = "1..64", default = "1", text = "The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it."}

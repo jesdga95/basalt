@@ -42,7 +42,7 @@ from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
-from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
+from serve.startup import FAILED, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
@@ -272,15 +272,6 @@ class Router(RouterStatus):
         with self.cv:
             target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
-
-    def models(self) -> list[dict]:
-        """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
-        not registered yet (or refused) come from the config alone."""
-        if self.registry is not None:
-            return [row for slot in list(self.registry.slots) for row in (
-                [self._row(svc) for svc in (slot.svc, *slot.views)] if slot.state == READY else
-                [self.registry.placeholder(slot, self.created), *self.registry.adapted_rows(slot, self.created)])]
-        return [self._row(svc) for svc in [*self.services, *self.adapted]]
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()

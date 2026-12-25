@@ -91,12 +91,12 @@ class ParallelSlots(test_parallel.ParallelCase):
         prompts = [list(bytes([65 + i]) * 100) for i in range(4)]          # far under SHARED_HEAD_MIN
         outs = []
         for i in range(4):
-            outs.append([t for t in self.engine.generate_batched(prompts[i], 64, {}, cancel, stamps=stamps[i]) if t is not None])
+            outs.append([t for t in self.engine.generate_held(prompts[i], 64, {}, cancel, stamps=stamps[i]) if t is not None])
             self.assertIn("last_slot", stamps[i])
         first = [s["last_slot"][0] for s in stamps]
         self.assertEqual(sorted(first), [0, 1, 2, 3], first)
         for i in (3, 0, 2, 1):                                               # the wrap-up passes arrive out of order
-            for _ in self.engine.generate_batched(prompts[i] + outs[i][:5] + list(b" wrap"), 16, {}, cancel, stamps=stamps[i]):
+            for _ in self.engine.generate_held(prompts[i] + outs[i][:5] + list(b" wrap"), 16, {}, cancel, stamps=stamps[i]):
                 pass
             self.assertIn("last_slot", stamps[i])
             self.assertEqual(stamps[i]["last_slot"][0], first[i], (i, first))

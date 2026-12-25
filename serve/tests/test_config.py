@@ -744,6 +744,8 @@ class SlotContext(unittest.TestCase):
 
 class EveryOption(unittest.TestCase):
     def sample(self, act):
+        if act.dest == "context_alias":
+            return "Short=1024"
         if act.nargs == 0:
             return True
         if act.choices:

@@ -70,7 +70,7 @@ class PrefixRestart(unittest.TestCase):
 
         def request(index):
             try:
-                for item in engine.generate_batched(prompt, 1, {}, cancels[index]):
+                for item in engine.generate_held(prompt, 1, {}, cancels[index]):
                     outputs[index].append(item)
                     if item is None:
                         heartbeats[index].set()

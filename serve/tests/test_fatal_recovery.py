@@ -105,9 +105,9 @@ class FatalRecovery(unittest.TestCase):
         e=self.engine('fatal')
         self.feed(e,['ERR verify: an earlier window never finished on the GPU (#267); restart the engine\n','DONE 0 1 0 1 error\n'],0)
         self.feed(e,['ERR verify batch: an earlier window never finished on the GPU (#267)\n'],2)
-    def test_generate_batched_refuses_a_dead_engine(self):
+    def test_generate_held_refuses_a_dead_engine(self):
         e=self.engine('fatal');e.close()
-        with self.assertRaises(EngineDied):list(e.generate_batched([1],8,{},threading.Event()))
+        with self.assertRaises(EngineDied):list(e.generate_held([1],8,{},threading.Event()))
 
     def test_validation_error_does_not_kill_engine(self):
         e=self.engine('invalid')

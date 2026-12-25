@@ -61,7 +61,8 @@ class Startup(unittest.TestCase):
             conf = Path(d) / "c.json"
             conf.write_text(json.dumps(cfg))
             for entry in cfg.get("models", []):                  # the launch check wants every model file to exist
-                (Path(d) / entry["model"]).write_bytes(b"")
+                if "model" in entry:
+                    (Path(d) / entry["model"]).write_bytes(b"")
             # port 0: the start's port probe never meets a server already running on the box
             args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--port", "0", *argv]
             if lazy:
@@ -97,6 +98,23 @@ class Startup(unittest.TestCase):
             code, err, _, _ = self.run_main({"models": [{"model": "a.basalt"}]}, argv=("--open",), lazy=False)
         self.assertEqual(code, 0, err)
         self.assertEqual(events, ["load", "open", "return"])
+
+    def test_context_alias_collisions_fail_before_listening(self):
+        for name in ("b.basalt", "B"):
+            models = [{"model": "a.basalt", "context-alias": [name + "=512"]}, {"model": "b.basalt", "alias": "B"}]
+            for entries in (models, models[::-1]):
+                code, err, _, registry = self.run_main({"models": entries})
+                self.assertEqual(code, 2)
+                self.assertIn(name, err)
+                self.assertIsNone(registry)
+
+    def test_context_alias_cannot_shadow_an_adapter_entry(self):
+        models = [{"model": "a.basalt", "alias": "A", "context-alias": ["Short=512"]},
+                  {"base": "A", "alias": "Short", "adapter": "adapter.gguf"}]
+        code, err, _, registry = self.run_main({"models": models})
+        self.assertEqual(code, 2, err)
+        self.assertIn("Short", err)
+        self.assertIsNone(registry)
 
     def test_every_entry_is_checked_with_its_own_words(self):
         code, _, calls, _ = self.run_main({"engine": {"pool-workers": 8},
