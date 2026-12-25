@@ -281,8 +281,8 @@ Flow Request::restore() {
     // Parking the outgoing chat can evict the only other text document. Remember just the
     // length of a possible split before it moves. Only ordinary checkpoint lookup can reuse K/V.
     parked_document = -1;
-    const bool documents = document_cache_enabled() && runtime_.o.prompt_cache_root <= 256;
-    if (documents && n > 256 && std::max(resume, parked.tokens) + 256 < n) {
+    const bool documents = n > 256 && runtime_.o.prompt_cache_root <= 256 && document_cache_enabled();
+    if (documents && std::max(resume, parked.tokens) + 256 < n) {
         const int64_t floor = std::max<int64_t>(256, n - 160);
         runtime_.conversations->each_live_ids(want_adapter, [&](const std::vector<int32_t>& held) {
             if ((int64_t) held.size() <= floor || held[(size_t) floor - 1] != ids32[(size_t) floor - 1]) return;
@@ -524,40 +524,6 @@ Flow Request::restore() {
                 return img.adapter == want_adapter && img.live.imgs.empty() && document(img.live.ids, img.checkpoints) &&
                        distinct(img.live.ids, runtime_.live);
             });
-    }
-    // Protect a deep document checkpoint through a few short, unrelated
-    // requests. This only changes replacement of the one untiered entry.
-    // A return must still match the original tokens and mount a checkpoint.
-    if (!keep_document && untiered && !incoming && !from_live && !resumed_partial && !resumed_from0 && slot_source < 0 &&
-        documents && runtime_.live_ok && runtime_.adapter_cached == want_adapter && runtime_.o.prompt_cache >= 6 &&
-        runtime_.o.prompt_cache_root == 256 && runtime_.o.turn_token >= 0 && runtime_.o.reply_role_token < 0 &&
-        !resume && !parked.tokens && !parked.live &&
-        ram_at_start == basalt::platform::RamLevel::Ok && !runtime_.halted() && !ids32.empty() && ids32.size() <= 8192 &&
-        !runtime_.live.empty() && runtime_.live.size() <= 8192 &&
-        (int64_t) runtime_.live.size() >= runtime_.o.conversation_cache_min_tokens) {
-        const auto marker = runtime_.o.turn_token;
-        const auto first = std::find(ids32.begin(), ids32.end(), marker);
-        if (first != ids32.end() && first - ids32.begin() < 256) {
-            const auto prefix = first + 1 - ids32.begin();
-            const auto same_system = [&](const auto& seq) {
-                return (int64_t) seq.size() > prefix && std::equal(ids32.begin(), first + 1, seq.begin());
-            };
-            const auto one_turn = [&](const auto& seq) {
-                return same_system(seq) && std::find(seq.begin() + prefix, seq.end(), marker) == seq.end();
-            };
-            if (one_turn(ids32) && one_turn(runtime_.live)) {
-                const size_t minimum = std::max<size_t>(65536, 16 * std::max(ids32.size(), runtime_.live.size()));
-                keep_document = runtime_.conversations->defer_document_park([&](const auto& img) {
-                    if (img.adapter != want_adapter || !img.live.imgs.empty() || !img.stage_images.empty() ||
-                        img.live.ids.size() < minimum || !same_system(img.live.ids)) return false;
-                    for (const auto& ck : img.checkpoints)
-                        if (ck.ids.size() >= minimum && ck.ids.size() <= img.live.ids.size() && ck.imgs.empty() &&
-                            img.live.ids.size() - ck.ids.size() <= 4096) return true;
-                    return false;
-                }, 3);
-                if (keep_document) basalt::log::info("basalt serve", "conversation cache: retained a deep document checkpoint");
-            }
-        }
     }
     if (!keep_document && !skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->charge() : basalt::core::ConversationCharge{},
