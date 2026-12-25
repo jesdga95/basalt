@@ -5,6 +5,7 @@
 
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -363,7 +364,7 @@ std::vector<CardCellSpan> card_cell_spans(const std::vector<CardCells>& layouts,
     return out;
 }
 
-SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
+SplitPlan split_spec_required_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
                         int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
                         const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
                         uint64_t adapter_dense) {
@@ -527,6 +528,143 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
         plan.sdsa_n.push_back(sdsa_n_of(g, plan.cut.first, c));
     }
     return plan;
+}
+
+SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
+                        int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
+                        const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
+                        uint64_t adapter_dense) {
+    return split_spec_required_of(pack, g, flags, kv, ctx, slots, batch_rows, mtp, free_per_card, cards, diag_same,
+                                  reserve_mib, adapter_dense);
+}
+
+uint64_t reserve_bytes_for_rows(const Geometry& g, int64_t context, int rows, int pass_count) {
+    if (rows <= 0) return 0;
+    const int passes = std::max(1, pass_count);
+    const int home_rows = PromptPath::kHomeChunk;
+    const uint64_t existing = PromptPath::reserve_bytes(g, context);
+    const uint64_t home_buffer = PromptPath::buffer_bytes(g, context, home_rows);
+    const uint64_t margin = existing > home_buffer ? existing - home_buffer : 0;
+    const uint64_t one = rows == home_rows ? existing : PromptPath::buffer_bytes(g, context, rows) + margin;
+    const uint64_t per_pass = (uint64_t) rows *
+                              ((uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float) + 2 * sizeof(int32_t));
+    return one + (uint64_t) (passes - 1) * per_pass;
+}
+
+SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& pack, const Geometry& g,
+                                         const model::LoadRequest& flags, KvFmt kv, int64_t ctx, int slots, int batch_rows,
+                                         bool mtp, const std::vector<uint64_t>& free_per_card,
+                                         const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
+                                         uint64_t adapter_dense) {
+    (void) pack;
+    (void) kv;
+    (void) free_per_card;
+    (void) reserve_mib;
+    (void) adapter_dense;
+
+    SplitOptionalPlan out;
+    const int n = (int) cards.size();
+    out.cards.resize((size_t) std::max(n, 0));
+    out.prompt_rows = PromptPath::kHomeChunk;
+    const bool same = diag_same || flags.gpus.diag_same || required.diag_same;
+    const bool split = n > 1 && !same;
+    const bool batch = split && n == 2 && slots > 1 && batch_rows >= 2 * kRows;
+    const bool prefill = split && g.n_embd > 0;
+    out.batch_pipeline = batch;
+    out.prefill_pipeline = prefill;
+    out.prefill_pass_count = prefill ? 3 : 1;
+
+    const uint64_t window_b = (uint64_t) kRows * (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float);
+    const uint64_t batch_b = (uint64_t) std::max(batch_rows, 0) * (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float);
+    const uint64_t prompt_b = (uint64_t) out.prompt_rows * (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float);
+    const uint64_t one_prefill = reserve_bytes_for_rows(g, ctx, out.prompt_rows, 1);
+    const uint64_t multi_prefill = reserve_bytes_for_rows(g, ctx, out.prompt_rows, 3);
+    const uint64_t extra_prefill = multi_prefill > one_prefill ? multi_prefill - one_prefill : 0;
+
+    const bool vhead = split && basalt::kernels::mx_vhead_supported((int) g.n_embd, (int) g.n_vocab, kRows);
+    const uint64_t vhead_proxy = vhead ? basalt::kernels::mx_vproxy_bytes((int) g.n_embd, g.n_vocab) : 0;
+    const uint64_t vhead_scratch = vhead ? basalt::kernels::mx_vhead_scratch_bytes() : 0;
+
+    model::LoadRequest sector_flags = flags;
+    sector_flags.gpus.mode = program::GpuMode::One;
+    sector_flags.gpus.cards.resize(1);
+    sector_flags.gpus.diag_same = false;
+    sector_flags.gpus.diag_cut = 0;
+    out.sector_packing = split && slots == 1 && mtp &&
+                         mxfp4_sector_layers_of(g, g.n_moe + 1, true, 1, sector_flags) > 0;
+    out.automatic_copies = split && flags.expert_cache <= 0 && !flags.resident_budget && !flags.diag_tier_frozen &&
+                           flags.diag_tier_vram < 0 && flags.diag_tier_ram < 0 && !flags.reproducible;
+
+    for (int c = 0; c < n; ++c) {
+        SplitOptionalCardPlan& card = out.cards[(size_t) c];
+        if (split) card.window_transport = 4 * window_b;
+        if (prefill) {
+            card.prompt_transport = 4 * prompt_b;
+            card.prefill_pass_bytes = extra_prefill;
+        }
+        if (batch) {
+            int caches = c < (int) required.sdsa_n.size() ? required.sdsa_n[(size_t) c] : 0;
+            if (c == 0 && mtp) ++caches;
+            card.batch_scratch = batch_card_bytes(g, batch_rows, ctx, caches) + 4 * batch_b;
+            if (c == 0) card.batch_scratch += batch_main_bytes(g, batch_rows, ctx, mtp);
+        }
+        if (c == 0 && vhead) {
+            card.vhead_proxy = vhead_proxy;
+            card.vhead_scratch = vhead_scratch * (batch ? 2 : 1);
+        }
+    }
+
+    const auto card_bytes = [](const SplitOptionalCardPlan& c) {
+        return c.vhead_proxy + c.vhead_scratch + c.window_transport + c.prompt_transport + c.batch_scratch +
+               c.prefill_pass_bytes;
+    };
+    const auto fits = [&] {
+        if (out.cards.size() != required.room.size() || out.cards.size() != required.cut.need.size()) return false;
+        for (size_t c = 0; c < out.cards.size(); ++c) {
+            const uint64_t room = required.room[c], need = required.cut.need[c];
+            if (need > room || card_bytes(out.cards[c]) > room - need) return false;
+        }
+        return true;
+    };
+    const auto shed_batch = [&] {
+        if (!out.batch_pipeline) return;
+        out.batch_pipeline = false;
+        for (SplitOptionalCardPlan& c : out.cards) c.batch_scratch = 0;
+        if (!out.cards.empty() && (out.cards[0].vhead_proxy != 0 || out.cards[0].vhead_scratch != 0))
+            out.cards[0].vhead_scratch = vhead_scratch;
+    };
+    const auto shed_prefill = [&] {
+        if (!out.prefill_pipeline) return;
+        out.prefill_pipeline = false;
+        out.prefill_pass_count = 1;
+        for (SplitOptionalCardPlan& c : out.cards) {
+            c.prefill_pass_bytes = 0;
+            c.prompt_transport = 0;
+        }
+    };
+    const auto shed_window = [&] {
+        for (SplitOptionalCardPlan& c : out.cards) c.window_transport = 0;
+    };
+    const auto shed_vhead = [&] {
+        for (SplitOptionalCardPlan& c : out.cards) {
+            c.vhead_proxy = 0;
+            c.vhead_scratch = 0;
+        }
+    };
+
+    if (fits()) return out;
+    shed_batch();
+    if (fits()) return out;
+    shed_prefill();
+    if (fits()) return out;
+    shed_window();
+    if (fits()) return out;
+    shed_vhead();
+    if (fits()) return out;
+    out.sector_packing = false;
+    if (fits()) return out;
+    out.automatic_copies = false;
+    return out;
 }
 
 std::string split_part_text(size_t card, uint64_t need, bool drafter, bool vision) {

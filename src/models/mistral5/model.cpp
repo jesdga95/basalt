@@ -258,8 +258,10 @@ model::SplitSpec Mistral5Model::split_spec(const model::GpuCards& c) const {
         const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
         free_per_card.push_back(r);
     }
-    const SplitPlan plan = split_spec_of(pack_, g, *req_, kv_, want, slots_, batch_rows_, with_mtp, free_per_card, c.cards,
-                                         c.diag_same, reserve_mib_, adapter_dense_bytes_);
+    const SplitPlan plan = split_spec_required_of(pack_, g, *req_, kv_, want, slots_, batch_rows_, with_mtp, free_per_card, c.cards,
+                                                c.diag_same, reserve_mib_, adapter_dense_bytes_);
+    split_optional_ = split_optional_plan_of(plan, pack_, g, *req_, kv_, want, slots_, batch_rows_, with_mtp, free_per_card,
+                                             c.cards, c.diag_same, reserve_mib_, adapter_dense_bytes_);
     split_spec_ = plan.spec;
     split_room_ = plan.room;
     return plan.spec;

@@ -163,4 +163,37 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
                         const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
                         uint64_t adapter_dense = 0);
 
+/// Optional split storage, kept separate from the required SplitPlan. A zero byte bundle means that group is shed.
+struct SplitOptionalCardPlan {
+    uint64_t vhead_proxy = 0, vhead_scratch = 0;
+    uint64_t window_transport = 0, prompt_transport = 0;
+    uint64_t batch_scratch = 0, prefill_pass_bytes = 0;
+};
+
+struct SplitOptionalPlan {
+    std::vector<SplitOptionalCardPlan> cards;
+    int prompt_rows = 0;
+    int prefill_pass_count = 1;
+    bool batch_pipeline = false;
+    bool prefill_pipeline = false;
+    bool sector_packing = false;
+    bool automatic_copies = false;
+};
+
+/// The required model state, before any optional split storage is admitted.
+SplitPlan split_spec_required_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
+                                 int slots, int batch_rows, bool mtp, const std::vector<uint64_t>& free_per_card,
+                                 const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
+                                 uint64_t adapter_dense = 0);
+
+/// Start with every optional group enabled and shed it until the required plan plus the remaining bundles fits.
+SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& pack, const Geometry& g,
+                                         const model::LoadRequest& flags, KvFmt kv, int64_t ctx, int slots, int batch_rows,
+                                         bool mtp, const std::vector<uint64_t>& free_per_card,
+                                         const std::vector<model::GpuCards::Card>& cards, bool diag_same, int reserve_mib,
+                                         uint64_t adapter_dense = 0);
+
+/// Pure form of the prompt path's reservation for actual rows and pass count, used by the split planner.
+uint64_t reserve_bytes_for_rows(const Geometry& g, int64_t context, int rows, int pass_count);
+
 }  // namespace basalt::models::mistral5

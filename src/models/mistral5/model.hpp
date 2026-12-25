@@ -14,6 +14,7 @@
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/split_plan.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
 #include "models/mistral5/vision.hpp"
@@ -235,6 +236,7 @@ public:
     BatchScratch& batch(int rank = 0) const { return rank == 0 ? *batch_ : *tp_r1_.batch; }
     /// The split's per-card state and hand-off (null with one card or a peer run).
     SplitShared* split_shared() const { return split_shared_.get(); }
+    const SplitOptionalPlan& split_optional_plan() const { return split_optional_; }
     bool shared_init(std::string& err);
     /// Card `card`'s KV pool: one conversation of its cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool(0); }
@@ -422,6 +424,7 @@ private:
     std::vector<uint64_t> split_need_;
     mutable std::vector<uint64_t> split_room_;
     mutable model::SplitSpec split_spec_;
+    mutable SplitOptionalPlan split_optional_;
     const model::LoadRequest* req_ = nullptr;
     bool split_same_ = false, split_mode_ = false;
 };

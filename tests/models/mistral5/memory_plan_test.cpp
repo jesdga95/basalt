@@ -2,6 +2,7 @@
 // The CPU test links neither the loader nor the kernels that query the device for scratch sizes.
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/split_plan.hpp"
 
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -56,6 +57,7 @@ uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { std
 
 // Split dry-run cases use these fixed workspace sizes.
 uint64_t PromptPath::reserve_bytes(const Geometry&, int64_t) { return 64 * kMiB; }
+uint64_t PromptPath::buffer_bytes(const Geometry&, int64_t, int rows) { return (uint64_t) rows * 4096 + 32 * kMiB; }
 uint64_t card_window_bytes(const Geometry&, int, int, int64_t) { return 4 * kMiB; }
 uint64_t batch_card_bytes(const Geometry&, int, int64_t, int) { return 0; }
 uint64_t batch_card_table_bytes(const Geometry&, int) { return 0; }
@@ -89,6 +91,39 @@ std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string
 namespace m5 = basalt::models::mistral5;
 namespace model = basalt::model;
 
+int test_prefill_reserve_matches_existing() {
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        if (ok) return;
+        std::fprintf(stderr, "FAIL %s\n", what);
+        ++failures;
+    };
+    m5::Geometry g;
+    g.n_embd = 2048;
+    g.n_used = 2;
+    g.n_expert = 8;
+    g.n_moe = 2;
+    const int64_t ctx = 4096;
+    const int rows = m5::PromptPath::kHomeChunk;
+    const uint64_t one = m5::reserve_bytes_for_rows(g, ctx, rows, 1);
+    const uint64_t existing = m5::PromptPath::reserve_bytes(g, ctx);
+    check(one == existing, "pass_count=1 must equal the existing one-chunk reservation");
+    const uint64_t margin = existing - m5::PromptPath::buffer_bytes(g, ctx, rows);
+    const int short_rows = 1024;
+    const uint64_t short_one = m5::reserve_bytes_for_rows(g, ctx, short_rows, 1);
+    check(short_one == m5::PromptPath::buffer_bytes(g, ctx, short_rows) + margin,
+          "a different row count must use that count's existing reservation");
+    const auto pass_bytes = [&](int n) {
+        return (uint64_t) n * ((uint64_t) m5::kStreams * (uint64_t) g.n_embd * sizeof(float) + 2 * sizeof(int32_t));
+    };
+    check(m5::reserve_bytes_for_rows(g, ctx, rows, 3) == one + 2 * pass_bytes(rows),
+          "three passes must equal the existing single-card multi-chunk reservation");
+    check(m5::reserve_bytes_for_rows(g, ctx, short_rows, 2) == short_one + pass_bytes(short_rows),
+          "multi-pass storage must use the actual planned rows");
+    return failures;
+}
+
+
 int main() {
     basalt::model::MemoryAsk ask;
     ask.req.paths = {"metadata"};
@@ -98,6 +133,7 @@ int main() {
     ask.context = 32768;
     ask.kv = "fp8";
     int failures = 0;
+    failures += test_prefill_reserve_matches_existing();
     const auto check = [&](uint64_t budget, int ram, int gpu, int cache = 0, int peer = 0) {
         ask.req.resident_budget = budget;
         ask.req.expert_cache = cache;
