@@ -59,6 +59,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_x_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_x_m1.cu
     src/models/qwen4exp/kernels/dec_moe_vram.cu
     src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu
@@ -145,6 +147,13 @@ set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_A
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+# Dense STQ-Trellis (PAIR1) decode and prompt kernels: mma tiles and block-scaled MXFP8 mma require
+# architecture-specific instructions.
+add_library(stq_dense_kernels STATIC src/kernels/cuda/stq_dense.cu src/kernels/cuda/stq_dense_ws.cu
+  src/kernels/cuda/stq_prompt.cu src/kernels/cuda/stq_prompt_mxfp8.cu)
+set_target_properties(stq_dense_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(stq_dense_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(stq_dense_kernels PUBLIC ${_gpu_runtime_target})
 # the session core: what every model's session answers the same way (a head row's requests)
 add_library(session_core STATIC src/core/head_draws.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
@@ -298,6 +307,8 @@ if(BUILD_TESTING)
     tests/core/draft_cum_test.cpp
     tests/core/conversation_cache_test.cpp
     tests/core/conversation_cache_slots_test.cpp
+    tests/core/host_vmm_limit_test.cpp
+    tests/core/cell_copy_layout_test.cpp
     tests/core/resident_pack_room_test.cpp)
   target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
@@ -324,7 +335,8 @@ if(BUILD_TESTING)
   add_executable(conversation_store_test
     tests/core/conversation_store_test.cpp
     tests/core/conversation_store_write_cases.cpp
-    tests/core/conversation_store_tier_cases.cpp)
+    tests/core/conversation_store_tier_cases.cpp
+    tests/core/conversation_store_lock_cases.cpp)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
   # The tier and write cases do real file I/O. CI: 23 s on ubuntu-24.04, 27 s on windows-11-arm, and over the

@@ -129,63 +129,94 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     return out;
 }
 
-bool MuseGlimmerModel::mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
-                                       std::string& err) {
-    namespace nvfp4p = basalt::kernels::nvfp4p;
-    const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
-        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
-        return false;
+core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,
+                                  uint64_t gran, int l0, int l1, bool main, bool kv_host_vmm, int resident_globals,
+                                  int n_kv_override) {
+    const Geometry& g = pack.geo;
+    std::vector<uint64_t> full, ring;
+    int64_t ring_cap = 0;
+    pool_cells(g, kv, full, ring, ring_cap, l0, l1, n_kv_override);
+    const auto stride = [](const std::vector<uint64_t>& v) {   // add_cells: each cache at a 16-byte offset
+        uint64_t n = 0;
+        for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
+        return n;
+    };
+    uint64_t full_b = 0;
+    if (resident_globals >= 0) {
+        const size_t keep = std::min<size_t>((size_t) resident_globals * 2, full.size());
+        for (size_t i = 0; i < keep; ++i) full_b += (full[i] + 15) & ~(uint64_t) 15;
+    } else if (!kv_host_vmm) {
+        full_b = stride(full);
     }
-    void* hp = nullptr;
-    if (cudaHostAlloc(&hp, t->bytes, cudaHostAllocMapped) != cudaSuccess || !hp) {
-        err = "out of pinned host memory loading " + name;
-        return false;
-    }
-    embd_host_ = hp;
-    void* dp = nullptr;
-    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
-        err = "cannot map pinned host memory for " + name;
-        return false;
-    }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.host = static_cast<uint8_t*>(hp);
-    it.dev = nullptr;
-    reads.add(it);
-    m.w = static_cast<const uint8_t*>(dp);
-    m.rows = rows;
-    m.K = K;
-    host_embedding_bytes_ += t->bytes;
-    m.scale = small_f32(name + ".scale", reads, file, err);
-    return m.scale != nullptr;
+    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter, rows) : 0, ring_b = stride(ring);
+    core::KvFloorShape s;
+    s.plan.slots = std::max(sessions, 1);
+    s.plan.context = context;
+    s.plan.conv = [=](int64_t p) {
+        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
+               core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
+    };
+    return s;
 }
 
-bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
-                                    Mat& m, std::string& err) {
-    namespace nvfp4p = basalt::kernels::nvfp4p;
-    const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
-        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
-        return false;
+int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
+                           uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
+                           bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,
+                           core::KvFloorShape& floor_shape, std::vector<core::KvFloorShape>& floor_shapes,
+                           uint64_t& floor_extra, std::string& err) {
+    const Geometry& g = pack.geo;
+    host_vmm_layer.assign((size_t) g.n_layers, 0);
+    err.clear();
+    if (!kv_host_vmm) return 0;
+    int total_globals = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l]) ++total_globals;
+
+    const uint64_t base_conv = floor_shape.plan.conv(want);
+    int vram_globals = 0;
+    if (kv_host_vmm_auto) {
+        constexpr uint64_t kKeepMargin = 512ull << 20;
+        const uint64_t budget = free_b > one_conv + kKeepMargin ? free_b - one_conv - kKeepMargin : 0;
+        const uint64_t sess = (uint64_t) std::max(n_sess, 1);
+        for (int k = 1; k <= total_globals; ++k) {
+            const core::KvFloorShape cand = kv_floor_shape(pack, kv, want, n_sess, has_drafter, verify_rows,
+                                                           gran, 0, -1, true, /*kv_host_vmm=*/true, k);
+            const uint64_t full_k = cand.plan.conv(want);
+            const uint64_t one_delta = full_k > base_conv ? full_k - base_conv : 0;
+            if (one_delta * sess > budget || one_conv + one_delta > free_b) break;
+            std::vector<model::KvFloorLaid> laid;
+            if (!model::plan_kv_floor(kv_floor, {{cand, free_b - one_conv - one_delta, UINT64_MAX, 0, full_k}}, laid).empty())
+                break;
+            vram_globals = k;
+        }
     }
-    core::LoadItem it;
-    it.file = file;
-    it.off = t->offset;
-    it.bytes = t->bytes;
-    it.dev = dev_dst;
-    it.device = load_dev_;
-    reads.add(it);
-    m.w = static_cast<const uint8_t*>(dev_dst);
-    m.rows = rows;
-    m.K = K;
-    weight_bytes_ += t->bytes;
-    m.scale = small_f32(name + ".scale", reads, file, err);
-    return m.scale != nullptr;
+    int kept = 0;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (g.swa[(size_t) l]) continue;
+        if (kept < vram_globals) ++kept;
+        else host_vmm_layer[(size_t) l] = 1;
+    }
+    if (vram_globals > 0) {
+        const core::KvFloorShape mixed = kv_floor_shape(pack, kv, want, n_sess, has_drafter, verify_rows,
+                                                        gran, 0, -1, true, /*kv_host_vmm=*/true, vram_globals);
+        const uint64_t mixed_conv = mixed.plan.conv(want);
+        const uint64_t one_delta = mixed_conv > base_conv ? mixed_conv - base_conv : 0;
+        if (one_conv + one_delta > free_b) {
+            err = "museglimmer: hybrid KV floor exceeds free VRAM";
+            return 0;
+        }
+        std::vector<model::KvFloorLaid> laid;
+        err = model::plan_kv_floor(kv_floor, {{mixed, free_b - one_conv - one_delta, UINT64_MAX, 0, mixed_conv}}, laid);
+        if (!err.empty()) return 0;
+        floor_shape = mixed;
+        floor_shapes = {floor_shape};
+        floor_extra = laid[0].extra;
+    }
+    if (kv_host_vmm_auto) {
+        basalt::log::info("basalt museglimmer", "host-VMM auto: %d of %d global layers in VRAM, %d in host NUMA VMM",
+                          vram_globals, total_globals, total_globals - vram_globals);
+    }
+    return vram_globals;
 }
 
 }  // namespace basalt::models::museglimmer

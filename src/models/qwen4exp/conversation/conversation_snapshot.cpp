@@ -212,12 +212,7 @@ static bool capture_bytes(const ConversationKv& image, const QsaState& st, const
         }
     }
     if (segments)
-        for (size_t n : sizes)
-            while (n) {
-                const size_t take = std::min(n, ConversationBuffer::segment_bytes);
-                segments->push_back(take);
-                n -= take;
-            }
+        for (const size_t n : sizes) ConversationBuffer::append_prefault_sizes(*segments, n);
     if (full_segments)
         for (const size_t n : sizes) *full_segments += n / ConversationBuffer::segment_bytes;
     return true;

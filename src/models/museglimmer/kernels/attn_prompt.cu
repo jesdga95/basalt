@@ -209,7 +209,7 @@ template <int KF, int kKeys, int kStages, int kRawStages, bool kSlabs>
 __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads, 1)
     attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
-    static_assert(!kSlabs || C::kSelf);
+    static_assert(!kSlabs || C::kDirect);
     static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;   // static: read inside lambdas (MSVC)
     extern __shared__ __align__(1024) uint8_t sm[];   // 1024: the swizzle's pattern is of the address
     uint64_t* full = reinterpret_cast<uint64_t*>(sm + C::kBarAt);   // a stage's tile in
@@ -604,7 +604,7 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     const bool slabbed = half_bytes > p.stage_bytes;
     if (!slabbed) stage_cells = cells;
     else {
-        if constexpr (KF != (int) KvType::I8) return false;
+        if constexpr (KF == (int) KvType::F16) return false;
         const size_t need = (size_t) rows * a.sh.n_head * 4 * 2 * sizeof(float);
         stage_cells = stage_cells / kKeys * kKeys;
         if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kKeys || !p.stage_state || p.stage_state_bytes < need)
@@ -623,7 +623,7 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
         // A partial read of a sliding ring still uses its physical capacity.
         a.kv.cs = a.kv.vcs = (int64_t) cell_bytes;
         // Keep the continuation bookkeeping out of calls that fit one plane.
-        if constexpr (KF == (int) KvType::I8) {
+        if constexpr (KF != (int) KvType::F16) {
             if (slabbed) {
                 a.kv.cap = count, a.key_begin = (int) begin, a.key_end = (int) begin + count;
                 launch<(int) KvType::F16, kKeys, kStages, 0, true>(a, rows, G, st);

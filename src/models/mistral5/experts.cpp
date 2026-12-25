@@ -1,5 +1,6 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/decode_copies.hpp"
 #include "models/mistral5/experts_learn.hpp"
 
 #include "basalt/core/doorbell_nap.hpp"
@@ -44,6 +45,9 @@ struct TierExperts::Impl {
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false;
+    DecodeCopies copies;
+    uint32_t log_copies = 0;   // the published layers seen by the pending window
+    int64_t copy_hits = 0;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
     std::vector<int32_t> seen_res, seen_ram;
@@ -213,6 +217,7 @@ struct TierExperts::Impl {
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
                 if (s.dev) t = (unsigned long long) s.dev;
+                else if (const auto* copy = copies.get(l, e)) t = (unsigned long long) copy;
                 else if (!s.peer && !(hb = tier->host_blob(l, e))) {
                     err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
                     residency.fail();
@@ -332,7 +337,9 @@ struct TierExperts::Impl {
                 tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
                 if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
-                tier->promote(l, lk);
+                if (DecodePlan::has(log_copies, l))
+                    for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
+                if (!copies.held(l)) tier->promote(l, lk);
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
             },
@@ -346,7 +353,7 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err) {
+std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, bool automatic, std::string& err) {
     const Geometry& g = m.geo();
     const int n_layers = (int) m.pack().experts.size();
     const int rows_cap = m.window_rows();
@@ -424,6 +431,14 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
+    if (automatic && m.slots() == 1 && m.mtp() && !tier.peer() && !tier.spill().experts &&
+        !core::current_device_integrated() && n_layers == DecodePlan::kDraft + 1 &&
+        g.n_moe == DecodePlan::kDraft && g.n_expert == DecodePlan::kExperts) {
+        const uint64_t bytes = m.pack().experts.back().blob_bytes;
+        if (bytes && bytes % 256 == 0 && std::all_of(m.pack().experts.begin(), m.pack().experts.end(),
+                [&](const auto& layer) { return layer.blob_bytes == bytes; }))
+            p.copies.enable(bytes);
+    }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;
     if (p.off) {
@@ -433,6 +448,13 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     }
     return out;
 }
+
+uint64_t TierExperts::copy_bytes() const { return impl_->copies.size(); }
+void TierExperts::report_copies(int64_t& slots, uint64_t& bytes) const {
+    impl_->residency.report_copies(slots, bytes, copy_bytes(), impl_->tables);
+}
+int64_t TierExperts::copy_hits() const { return impl_->copy_hits; }
+void TierExperts::new_request() { impl_->copies.new_request(); }
 
 bool TierExperts::off_card() const { return impl_->off; }
 bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
@@ -456,6 +478,11 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     if (!p.off) return true;
     if (failed(err)) return false;
     p.nap.wake();
+    if (draft) {
+        const uint32_t before = p.copies.ready();
+        if (!p.copies.advance(*p.tier, err)) return false;
+        if (p.copies.ready() != before) p.tables = false;
+    }
     // The drafter uses the final layer. Only earlier layers promote experts, within their own
     // slots. With its table still current, leave those copies in flight until the next window.
     if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
@@ -522,7 +549,7 @@ void TierExperts::issue_copies() {
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     learn_and_issue_ordered(
         p.learn_layers, p.layers_per_event,
-        [&](std::string& err) { return p.learn(err, /*wait_merge=*/true); },
+        [&](std::string& err) { return p.learn(err, /*wait_merge=*/true) && p.copies.submit(err); },
         [&](int l, int group) { p.tier->issue_after(l, p.done_ev[(size_t) group]); },
         [&](const std::string& err) { p.fail(err); });
 }
@@ -531,6 +558,7 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
     p.log_rows = rows;
+    p.log_copies = p.copies.ready();
     if (p.direct_on) {
         if (std::string e; !p.pd->settle(e)) p.fail(e);
         p.pd->end(stream);
@@ -561,6 +589,8 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
         }
         return p.ready(stream, err);
     }
+    if (p.copies.active()) p.tables = false;
+    if (!p.copies.release(stream, err)) return false;
     if (!p.ready(stream, err)) return false;
     if (!p.learn(err, /*wait_merge=*/false)) {
         p.fail(err);

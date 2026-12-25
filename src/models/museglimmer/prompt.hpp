@@ -9,8 +9,8 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -22,6 +22,8 @@
 #include <vector>
 
 namespace basalt::models::museglimmer {
+
+using basalt::kernels::StqPromptScratch;
 
 class MuseGlimmerModel;
 struct Geometry;

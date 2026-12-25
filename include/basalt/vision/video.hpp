@@ -5,7 +5,8 @@
 // whose sides are multiples of 32 and whose frames x height x width volume fits the budget; frames are paired in time
 // order (the last repeated for an odd count) and each pair becomes one group of 16x16x2 patches. A group is encoded as
 // its own two-frame picture and carries the mean time of its two frames. Decoding goes through the FFmpeg loaded at
-// run time (ffmpeg_api.hpp), from the first frame on, with no seeking.
+// run time (ffmpeg_api.hpp), from the first frame on, with no seeking. A clip that is stored turned (a phone's portrait
+// clip lies on its side, with a matrix that says so) is read upright.
 //
 // An index is a time, index / fps, and its sample is the frame on screen then. A source whose frames are evenly spaced
 // gives the frames at the indices, as the reference does; one whose frames are not (a recording that writes a frame
@@ -57,9 +58,19 @@ std::vector<double> group_times(const std::vector<int64_t>& indices, double src_
 /// itself.
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out);
 
+/// How a stored frame is turned to be upright, to the nearest quarter turn, mirrored or not: its pixel at (x, y) upright is
+/// the stored one at (x, y), or at (y, x) with `transpose`, counted from the right edge with `flip_x` and from the bottom
+/// with `flip_y`.
+struct Turn {
+    bool transpose = false, flip_x = false, flip_y = false;
+};
+
+/// The turn a display matrix asks for: nine numbers that place the stored pixel (x, y) at (m[0] x + m[3] y, m[1] x + m[4] y).
+Turn turn_of(const int32_t m[9]);
+
 struct Video {
     Size canvas;                       ///< every sampled frame's size after the resize
-    int src_w = 0, src_h = 0;          ///< the decoded frames' size
+    int src_w = 0, src_h = 0;          ///< the decoded frames' size, upright
     int64_t total = 0;                 ///< the source's frame count
     double fps = 0;                    ///< the source's frame rate
     std::vector<int64_t> indices;      ///< the samples: each the frame on screen at index / fps

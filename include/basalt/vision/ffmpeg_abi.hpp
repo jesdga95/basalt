@@ -20,6 +20,7 @@ struct AVCodec;
 struct AVCodecContext;
 struct AVCodecParameters;
 struct AVFrame;
+struct AVFrameSideData;
 struct AVPacket;
 struct AVDictionary;
 struct AVInputFormat;
@@ -51,6 +52,7 @@ constexpr int kErrorEof = -541478725;       // AVERROR_EOF: FFERRTAG('E','O','F'
 constexpr int kErrorInval = -22;            // AVERROR(EINVAL) on Linux and Windows alike
 constexpr int64_t kNoPts = INT64_MIN;       // AV_NOPTS_VALUE
 constexpr int kTimeBase = 1000000;          // AV_TIME_BASE
+constexpr int kDisplayMatrix = 6;           // AV_FRAME_DATA_DISPLAYMATRIX
 
 // The functions, by name in the library that exports them.
 using avutil_version_fn = unsigned (*)();
@@ -63,6 +65,7 @@ using av_dict_set_fn = int (*)(AVDictionary** pm, const char* key, const char* v
 using av_dict_free_fn = void (*)(AVDictionary** m);
 using av_log_set_level_fn = void (*)(int level);
 using av_frame_clone_fn = AVFrame* (*)(const AVFrame* src);
+using av_frame_get_side_data_fn = AVFrameSideData* (*)(const AVFrame* frame, int type);
 using av_hwdevice_ctx_create_fn = int (*)(AVBufferRef** device_ctx, int type, const char* device, AVDictionary* opts, int flags);
 using av_buffer_ref_fn = AVBufferRef* (*)(const AVBufferRef* buf);
 using av_hwdevice_ctx_alloc_fn = AVBufferRef* (*)(int type);
@@ -76,6 +79,7 @@ using avformat_find_stream_info_fn = int (*)(AVFormatContext* ic, AVDictionary**
 using av_find_best_stream_fn = int (*)(AVFormatContext* ic, int type, int wanted, int related, const AVCodec** decoder, int flags);
 using av_read_frame_fn = int (*)(AVFormatContext* s, AVPacket* pkt);
 using avformat_close_input_fn = void (*)(AVFormatContext** s);
+using av_format_inject_global_side_data_fn = void (*)(AVFormatContext* s);
 
 using avcodec_version_fn = unsigned (*)();
 using avcodec_alloc_context3_fn = AVCodecContext* (*)(const AVCodec* codec);
@@ -134,6 +138,8 @@ constexpr size_t kFramePts = 136;            // AVFrame.pts (int64_t, in the str
 constexpr size_t kPacketPts = 8;              // AVPacket.pts, after its buffer reference
 constexpr size_t kPacketStreamIndex = 36;    // AVPacket.stream_index
 constexpr size_t kBufferData = 8;            // AVBufferRef.data
+constexpr size_t kSideDataData = 8;          // AVFrameSideData.data (uint8_t*)
+constexpr size_t kSideDataSize = 16;         // AVFrameSideData.size (size_t)
 
 /// A field of type T at byte `off` of the structure at `p`.
 template <class T>

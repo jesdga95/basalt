@@ -449,7 +449,7 @@ class NoneChoice(unittest.TestCase):
                 for stream in (False, True):
                     with self.subTest(form=name, choice=choice, stream=stream):
                         got, prompt = self.ask(script, stream, tool_choice=choice)
-                        self.assertNotIn("Read a file from the workspace", prompt)     # no tools offered
+                        self.assertIn("Read a file from the workspace", prompt)
                         self.assertEqual(got, dict(content=text, reasoning=self.THOUGHT, calls=[], finish="stop",
                                                    deltas=0))
 

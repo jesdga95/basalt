@@ -14,7 +14,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call
+from serve.frontend import anthropic_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
@@ -33,7 +33,7 @@ class ChatRoutes:
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         session = self._session_id(req)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
@@ -54,7 +54,7 @@ class ChatRoutes:
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         kw, commit_date = self._session_date_kw(kw, req, session)
-        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+        ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
@@ -65,13 +65,16 @@ class ChatRoutes:
         if not req.get("stream"):
             return self._json(200, openai_collect(chunks))
         self._sse()
+        more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
             for c in chunks:
                 if c is None:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
-                else:
-                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                self.wfile.flush()
+                    self.wfile.flush()
+                    continue
+                self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                if more is None or not more():
+                    self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except OSError:
@@ -150,6 +153,7 @@ class ChatRoutes:
             self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
                              json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
 
+        more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
             self._sse()
             for e in items:
@@ -160,10 +164,13 @@ class ChatRoutes:
                         last = time.monotonic()
                     else:
                         self.wfile.write(b": keep-alive\n\n")
-                else:
-                    send(e)
-                    last = time.monotonic()
-                self.wfile.flush()
+                    self.wfile.flush()
+                    continue
+                send(e)
+                last = time.monotonic()
+                if more is None or not more():
+                    self.wfile.flush()
+            self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
         except EngineDied as e:                          # mid-stream: response.failed
@@ -198,7 +205,7 @@ class ChatRoutes:
         tools, names, skipped = responses_api.request_tools(req)
         tools, choice = responses_api.allowed_tool_choice(req.get("tool_choice"), tools, names)
         try:
-            tools, force = forced_call(choice, tools, self.svc.dialect.forced_opening)
+            prompt_tools, tools, force = self.svc.chat_tools(choice, tools, req.get("tools"))
         except ValueError as e:
             raise ResponsesError(str(e), "tool_choice") from None
         kw = responses_api.template_kwargs(req)
@@ -249,7 +256,7 @@ class ChatRoutes:
         self.svc.load()
         kw, commit = self._session_date_kw(kw, req, session)
         try:
-            ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
+            ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                  image_access=self._image_access())
         except ResponsesError:
             raise
@@ -265,7 +272,7 @@ class ChatRoutes:
     def _anthropic(self, req):
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         session = self._session_id(req)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs
         kw.update(self.svc.dialect.format_kwargs(response_format))
@@ -286,7 +293,7 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         kw, commit_date = self._session_date_kw(kw, req, session)
-        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+        ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
@@ -297,15 +304,19 @@ class ChatRoutes:
         if not req.get("stream"):
             return self._json(200, anthropic_collect(events))
         self._sse()
+        more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
             for item in events:
                 if item is None:
                     self.wfile.write(b": keep-alive\n\n")
-                else:
-                    name, e = item
-                    self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                self.wfile.flush()
+                    self.wfile.flush()
+                    continue
+                name, e = item
+                self.wfile.write(f"event: {name}\n".encode() + b"data: " +
+                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                if more is None or not more():
+                    self.wfile.flush()
+            self.wfile.flush()
         except OSError:
             cancel.set()
             events.close()
