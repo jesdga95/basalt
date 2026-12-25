@@ -52,9 +52,24 @@ constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
+bool automatic_placement(const model::LoadRequest& req) {
+    return req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&
+           req.diag_tier_ram < 0;
+}
+
 bool automatic_copies(const model::LoadRequest& req) {
-    return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
-           !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
+    return req.gpus.mode == program::GpuMode::One && automatic_placement(req);
+}
+
+// The lendable tail is only usable when the KV array can back lazily (VMM); an eagerly backed
+// array would have to fit the whole context beside the copies at startup.
+bool vmm_lazy_ok(const model::LoadRequest& req) {
+    if (req.gpus.cards.empty()) return false;
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) return false;
+    const bool ok = cudaSetDevice(req.gpus.cards[0].device) == cudaSuccess && core::vmm::supported();
+    cudaSetDevice(cur);
+    return ok;
 }
 
 }  // namespace
@@ -81,9 +96,13 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.kv_per_token = vram_row;
     z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
     z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    // Admission and the pool still count the whole context. A single card's automatic copies can use
-    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
+    // Admission and the pool still count the whole context. Automatic copies can use the unbacked
+    // tail past the default context; Session::ensure returns segments as the cells map. A peer
+    // primary is copies-only (0 main-card homes), so the same lendable tail applies there; the
+    // temporary decode copies gated by automatic_copies stay single-card only.
+    const bool peer_lendable =
+        req.gpus.mode == program::GpuMode::Peer && automatic_placement(req) && vmm_lazy_ok(req);
+    if (context > kDefaultContext && z.slots == 1 && (automatic_copies(req) || peer_lendable))
         z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
