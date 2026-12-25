@@ -201,8 +201,12 @@ Flow SessionRequest::read_to(int64_t to) {
         to = n - 1;
     }
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
-    // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
-    const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
+    // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1. A read also parks
+    // at a chunk's end on a model that cannot yield inside one (yield_admission); it resumes on the terms of a fresh read.
+    const bool yieldable = rt_.session().prefill_yieldable();
+    const bool first_turn_resumed = prompt_first_windows_before_resume(
+        at == read_from, resumed_partial, yieldable, rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
+        rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
     const bool first_turn_fresh =
         at == read_from && !resumed_partial &&
         prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
@@ -210,7 +214,8 @@ Flow SessionRequest::read_to(int64_t to) {
     if (first_turn_resumed || first_turn_fresh) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
-                                  [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
+                                  [&] { return prompt_first_turn_takes_lines(first_turn_resumed, yieldable) ? rt_.prompt_window_ready()
+                                                                                                   : rt_.read_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
@@ -577,19 +582,20 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
+    credit.store(share());
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+                credit.load(std::memory_order_acquire) > share() / 4) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
+            credit.fetch_add(share());
             basalt::core::progress_beat();
         } else {
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced

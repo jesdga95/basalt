@@ -1,0 +1,48 @@
+{
+  "submitter": "WagWagPup",
+  "date": "2026-12-24",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.0,
+      "sm_mhz": 2842,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.0,
+      "sm_mhz": 2857,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "AMD Ryzen Threadripper PRO 9975WX, 32 cores",
+  "ram_gbps": 252.6,
+  "os": "Linux",
+  "quant": "IQ1_M",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 6216.3,
+  "prefill_64k_tps": 8238.5,
+  "decode_tps": 301.8,
+  "decode_conv_tps": 189.2,
+  "decode_struct_tps": 387.0,
+  "decode_prose_tps": 171.1,
+  "accept_conv_pct": 62.7,
+  "accept_struct_pct": 96.6,
+  "accept_prose_pct": 56.8,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 5.6,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8",
+  "notes": "DeepSeek-V4.1-Flash-1214, ISTA-DASLab GSQ-RCO IQ2_XXS GGUF converted with DeepSeek's own DSpark drafter; 256 GB DDR5-5600, 8 channels"
+}

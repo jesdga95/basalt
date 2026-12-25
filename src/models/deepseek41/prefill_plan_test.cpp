@@ -65,6 +65,10 @@ static void early_experts() {
             const int e = 2 * (n - i - 1);
             plan.slots[i] = {e, src + e, dst + i};
         }
+        CHECK(plan.staged(0, src));
+        CHECK(!plan.staged(0, src + 1));
+        CHECK(!plan.staged(0, nullptr));
+        CHECK(!plan.staged(1, src + 1));
         plan.match(used, std::min(count, kStageExperts));
         bool taken[n] = {};
         for (int i = 0; i < n; ++i) {
@@ -83,6 +87,10 @@ static void early_experts() {
             CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
         }
     }
+    CHECK(EarlyExperts::window(384, kStageExperts) == (size_t) (2 * kStageExperts));
+    CHECK(EarlyExperts::window(384, 12) == (size_t) (12 + kStageExperts));
+    CHECK(EarlyExperts::window(20, kStageExperts) == 20u);
+    CHECK(EarlyExperts::window(10, -1) == 10u);
 }
 
 int main() {
@@ -141,6 +149,19 @@ int main() {
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(stage_rows(6, 8192, 384) == 12288);
+        CHECK(stage_rows(6, 4096, 384) == kStageRows);
+        CHECK(stage_rows(6, 16384, 384) == kStageRows);
+        CHECK(stage_rows(6, 8192, 256) == kStageRows);
+        CHECK(fixed_bytes(flash, 8192) + (100ull << 20) < fixed_bytes(flash, 4096));
+        CHECK(workspace_bytes(flash, 4096) < workspace_bytes(flash, 8192));
+        const auto budget = workspace_bytes(flash, 8192) + kMargin;
+        CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
+        CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+    }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
@@ -346,6 +367,93 @@ int main() {
         CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
         CHECK(stq_peer_reserve_bytes(bad) == 0);
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
+    }
+
+    // One split card can still have a peer. A single STQ layer rules out the whole mixed pack.
+    CHECK(adaptive_cpu_allowed(1, false, false, false, 0));
+    CHECK(adaptive_cpu_allowed(1, false, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, true, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, true, false, 2));
+    CHECK(!adaptive_cpu_allowed(2, false, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, false, true, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, false, false, 1));
+
+    // CPU+GPU prefill pricing
+    {
+        CpuPrefillRates r;
+        r.link0 = 56e9;
+        r.rows0 = 2.5e6;
+        r.batch_base_s = 60e-6;
+        r.batch_row_s = 12e-6;
+        r.quant_tok_s = 0.2e-6;
+        r.max_t = 8;
+
+        const double blob = 8.0e6;
+        const double row_b = 5120.0 * 4.0;
+
+        // 1. PCIe-bound routed chunk (T=1024, 159 RAM experts sorted ascending by row count): CPU takes a meaningful share.
+        std::vector<CpuExpertRows> ram_short(159);
+        for (int i = 0; i < 159; ++i) ram_short[(size_t) i] = {4 + i / 6, 4};
+        const int take_short = cpu_prefill_take(r, ram_short, /*main_rows=*/4000, /*main_bytes=*/0.0, blob,
+                                                row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_short >= 30 && take_short <= 100);
+
+        // 2. Larger routed chunk (T=4096, more rows per expert): CPU takes fewer experts than T=1024.
+        std::vector<CpuExpertRows> ram_4k(159);
+        for (int i = 0; i < 159; ++i) ram_4k[(size_t) i] = {20 + i / 2, 20};
+        const int take_4k = cpu_prefill_take(r, ram_4k, /*main_rows=*/15000, /*main_bytes=*/0.0, blob,
+                                             row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_4k >= 10 && take_4k < take_short);
+
+        // 3. Very slow CPU yields 0 (never stalls GPU).
+        CpuPrefillRates slow = r;
+        slow.batch_base_s = 50e-3;
+        CHECK(cpu_prefill_take(slow, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
+
+        // 4. Hard max_cpu_rows cap is strictly respected.
+        const int take_cap = cpu_prefill_take(r, ram_short, 4000, 0.0, blob, row_b, row_b, /*max_cpu_rows=*/30);
+        int64_t sum_cap = 0;
+        for (int i = 0; i < take_cap; ++i) sum_cap += ram_short[(size_t) i].pairs;
+        CHECK(sum_cap <= 30 && take_cap > 0);
+
+        // 5. keep_one_gpu prevents taking all experts when every used expert is in RAM.
+        std::vector<CpuExpertRows> all_ram(4, {1, 1});
+        CHECK(cpu_prefill_take(r, all_ram, 0, 0.0, blob, row_b, row_b, 12288, /*keep_one_gpu=*/true) <= 3);
+        std::vector<CpuExpertRows> single_ram(1, {1, 1});
+        CHECK(cpu_prefill_take(r, single_ram, 0, 0.0, blob, row_b, row_b, 12288, /*keep_one_gpu=*/true) == 0);
+
+        // 6. Serialized return H2D prevents offloading when GPU is compute-bound and return bytes exceed saved GPU compute.
+        CpuPrefillRates fast_gpu = r;
+        fast_gpu.rows0 = 1.0e7;
+        std::vector<CpuExpertRows> ram_heavy(10, {500, 400});
+        CHECK(cpu_prefill_take(fast_gpu, ram_heavy, /*main_rows=*/200000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b * 16.0, 12288) == 0);
+
+        // With expensive input quantization the second expert fits only if it reuses the first token.
+        CpuPrefillRates shared = r;
+        shared.quant_tok_s = 85e-6;
+        shared.batch_base_s = 10e-6;
+        CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 0}}, 1, 0, blob, row_b, row_b, 2) == 2);
+        CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 1}}, 1, 0, blob, row_b, row_b, 2) == 1);
+
+        // 7. Compute-bound large chunk (PCIe bytes already hidden behind GPU compute): heavy experts return 0 even
+        // with small_rows enabled, while cold small-row RAM experts offload up to half of t_gpu and stop before heavy ones.
+        std::vector<CpuExpertRows> ram_8k(149, {120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k, /*main_rows=*/28400, /*main_bytes=*/0.0, /*blob=*/3.5e6,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
+        std::vector<CpuExpertRows> ram_8k_mixed;
+        for (int i = 0; i < 20; ++i) ram_8k_mixed.push_back({3, 3});
+        for (int i = 0; i < 80; ++i) ram_8k_mixed.push_back({120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/0) == 0);
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 20);
+        CHECK(cpu_prefill_take(slow, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
+
+        // 8. Invalid rates return 0 cleanly.
+        CpuPrefillRates bad{};
+        CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
     }
 
     if (g_fail) return 1;

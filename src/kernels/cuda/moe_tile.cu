@@ -25,7 +25,10 @@ namespace {
 
 namespace xt = basalt::kernels::xt;
 
-constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
+// the widths the kernels are built for: Qwen3.6-35B-A3B's 2048 x 512 (and its 256 tensor-parallel shard), and
+// Ornith-1.5-122B's 3072 x 1024
+constexpr int kHidden = 2048, kFf = 512;
+constexpr int kOrnWidth = 3072, kOrnFf = 1024;
 constexpr int kMaxTileDevs = 64;
 
 void check_err(cudaError_t e, const char* what) {
@@ -68,14 +71,17 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
 // warps) up to kMidGateUp pairs, and 64 + 64 rows by 32 entries (2 stages, 4 producer warps) above. Compact integrated
 // GPUs keep the single-producer shapes: full-K bulk copies below kCompactGateUp pairs, 32 + 32 by 16 (KS=512, 2 stages)
 // up to kMidGateUp pairs, and 64 + 64 by 16 (3 stages) above.
-using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
+// The shapes are templates on the hidden width, so one build serves both families. The full-K bulk shape carries a whole
+// weight row's stage per block, so its shared memory grows with the hidden size: at 3072 it outgrows an SM's 99 KB, and
+// only the 2048 width has it.
+template<int H> using GateUpSmall = xt::TmaCfg<H, 4, 8, 4, true, 256, 4>;
 using GateUpSmallBulk = xt::TmaCfg<kHidden, 2, 8, 1, false, kHidden, 1>;
-using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512, 4>;
-using GateUp = xt::TmaCfg<kHidden, 8, 32, 2, false, 256, 4>;
-using GateUpMidCompact = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
-using GateUpCompact = xt::TmaCfg<kHidden, 8, 16, 3>;
+template<int H> using GateUpMid = xt::TmaCfg<H, 4, 16, 2, false, 512, 4>;
+template<int H> using GateUp = xt::TmaCfg<H, 8, 32, 2, false, 256, 4>;
+template<int H> using GateUpMidCompact = xt::TmaCfg<H, 4, 16, 2, false, 512>;
+template<int H> using GateUpCompact = xt::TmaCfg<H, 8, 16, 3>;
 constexpr int kSmallGateUp = 8;
-constexpr int kBulkGateUp = 192;
+constexpr int kBulkGateUp = 8;
 constexpr int kCompactGateUp = 256;
 constexpr int kMidGateUp = 1024;
 
@@ -84,15 +90,18 @@ constexpr int kMidGateUp = 1024;
 // entries (up to kMidDown pairs) and 64 rows by 16 entries above. Compact integrated GPUs use 32 rows by 8 entries
 // (full-K bulk) below kCompactDown pairs and 128 rows by 16 entries from there. Tensor-parallel ff == 256 uses Down256
 // below kWideDown pairs and DownWide256 from there.
-using DownBulk = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
+// The full-K down shapes carry a whole weight row's stage per block, so at ff 1024 they outgrow an SM's 99 KB: the 1024
+// width streams its weights in 256-value stages instead (DownChunk), and only the 512 width has the bulk shapes.
+template<int F> using DownBulk = xt::TmaCfg<F, 2, 8, 2, false, F, 1>;
 using DownBulk64 = xt::TmaCfg<kFf, 4, 8, 2, false, kFf, 1>;
 using DownBulk128 = xt::TmaCfg<kFf, 8, 8, 2, false, kFf, 1>;
 using DownBulk64T16 = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1>;
-using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
+template<int F> using DownWide = xt::TmaCfg<F, 8, 16, 2>;
+template<int F> using DownChunk = xt::TmaCfg<F, 4, 8, 2, false, 256, 4>;
 using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
 using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
 constexpr int kSmallDown = 16;
-constexpr int kMidDown = 128;
+constexpr int kMidDown = 1024;
 constexpr int kCompactDown = 1024;
 constexpr int kWideDown = 1024;
 // Integrated GPUs up to this SM count keep the narrower compact tile schedule.
@@ -171,8 +180,8 @@ void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t 
     launch_kernel_mode(pdl, kt, kf, grid, block, smem, s, args...);
 }
 
-void launch_rows_f16(const float* x, int rows, uint16_t* xh, cudaStream_t s) {
-    const int words = rows * kHidden / 2;
+void launch_rows_f16(const float* x, int rows, int hidden, uint16_t* xh, cudaStream_t s) {
+    const int words = rows * hidden / 2;
     if (words <= 0) return;
     launch_tile(rows_kernel<true>, rows_kernel<false>, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x,
                 words, reinterpret_cast<uint32_t*>(xh));
@@ -264,10 +273,11 @@ int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.
 
 template<class C>
 void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
-    auto* kt = xt::gate_up_tma<kHidden, C, true>;
-    auto* kf = xt::gate_up_tma<kHidden, C, false>;
+    constexpr int K = C::KC * C::KS;   // the shape's own width
+    auto* kt = xt::gate_up_tma<K, C, true>;
+    auto* kf = xt::gate_up_tma<K, C, false>;
     const bool pdl = pdl_will_launch((const void*) kt);
-    const int grid = persistent_grid<C, xt::gate_up_tma<kHidden, C, true>, xt::gate_up_tma<kHidden, C, false>>(
+    const int grid = persistent_grid<C, xt::gate_up_tma<K, C, true>, xt::gate_up_tma<K, C, false>>(
         gate_up_items<C>(e, p), pdl);
     launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
                        xh, h);
@@ -277,7 +287,7 @@ template<int K, class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     auto* kt = xt::down_tma<K, C, true>;
     auto* kf = xt::down_tma<K, C, false>;
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (e.hidden / C::ROWS);
     const bool pdl = pdl_will_launch((const void*) kt);
     const int grid = persistent_grid<C, xt::down_tma<K, C, true>, xt::down_tma<K, C, false>>(items, pdl);
     launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
@@ -285,11 +295,51 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups ||
-        p.pairs > kPlanMaxPairs || (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
+    const bool qwen = e.hidden == kHidden && (e.ff == kFf || e.ff == 256) && (e.type == xt::kNvfp4 || e.type == xt::kMxfp8);
+    const bool ornith = e.hidden == kOrnWidth && e.ff == kOrnFf && e.type == xt::kNvfp4;
+    if (!(qwen || ornith) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
         basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d/256, "
-                           "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
+                           "and NVFP4 %d x %d, %d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf,
+                           kOrnWidth, kOrnFf, xt::kMaxGroups);
         std::abort();
+    }
+}
+
+// The gate/up and down of one width. The shapes only change how the bytes reach shared memory: the consumer's arithmetic
+// is the same at every TmaCfg (the stage size shapes the copies, not the order a row's products are summed in), so an
+// entry's bits do not depend on the shape or the pairs beside it. The full-K bulk shapes carry a whole weight row's stage
+// per block, so they only fit the 2048 width: at 3072 the chunked shapes take their bands.
+template<int H>
+void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h,
+                   cudaStream_t s) {
+    constexpr bool bulk = H == kHidden;   // the full-K bulk shape is 2048 only
+    if (compact_sm()) {
+        launch_rows_f16(x, rows, H, xh, s);
+        if (bulk && p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
+        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidCompact<H>>(e, p, xh, h, s);
+        else gate_up_one<GateUpCompact<H>>(e, p, xh, h, s);
+    } else if (p.pairs <= (bulk ? kSmallGateUp : kBulkGateUp)) {
+        gate_up_one<GateUpSmall<H>>(e, p, x, h, s);   // 3072: the FP32-row shape takes the bulk band too
+    } else {
+        launch_rows_f16(x, rows, H, xh, s);
+        if (bulk && p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
+        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid<H>>(e, p, xh, h, s);
+        else gate_up_one<GateUp<H>>(e, p, xh, h, s);
+    }
+}
+
+template<int F>
+void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    if (compact_sm()) {
+        if (p.pairs < kCompactDown) down_one<F, DownBulk<F>>(e, p, h, y, s);
+        else down_one<F, DownWide<F>>(e, p, h, y, s);
+    } else if constexpr (F == kFf) {
+        if (p.pairs <= kSmallDown) down_one<F, DownBulk64>(e, p, h, y, s);
+        else if (p.pairs <= kMidDown) down_one<F, DownBulk128>(e, p, h, y, s);
+        else down_one<F, DownBulk64T16>(e, p, h, y, s);
+    } else {
+        if (p.pairs < kWideDown) down_one<F, DownChunk<F>>(e, p, h, y, s);
+        else down_one<F, DownWide<F>>(e, p, h, y, s);
     }
 }
 
@@ -310,19 +360,8 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
-    if (compact_sm()) {
-        launch_rows_f16(x, rows, xh, s);
-        if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
-        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMidCompact>(e, p, xh, h, s);
-        else gate_up_one<GateUpCompact>(e, p, xh, h, s);
-    } else if (p.pairs <= kSmallGateUp) {
-        gate_up_one<GateUpSmall>(e, p, x, h, s);
-    } else {
-        launch_rows_f16(x, rows, xh, s);
-        if (p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
-        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
-        else gate_up_one<GateUp>(e, p, xh, h, s);
-    }
+    if (e.hidden == kOrnWidth) gate_up_nvfp4<kOrnWidth>(e, p, x, rows, xh, h, s);
+    else gate_up_nvfp4<kHidden>(e, p, x, rows, xh, h, s);
     check("moe gate_up_tile");
 }
 
@@ -348,15 +387,10 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     if (e.ff == 256) {
         if (p.pairs < kWideDown) down_one<256, Down256>(e, p, h, y, s);
         else down_one<256, DownWide256>(e, p, h, y, s);
-    } else if (compact_sm()) {
-        if (p.pairs < kCompactDown) down_one<kFf, DownBulk>(e, p, h, y, s);
-        else down_one<kFf, DownWide>(e, p, h, y, s);
-    } else if (p.pairs <= kSmallDown) {
-        down_one<kFf, DownBulk64>(e, p, h, y, s);
-    } else if (p.pairs <= kMidDown) {
-        down_one<kFf, DownBulk128>(e, p, h, y, s);
+    } else if (e.ff == kOrnFf) {
+        down_nvfp4<kOrnFf>(e, p, h, y, s);
     } else {
-        down_one<kFf, DownBulk64T16>(e, p, h, y, s);
+        down_nvfp4<kFf>(e, p, h, y, s);
     }
     check("moe down_tile");
 }

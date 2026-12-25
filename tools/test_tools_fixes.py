@@ -363,6 +363,13 @@ class TestGreedyIdentity(unittest.TestCase):
             self.assertNotIn("--adapt-swaps", other)
             self.assertEqual(other[other.index("--max-context") + 1], "4096")
 
+    def test_fixtures_folder_of_an_architecture(self):
+        bench = ROOT / "data" / "bench"
+        self.assertEqual(gi.arch_fixtures(bench, "glm5-next"), bench / "glm5next")
+        self.assertEqual(gi.arch_fixtures(bench, "gemma4"), bench / "gemma4")
+        for arch in ("qwen4exp", "no-such-arch", "", None):
+            self.assertEqual(gi.arch_fixtures(bench, arch), bench, arch)
+
     def test_slots_flags_follow_the_flag_table(self):
         """--short-read is Flash-Next's; a model the table does not list it for is never started with it."""
         slots = gi.PINNED + gi.BASE_SLOTS
