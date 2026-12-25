@@ -3,9 +3,11 @@
 The pack's file name is not written down anywhere: the Hugging Face API lists the repository's .basalt files and the
 model's own name picks the one that belongs to it (serve.model_catalog.belongs). The bytes stream into FILE.part
 beside the other packs and the finished file is renamed into place, so a half download never looks like a pack. A
-download can be paused: its bytes stay in FILE.part and a later resume, or a later start of the same model after the
-server restarted, asks the origin for the rest with a Range request. One download runs at a time; a model's record
-keeps its last state for the page: resolving, downloading, paused, done, failed or cancelled.
+download can be paused: its bytes stay in FILE.part beside FILE.part.json, a small record of the source validator
+(ETag or Last-Modified) that produced them. A resume asks the origin for the rest with a Range request guarded by
+If-Range; when the validator no longer matches, or a part has none, its bytes are dropped and the pack is read from
+the start. One download runs at a time; a model's record keeps its last state for the page: resolving, downloading,
+paused, done, failed or cancelled.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ SPEED_WINDOW_S = 4.0                  # the speed shown is the last few seconds,
 RUNNING = ("resolving", "downloading")  # one download at a time: these states hold the disk
 HF_DEFAULT = "https://huggingface.co"
 _CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
+_UNSATISFIED_RANGE = re.compile(r"bytes\s+\*/(\d+)", re.I)
 
 
 def _base() -> str:
@@ -58,13 +61,27 @@ def _headers() -> dict:
     return headers
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """The origin of a URL: its scheme, host and effective port. Credentials may travel only within one origin."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, (parts.hostname or "").lower(), port
+
+
 class _SafeRedirects(urllib.request.HTTPRedirectHandler):
-    """Follows redirects without carrying the Authorization header to another host: HF's resolve/main answers with a
-    redirect to its storage, and the token is for huggingface.co alone — urllib would otherwise send it there too."""
+    """Follows redirects without carrying the Authorization header to another origin: HF's resolve/main answers with
+    a redirect to its storage, and the token is for huggingface.co alone — urllib would otherwise send it wherever the
+    redirect points, even back over plain HTTP to the same host."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+        if new is not None and _origin(newurl) != _origin(req.full_url):
             new.remove_header("Authorization")
         return new
 
@@ -145,6 +162,71 @@ def _content_range(value: str | None) -> tuple[int | None, int | None]:
     return int(match.group(1)), total
 
 
+def _unsatisfied_total(value: str | None) -> int | None:
+    """Total representation length from a 416 Content-Range ("bytes */N"), or None when it cannot be read."""
+    match = _UNSATISFIED_RANGE.match(value or "")
+    return int(match.group(1)) if match is not None else None
+
+
+def _meta_path(part: Path) -> Path:
+    """The sidecar recording which source validator produced a .part file."""
+    return part.with_name(part.name + ".json")
+
+
+def _source_url(repo: str, name: str) -> str:
+    return f"{_base()}/{repo}/resolve/main/{urllib.parse.quote(name)}?download=true"
+
+
+def _response_validator(headers) -> str | None:
+    """The validator an If-Range may carry: a strong ETag, else Last-Modified."""
+    etag = (headers.get("ETag") or "").strip()
+    if etag and not etag.startswith("W/"):
+        return etag
+    modified = (headers.get("Last-Modified") or "").strip()
+    return modified or None
+
+
+def _read_meta(part: Path) -> dict:
+    try:
+        data = json.loads(_meta_path(part).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_meta(part: Path, source: str, validator: str) -> None:
+    """Atomically tie the partial file to the representation its bytes came from."""
+    meta = _meta_path(part)
+    tmp = meta.with_name(meta.name + ".tmp")
+    tmp.write_text(json.dumps({"source": source, "validator": validator}) + "\n", encoding="utf-8")
+    os.replace(tmp, meta)
+
+
+def _drop_meta(part: Path) -> None:
+    meta = _meta_path(part)
+    for path in (meta, meta.with_name(meta.name + ".tmp")):
+        path.unlink(missing_ok=True)
+
+
+def _drop_part(part: Path) -> None:
+    """Forget partial bytes and their validator together."""
+    part.unlink(missing_ok=True)
+    _drop_meta(part)
+
+
+def _part_state(part: Path, source: str) -> tuple[int, str | None]:
+    """(bytes, validator) of a part that belongs to source and may be continued; (0, None) otherwise."""
+    try:
+        offset = part.stat().st_size if part.is_file() else 0
+    except OSError:
+        return 0, None
+    meta = _read_meta(part)
+    validator = meta.get("validator")
+    if offset > 0 and meta.get("source") == source and isinstance(validator, str) and validator:
+        return offset, validator
+    return 0, None
+
+
 class Manager:
     """The downloads the models page started: one at a time, each with the state the page polls."""
 
@@ -170,7 +252,7 @@ class Manager:
             if rec is None:
                 return False
             if rec.get("state") == "paused":
-                rec.update(state="cancelled", speed=0)
+                rec.update(state="cancelled", speed=0, validator=None)
                 self._unlink_part(rec)
                 return True
             if rec.get("state") not in RUNNING:
@@ -207,22 +289,28 @@ class Manager:
                 raise DownloadError("another pack download is running", 409)
             self.records[model_id] = {"state": "resolving", "file": None, "done": 0, "total": None,
                                       "speed": 0, "error": None, "repo": repo, "dir": str(target_dir),
-                                      "paused": False, "cancel": False}
+                                      "paused": False, "cancel": False, "validator": None}
         try:
             name, size = pick_pack(repo, model_id)
         except DownloadError as e:
             self._update(model_id, state="failed", error=str(e))
             raise
         target = Path(target_dir) / name
+        part = target.with_name(target.name + ".part")
         if target.is_file():
+            _drop_part(part)  # a sidecar left by an interrupted promotion has no part to belong to
             self._update(model_id, state="done", file=name, done=target.stat().st_size,
                          total=target.stat().st_size, speed=0)
             raise DownloadError(f"{name} is already here", 409)
-        part = target.with_name(target.name + ".part")
-        offset = part.stat().st_size if part.is_file() else 0
-        if isinstance(size, int) and size > 0 and offset > size:
-            part.unlink(missing_ok=True)  # a part longer than the pack cannot be continued
+        source = _source_url(repo, name)
+        offset, validator = _part_state(part, source)
+        if validator is None:
+            _drop_part(part)  # without the validator that produced them, partial bytes cannot be continued
             offset = 0
+        elif isinstance(size, int) and size > 0 and offset > size:
+            _drop_part(part)  # a part longer than the pack cannot be continued
+            offset = 0
+            validator = None
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             free = shutil.disk_usage(str(target.parent)).free
@@ -234,7 +322,7 @@ class Manager:
             why = f"{name} needs {_size_text(need)}, {_size_text(free)} free"
             self._update(model_id, state="failed", error=why)
             raise DownloadError(f"not enough disk space: {why}", 507)
-        self._update(model_id, state="downloading", file=name, total=size, done=offset)
+        self._update(model_id, state="downloading", file=name, total=size, done=offset, validator=validator)
         if self._is_paused(model_id):
             self._update(model_id, state="paused", speed=0)
             return {"model": model_id, "file": name, "size": size, "state": "paused"}
@@ -255,7 +343,7 @@ class Manager:
 
     def _unlink_part(self, rec: dict) -> None:
         if rec.get("file") and rec.get("dir"):
-            Path(rec["dir"], str(rec["file"]) + ".part").unlink(missing_ok=True)
+            _drop_part(Path(rec["dir"], str(rec["file"]) + ".part"))
 
     def _check_stop(self, model_id: str) -> None:
         with self.lock:
@@ -267,54 +355,77 @@ class Manager:
 
     def _run(self, model_id: str, repo: str, name: str, target: Path, size) -> None:
         part = target.with_name(target.name + ".part")
-        url = f"{_base()}/{repo}/resolve/main/{urllib.parse.quote(name)}?download=true"
+        url = _source_url(repo, name)
         total = size or 0
         done = 0
         try:
             self._check_stop(model_id)
-            offset = part.stat().st_size if part.is_file() else 0
-            if isinstance(size, int) and size > 0:
-                if offset > size:
-                    part.unlink(missing_ok=True)
-                    offset = 0
-                elif offset == size:
-                    os.replace(part, target)  # the whole pack is already here, only its name is missing
-                    self._update(model_id, state="done", done=offset, total=size, speed=0)
-                    return
+            offset, validator = _part_state(part, url)
+            if validator is None:
+                _drop_part(part)  # a part with no recorded source validator is not safe to continue
+                offset = 0
+            elif isinstance(size, int) and size > 0 and offset > size:
+                _drop_part(part)
+                offset = 0
+                validator = None
+            self._update(model_id, done=offset, validator=validator)
             response = None
-            for _ in (0, 1):  # the second pass drops the Range when the origin answered a different one
+            for _ in (0, 1):  # a rejected range drops the part and asks for the whole pack on the second pass
                 request = urllib.request.Request(url, headers=_headers())
                 if offset:
                     request.add_header("Range", f"bytes={offset}-")
+                    request.add_header("If-Range", validator)
                 try:
                     response = _OPENER.open(request, timeout=60)
                 except urllib.error.HTTPError as e:
-                    if e.code == 416 and offset:
-                        # a 416 only proves the offset is past the end, not that the part is whole: a stale part can
-                        # be longer than the pack. Promote it only when the pack's known size is exactly the offset;
-                        # otherwise drop it and start over.
-                        if isinstance(size, int) and size == offset:
-                            os.replace(part, target)
-                            self._update(model_id, state="done", done=offset, total=offset, speed=0)
-                            return
-                        part.unlink(missing_ok=True)
-                        offset = 0
-                        continue
-                    raise
-                if offset and getattr(response, "status", 200) == 206:
+                    if e.code != 416 or not offset:
+                        raise
+                    same = _response_validator(e.headers) == validator
+                    complete = _unsatisfied_total(e.headers.get("Content-Range"))
+                    e.close()
+                    if same and (complete == offset if complete is not None else isinstance(size, int) and size == offset):
+                        # the validator is unchanged and the range starts at the pack's end: the part is whole
+                        os.replace(part, target)
+                        _drop_meta(part)
+                        self._update(model_id, state="done", done=offset, total=offset, speed=0, validator=None)
+                        return
+                    _drop_part(part)
+                    offset = 0
+                    validator = None
+                    total = size or 0
+                    self._update(model_id, done=0, total=total or None, validator=None)
+                    continue
+                status = getattr(response, "status", 200)
+                if offset and status == 206:
                     first, range_total = _content_range(response.headers.get("Content-Range"))
-                    if first != offset:
+                    if first != offset or _response_validator(response.headers) != validator:
+                        # the origin answered another range or another representation: start the pack over
                         response.close()
-                        part.unlink(missing_ok=True)
+                        _drop_part(part)
                         offset = 0
+                        validator = None
+                        total = size or 0
+                        self._update(model_id, done=0, total=total or None, validator=None)
                         continue
                     if range_total:
                         total = range_total
                     mode = "ab"
-                else:
+                    _save_meta(part, url, validator)
+                elif status == 200:
+                    if offset:
+                        # If-Range did not match (or the origin ignored Range): these are not the part bytes' body
+                        self._update(model_id, done=0, validator=None)
                     offset = 0
+                    _drop_part(part)
+                    total = int(response.headers.get("Content-Length") or 0) or total or (size or 0)
+                    validator = _response_validator(response.headers)
+                    if validator:
+                        _save_meta(part, url, validator)
+                    self._update(model_id, validator=validator)
                     mode = "wb"
-                    total = int(response.headers.get("Content-Length") or 0) or total
+                else:
+                    response.close()
+                    raise DownloadError(f"the origin answered HTTP {status}")
                 break
             else:
                 raise DownloadError("the origin answered a different range")
@@ -338,20 +449,26 @@ class Manager:
             if total and done != total:
                 raise DownloadError(f"the download ended at {done} of {total} bytes")
             os.replace(part, target)
-            self._update(model_id, state="done", done=done, total=done or total, speed=0)
+            _drop_meta(part)
+            self._update(model_id, state="done", done=done, total=done or total, speed=0, validator=None)
         except _Paused:
             self._update(model_id, state="paused", speed=0)
         except _Cancelled:
-            part.unlink(missing_ok=True)
-            self._update(model_id, state="cancelled", speed=0)
+            _drop_part(part)
+            self._update(model_id, state="cancelled", speed=0, validator=None)
         except Exception as e:  # noqa: BLE001 - any failure is the page's to show; the part stays for a resume
             self._update(model_id, state="failed", speed=0, error=str(e))
 
 
+_MANAGER_LOCK = threading.Lock()      # guards first use for Shared objects without a lock of their own
+
+
 def manager_for(shared) -> Manager:
-    """The server's one manager, created on first use (a test's Shared may not have one)."""
-    manager = getattr(shared, "pack_downloads", None)
-    if manager is None:
-        manager = Manager()
-        shared.pack_downloads = manager
-    return manager
+    """The server's one manager, created once even when the page's first requests arrive together."""
+    lock = getattr(shared, "pack_downloads_lock", _MANAGER_LOCK)
+    with lock:
+        manager = getattr(shared, "pack_downloads", None)
+        if manager is None:
+            manager = Manager()
+            shared.pack_downloads = manager
+        return manager

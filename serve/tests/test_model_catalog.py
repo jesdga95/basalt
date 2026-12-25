@@ -76,6 +76,18 @@ class Catalog(unittest.TestCase):
         self.assertEqual(rows["Gemma-4-12B"]["packs"], [])
         self.assertEqual([p["file"] for p in out["local"]], ["Other-7B-NVFP4.basalt"])
 
+    def test_an_unaliased_entry_is_listed_under_the_name_the_server_registers(self):
+        # serve/server.py registers a model without an alias as the file's full name, .basalt included, and
+        # router.models() reports that name: the catalog's pack alias must be that same string to match its state.
+        out = catalog([{"model": "packs/Qwen4-35B-A3B-NVFP4.basalt"}], self.dir, docs=self.docs)
+        rows = {m["id"]: m for m in out["models"]}
+        self.assertEqual(rows["Qwen4-35B-A3B"]["packs"], [
+            {"alias": "Qwen4-35B-A3B-NVFP4.basalt", "file": "Qwen4-35B-A3B-NVFP4.basalt",
+             "size": 10, "registered": True}])
+        local = {item["file"]: item for item in out["local"]}
+        self.assertEqual(local["Other-7B-NVFP4.basalt"]["alias"], "Other-7B-NVFP4")
+        self.assertFalse(local["Other-7B-NVFP4.basalt"]["registered"])
+
     def test_no_config_starts_from_the_repository_model_directory(self):
         out = catalog(None, None, docs=self.docs)
         self.assertFalse(out["configured"])
@@ -308,6 +320,28 @@ class Api(unittest.TestCase):
                          [{"loaded": True, "loading": False, "asleep": False}])
         unserved = [p for m in body["models"] if m["id"] != "Qwen4-35B-A3B" for p in m["packs"]]
         self.assertTrue(all(p["serve"] is None for p in unserved), unserved)
+
+    def test_an_unaliased_entry_shows_the_loaded_state_of_its_runtime_name(self):
+        router = self.httpd.router
+        front = router.front
+        old = front.model
+        pack = Path(self.tmp.name) / "Qwen4-35B-A3B-NVFP4.basalt"
+        pack.write_bytes(b"x" * 10)
+        front.model = pack.name                  # the runtime name an entry without an alias gets
+        router.shared.config_entries = [{"model": str(pack)}]
+        router.shared.config_dir = self.tmp.name
+        try:
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                body = json.loads(r.read())
+        finally:
+            front.model = old
+            router.shared.config_entries = []
+            router.shared.config_dir = ""
+        row = next(m for m in body["models"] if m["id"] == "Qwen4-35B-A3B")
+        self.assertTrue(row["downloaded"] and row["configured"], row)
+        listed = next(p for p in row["packs"] if p["file"] == pack.name)
+        self.assertEqual(listed["alias"], pack.name)
+        self.assertEqual(listed["serve"], {"loaded": True, "loading": False, "asleep": False})
 
     def test_the_local_packs_carry_their_serve_state(self):
         router = self.httpd.router

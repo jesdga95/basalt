@@ -20,13 +20,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from serve import pack_download  # noqa: E402
 from serve.pack_download import DownloadError, Manager, pick_pack, repo_path  # noqa: E402
 
 
 class FakeHF(ThreadingHTTPServer):
     daemon_threads = True
     ranges: list = []                      # (path, Range header) of every resolve request that asked for one
+    if_ranges: list = []                   # (path, If-Range header) of those requests
     redirect_to = ""                       # where /x/Redirect-Basalt/resolve/main/ sends the download
+    etag = '"pack-v1"'                     # strong validator of the bodies served below
+    last_modified = ""                     # when the origin has no strong ETag
+    honor_range = True                     # an origin without Range answers 200 with the whole body
+    range_body = b"r" * 4194304            # the body behind Range-Basalt, replaced by the stale-part test
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -43,8 +49,21 @@ class FakeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _validators(self):
+        if FakeHF.etag:
+            self.send_header("ETag", FakeHF.etag)
+        if FakeHF.last_modified:
+            self.send_header("Last-Modified", FakeHF.last_modified)
+
+    def _matches_if_range(self, value):
+        # a strong ETag is the validator; a weak one cannot be used, so the date is next
+        if FakeHF.etag and not FakeHF.etag.startswith("W/"):
+            return value == FakeHF.etag
+        return bool(FakeHF.last_modified) and value == FakeHF.last_modified
+
     def _body(self, body, declared=None, slow=False):
         header = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
         start = None
         if header and header.startswith("bytes="):
             try:
@@ -53,40 +72,56 @@ class FakeHandler(BaseHTTPRequestHandler):
                 start = None
         if start is not None:
             FakeHF.ranges.append((self.path, header))
+            if if_range:
+                FakeHF.if_ranges.append((self.path, if_range))
+            # RFC 9110: If-Range that does not match the current representation gives the full 200 answer
+            if not FakeHF.honor_range or (if_range and not self._matches_if_range(if_range)):
+                start = None
+        if start is not None:
             if start >= len(body):
                 self.send_response(416)
                 self.send_header("Content-Range", "bytes */" + str(len(body)))
+                self._validators()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             rest = body[start:]
             self.send_response(206)
             self.send_header("Content-Range", "bytes " + str(start) + "-" + str(len(body) - 1) + "/" + str(len(body)))
+            self._validators()
             self.send_header("Content-Length", str(len(rest)))
             self.end_headers()
             if slow:
-                for i in range(0, len(rest), 65536):
-                    self.wfile.write(rest[i:i + 65536])
-                    self.wfile.flush()
-                    time.sleep(0.02)
+                try:
+                    for i in range(0, len(rest), 65536):
+                        self.wfile.write(rest[i:i + 65536])
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass                         # the download paused or was cancelled: the fake need not care
             else:
                 self.wfile.write(rest)
                 self.wfile.flush()
             return
         self.send_response(200)
+        self._validators()
         self.send_header("Content-Length", str(declared if declared is not None else len(body)))
         self.end_headers()
         if slow:
-            for i in range(0, len(body), 65536):
-                self.wfile.write(body[i:i + 65536])
-                self.wfile.flush()
-                time.sleep(0.02)
+            try:
+                for i in range(0, len(body), 65536):
+                    self.wfile.write(body[i:i + 65536])
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         else:
             self.wfile.write(body)
             self.wfile.flush()
 
     def _slow(self):
         self.send_response(200)
+        self._validators()
         self.send_header("Content-Length", str(1 << 30))
         self.end_headers()
         chunk = b"s" * 65536
@@ -128,7 +163,7 @@ class FakeHandler(BaseHTTPRequestHandler):
         if url.startswith("/x/Broken-Basalt/resolve/main/"):
             return self._body(b"b" * 10, declared=100000)
         if url.startswith("/x/Range-Basalt/resolve/main/"):
-            return self._body(b"r" * 4194304, slow=True)
+            return self._body(FakeHF.range_body, slow=True)
         if url.startswith("/x/NoRange-Basalt/resolve/main/"):
             return self._body(b"n" * 4096)
         if url.startswith("/x/NoSize-Basalt/resolve/main/"):
@@ -181,6 +216,18 @@ class FakeOrigin(unittest.TestCase):
 
     def setUp(self):
         FakeHF.ranges = []
+        FakeHF.if_ranges = []
+        FakeHF.etag = '"pack-v1"'
+        FakeHF.last_modified = ""
+        FakeHF.honor_range = True
+        FakeHF.range_body = b"r" * 4194304
+
+    def _seed_part(self, tmp, name, repo, body, validator=None):
+        """A .part left by an interrupted run, with the sidecar naming the source validator that produced it."""
+        part = Path(tmp) / (name + ".part")
+        part.write_bytes(body)
+        pack_download._save_meta(part, pack_download._source_url(repo, name), validator or FakeHF.etag)
+        return part
 
     def test_repo_path_reads_a_hugging_face_url(self):
         self.assertEqual(repo_path("https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"),
@@ -221,6 +268,7 @@ class FakeOrigin(unittest.TestCase):
             self.assertIn("ended at 10 of 100000", rec["error"] or "")
             part = Path(tmp) / "Broken-Model.basalt.part"
             self.assertEqual(part.read_bytes(), b"b" * 10)
+            self.assertTrue(part.with_name(part.name + ".json").is_file())
             self.assertFalse((Path(tmp) / "Broken-Model.basalt").exists())
 
     def test_cancel_stops_the_stream_and_drops_the_part_file(self):
@@ -256,6 +304,7 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["state"], "paused")
             part = Path(tmp) / "Range-Model.basalt.part"
             self.assertTrue(part.is_file())
+            self.assertTrue(part.with_name(part.name + ".json").is_file())
             self.assertEqual(part.stat().st_size, rec["done"])
             self.assertLess(part.stat().st_size, 4194304)
             self.assertTrue(mgr.resume("Range-Model"))
@@ -264,53 +313,167 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["done"], 4194304)
             self.assertEqual((Path(tmp) / "Range-Model.basalt").read_bytes(), b"r" * 4194304)
             self.assertFalse(part.exists())
+            self.assertFalse(part.with_name(part.name + ".json").exists())
             self.assertTrue(any("bytes=" in (header or "") for _, header in FakeHF.ranges))
+            self.assertTrue(any(header == '"pack-v1"' for _, header in FakeHF.if_ranges))
             self.assertFalse(mgr.pause("Range-Model"))
             self.assertFalse(mgr.resume("Range-Model"))
 
-    def test_a_later_start_continues_a_part_left_by_an_earlier_run(self):
+    def test_a_later_start_continues_a_part_whose_source_validator_matches(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            part = self._seed_part(tmp, "Alpha-Model-NVFP4.basalt", "x/Alpha-Basalt", b"a" * 1000)
+            mgr.start("Alpha-Model", "x/Alpha-Basalt", tmp)
+            rec = wait_state(mgr, "Alpha-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done")
+            self.assertEqual(rec["done"], 4096)
+            self.assertEqual((Path(tmp) / "Alpha-Model-NVFP4.basalt").read_bytes(), b"a" * 4096)
+            self.assertTrue(any(header and "bytes=1000-" in header for _, header in FakeHF.ranges))
+            self.assertTrue(any(header == '"pack-v1"' for _, header in FakeHF.if_ranges))
+            self.assertEqual(list(Path(tmp).glob("*.json")), [])
+
+    def test_a_part_without_its_source_validator_is_read_again(self):
+        # a .part from an older server has no sidecar: its bytes cannot be tied to a representation, so all are replaced
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
             part = Path(tmp) / "Alpha-Model-NVFP4.basalt.part"
-            part.write_bytes(b"a" * 1000)
+            part.write_bytes(b"x" * 1000)
             mgr.start("Alpha-Model", "x/Alpha-Basalt", tmp)
             rec = wait_state(mgr, "Alpha-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "done")
             self.assertEqual((Path(tmp) / "Alpha-Model-NVFP4.basalt").read_bytes(), b"a" * 4096)
-            self.assertTrue(any(header and "bytes=1000-" in header for _, header in FakeHF.ranges))
+            self.assertEqual(FakeHF.ranges, [])
+            self.assertEqual(FakeHF.if_ranges, [])
+
+    def test_a_part_recorded_for_another_source_is_read_again(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "Alpha-Model-NVFP4.basalt.part"
+            part.write_bytes(b"x" * 1000)
+            pack_download._save_meta(part, pack_download._source_url("someone/Other-Basalt", part.name[:-5]),
+                                     FakeHF.etag)
+            mgr.start("Alpha-Model", "x/Alpha-Basalt", tmp)
+            rec = wait_state(mgr, "Alpha-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done")
+            self.assertEqual((Path(tmp) / "Alpha-Model-NVFP4.basalt").read_bytes(), b"a" * 4096)
+            self.assertEqual(FakeHF.ranges, [])
 
     def test_a_complete_part_is_renamed_without_downloading(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
-            part = Path(tmp) / "NoSize-Model.basalt.part"
-            part.write_bytes(b"z" * 4096)
+            part = self._seed_part(tmp, "NoSize-Model.basalt", "x/NoSize-Basalt", b"z" * 4096)
             mgr.start("NoSize-Model", "x/NoSize-Basalt", tmp)
             rec = wait_state(mgr, "NoSize-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "done")
+            self.assertEqual(rec["done"], 4096)
             self.assertEqual((Path(tmp) / "NoSize-Model.basalt").read_bytes(), b"z" * 4096)
             self.assertFalse(part.exists())
+            self.assertFalse(part.with_name(part.name + ".json").exists())
+            # it asked for the byte past the end and the unchanged origin confirmed the part is the whole pack
+            self.assertEqual([header for _, header in FakeHF.ranges], ["bytes=4096-"])
+            self.assertEqual([header for _, header in FakeHF.if_ranges], ['"pack-v1"'])
 
     def test_an_origin_without_range_restarts_from_zero(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
-            part = Path(tmp) / "NoRange-Model.basalt.part"
-            part.write_bytes(b"n" * 100)
+            self._seed_part(tmp, "NoRange-Model.basalt", "x/NoRange-Basalt", b"x" * 100)
+            FakeHF.honor_range = False
             mgr.start("NoRange-Model", "x/NoRange-Basalt", tmp)
             rec = wait_state(mgr, "NoRange-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "done")
+            self.assertEqual(rec["done"], 4096)
             self.assertEqual((Path(tmp) / "NoRange-Model.basalt").read_bytes(), b"n" * 4096)
+            self.assertTrue(FakeHF.if_ranges)                    # the old bytes were offered no continuation
+
+    def test_a_replaced_pack_does_not_resume_into_the_old_part(self):
+        # paused on v1 of the pack; by the time it resumes the origin serves v2 under another ETag. If-Range makes the
+        # origin answer 200 with all of v2, and the partial v1 bytes must be dropped, not prepended to v2.
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.start("Range-Model", "x/Range-Basalt", tmp)
+            wait_until("the stream to have read some bytes",
+                       lambda: (mgr.snapshot().get("Range-Model") or {}).get("done", 0) >= 1 << 20)
+            self.assertTrue(mgr.pause("Range-Model"))
+            rec = wait_state(mgr, "Range-Model", ("paused", "failed", "done"))
+            self.assertEqual(rec["state"], "paused")
+            part = Path(tmp) / "Range-Model.basalt.part"
+            self.assertEqual(part.read_bytes(), b"r" * part.stat().st_size)
+            FakeHF.etag = '"pack-v2"'
+            FakeHF.range_body = b"q" * 4194304
+            self.assertTrue(mgr.resume("Range-Model"))
+            rec = wait_state(mgr, "Range-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done")
+            self.assertEqual(rec["done"], 4194304)
+            self.assertEqual((Path(tmp) / "Range-Model.basalt").read_bytes(), b"q" * 4194304)
+            self.assertFalse(part.exists())
+            self.assertTrue(any(header == '"pack-v1"' for _, header in FakeHF.if_ranges))
 
     def test_a_416_on_a_stale_part_restarts_instead_of_promoting_it(self):
         # the part is longer than what the origin has, so its Range asks for a 416: a stale part must be dropped and
         # the download restarted, not renamed over the pack
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
-            part = Path(tmp) / "NoSize-Model.basalt.part"
-            part.write_bytes(b"stale!" * 1000)                    # 5000 bytes, past the origin's 4096
+            self._seed_part(tmp, "NoSize-Model.basalt", "x/NoSize-Basalt", b"stale" * 1000)  # 5000 > 4096
             mgr.start("NoSize-Model", "x/NoSize-Basalt", tmp)
             rec = wait_state(mgr, "NoSize-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "done")
             self.assertEqual((Path(tmp) / "NoSize-Model.basalt").read_bytes(), b"z" * 4096)
+            self.assertEqual([header for _, header in FakeHF.ranges], ["bytes=5000-"])
+
+    def test_a_weak_etag_is_not_used_for_if_range(self):
+        validator = pack_download._response_validator
+        self.assertEqual(validator({"ETag": '"strong"', "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"}), '"strong"')
+        self.assertEqual(validator({"ETag": 'W/"weak"', "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT"}),
+                         "Wed, 01 Jan 2025 00:00:00 GMT")
+        self.assertIsNone(validator({"ETag": 'W/"weak"'}))
+
+    def test_a_redirect_to_another_scheme_drops_the_token_on_the_same_host(self):
+        handler = pack_download._SafeRedirects()
+        req = urllib.request.Request("http://huggingface.co/old", headers={"Authorization": "Bearer secret"})
+        across = handler.redirect_request(req, None, 302, "Found", {}, "https://huggingface.co/new")
+        self.assertIsNotNone(across)
+        self.assertIsNone(across.get_header("Authorization"))
+        same = handler.redirect_request(req, None, 302, "Found", {}, "http://huggingface.co/new")
+        self.assertIsNotNone(same)
+        self.assertEqual(same.get_header("Authorization"), "Bearer secret")
+        self.assertEqual(pack_download._origin("https://huggingface.co:443/x"),
+                         pack_download._origin("https://huggingface.co/y"))
+
+    def test_concurrent_first_requests_create_one_download_manager(self):
+        from serve.startup import Shared
+        shared = Shared([])
+        self.assertTrue(hasattr(shared, "pack_downloads_lock"))
+        real = pack_download.Manager
+        created = []
+
+        class SlowManager(real):
+            def __init__(self):
+                time.sleep(0.03)                 # widen the check-then-create window an unlocked call would lose
+                created.append(self)
+                super().__init__()
+
+        pack_download.Manager = SlowManager
+        self.addCleanup(setattr, pack_download, "Manager", real)
+        barrier = threading.Barrier(8)
+        got: list = [None] * 8
+        errors: list = []
+
+        def worker(i):
+            try:
+                barrier.wait(timeout=5)
+                got[i] = pack_download.manager_for(shared)
+            except Exception as e:  # noqa: BLE001 - surfaced by the assertions below
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(created), 1)
+        self.assertTrue(all(item is created[0] for item in got))
+        self.assertIs(shared.pack_downloads, created[0])
 
     def test_the_token_is_not_carried_to_another_host_on_a_redirect(self):
         seen: dict = {}

@@ -63,7 +63,10 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
             size = path.stat().st_size if path.is_file() else None
         except OSError:
             size = None
-        rows.append({"alias": alias or path.stem, "file": path.name, "size": size, "registered": registered})
+        # The server's runtime name for an unaliased entry is the file name (server.py Registry); an unregistered
+        # file is only shown until it has a config entry, so it keeps the shorter stem the page displays.
+        rows.append({"alias": alias or (path.name if registered else path.stem), "file": path.name, "size": size,
+                     "registered": registered})
 
     configs = [e for e in entries or [] if isinstance(e, dict)]
     dirs: list[Path] = []
