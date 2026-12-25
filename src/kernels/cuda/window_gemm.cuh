@@ -56,11 +56,16 @@ struct Args {
     int32_t* tickets;
 };
 
-// a TM kernel's arguments: the call's, and its matrices' codes as [rows][K / 2] bytes, boxes of 128 bytes x RS rows
+// a TM kernel's arguments: the call's, its matrices' codes ([rows][K / 2] bytes, MXFP8 [rows][K]) in boxes of 128 bytes x RS
+// rows, then MXFP8's scale planes ([rows][K / 16] bytes) in boxes of 16 bytes x RS rows
 struct TmArgs {
     Args a;
-    WMap wmap[kMaxMatrices];
+    WMap wmap[2 * kMaxMatrices];
 };
+/// A matrix's bytes in a TM kernel's stage: NVFP4 whole 128-row scale lines, MXFP8 16 scale bytes a row, rounded up so the next
+/// matrix's codes start where the 128-byte swizzle needs them.
+template <int F, int RS, int CH>
+constexpr int kTmStageBytes = F == (int) Format::Mxfp8 ? (RS * (CH + 16) + 1023) / 1024 * 1024 : RS * (CH / 2) + (CH / 64) * 512;
 __device__ __forceinline__ const Args& arg_of(const Args& a) { return a; }
 __device__ __forceinline__ const Args& arg_of(const TmArgs& p) { return p.a; }
 __device__ __forceinline__ const WMap* maps_of(const Args&) { return nullptr; }
@@ -179,8 +184,11 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr bool kBf16 = F == (int) Format::Bf16, kMx = F == (int) Format::Mxfp8;
     constexpr bool kQ8 = F == (int) Format::Q8 || kMx;   // MXFP8 shares Q8's planes and copies
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
-    static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
-    constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
+    static_assert(!TM || ((F == (int) Format::Nvfp4 || (kMx && CH == 128)) && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
+    constexpr bool kTiled = TM && !kMx;   // the slices' sums lie by whole row tiles; MXFP8's matrices may end inside one
+    // TM: a matrix's copied bytes a stage. MXFP8 takes 16 scale bytes a row, two chunks' (a tensor copy starts at 16 bytes)
+    constexpr int kTxB = RS * C::CB + (kMx ? RS * 16 : KB * 512);
+    constexpr int MBP = TM ? kTmStageBytes<F, RS, CH> : RS * C::CB + C::SB;   // a matrix's bytes in a stage
     // One warp owns matching gate and up rows in a 128-row SwiGLU tile. Each activation load
     // feeds both products, and their results meet in registers.
     constexpr bool kPair = TM && NM == 2 && RS == 128;
@@ -234,7 +242,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         uint8_t* st = smem + stage * kStage;
         if constexpr (TM) {
             if (threadIdx.x == 0) {
-                mbar_expect(&full[stage], kStage);
+                mbar_expect(&full[stage], kCopies * kTxB);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the stage's earlier reads before the copies
 #pragma unroll
                 for (int m = 0; m < kCopies; ++m) {
@@ -243,7 +251,12 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     // (constant indices: the maps stay in the parameter space, as the copy needs)
                     const WMap* map = mat == 0 ? wmap : mat == 1 ? wmap + 1 : wmap + 2;
                     tma_2d(sm, map, (int) (kc * C::CB), (int) row0, &full[stage]);
-                    bulk_copy(sm + RS * C::CB, a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512, KB * 512, &full[stage]);
+                    if constexpr (kMx) {
+                        const WMap* smap = mat == 0 ? wmap + 3 : mat == 1 ? wmap + 4 : wmap + 5;
+                        tma_2d(sm + RS * C::CB, smap, (int) ((kc & ~(int64_t) 1) * (CH / 16)), (int) row0, &full[stage]);
+                    } else {
+                        bulk_copy(sm + RS * C::CB, a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512, KB * 512, &full[stage]);
+                    }
                 }
             }
         } else {
@@ -408,13 +421,15 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         }
                     } else if constexpr (kQ8) {   // values 16c .. 16c + 15: half of 32-value block 2b + c / 2
                         const int pc = 4 * b + c;
-                        const uint4 w0 = *(const uint4*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4));
-                        const uint4 w1 = *(const uint4*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4));
+                        const uint4 w0 = *(const uint4*) (q0 + ((pc ^ (TM ? r0l & 7 : swz<F, C::P>(r0l))) << 4));
+                        const uint4 w1 = *(const uint4*) (q1 + ((pc ^ (TM ? r1l & 7 : swz<F, C::P>(r1l))) << 4));
                         const int jb = 2 * b + (c >> 1);
                         unsigned sc0, sc1;
                         if constexpr (kMx) {   // MXFP8: the scale's bf16 bits as they are
                             const unsigned short* ss = (const unsigned short*) (sm + RS * C::CB);
-                            const unsigned t0 = ss[r0l * (CH / 32) + jb], t1 = ss[r1l * (CH / 32) + jb];
+                            constexpr int sw = TM ? 8 : CH / 32;   // scales a row in the stage
+                            const int so = TM ? (int) (((int64_t) slice * a.cps + i) & 1) * 4 : 0;   // TM: this chunk's half of them
+                            const unsigned t0 = ss[r0l * sw + so + jb], t1 = ss[r1l * sw + so + jb];
                             sc0 = t0 | (t0 << 16);
                             sc1 = t1 | (t1 << 16);
                         } else {
@@ -506,14 +521,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 const int64_t row = row0 + tile_row(mt) - g + (kPair && mt >= kTiles ? rows : 0);
                 return row * width + (ct0 + t * 8) * 16 + j * 32 + lane;
             };
-            float* part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mat] * (TM ? width : 1);
+            float* part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mat] * (kTiled ? width : 1);
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
                 for (int t = 0; t < NT; ++t)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        if constexpr (TM) {
+                        if constexpr (kTiled) {
                             part[fragment(mt, t, j)] = acc[mt][t][j];
                         } else {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
@@ -530,7 +545,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             __syncthreads();
             final_block = last;
             if (final_block) {
-                const float* base = gpart + a.row_off[mat] * (TM ? width : 1);
+                const float* base = gpart + a.row_off[mat] * (kTiled ? width : 1);
                 // slice by slice, every element's load of a slice issued together (each element still sums its
                 // slices in order from 0)
 #pragma unroll
@@ -547,7 +562,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int t = 0; t < NT; ++t)
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                if constexpr (TM) {
+                                if constexpr (kTiled) {
                                     acc[mt][t][j] += __ldcg(bk + fragment(mt, t, j));
                                 } else {
                                     const int col = ct0 + t * 8 + 2 * c + (j & 1);
@@ -585,7 +600,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = tile_row(mt) + 8 * (j >> 1);
-                            if (col >= T || (!TM && row0 + rl >= rows)) continue;
+                            if (col >= T || (!kTiled && row0 + rl >= rows)) continue;
                             const float gv = acc[mt][t][j] * sg;
                             const float uv = kPair ? acc[mt + kTiles][t][j] * su : xchg[rl * kRows + col];
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
@@ -609,7 +624,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
-                            if (col >= T || (!TM && r >= rows)) continue;
+                            if (col >= T || (!kTiled && r >= rows)) continue;
                             const float v = acc[mt][t][j] * sc;
                             const int64_t cg = c0 + col;
                             if (epi == (int) Epilogue::AddBf16) {
@@ -628,7 +643,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             else *dst = v;
                         }
             };
-            if constexpr (!TM) {
+            if constexpr (!kTiled) {
                 write(a.epi);
             } else if (a.epi == (int) Epilogue::AddBf16) {
                 write((int) Epilogue::AddBf16);
