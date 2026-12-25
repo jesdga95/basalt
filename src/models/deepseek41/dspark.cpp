@@ -313,7 +313,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
         err = std::string("dspark draft: ") + cudaGetErrorString(e);
         return false;
     }
-    if (d.h_want) d.swap_note();
+    if (d.h_want) d.swap_note(1, &d.n_out);
     float body = 0, all = 0;
     cudaEventElapsedTime(&body, d.ev0, d.ev_body);
     cudaEventElapsedTime(&all, d.ev0, d.ev1);
@@ -404,6 +404,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                     return false;
                 }
             }
+            if (d.h_want) d.swap_apply();   // the expert that landed takes its slot on `st` before the body reads it
             cudaEventRecord(d.ev0, d.st);
             if (!d.launch(d.g_body_b[S][0], [&] { d.run_body_batch_seg(S, 0); }, err)) return false;
             d.run_mqa_batch(S, 0, items + base);
@@ -416,11 +417,13 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
             if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
             cudaEventRecord(d.ev1, d.st);
+            if (d.h_want) d.swap_start();
             const cudaError_t se = cudaStreamSynchronize(d.st);
             if (se != cudaSuccess) {
                 err = std::string("dspark draft_batch: ") + cudaGetErrorString(se);
                 return false;
             }
+            if (d.h_want) d.swap_note(S, n_outs);
             float body = 0, all = 0;
             cudaEventElapsedTime(&body, d.ev0, d.ev_body);
             cudaEventElapsedTime(&all, d.ev0, d.ev1);

@@ -77,7 +77,7 @@ void DsparkDrafter::Impl::run_body() {
             RouterArgs all = ra;
             all.n_expert = kExperts;
             router(normed, s.router_all, s.bias_all, kT, all, want_logits, want_ids, want_w, st);
-            copy_words(want_ids, d_want + (size_t) l * kT * kUsed, kT * kUsed, st);
+            copy_words(want_ids, d_want + (size_t) l * batch_cap * kT * kUsed, kT * kUsed, st);
         }
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
         after(st, br_st, ev_br[0]);
@@ -105,18 +105,23 @@ void DsparkDrafter::Impl::run_body() {
     hc_pre_rms_norm(x, coef_f[(kStages - 1) & 1], kHcCoef, out_norm, kT, kN, kEps, hcout, normed, st);
 }
 
-void DsparkDrafter::Impl::swap_note() {
+void DsparkDrafter::Impl::swap_note(int slots, const int* live_rows) {
+    const size_t want_stride = (size_t) batch_cap * kT * kUsed;
     for (int l = 0; l < kStages; ++l) {
         for (float& v : want[l]) v *= kWantDecay;
         bool in[kExperts] = {};
         for (const int e : held[l]) in[e] = true;
-        const int rows = l == kStages - 1 ? n_out : kT;   // the last stage's other rows feed nothing
-        for (int i = 0; i < rows * kUsed; ++i)
-            if (const int e = h_want[(size_t) l * kT * kUsed + (size_t) i]; e >= 0 && e < kExperts) {
-                want[l][e] += 1.f;
-                ++wanted;
-                wanted_held += in[e];
+        for (int s = 0; s < slots; ++s) {
+            const int rows = l == kStages - 1 ? live_rows[s] : kT;   // the last stage's other rows feed nothing
+            for (int i = 0; i < rows * kUsed; ++i) {
+                const size_t at = (size_t) l * want_stride + (size_t) s * kT * kUsed + (size_t) i;
+                if (const int e = h_want[at]; e >= 0 && e < kExperts) {
+                    want[l][e] += 1.f;
+                    ++wanted;
+                    wanted_held += in[e];
+                }
             }
+        }
     }
 }
 
@@ -280,6 +285,12 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     }
     hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, nullptr, normed, st);
     router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
+    if (s.router_all) {   // every row, not just the slots the held experts serve: the swap bookkeeping follows the text
+        RouterArgs all = ra;
+        all.n_expert = kExperts;
+        router(normed, s.router_all, s.bias_all, rows, all, want_logits, want_ids, want_w, st);
+        copy_words(want_ids, d_want + (size_t) l * batch_cap * kT * kUsed, rows * kUsed, st);
+    }
     kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
     after(st, br_st, ev_br[0]);
     const int32_t* live_ptr = l == kStages - 1 ? dlive_b : nullptr;

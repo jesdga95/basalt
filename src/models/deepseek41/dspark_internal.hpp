@@ -132,7 +132,8 @@ struct DsparkDrafter::Impl {
     const float* h_emb_dev = nullptr;
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
-    int32_t *h_want = nullptr, *d_want = nullptr;   // [kStages][kT][kUsed] mapped: the experts all rows would route to
+    // [kStages][batch_cap * kT][kUsed] mapped: the experts all rows would route to (the graph reads `want_rows` rows)
+    int32_t *h_want = nullptr, *d_want = nullptr;
     int32_t* want_ids = nullptr;
     // With --drive-map the kept experts follow the text. What the blocks would route to decays into
     // `want`; an expert wanted clearly more than a kept one takes its place. The drives bring it while a block runs, and it
@@ -148,7 +149,8 @@ struct DsparkDrafter::Impl {
     bool swap_moved = false;                 // this block's launch follows copies out of the landing place
     long long swaps = 0, wanted = 0, wanted_held = 0;
     std::string pack_path;
-    void swap_note();
+    // rows[s] is how many of slot s's kT rows the head reads (kT except the last stage's own n_out rows)
+    void swap_note(int slots, const int* live_rows);
     void swap_apply();                       // the expert that landed takes its slot, on `st`
     void swap_start();
     float *want_logits = nullptr, *want_w = nullptr;

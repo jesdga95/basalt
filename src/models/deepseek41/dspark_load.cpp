@@ -212,6 +212,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * row, row, (uint8_t*) p + i * row);
         return true;
     };
+    const size_t want_rows = (size_t) batch_cap * kT;   // every staged row of a batched pass routes through the all-expert router
     for (int l = 0; l < kStages; ++l) {
         Stage& s = stage[l];
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -243,9 +244,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             for (int e = 0; e < kExperts; ++e) every[(size_t) e] = e;
             if (!rows_of(b + "ffn_gate_inp.weight", s.router_all, (size_t) kN, every) || !rows_of(b + "exp_probs_b.bias", s.bias_all, 1, every)) return false;
             if (!h_want) {
-                if (cudaHostAlloc((void**) &h_want, kStages * kT * kUsed * 4, cudaHostAllocMapped) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &d_want, h_want, 0) != cudaSuccess || !buf(want_ids, (size_t) kT * kUsed) ||
-                    !buf(want_logits, (size_t) kT * kExperts) || !buf(want_w, (size_t) kT * kUsed)) {
+                if (cudaHostAlloc((void**) &h_want, kStages * want_rows * kUsed * 4, cudaHostAllocMapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &d_want, h_want, 0) != cudaSuccess || !buf(want_ids, want_rows * kUsed) ||
+                    !buf(want_logits, want_rows * kExperts) || !buf(want_w, want_rows * kUsed)) {
                     err = "dspark: out of memory";
                     return false;
                 }
