@@ -83,7 +83,7 @@ images and checkpoints. It becomes the newest park; restoring it uses the older 
 not be bitwise identical to the outgoing state.
 
 The engine tokenizes every prompt and matches it against what each slot holds, its checkpoints and the parked conversations. A reply
-the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts (not with images).
+the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts.
 
 ### Session affinity
 

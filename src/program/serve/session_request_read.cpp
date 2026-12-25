@@ -48,28 +48,34 @@ int64_t SessionRequest::held_tokens() {
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
     int64_t most = 0;
-    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from) {
-        if ((int64_t) held.size() > most && starts_with(held, imgs) &&
-            (copied_from < 0 || runtime_.slot_copy_possible(copied_from, (int64_t) held.size())))
-            most = (int64_t) held.size();
+    // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
+    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
+        const int64_t len = (int64_t) held.size();
+        if (len <= most || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
+        int64_t shared;
+        most = std::max(most, respells ? meets(held, imgs, shared).resume : starts_with(held, imgs) ? len : 0);
     };
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
-        for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from);
+        for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
     };
+    const auto offer_parked = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) { offer(held, imgs, -1, true); };
     if (runtime_.adapter_cached == adapter) {
-        if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1);
+        if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1, true);
         if (!in_own || copies) chain(runtime_.checks, in_own ? 0 : -1);
     }
     for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
         const BSlot& sl = runtime_.bs[(size_t) b];
         const bool mine = in_own ? b == own : runtime_.slot0_solo() && b == 0;
         if (sl.adapter != adapter || !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
-        if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b);
+        if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b, true);
         chain(sl.checks, mine ? -1 : b);
     }
     most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens);
-    if (runtime_.disk.enabled())
+    runtime_.conversations->each_live(adapter, offer_parked);
+    if (runtime_.disk.enabled()) {
         most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
+        runtime_.disk.each_live(adapter, offer_parked);
+    }
     return most;
 }
 
