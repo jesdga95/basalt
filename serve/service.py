@@ -501,9 +501,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                             wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
                                             break
                                         was_thinking = True
+                                # Close a reopened reasoning message at most twice. Without tools, leave a grammar
+                                # in control: the model may still write the header that starts its answer.
                                 if (thinking_closed and reopen_closes < 2 and parser.state == "reasoning"
                                         and not parser.buf and not detok.pending()
-                                        and self.dialect.answer_lead_for(None) != self.dialect.answer_lead_for(tools)):
+                                        and self.dialect.closes_message_for_call and (tools or not has_grammar)):
                                     wrap = looped = True
                                     loop_reason = "reopened after closing"
                                     forced_answer_lead = self.dialect.answer_lead_for(None)
