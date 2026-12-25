@@ -558,6 +558,13 @@ void TierExperts::issue_copies() {
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) {
+        // launch_peers posts a direct-peer job for the window regardless of residency; settle it
+        // here too or the single mailbox can be overrun by the next window's post.
+        if (p.direct_on) {
+            if (std::string e; !p.pd->settle(e)) p.fail(e);
+            p.pd->end(stream);
+            p.direct_on = false;
+        }
         p.tier->record_resident_routes((int64_t) rows * p.k * p.learn_layers);
         return;
     }
