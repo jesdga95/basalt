@@ -4,7 +4,8 @@ A reply can end in `<tool_call>` markup the parser read as text: a name that is 
 inside a code fence the reply left open.  The client then gets markup where it expected a call, and an agent loop stops
 there.  The hold below keeps the answer's text from such an opener until the reply shows whether it was a call, so the
 reply's end can be written again in place of it (`tool_retry_note`), and the tail is named in the request's done line
-when it cannot be.
+when it cannot be. If the retry stops or reaches its token limit without an answer or a call, the server sends
+the original tail as text.
 """
 from __future__ import annotations
 

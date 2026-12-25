@@ -184,6 +184,7 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
   and asks the model to try again once. Neither fragment runs. A valid call anywhere in the reply prevents the retry.
   The retry needs room for the note and at least 64 more tokens, with no forced call or stop strings.
+  If the retry stops or hits the token limit without an answer or a call, the original rejected text appears once.
   If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.

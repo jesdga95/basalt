@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,8 @@ public:
     bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     const Geometry& geometry() const;
-    void set_lender(basalt::vision::RegionLender lender);
+    /// Use the supplied device scratch in place until release. Only ask for room when the region outgrows it.
+    void set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch);
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;
@@ -50,7 +52,7 @@ public:
     /// group's rows (false: stop). `per_group` the rows of a group.
     bool encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
                        const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err);
-    /// The region goes back to the driver and its room to the lender.
+    /// Drop the view of borrowed scratch or free the owned region, then return the loan.
     void release();
 
     struct Impl;

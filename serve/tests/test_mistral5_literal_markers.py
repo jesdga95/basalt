@@ -92,6 +92,21 @@ ASK = [{"role": "user", "content": "weather?"}]
 
 
 class QuotedMarkersServed(Base):
+    def test_private_use_text_is_not_a_call(self):
+        text = "\U000F2700time\U000F2701{}"
+        self.serve(text)
+        body = {"messages": ASK, "tools": TOOLS}
+        self.assertEqual(self.streamed(body), ("", text, [], "stop"))
+        message = self.post(body)["choices"][0]["message"]
+        self.assertFalse(message.get("tool_calls"))
+        self.assertEqual(message["content"], text)
+
+    def test_private_use_text_survives_inside_a_real_call(self):
+        raw = '{"city":"\U000F2700time\U000F2701{}"}'
+        self.serve(CALL + "get_weather" + ARGS + raw)
+        self.assertEqual(self.streamed({"messages": ASK, "tools": TOOLS}),
+                         ("", "", [("get_weather", raw)], "tool_calls"))
+
     def test_control_tokens_swallowed_by_an_unclosed_string_do_not_make_a_call(self):
         for end in ('{"}', '{" }'):
             text = CALL + 'get_weather[ARGS]{"wait":"300}' + CALL + 'get_weather[ARGS]' + end
@@ -176,6 +191,33 @@ class RetryRejectedCall(Base):
         self.serve(self.bad, bad2, self.good)
         self.assertEqual(self.streamed(self.body), ("", bad2, [], "stop"))
         self.assertEqual(self.engine.turns, 2)
+
+    def test_empty_or_capped_retry_returns_the_rejected_text_once(self):
+        long_call = self.good.replace("Rome", "x" * 400)
+        for retry, finish in (("", "stop"), (long_call, "length")):
+            for stream in (False, True):
+                with self.subTest(finish=finish, stream=stream):
+                    self.serve(self.bad, retry)
+                    body = {**self.body, "max_tokens": 320}
+                    if stream:
+                        self.assertEqual(self.streamed(body), ("", self.bad, [], finish))
+                    else:
+                        choice = self.post(body)["choices"][0]
+                        self.assertEqual(choice["finish_reason"], finish)
+                        self.assertEqual(choice["message"]["content"], self.bad)
+                        self.assertFalse(choice["message"].get("tool_calls"))
+                    self.assertEqual(self.engine.turns, 2)
+
+    def test_reasoning_alone_does_not_replace_rejected_text_or_its_logprobs(self):
+        reply = "Checking. " + self.bad * 2
+        self.serve(reply, "[THINK]Again.[/THINK]")
+        run = self.engine.generate
+        self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
+        choice = self.post({**self.body, "logprobs": True})["choices"][0]
+        self.assertEqual(self.engine.turns, 2)
+        self.assertEqual(choice["message"]["reasoning_content"], "Again.")
+        self.assertEqual(choice["message"]["content"], reply)
+        self.assertEqual("".join(e["token"] for e in choice["logprobs"]["content"]), reply)
 
     def test_retry_preserves_progress_and_drops_all_rejected_calls(self):
         malformed, unoffered, repeated = (CALL + c for c in ("time[ARGS]bad", "ghost[ARGS]{}", 'time[ARGS]{"k":1,"k":2}'))
