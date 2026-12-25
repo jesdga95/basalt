@@ -32,8 +32,7 @@ def _response_images(req):
             yield from images(item.get("output"))
 
 
-def image_parts(req, responses=False):
-    """Image content parts in message order, including Anthropic tool-result content."""
+def _contents(req, responses):
     if responses:
         yield from _response_images(req)
         return
@@ -41,9 +40,14 @@ def image_parts(req, responses=False):
     if not isinstance(messages, list):
         return
     for message in messages:
-        if not isinstance(message, dict):
-            continue
-        pending = [message.get("content")]
+        if isinstance(message, dict):
+            yield message.get("content")
+
+
+def image_parts(req, responses=False):
+    """Apply one image-part traversal to the content slots selected by each route."""
+    for content in _contents(req, responses):
+        pending = [content]
         while pending:
             part = pending.pop()
             if isinstance(part, list):
