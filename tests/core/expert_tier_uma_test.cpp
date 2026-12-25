@@ -1,0 +1,513 @@
+// tests/core/expert_tier_uma_test.cpp - unified-memory direct file->VRAM streaming tier: zero RAM LRU, shared
+// device-accessible staging ring + SM copy into permanent VRAM slots, ext_ seeding (uniform and mixed-rate v8
+// ext_cap_), shrink/grow recall, >kStageSlots overflow fallback, and frozen mode. Skips with 77 on discrete GPUs.
+#include "basalt/core/expert_tier.hpp"
+
+#include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+
+static int g_fail = 0;
+#define CHECK(c)                                                              \
+    do {                                                                      \
+        if (!(c)) {                                                           \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            ++g_fail;                                                         \
+        }                                                                     \
+    } while (0)
+
+namespace {
+
+// Spread the fixed 16-blob staging ring over enough layers to leave base homes after staging is allocated.
+constexpr int kLayers = 8, kExperts = 48, kSlots = 8, kDim = 256, kQ8_0 = 8, kQ4K = 12, kQ6K = 14;
+
+struct Lcg {
+    uint64_t s;
+    uint32_t next() {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t) (s >> 33);
+    }
+};
+
+}  // namespace
+
+int main() {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) return 77;
+    if (!core::current_device_unified_memory()) return 77;
+
+    const kernels::NativeExpertLayout lay = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+    const uint64_t blob = lay.bytes;
+    const std::string path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_uma.bin";
+    std::vector<uint8_t> data((size_t) kLayers * kExperts * blob);
+    Lcg fill{20260101};
+    for (uint8_t& b : data) b = (uint8_t) fill.next();
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write((const char*) data.data(), (std::streamsize) data.size());
+    }
+    const int fd = platform::open_fd_utf8(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return 1;
+
+    float* h_rows = nullptr;
+    CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+
+    core::ExpertTierSpec s;
+    s.area = "basalt test";
+    s.name = "test-uma-direct";
+    s.n_layers = kLayers;
+    s.n_expert = kExperts;
+    s.top_k = 4;
+    s.n_embd = kDim;
+    s.n_ff = kDim;
+    for (int l = 0; l < kLayers; ++l) s.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+    s.path = path;
+    s.fd = fd;
+    s.range = core::FileRange(path, 0, data.size());
+    s.diag_tier_ram = 0;        // force homes_.ram == 0, homes_.file > 0 -> activates direct_vram_ssd_
+    s.diag_tier_vram = 12;      // cap total VRAM slots/layer at 12 (base and extension) out of 48 experts
+    s.victim_half_life = 64;
+
+    // 1. Uniform pack: ext_ seeding, 200 multi-expert ring-wrapping windows, shrink/grow recall, >16 overflow fallback.
+    {
+        auto tier_p = std::make_unique<core::ExpertTier>(s); auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve res;
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        const uint64_t one_each = (uint64_t) kLayers * ((blob + 255ull) / 256ull * 256ull);
+        const uint64_t floor_b = platform::ram_reserve();
+        if (core::device_memory(-1, free_b, total_b, why) && free_b > floor_b + (uint64_t) kSlots * one_each + (64ull << 20)) {
+            // Leave room for up to 8 base homes before staging, then add extension slots in attach() (up to diag_tier_vram = 12).
+            res.homes = free_b - floor_b - (uint64_t) kSlots * one_each;
+            res.beside_homes = 0;
+            res.modules = 0;
+        }
+        bool ok = tier.open(res, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        if (!ok) std::fprintf(stderr, "uma direct: %s\n", err.c_str());
+        CHECK(ok);
+        if (ok) {
+            CHECK(tier.ram_bytes() == 0);
+            // The shared RAM reserve can raise the opening floor without an external loan.
+            const uint64_t start = tier.free_floor();
+            CHECK(start > ((uint64_t) s.vram_reserve_mib << 20));
+            CHECK(!tier.above_start_floor());
+            tier.set_free_floor((int64_t) (start >> 20) + 1);
+            CHECK(tier.above_start_floor());
+            tier.set_free_floor(-1);
+            CHECK(tier.free_floor() == start);
+            CHECK(!tier.above_start_floor());
+            const int64_t full_slots = tier.slots();
+            CHECK(full_slots >= (int64_t) kLayers * kSlots && full_slots <= (int64_t) kLayers * 12);
+            auto verify_vram = [&](int64_t expect_slots) {
+                std::vector<uint8_t> back(blob);
+                int n_res = 0;
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < kExperts; ++e) {
+                        const core::ExpertTier::Source src = tier.locate(l, e);
+                        if (!src.dev) continue;
+                        CHECK(cudaMemcpy(back.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                        CHECK(std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0);
+                        ++n_res;
+                    }
+                CHECK(n_res == expect_slots);
+            };
+            verify_vram(full_slots);
+            CHECK(!tier.keep_for_prompt(0, tier.free_floor()));
+            Lcg ru{2026};
+            for (int t = 0; t < 200; ++t) {
+                tier.begin_token(4);
+                for (int l = 0; l < kLayers; ++l) {
+                    int32_t ids[6];
+                    int n = 0;
+                    while (n < 6) {
+                        const int32_t e = (int32_t) (ru.next() % kExperts);
+                        bool dup = false;
+                        for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                        if (!dup) ids[n++] = e;
+                    }
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(l, ids, 6, lk, err));
+                    const int nf = tier.fetch(l, lk);
+                    for (int i = 0; i < 6; ++i) CHECK(!lk.reading[i]);
+                    if (nf > 0) CHECK(tier.await_fetch(st, err));
+                    tier.promote(l, lk);
+                }
+            }
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            tier.settle();
+            CHECK(tier.offloaded() > 0);
+            CHECK(tier.file_lookups() > 0);
+            verify_vram(full_slots);
+
+            tier.shrink();
+            const int64_t shrunk_slots = tier.slots();
+            verify_vram(shrunk_slots);
+            tier.grow();
+            CHECK(tier.slots() == full_slots);
+            verify_vram(full_slots);
+
+            // Wide window with 20 misses (> 16 staging slots): first slots fill VRAM, excess stays host fallback.
+            {
+                int32_t cold[20];
+                int nc = 0;
+                for (int e = 0; e < kExperts && nc < 20; ++e)
+                    if (!tier.locate(0, e).dev) cold[nc++] = e;
+                CHECK(nc == 20);
+                tier.begin_token(8);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(0, cold, nc, lk, err));
+                const int nf = tier.fetch(0, lk);
+                CHECK(nf > 0 && nf <= full_slots / kLayers);
+                CHECK(tier.await_fetch(st, err));
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+                int dev_cnt = 0, host_cnt = 0;
+                for (int i = 0; i < nc; ++i) {
+                    if (lk.dev[i]) ++dev_cnt;
+                    else if (lk.host[i]) ++host_cnt;
+                }
+                CHECK(dev_cnt == nf && dev_cnt + host_cnt == nc);
+                verify_vram(full_slots);
+            }
+
+            std::printf("expert_tier_uma_test: uniform ok (slots=%lld->%lld->%lld, offloaded=%lld, file_lookups=%lld)\n",
+                        (long long) full_slots, (long long) shrunk_slots, (long long) tier.slots(),
+                        (long long) tier.offloaded(), (long long) tier.file_lookups());
+        }
+    }
+
+    // Keep an extension larger than the staging ring. Give up its tail, then check every visible
+    // blob during the prompt, after remapping, and after a retry that needs the rest of the arena.
+    {
+        auto spec = s;
+        spec.keep_direct = true;
+        spec.lend_segment = 2ull << 20;
+        spec.diag_tier_vram = 36;
+        auto p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *p;
+        uint64_t free_b = 0, total_b = 0;
+        std::string err;
+        CHECK(core::device_memory(-1, free_b, total_b, err));
+        core::ExpertTier::Reserve reserve;
+        const uint64_t base = kLayers * kSlots * ((blob + 255) / 256 * 256);
+        if (free_b > platform::ram_reserve() + base) reserve.homes = free_b - platform::ram_reserve() - base;
+        core::LoadPlan plan;
+        core::Loader loader;
+        if (!tier.open(reserve, h_rows, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "direct extension setup: %s\n", err.c_str());
+            return 1;
+        }
+        const int64_t full = tier.slots();
+        const uint64_t floor = tier.free_floor();
+        std::vector<uint8_t> back(blob);
+        auto resident = [&]() {
+            std::vector<int> ids;
+            for (int l = 0; l < kLayers; ++l) {
+                for (int e = 0; e < kExperts; ++e) {
+                    const auto src = tier.locate(l, e);
+                    if (!src.dev) continue;
+                    const int id = l * kExperts + e;
+                    ids.push_back(id);
+                    CHECK(cudaMemcpy(back.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(std::memcmp(back.data(), data.data() + id * blob, blob) == 0);
+                }
+            }
+            return ids;
+        };
+        const auto all = resident();
+        CHECK((int64_t) all.size() == full);
+        CHECK(!tier.keep_for_prompt(UINT64_MAX, floor));
+        CHECK(tier.keep_for_prompt(0, floor));
+        const int64_t homes = tier.slots();
+        CHECK(homes < full && resident() == all);
+        tier.grow();
+        CHECK(!tier.keeping_for_prompt() && resident() == all);
+        const uint64_t mapped = tier.slots_by_card().front().bytes;
+        if (core::vmm::supported() && core::vmm::granularity() <= spec.lend_segment) {
+            CHECK(tier.keep_for_prompt(1, floor));
+            const auto part = resident();
+            CHECK((int64_t) part.size() > homes && (int64_t) part.size() < full);
+            CHECK(tier.slots_by_card().front().bytes < mapped);
+            tier.grow();
+            CHECK(tier.slots_by_card().front().bytes == mapped && resident() == all);
+        }
+        CHECK(tier.keep_for_prompt(0, floor));
+        tier.lend_all();
+        CHECK(!tier.keeping_for_prompt() && (int64_t) resident().size() == homes);
+        tier.grow();
+        CHECK(resident() == all);
+    }
+
+    // First use stays on the CPU. A repeat can replace an untouched slot alongside another CPU read.
+    // Shift the pack within the file: both paths must skip the leading bytes, even at a partial last page.
+    {
+        auto spec = s;
+        constexpr size_t prefix = 3840;
+        const std::string shifted = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_uma_shifted.bin";
+        {
+            std::ofstream f(shifted, std::ios::binary | std::ios::trunc);
+            f.write((const char*) data.data(), prefix);
+            f.write((const char*) data.data(), (std::streamsize) data.size());
+        }
+        spec.path = shifted;
+        spec.fd = platform::open_fd_utf8(shifted);
+        CHECK(spec.fd >= 0);
+        spec.range = core::FileRange(shifted, prefix, data.size());
+        const int layer = kLayers - 1;
+        const auto* expected = data.data() + (size_t) layer * kExperts * blob;
+        spec.admit_margin = 2;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        if (!tier.open({}, h_rows, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "admission: %s\n", err.c_str());
+            return 1;
+        }
+        const int32_t ids[] = {kExperts - 1, kExperts - 2};
+        core::ExpertTier::Lookup lk;
+        // Abandon a CPU-only batch before await_reads(). The next lookup must drain it.
+        const int32_t abandoned = kExperts - 3;
+        tier.begin_token(1);
+        CHECK(tier.lookup(layer, &abandoned, 1, lk, err));
+        CHECK(tier.fetch(layer, lk) == 0 && lk.reading[0]);
+        for (int n : {1, 2}) {
+            tier.begin_token(1);
+            CHECK(tier.lookup(layer, ids, n, lk, err));
+            CHECK(tier.fetch(layer, lk) == n - 1);
+            if (n == 2) CHECK(tier.await_fetch(st, err));
+            float input[kDim] = {};
+            CHECK(tier.run_reading_cpu(layer, input, lk, nullptr, nullptr, nullptr, h_rows, err));
+            CHECK(lk.reading[n - 1] && !lk.dev[n - 1] && !tier.locate(layer, ids[n - 1]).dev);
+            CHECK(lk.host[n - 1] && !std::memcmp(lk.host[n - 1], expected + ids[n - 1] * blob, blob));
+        }
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        std::vector<uint8_t> back(blob);
+        CHECK(lk.dev[0] && !lk.reading[0] && tier.locate(layer, ids[0]).dev == lk.dev[0]);
+        CHECK(cudaMemcpy(back.data(), lk.dev[0], blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(!std::memcmp(back.data(), expected + ids[0] * blob, blob));
+        tier_p.reset();
+        platform::close_fd(spec.fd);
+    }
+
+    // 2. Frozen placement on UMA direct: fetch() must not evict or modify resident slots.
+    {
+        core::ExpertTierSpec sf = s;
+        sf.diag_tier_frozen = true;
+        auto tier_p = std::make_unique<core::ExpertTier>(sf); auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve res;
+        bool ok = tier.open(res, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        CHECK(ok);
+        if (ok) {
+            int32_t cold = -1;
+            for (int e = 0; e < kExperts; ++e)
+                if (!tier.locate(0, e).dev) { cold = e; break; }
+            CHECK(cold >= 0);
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, &cold, 1, lk, err));
+            CHECK(tier.fetch(0, lk) == 0);
+            CHECK(!lk.dev[0] && lk.host[0] != nullptr);
+            CHECK(!tier.locate(0, cold).dev);
+        }
+    }
+
+    // A short final blob must fail the fetch that requested it, even if there is no next lookup.
+    {
+        const std::string short_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_uma_short.bin";
+        {
+            std::ofstream f(short_path, std::ios::binary | std::ios::trunc);
+            f.write((const char*) data.data(), (std::streamsize) data.size() - 1);
+            CHECK(f.good());
+        }
+        const int short_fd = platform::open_fd_utf8(short_path);
+        CHECK(short_fd >= 0);
+        if (short_fd >= 0) {
+            core::ExpertTierSpec spec = s;
+            spec.path = short_path;
+            spec.fd = short_fd;
+            spec.range = core::FileRange(short_path, 0, data.size());
+            auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
+            core::LoadPlan plan;
+            core::Loader loader;
+            std::string err;
+            const bool ok = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+            CHECK(ok);
+            if (ok) {
+                constexpr int layer = kLayers - 1;
+                const int32_t cold = kExperts - 1;
+                tier.begin_token(1);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(layer, &cold, 1, lk, err));
+                CHECK(tier.fetch(layer, lk) == 1);
+                CHECK(!tier.await_fetch(st, err));
+                CHECK(err.find("cannot read an expert") != std::string::npos);
+                CHECK(!tier.locate(layer, cold).dev);
+            }
+            platform::close_fd(short_fd);
+        }
+    }
+
+    // 3. v8 mixed-rate per-expert pack (Q8_0 > Q6_K > Q4_K): verify multi-class ext_cap_ seeding, fetch, and shrink/grow.
+    {
+        const kernels::NativeExpertLayout l_xl = kernels::native_expert_layout(kQ8_0, kQ8_0, kDim, kDim);
+        const kernels::NativeExpertLayout l_md = kernels::native_expert_layout(kQ6K, kQ6K, kDim, kDim);
+        const kernels::NativeExpertLayout l_sm = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+        CHECK(l_xl.bytes > l_md.bytes && l_md.bytes > l_sm.bytes);
+        const std::string v8_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_uma_v8.bin";
+        std::vector<uint8_t> v8_data;
+        std::vector<core::ExpertTierSpec::Layer> v8_layers(kLayers);
+        Lcg rng{987654};
+        for (int l = 0; l < kLayers; ++l) {
+            auto& ly = v8_layers[(size_t) l];
+            ly.gu_type = kQ8_0;
+            ly.d_type = kQ8_0;
+            ly.offset = v8_data.size();
+            ly.blob_bytes = l_xl.bytes;
+            ly.expert_gu_type.resize(kExperts);
+            ly.expert_up_type.resize(kExperts);
+            ly.expert_d_type.resize(kExperts);
+            ly.expert_offset.resize(kExperts);
+            ly.expert_bytes.resize(kExperts);
+            uint64_t rel = 0;
+            for (int e = 0; e < kExperts; ++e) {
+                const int ty = e < 6 ? kQ8_0 : (e < 16 ? kQ6K : kQ4K);
+                const uint64_t sz = e < 6 ? l_xl.bytes : (e < 16 ? l_md.bytes : l_sm.bytes);
+                ly.expert_gu_type[(size_t) e] = ty;
+                ly.expert_up_type[(size_t) e] = ty;
+                ly.expert_d_type[(size_t) e] = ty;
+                ly.expert_offset[(size_t) e] = rel;
+                ly.expert_bytes[(size_t) e] = sz;
+                const size_t base = v8_data.size();
+                v8_data.resize(base + (size_t) sz);
+                for (size_t i = 0; i < (size_t) sz; ++i) v8_data[base + i] = (uint8_t) rng.next();
+                rel += sz;
+            }
+        }
+        {
+            std::ofstream f(v8_path, std::ios::binary | std::ios::trunc);
+            f.write((const char*) v8_data.data(), (std::streamsize) v8_data.size());
+        }
+        const int v8_fd = platform::open_fd_utf8(v8_path);
+        CHECK(v8_fd >= 0);
+        if (v8_fd >= 0) {
+            core::ExpertTierSpec sv = s;
+            sv.name = "test-uma-direct-v8";
+            sv.keep_direct = true;
+            sv.layers = v8_layers;
+            sv.path = v8_path;
+            sv.fd = v8_fd;
+            sv.range = core::FileRange(v8_path, 0, v8_data.size());
+            sv.diag_tier_vram = 14;   // base and multi-class extension slots
+            auto tier_p = std::make_unique<core::ExpertTier>(sv); auto& tier = *tier_p;
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve res;
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            const uint64_t one_each = (uint64_t) kLayers * ((l_xl.bytes + 255ull) / 256ull * 256ull);
+            const uint64_t floor_b = platform::ram_reserve();
+            if (core::device_memory(-1, free_b, total_b, why) && free_b > floor_b + (uint64_t) kSlots * one_each + (64ull << 20)) {
+                res.homes = free_b - floor_b - (uint64_t) kSlots * one_each;
+                res.beside_homes = 0;
+                res.modules = 0;
+            }
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) {
+                core::Loader loader;
+                ok = loader.run(plan, err) && tier.attach(err);
+            }
+            if (!ok) std::fprintf(stderr, "uma direct v8: %s\n", err.c_str());
+            CHECK(ok);
+            if (ok) {
+                CHECK(tier.ram_bytes() == 0);
+                auto verify_v8 = [&]() {
+                    std::vector<uint8_t> buf(l_xl.bytes);
+                    int n_res = 0;
+                    for (int l = 0; l < kLayers; ++l) {
+                        const auto& ly = v8_layers[(size_t) l];
+                        for (int e = 0; e < kExperts; ++e) {
+                            const core::ExpertTier::Source src = tier.locate(l, e);
+                            if (!src.dev) continue;
+                            const uint64_t sz = ly.expert_bytes[(size_t) e];
+                            const uint8_t* want = v8_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                            CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            ++n_res;
+                        }
+                    }
+                    CHECK(n_res > 0);
+                };
+                verify_v8();
+                Lcg rv{7777};
+                for (int t = 0; t < 100; ++t) {
+                    tier.begin_token(4);
+                    for (int l = 0; l < kLayers; ++l) {
+                        int32_t ids[6];
+                        int n = 0;
+                        while (n < 6) {
+                            const int32_t e = (int32_t) (rv.next() % kExperts);
+                            bool dup = false;
+                            for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                            if (!dup) ids[n++] = e;
+                        }
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tier.lookup(l, ids, 6, lk, err));
+                        if (tier.fetch(l, lk) > 0) CHECK(tier.await_fetch(st, err));
+                        tier.promote(l, lk);
+                    }
+                }
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+                tier.settle();
+                verify_v8();
+                CHECK(tier.keep_for_prompt(0, tier.free_floor()));
+                verify_v8();
+                tier.grow();
+                verify_v8();
+                tier.shrink();
+                verify_v8();
+                tier.grow();
+                verify_v8();
+                std::printf("expert_tier_uma_test: v8 mixed-rate ext_cap ok (slots=%lld, offloaded=%lld)\n",
+                            (long long) tier.slots(), (long long) tier.offloaded());
+            }
+            platform::close_fd(v8_fd);
+        }
+    }
+
+    cudaStreamDestroy(st);
+    cudaFreeHost(h_rows);
+    platform::close_fd(fd);
+    std::printf("expert_tier_uma_test: %s\n", g_fail ? "FAILED" : "ok");
+    return g_fail ? 1 : 0;
+}

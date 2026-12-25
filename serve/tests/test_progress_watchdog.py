@@ -520,7 +520,7 @@ class BatchReaderTest(unittest.TestCase):
 
     def test_bt_across_the_old_deadline_then_a_short_idle_completes(self):
         clock = FakeClock()
-        q = IdleThenQueue(["BT 0 90", "BDONE 0 10 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
+        q = IdleThenQueue(["BT 0 90", "BDONE 0 1 stop"], tick=0.2, idle=2, idle_tick=0.05, clock=clock)
         e = self._engine(q)
         e.batch_progress = 0.0                 # the per-request clock.window(), not shared progress, must clear the latch
         with mock.patch("time.monotonic", clock):
@@ -598,6 +598,15 @@ class SlotReaderProgressTest(unittest.TestCase):
         self.assertAlmostEqual(e.batch_progress, 1000.15)
         self.assertFalse(deadline.expired(1000.3, e.batch_progress))
         self.assertTrue(deadline.expired(1000.3, 0.0))
+
+    def test_a_wait_heartbeat_refreshes_batch_progress(self):
+        clock = FakeClock(1000.0)
+        e = self._reader_engine(["WAIT 0 1234"])
+        self._pump(e, clock)
+        self.assertEqual(e.batch_progress, 1000.0)
+        deadline = ProgressDeadline(0.2, now=clock)
+        self.assertFalse(deadline.expired(1000.15, e.batch_progress))
+        self.assertTrue(deadline.expired(1000.25, 0.0))
 
 
 if __name__ == "__main__":

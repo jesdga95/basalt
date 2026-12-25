@@ -100,9 +100,15 @@ class Caps(unittest.TestCase):
                     return r.status, json.loads(r.read())
                 finally:
                     c.close()
-            self.assertEqual(props("/props?model=qwen")[1]["chat_template_caps"], Qwen.caps)
-            self.assertEqual(props("/props?model=ds")[1]["chat_template_caps"], DeepSeek41.caps)
-            self.assertEqual(props("/props")[1]["chat_template_caps"], Qwen.caps)
+            self.assertEqual(props("/props?model=qwen")[1]["chat_template_caps"],
+                             {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
+                              "reasoning_effort_rejected": ["minimal", "max"]})
+            self.assertEqual(props("/props?model=ds")[1]["chat_template_caps"],
+                             {**DeepSeek41.caps, "reasoning_effort_levels": ["low", "high", "max"],
+                              "reasoning_effort_rejected": ["minimal", "xhigh"]})
+            self.assertEqual(props("/props")[1]["chat_template_caps"],
+                             {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
+                              "reasoning_effort_rejected": ["minimal", "max"]})
             self.assertEqual(props("/props?model=nope")[0], 404)
         finally:
             router.stop()
@@ -171,7 +177,7 @@ class EffortTiers(unittest.TestCase):
             if not svc.dialect.caps["supports_reasoning_effort"]:
                 continue
             tiers = svc.supported_efforts()
-            if name != "mistral5":                                       # always thinks: no `none` level
+            if name not in ("mistral5", "museglimmer"):                   # always thinks: no `none` level
                 self.assertEqual(tiers[-1], "none", name)
             levels = [t for t in tiers if t != "none"]
             self.assertEqual(len({rendered(svc, t) for t in levels}), len(levels), name)
@@ -216,13 +222,14 @@ class EffortTiers(unittest.TestCase):
         self.assertEqual(svc.supported_efforts(), ["none"])
         self.assertIsNone(svc.default_effort())
         self.assertEqual(svc.model_entry()["reasoning"], {"supported_efforts": ["none"], "default_effort": None})
+        self.assertEqual(svc.effort_caps(), {"reasoning_effort_levels": [], "reasoning_effort_rejected": []})
 
     def test_derived_values_by_dialect(self):
         qwen4 = tier_service(Qwen4())
         self.assertEqual(qwen4.supported_efforts(), ["xhigh", "high", "low", "none"])   # medium runs as its high
         self.assertEqual(qwen4.default_effort(), "high")
         glimmer = tier_service(MuseGlimmer(), fixture("museglimmer_chat_template.jinja"))
-        self.assertEqual(glimmer.supported_efforts(), ["xhigh", "high", "medium", "low", "none"])
+        self.assertEqual(glimmer.supported_efforts(), ["xhigh", "high", "medium", "low"])
         self.assertEqual(glimmer.default_effort(), "xhigh")
         ernie = tier_service(Ernie55())
         self.assertEqual(ernie.supported_efforts(), ["high", "medium", "low", "none"])
@@ -243,7 +250,7 @@ class EffortTiers(unittest.TestCase):
                 self.assertEqual(svc.default_effort(), "low" if name != "hy4flash" else "high", name)   # Hy4's low is high
         for name, svc in dialect_services("none"):
             if svc.dialect.caps["supports_reasoning_effort"]:
-                if name == "mistral5":                                  # always thinks: `none` asks for `low`
+                if name in ("mistral5", "museglimmer"):                 # always thinks: `none` asks for `low`
                     self.assertEqual(svc.default_effort(), "low")
                     continue
                 self.assertEqual(svc.default_effort(), "none", name)
@@ -382,7 +389,7 @@ class Budget(unittest.TestCase):
 
 
 class Vocabulary(unittest.TestCase):
-    ACCEPTED = ("low", "medium", "high", "xhigh", "max", "maximum", "none", "off", "minimal", "disabled")
+    ACCEPTED = ("low", "medium", "high", "xhigh", "max", "maximum", "extreme", "none", "off", "minimal", "disabled")
 
     def render(self, svc, effort):
         msgs, tools, kw = openai_to_messages({"messages": HISTORY[:1], "reasoning_effort": effort})
@@ -403,7 +410,7 @@ class Vocabulary(unittest.TestCase):
 
     def test_qwen_levels(self):
         svc = qwen_service()
-        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh")):
+        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"), ("extreme", "xhigh")):
             self.assertIn(f"Reasoning effort is set to {word}", self.render(svc, effort), effort)
         self.assertNotIn("Reasoning effort is set to", self.render(svc, "medium"))     # medium is the model's own
 

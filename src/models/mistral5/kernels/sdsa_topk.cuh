@@ -13,11 +13,13 @@ namespace {
 constexpr int kTopThreads = 1024;
 constexpr int kTopHistBins = 2048;       // 11 bits (passes 0 & 1); 1024 bins (10 bits) for pass 2
 constexpr int kTopChunkKeys = 8192;      // 8192 floats = 8 floats/thread (single global read, register-cached)
-constexpr int kTopChunkMinKeys = 32768;  // split into 2 stages once max_keys >= 32768
+constexpr int kTopChunkMinKeys = 32768;  // a row is split into chunks once max_keys >= 32768
 constexpr int kTopMaxChunks = 64;
+constexpr int kTopMergeFan = 8;          // candidate lists one block merges, before the row's last select
 
 __device__ __forceinline__ uint32_t order_key(float f) {
     const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;   // canonicalize NaN below -inf so scalar and float paths agree
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -170,15 +172,14 @@ __device__ __forceinline__ void emit_4x_ordered(TopRadixShared& sm, const uint32
     __syncthreads();
 }
 
-// Single-read register-cached 11+11+10 bit top-k for n <= 8192 (8 floats/thread).
-template <class Out>
-__device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint32_t take,
-                                           Out out) {
-    if (take == 0u) return;
+// The up to 8192 keys of s[0..n) in registers: thread t takes elements 4 t .. 4 t + 3 (rk0, vm0) and those 4096 further on (rk1,
+// vm1), each mask with a bit for an element that exists.
+__device__ __forceinline__ void load_reg8k(const float* __restrict__ s, int n, uint32_t (&rk0)[4], uint8_t& vm0, uint32_t (&rk1)[4],
+                                           uint8_t& vm1) {
     const int tid = (int) threadIdx.x;
-    const int lane = tid & 31;
-    uint32_t rk0[4] = {0u, 0u, 0u, 0u}, rk1[4] = {0u, 0u, 0u, 0u};
-    uint8_t vm0 = 0u, vm1 = 0u;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) rk0[q] = rk1[q] = 0u;
+    vm0 = vm1 = 0u;
     const bool aligned16 = (((uintptr_t) s) & 15u) == 0u;
     const int base0 = tid << 2;
     const int base1 = (tid + kTopThreads) << 2;
@@ -210,6 +211,15 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
             if (base1 + q < n) { rk1[q] = order_key(s[base1 + q]); vm1 |= (uint8_t) (1u << q); }
         }
     }
+}
+
+// The 11+11+10 bit top-k over keys in registers (load_reg8k's layout, `n` <= 8192 of them); out(rank, element, key) in element order.
+template <class Out>
+__device__ __forceinline__ void top_select_regs(TopRadixShared& sm, const uint32_t (&rk0)[4], uint8_t vm0, const uint32_t (&rk1)[4],
+                                                uint8_t vm1, int n, uint32_t take, Out out) {
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int base0 = tid << 2, base1 = (tid + kTopThreads) << 2;
 
     sm.hist[tid] = 0u;
     sm.hist[tid + kTopThreads] = 0u;
@@ -276,10 +286,21 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
     if (n > 4096) emit_4x_ordered(sm, rk1, vm1, base1, pre, mask, want, ties_taken, out_base, out);
 }
 
+// Single-read register-cached 11+11+10 bit top-k for n <= 8192 (8 floats/thread).
+template <class Out>
+__device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint32_t take,
+                                           Out out) {
+    if (take == 0u) return;
+    uint32_t rk0[4], rk1[4];
+    uint8_t vm0, vm1;
+    load_reg8k(s, n, rk0, vm0, rk1, vm1);
+    top_select_regs(sm, rk0, vm0, rk1, vm1, n, take, out);
+}
+
 // General 3-pass (11+11+10 bit) coalesced float4 top-k over arbitrary n scores s[0..n).
 template <class Out>
 __device__ void top_select_f32_stage(TopRadixShared& sm, const float* __restrict__ s, int64_t n, uint32_t take,
-                                     Out out) {
+                                     Out out, bool resume = false) {
     if (take == 0u) return;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
@@ -311,11 +332,13 @@ __device__ void top_select_f32_stage(TopRadixShared& sm, const float* __restrict
         __syncthreads();
     };
 
-    sm.hist[tid] = 0u;
-    sm.hist[tid + kTopThreads] = 0u;
-    __syncthreads();
-    scan_hist(0u, 0u, 21, 0x7FFu);
-    find_thr_bin_2048(sm, take);
+    if (!resume) {   // else the two sweep select has made this sweep and found the threshold bin
+        sm.hist[tid] = 0u;
+        sm.hist[tid + kTopThreads] = 0u;
+        __syncthreads();
+        scan_hist(0u, 0u, 21, 0x7FFu);
+        find_thr_bin_2048(sm, take);
+    }
     uint32_t pre = sm.thr_bin << 21;
     uint32_t mask = 0xFFE00000u;
     uint32_t want = sm.need;
@@ -360,40 +383,197 @@ __device__ void top_select_f32_stage(TopRadixShared& sm, const float* __restrict
     }
 }
 
-// Fast 3-pass (11+11+10 bit) top-k over contiguous packed uint64_t candidates ((order_key << 32) | orig_pos).
-// When chunk >= top_k, all valid entries are strictly contiguous in [0, total_valid).
+// Two sweeps over the row instead of four. top_select_f32_stage reads the whole row for a histogram of the top 11 bits, again for
+// two more histograms inside the threshold bin, and a fourth time to emit. Here the first sweep is the same histogram, and a second
+// sweep copies the indices above the threshold bin and the members of the threshold bin (key and index) into shared memory, both in
+// index order. The rest of the key is resolved among the members in shared memory, and the two lists, each in index order, are
+// merged by rank. The selection is the same as the four sweep stage's: the `take` largest keys, the lowest index winning a tie,
+// the indices written in ascending order. A `take` over kTwoTake, or a threshold bin of more than kTwoBin keys, does not fit in
+// shared memory and is left to the four sweep stage. This returns false before it has written anything, with `resume` set when the
+// first sweep is done: the stage then goes on from the threshold bin that sweep found, without reading the row for it again.
+constexpr int kTwoBin = 6144, kTwoTake = 4096;
+constexpr size_t kTwoSweepSmem = (size_t) kTwoBin * 8 + 2 * (size_t) kTwoTake * 4;   // bin members, indices above, indices picked
+
+// Calls body(keys, valid, first_index) for each tile of 4 * kTopThreads elements of a row, a thread taking four consecutive elements
+// (valid has a bit for each that exists). In a row aligned to 16 bytes the next whole tile is read while the body works on the
+// one before it, so a tile's loads are not waited for after its barriers.
+template <class Load4, class Body>
+__device__ __forceinline__ void for_tiles(const float4* __restrict__ s4, int64_t n, bool aligned16, int tid, Load4 load4, Body body) {
+    constexpr int64_t kTile = 4 * kTopThreads;
+    int64_t c0 = 0;
+    if (aligned16) {
+        const int64_t full = n & ~(kTile - 1);
+        float4 cur = full > 0 ? s4[tid] : float4{};
+        for (; c0 < full; c0 += kTile) {
+            const float4 next = c0 + kTile < full ? s4[(size_t) ((c0 + kTile) >> 2) + tid] : float4{};
+            const uint32_t ks[4] = {order_key(cur.x), order_key(cur.y), order_key(cur.z), order_key(cur.w)};
+            body(ks, (uint8_t) 0xFu, (int64_t) (((c0 >> 2) + tid) << 2));
+            cur = next;
+        }
+    }
+    for (; c0 < n; c0 += kTile) {
+        uint32_t ks[4];
+        uint8_t vm;
+        int64_t bidx;
+        load4(c0, ks, vm, bidx);
+        body(ks, vm, bidx);
+    }
+}
+
+// `out(rank, index, key)` is called with key 0: the keys of the indices above the bin are not kept.
 template <class Out>
-__device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __restrict__ cr, int64_t total_valid,
-                                      uint32_t take, Out out) {
+__device__ bool top_select_f32_two_sweep(TopRadixShared& sm, uint8_t* dyn, const float* __restrict__ s, int64_t n, uint32_t take,
+                                         Out out, bool& resume) {
+    if (take == 0u) return true;
+    if (take > (uint32_t) kTwoTake) return false;
+    uint64_t* members = reinterpret_cast<uint64_t*>(dyn);   // (key << 32) | index, in index order
+    int32_t* above = reinterpret_cast<int32_t*>(dyn + (size_t) kTwoBin * 8);
+    int32_t* picked = above + kTwoTake;
+    const int tid = (int) threadIdx.x;
+    const bool aligned16 = (((uintptr_t) s) & 15u) == 0u;
+    const float4* __restrict__ s4 = reinterpret_cast<const float4*>(s);
+    const int64_t n4 = n >> 2;
+
+    // Four consecutive elements a thread, the keys and which of them exist.
+    auto load4 = [&](int64_t c0, uint32_t (&ks)[4], uint8_t& vm, int64_t& bidx) {
+        const int64_t i4 = (c0 >> 2) + tid;
+        bidx = i4 << 2;
+        ks[0] = ks[1] = ks[2] = ks[3] = 0u;
+        vm = 0u;
+        if (aligned16 && i4 < n4) {
+            const float4 fv = s4[i4];
+            ks[0] = order_key(fv.x); ks[1] = order_key(fv.y); ks[2] = order_key(fv.z); ks[3] = order_key(fv.w);
+            vm = 0xFu;
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                if (bidx + q < n) { ks[q] = order_key(s[bidx + q]); vm |= (uint8_t) (1u << q); }
+        }
+    };
+
+    // Sweep 1: the histogram of the top 11 bits, an atomic add in shared memory for each key. (The stages that read a row four times
+    // add the keys of a warp that share a bin together first; here that costs more than the adds it saves.)
+    sm.hist[tid] = 0u;
+    sm.hist[tid + kTopThreads] = 0u;
+    __syncthreads();
+    for_tiles(s4, n, aligned16, tid, load4, [&](const uint32_t (&ks)[4], uint8_t vm, int64_t) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            if ((vm >> q) & 1u) atomicAdd(&sm.hist[ks[q] >> 21], 1u);
+    });
+    __syncthreads();
+    find_thr_bin_2048(sm, take);
+    if (sm.eq_total > (uint32_t) kTwoBin) { resume = true; return false; }
+    const uint32_t thr_bin = sm.thr_bin;
+    uint32_t want = sm.need;
+    const int bin_count = (int) sm.eq_total;
+
+    // Sweep 2: the indices above the bin and the bin's members, each list in index order. A thread's counts of the two kinds are
+    // packed in one scan (16 bits each; a block's 4096 elements keep each count below 2^16).
+    int above_base = 0, member_base = 0;
+    for_tiles(s4, n, aligned16, tid, load4, [&](const uint32_t (&ks)[4], uint8_t vm, int64_t bidx) {
+        uint8_t above_m = 0, member_m = 0;
+        int n_above = 0, n_member = 0;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if ((vm >> q) & 1u) {
+                const uint32_t b = ks[q] >> 21;
+                if (b > thr_bin) { above_m |= (uint8_t) (1u << q); ++n_above; }
+                else if (b == thr_bin) { member_m |= (uint8_t) (1u << q); ++n_member; }
+            }
+        }
+        int total = 0;
+        const int off = block_excl_scan(sm.wsum, n_above | (n_member << 16), total);
+        int pa = above_base + (off & 0xFFFF), pm = member_base + (off >> 16);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if ((above_m >> q) & 1u) above[pa++] = (int32_t) (bidx + q);
+            else if ((member_m >> q) & 1u) members[pm++] = ((uint64_t) ks[q] << 32) | (uint32_t) (bidx + q);
+        }
+        above_base += total & 0xFFFF;
+        member_base += total >> 16;
+        __syncthreads();
+    });
+
+    // The rest of the key among the members, in shared memory: the same two histograms (11 bits, then 10) as the four sweep stage.
+    uint32_t pre = thr_bin << 21;
+    uint32_t mask = 0xFFE00000u;
+    if (want < (uint32_t) bin_count) {
+        sm.hist[tid] = 0u;
+        sm.hist[tid + kTopThreads] = 0u;
+        __syncthreads();
+        for (int i = tid; i < bin_count; i += kTopThreads) atomicAdd(&sm.hist[((uint32_t) (members[i] >> 32) >> 10) & 0x7FFu], 1u);
+        __syncthreads();
+        find_thr_bin_2048(sm, want);
+        pre |= sm.thr_bin << 10;
+        mask |= 0x001FFC00u;
+        want = sm.need;
+    }
+    if (want < sm.eq_total) {
+        sm.hist[tid] = 0u;
+        __syncthreads();
+        for (int i = tid; i < bin_count; i += kTopThreads) {
+            const uint32_t key = (uint32_t) (members[i] >> 32);
+            if ((key & mask) == pre) atomicAdd(&sm.hist[key & 0x3FFu], 1u);
+        }
+        __syncthreads();
+        find_thr_bin_1024(sm, want);
+        pre |= sm.thr_bin;
+        mask = 0xFFFFFFFFu;
+        want = sm.need;
+    }
+
+    // The members that are picked: above the threshold, or equal to it and among the first `want` of those by index.
+    int ties_taken = 0, picked_base = 0;
+    for (int base = 0; base < bin_count; base += kTopThreads) {
+        const int i = base + tid;
+        bool is_above = false, is_tie = false;
+        if (i < bin_count) {
+            const uint32_t km = (uint32_t) (members[i] >> 32) & mask;
+            is_above = km > pre;
+            is_tie = km == pre;
+        }
+        int all_ties = 0;
+        const int tie_off = block_excl_scan(sm.wt, is_tie ? 1 : 0, all_ties);
+        const bool keep = is_above || (is_tie && ties_taken + tie_off < (int) want);
+        int total_keep = 0;
+        const int keep_off = block_excl_scan(sm.wsum, keep ? 1 : 0, total_keep);
+        if (keep) picked[picked_base + keep_off] = (int32_t) (uint32_t) members[i];
+        ties_taken += all_ties;
+        picked_base += total_keep;
+        __syncthreads();
+    }
+
+    // Merge the two lists, each in index order: an entry's rank is its place in its own list plus the entries of the other list
+    // before it.
+    const int n_a = above_base, n_p = picked_base;
+    for (int j = tid; j < n_a; j += kTopThreads) {
+        const int32_t v = above[j];
+        int lo = 0, hi = n_p;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (picked[mid] < v) lo = mid + 1; else hi = mid;
+        }
+        out(j + lo, (int64_t) v, 0u);
+    }
+    for (int j = tid; j < n_p; j += kTopThreads) {
+        const int32_t v = picked[j];
+        int lo = 0, hi = n_a;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (above[mid] < v) lo = mid + 1; else hi = mid;
+        }
+        out(j + lo, (int64_t) v, 0u);
+    }
+    return true;
+}
+
+// The same three passes over elements 0..total_valid that load4(element / 4, element, keys, valid) reads four at a time.
+template <class Load4, class Out>
+__device__ void top_select_loaded_stage(TopRadixShared& sm, int64_t total_valid, uint32_t take, Load4 load4, Out out) {
     if (take == 0u) return;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
-    const ulonglong2* __restrict__ cr2 = reinterpret_cast<const ulonglong2*>(cr);
-    const bool aligned16 = (((uintptr_t) cr) & 15u) == 0u;
-    const int64_t n4 = total_valid >> 2;
-
-    auto load4 = [&](int64_t i4, int64_t bidx, uint32_t (&ks)[4], uint8_t& vm) {
-        if (aligned16 && i4 < n4) {
-            const ulonglong2 a = cr2[2 * i4];
-            const ulonglong2 b = cr2[2 * i4 + 1];
-            ks[0] = (uint32_t) (a.x >> 32);
-            ks[1] = (uint32_t) (a.y >> 32);
-            ks[2] = (uint32_t) (b.x >> 32);
-            ks[3] = (uint32_t) (b.y >> 32);
-            vm = 0xFu;
-        } else {
-            vm = 0u;
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                if (bidx + q < total_valid) {
-                    ks[q] = (uint32_t) (cr[bidx + q] >> 32);
-                    vm |= (uint8_t) (1u << q);
-                } else {
-                    ks[q] = 0u;
-                }
-            }
-        }
-    };
 
     auto scan_hist = [&](uint32_t cur_mask, uint32_t cur_pre, int shift, uint32_t bmask) {
         for (int64_t c0 = 0; c0 < total_valid; c0 += 4 * kTopThreads) {
@@ -450,6 +630,41 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
         load4(i4, bidx, ks, vm);
         emit_4x_ordered(sm, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
     }
+}
+
+// Fast 3-pass (11+11+10 bit) top-k over contiguous packed uint64_t candidates ((order_key << 32) | orig_pos).
+// When chunk >= top_k, all valid entries are strictly contiguous in [0, total_valid).
+template <class Out>
+__device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __restrict__ cr, int64_t total_valid,
+                                      uint32_t take, Out out) {
+    const ulonglong2* __restrict__ cr2 = reinterpret_cast<const ulonglong2*>(cr);
+    const bool aligned16 = (((uintptr_t) cr) & 15u) == 0u;
+    const int64_t n4 = total_valid >> 2;
+
+    auto load4 = [&](int64_t i4, int64_t bidx, uint32_t (&ks)[4], uint8_t& vm) {
+        if (aligned16 && i4 < n4) {
+            const ulonglong2 a = cr2[2 * i4];
+            const ulonglong2 b = cr2[2 * i4 + 1];
+            ks[0] = (uint32_t) (a.x >> 32);
+            ks[1] = (uint32_t) (a.y >> 32);
+            ks[2] = (uint32_t) (b.x >> 32);
+            ks[3] = (uint32_t) (b.y >> 32);
+            vm = 0xFu;
+        } else {
+            vm = 0u;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (bidx + q < total_valid) {
+                    ks[q] = (uint32_t) (cr[bidx + q] >> 32);
+                    vm |= (uint8_t) (1u << q);
+                } else {
+                    ks[q] = 0u;
+                }
+            }
+        }
+    };
+
+    top_select_loaded_stage(sm, total_valid, take, load4, out);
 }
 
 }  // namespace

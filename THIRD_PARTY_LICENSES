@@ -54,6 +54,33 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
+basalt-qwen4-lora (https://github.com/ReGo2552/basalt-qwen4-lora), by ReGo2552
+A fork of Basalt under its MIT license, without a notice of its own. Adapted from it: the checks and expert layout
+of the PEFT reader (src/adapter/read_peft.cpp), the reduction and expert walk of the adapter kernels
+(src/kernels/cuda/adapter.cuh)
+================================================================================
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
 ggml and llama.cpp (https://github.com/ggml-org/ggml, https://github.com/ggml-org/llama.cpp)
 Extracted from llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d into
   include/basalt/ggml/, src/kernels/cpu/ggml/ and src/prefill/mmq/;
@@ -613,7 +640,17 @@ By the Qwen team.
 ================================================================================
 
 The chat encoder in serve/models/qwen4_encoding.py is vendored from the model repository's encoding_qwen4.py (the
-tokenizer-dependent parts pruned). Licensed under the Apache License, Version 2.0, reproduced above.
+tokenizer-dependent parts pruned). This repository adds the optional Qwen Sharp terse block to it (see Qwen Sharp Chat
+Templates below). Licensed under the Apache License, Version 2.0, reproduced above.
+
+================================================================================
+Qwen Sharp Chat Templates (https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates), Apache License 2.0
+================================================================================
+
+The optional terse block text in serve/models/qwen4_encoding.py (TERSE_LEAD, TERSE_LEAD_OFF and TERSE_INSTRUCTIONS) is
+verbatim from the Qwen Sharp v22.5.0 qwen4/chat_template.jinja. Qwen Sharp Chat Templates builds on
+froggeric/Qwen-Fixed-Chat-Templates (https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates), Apache License 2.0.
+Licensed under the Apache License, Version 2.0, reproduced above.
 
 ================================================================================
 FFmpeg (https://ffmpeg.org), declarations in include/basalt/vision/ffmpeg_abi.hpp
@@ -680,3 +717,32 @@ Redistribution and use in source and binary forms, with or without modification,
 * Neither the name “Markdown” nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
 
 This software is provided by the copyright holders and contributors “as is” and any express or implied warranties, including, but not limited to, the implied warranties of merchantability and fitness for a particular purpose are disclaimed. In no event shall the copyright owner or contributors be liable for any direct, indirect, incidental, special, exemplary, or consequential damages (including, but not limited to, procurement of substitute goods or services; loss of use, data, or profits; or business interruption) however caused and on any theory of liability, whether in contract, strict liability, or tort (including negligence or otherwise) arising in any way out of the use of this software, even if advised of the possibility of such damage.
+
+================================================================================
+Cobble (https://github.com/DumiFlex/pixel-mascots, mascots/cobble), by DumiFlex, commit 66d52d56bf518a9edab8eb397d5a654c7f8fa98d
+================================================================================
+
+The pixel Salty in the web console's chat: serve/web/salty-pixel.webp and serve/web/buddy-art.js hold his drawings, unchanged, made by
+tools/salty_frames.py with his own code.
+
+MIT License
+
+Copyright (c) 2026 DumiFlex
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

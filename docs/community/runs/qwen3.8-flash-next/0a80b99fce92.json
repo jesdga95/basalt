@@ -1,0 +1,38 @@
+{
+  "submitter": "jayrodge",
+  "date": "2026-12-23",
+  "commit": "f570e799e3",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 45.5,
+      "sm_mhz": 2850,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 64.9,
+  "os": "Linux",
+  "quant": "IQ2_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 12243.8,
+  "prefill_64k_tps": 13878.5,
+  "decode_tps": 554.2,
+  "decode_conv_tps": 376.6,
+  "decode_struct_tps": 686.9,
+  "decode_prose_tps": 324.1,
+  "accept_conv_pct": 66.3,
+  "accept_struct_pct": 93.1,
+  "accept_prose_pct": 60.8,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

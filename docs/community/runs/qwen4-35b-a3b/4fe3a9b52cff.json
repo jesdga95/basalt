@@ -1,0 +1,39 @@
+{
+  "submitter": "kolianik",
+  "date": "2026-12-22",
+  "commit": "fb8b932f5b",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 525,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 24.9,
+      "sm_mhz": 2992,
+      "mem_mhz": 15051
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 79.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 31523.6,
+  "prefill_64k_tps": 34768.8,
+  "decode_tps": 1242.7,
+  "decode_conv_tps": 788.8,
+  "decode_struct_tps": 1525.5,
+  "decode_prose_tps": 540.3,
+  "accept_conv_pct": 66.0,
+  "accept_struct_pct": 93.7,
+  "accept_prose_pct": 49.6,
+  "draft_len_conv": 3.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "DFlash 2, Russian Fix rank-1 LoRA merged into lm_head. NVML offsets +90 MHz core, +2500 MHz memory. Best weighted decode of 10 runs at 525 W (median 1154.8 tok/s)."
+}

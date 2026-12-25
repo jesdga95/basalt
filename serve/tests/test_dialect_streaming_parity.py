@@ -228,7 +228,7 @@ class StreamingParity(unittest.TestCase):
             name, args = res[2][0]
             self.assertEqual(name, "write_file")
             self.assertEqual(args["path"], "src/app.py")
-            self.assertEqual(args["content"], str_payload.strip("\n"))
+            self.assertEqual(args["content"], str_payload)
             self.assertEqual(args["meta"], json.loads(json_payload))
             self.assertEqual(args["count"], 12)
 

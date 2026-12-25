@@ -34,9 +34,10 @@ bool parity_gdnf(cudaStream_t s) {
         Layer L = make_layer(cb[0], cb[1], cb[2], rng);
         const std::vector<float> st0 = down(L.state, (size_t) S * HV * S + (size_t) C * 3);
         float* x = upload(randn((size_t) kVerifyMaxT * N, 1.f, rng));
+        const int max_t = g_gdnf == 1 ? kVerifySegMaxT : basalt::kernels::kSegMaxT;   // the split kernels hold kSegMaxT rows
         clear(w8, s);
-        run_gdnf(L, x, w8, kVerifySegMaxT, s);
-        for (int T = 1; T <= kVerifySegMaxT; ++T) {
+        run_gdnf(L, x, w8, max_t, s);
+        for (int T = 1; T <= max_t; ++T) {
             clear(r, s); clear(n, s);
             run_ref(L, x, r, T, s);
             run_gdnf(L, x, n, T, s);
@@ -55,9 +56,9 @@ bool parity_gdnf(cudaStream_t s) {
             inv += cmp_f("out@8", w8.bo, n.bo, (size_t) T * N, ma);
             const std::vector<float> st1 = down(L.state, st0.size());
             const bool st_ok = std::memcmp(st0.data(), st1.data(), st0.size() * 4) == 0;
-            std::printf("gdnf=%d qkv %-6s z %-6s out %-6s T=%d: vs ref %s (max abs %.3g), columns vs T=8 %s%s\n",
+            std::printf("gdnf=%d qkv %-6s z %-6s out %-6s T=%d: vs ref %s (max abs %.3g), columns vs T=%d %s%s\n",
                         g_gdnf, fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, T, d == 0 ? "bitwise" : "DIFF", ma,
-                        inv == 0 ? "bitwise" : "DIFF", st_ok ? "" : " STATE WRITTEN");
+                        max_t, inv == 0 ? "bitwise" : "DIFF", st_ok ? "" : " STATE WRITTEN");
             ok = ok && d == 0 && inv == 0 && st_ok;
         }
         CK(cudaFree(x));
@@ -80,8 +81,8 @@ bool parity_seg(cudaStream_t s) {
             std::vector<int> T(nseg), keep(nseg), row0(nseg);
             int R = 0, tmax = 1;
             for (int k = 0; k < nseg; ++k) {
-                T[k] = trial == 0 ? 1 : 1 + (int) (rng() % kVerifySegMaxT);
-                if (trial == 2 && k % 2) T[k] = kVerifySegMaxT;
+                T[k] = trial == 0 ? 1 : 1 + (int) (rng() % basalt::kernels::kSegMaxT);   // a segment holds kSegMaxT rows
+                if (trial == 2 && k % 2) T[k] = basalt::kernels::kSegMaxT;
                 keep[k] = trial == 0 ? 1 : (int) (rng() % (T[k] + 1));
                 row0[k] = R;
                 R += T[k];
@@ -140,7 +141,7 @@ bool parity_seg(cudaStream_t s) {
                 a.qkv = d_qkv; a.conv_w = L.conv_w; a.x = d_x; a.w_alpha = L.wa; a.w_beta = L.wb; a.dt = L.dt;
                 a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = h_f; a.gate = g_f; a.beta = b_f; a.y = y_f;
                 a.yq = yq_f; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
-                dec_gdn_rec_seg(a, d_rows, layer * SF, R, tmax, s);
+                dec_gdn_rec_seg(a, d_rows, layer * SF, R, std::min(tmax, basalt::kernels::kSegMaxT), s);   // a segment holds kSegMaxT rows
             }
             CK(cudaStreamSynchronize(s));
             long long d = 0;
@@ -184,7 +185,7 @@ bool parity_seg(cudaStream_t s) {
                 a.gate = d_gL + (size_t) row0[k] * HV; a.beta = d_bL + (size_t) row0[k] * HV;
                 a.state_stride = SF; a.h_stride = (size_t) R * C; a.gb_stride = (size_t) R * HV;
                 a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = CNL; a.n_keep = nk;
-                gdn_commit_layers(a, s, 32);
+                gdn_commit_layers(a, s, 32, basalt::kernels::kSegMaxT);   // the kept rows can be kSegMaxT
             }
             {
                 GdnCommitSeg a;

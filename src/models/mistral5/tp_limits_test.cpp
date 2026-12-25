@@ -1,0 +1,58 @@
+// CPU checks for tensor expert placement and the shared pinned-memory limit.
+#include "models/mistral5/tp_limits.hpp"
+
+#include <cstdio>
+#include <numeric>
+
+using namespace basalt::models::mistral5;
+
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %d: %s\n", __LINE__, #c); return 1; } } while (0)
+
+int main() {
+    std::string err;
+    for (bool draft : {false, true}) {
+        constexpr int main_layers = 27, experts = 128;
+        const int layers = main_layers + int(draft);
+        for (int left : {0, 1, 73, 2048, 4096}) {
+            for (int right : {0, 1, 95, 2048, 4096}) {
+                const int64_t avail[] = {left, right};
+                const int fit = std::min(left + right, layers * experts);
+                for (int n : {1, 27, 28, 111, 112, 1024, fit, fit + 1}) {
+                    if (!n) continue;
+                    TpSlotSplit sp;
+                    const bool ok = tp_exact_slots(sp, avail, main_layers, experts, draft, n, -1, 0, 0, err);
+                    CHECK(ok == (n <= fit));
+                    if (!ok) continue;
+                    int64_t sum = 0;
+                    for (int r = 0; r < 2; ++r) {
+                        const auto& v = sp.counts[r];
+                        CHECK(v.size() == main_layers);
+                        CHECK(draft || !sp.mtp_n[r]);
+                        const int64_t total = std::accumulate(v.begin(), v.end(), sp.mtp_n[r]);
+                        CHECK(total >= 0 && total <= avail[r]);
+                        sum += total;
+                    }
+                    CHECK(sum == n);
+                    for (int i = 0; i < layers; ++i) {
+                        const auto held = i == main_layers ? sp.mtp_n[0] + sp.mtp_n[1] : sp.counts[0][i] + sp.counts[1][i];
+                        CHECK(held == n / layers + int(i < n % layers));
+                    }
+                }
+            }
+        }
+    }
+    TpSlotSplit sp;
+    const int64_t avail[] = {64, 64};
+    CHECK(!tp_exact_slots(sp, avail, 27, 128, true, 112, 4, 0, 0, err));
+    constexpr uint64_t mib = 1ULL << 20, reserve = 1024 * mib, staging = 768 * mib;
+    const uint64_t exact = basalt::core::plan_reserve(reserve) + staging + 37 * mib +
+                           basalt::core::pin_tracking_bytes(staging);
+    CHECK(tp_ram_fits(36 * mib, 0, exact, staging, reserve, err));
+    CHECK(tp_ram_fits(36 * mib, 36 * mib, exact, staging, reserve, err));
+    CHECK(!tp_ram_fits(36 * mib, 36 * mib - 1, exact, staging, reserve, err));
+    CHECK(!tp_ram_fits(36 * mib, 0, exact - 1, staging, reserve, err));
+    CHECK(!tp_ram_fits(36 * mib, 0, staging - 1, staging, reserve, err));
+    CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
+    CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
+    std::puts("tensor expert limits OK");
+}

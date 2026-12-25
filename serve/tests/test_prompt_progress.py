@@ -14,11 +14,13 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from serve.engine.errors import EngineDied  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.tests.test_resume_effective_cap import _bare_process_engine  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -196,6 +198,123 @@ class EngineLines(unittest.TestCase):
         eng._reset_read()
         self.assertEqual(eng.prompt_progress(), {})
 
+    def test_batched_read_replaces_shared_progress_only_when_it_starts(self):
+        for continuous, command in ((False, "GEN"), (True, "BGEN")):
+            with self.subTest(command=command):
+                eng = _bare_process_engine(batch=2)
+                eng.info["continuous"] = continuous
+                eng._note_live("PL 1 4 10 100.0")
+                seen = []
+
+                def hold(ids, embeddings, expected_gen=None):
+                    self.assertEqual(expected_gen, eng.gen)
+                    seen.append(("hold", eng.progress, eng.prefill_tok_s_mean))
+                    eng._note_live("PL 2 4 20 100.0")  # the previous reader advances before admission
+                    return 1, len(ids), eng.gen
+
+                def send(cmd, target=None):
+                    if cmd.startswith("PMATCH "):
+                        eng.lines.put("PMATCH 1 0:0 0:0")
+                    elif cmd.startswith(command + " "):
+                        seen.append((command, eng.progress, eng.prefill_tok_s_mean))
+                        eng.lines.put("PL 2 3 10 200.0")
+                        if continuous:
+                            eng.lines.put("BADM 0 1")
+                            eng.slot_q[0].put("BT 0 65")
+                            eng.slot_q[0].put("BDONE 0 1 length 1.0 0 0 1")
+                        else:
+                            eng.lines.put("T 65")
+                            eng.lines.put("DONE 1 3 1.0 1.0 length 0 0 0")
+
+                eng._hold_prompt, eng._send = hold, send
+                gen = eng.generate_batched([1, 2, 3], 2, {}, threading.Event())
+                self.assertIsNone(next(gen))
+                self.assertEqual(seen, [("hold", (1, 4), 100.0), (command, None, None)])
+                self.assertEqual((eng.progress, eng.prefill_tok_s_mean), ((2, 3), 200.0))
+                self.assertEqual(next(gen), 65)
+                decoding = eng.progress, eng.prefill_tok_s_mean
+                self.assertEqual(list(gen), [])
+                self.assertEqual(decoding, (None, None))
+                self.assertEqual((eng.progress, eng.prefill_tok_s_mean), (None, None))
+                self.assertEqual(eng.prompt_progress()["read"], 2)
+
+    def test_completed_reader_is_not_reported_during_next_prompt_hold(self):
+        eng = _bare_process_engine(batch=2, max_context=8192)
+        eng.info["continuous"] = True
+        svc = Service(eng, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        held = []
+
+        def hold(ids, embeddings, expected_gen=None):
+            self.assertEqual(expected_gen, eng.gen)
+            row = svc.slot_table()[0][0]
+            held.append((row["state"], row["prompt_tokens"], row["prefill_done"], svc._prefill_tok_s_mean()))
+            return 1, len(ids), eng.gen
+
+        def send(cmd, target=None):
+            if cmd.startswith("PMATCH "):
+                eng.lines.put("PMATCH 1 0:0 0:0")
+            elif cmd.startswith("BGEN "):
+                slot = int(cmd.split()[1])
+                eng.lines.put(f"PL {n} {n} 2000 {n / 2}")
+                eng.lines.put(f"BADM {slot} 1")
+                eng.slot_q[slot].put(f"BT {slot} 65")
+                eng.slot_q[slot].put(f"BDONE {slot} 1 length 1.0 0 0 1")
+
+        eng._hold_prompt, eng._send = hold, send
+        for n in (6000, 5000):
+            svc.live_reqs[1] = ({"busy": True, "first_token": None, "prompt_tokens": n}, [])
+            gen = eng.generate_batched([1] * n, 2, {}, threading.Event())
+            self.assertIsNone(next(gen))
+            self.assertEqual(svc._prefill_tok_s_mean(), n / 2)
+            self.assertEqual(list(gen), [65])
+            svc.live_reqs.clear()
+        self.assertEqual(held, [("prefill", 6000, None, None), ("prefill", 5000, None, None)])
+
+    def test_stale_generation_during_prompt_hold_preserves_progress(self):
+        eng = _bare_process_engine(batch=2)
+        eng.prompt_q = queue.Queue()
+        eng.info["continuous"] = True
+        eng._note_live("PL 1 4 10 100.0")
+        sent = []
+        eng._send = lambda cmd, target=None: sent.append(cmd)
+        real_reserve = eng._reserve_prompt
+
+        def reserve_then_restart(cancel):
+            permit = yield from real_reserve(cancel)
+            eng.gen += 1
+            return permit
+
+        eng._reserve_prompt = reserve_then_restart
+        seen_expected = []
+        real_hold = eng._hold_prompt
+
+        def hold(ids, embeddings, expected_gen=None):
+            seen_expected.append(expected_gen)
+            return real_hold(ids, embeddings, expected_gen=expected_gen)
+
+        eng._hold_prompt = hold
+        gen = eng.generate_batched([1, 2, 3], 2, {}, threading.Event())
+        with self.assertRaises(EngineDied) as ctx:
+            next(gen)
+        self.assertIn("restarted", str(ctx.exception))
+        self.assertEqual(seen_expected, [1])
+        self.assertEqual(eng.gen, 2)
+        self.assertEqual(eng._sent, [])
+        self.assertEqual(sent, [])
+        self.assertEqual(eng.prompt_permits, {})
+        self.assertEqual((eng.progress, eng.prefill_tok_s_mean), ((1, 4), 100.0))
+
+    def test_no_shared_progress_after_read_without_a_token(self):
+        for end in ("BWAIT 0", "DONE 0", "BADM 0 2"):
+            with self.subTest(end=end):
+                eng = self.engine(["PP 40 100 12 50.0", end])
+                gen = eng._control(threading.Event(), lambda t: None)
+                self.assertIsNone(next(gen))
+                self.assertEqual(eng.progress, (40, 100))
+                self.assertEqual(list(gen), [])
+                self.assertEqual((eng.progress, eng.prefill_tok_s_mean), (None, None))
+                self.assertEqual(eng.prompt_progress()["read"], 40)
+
     def test_another_thread_does_not_see_it(self):
         eng = self.engine(["PP 40 100 12 50.0", "DONE 0"])
         for _ in eng._control(threading.Event(), lambda t: None):
@@ -205,7 +324,91 @@ class EngineLines(unittest.TestCase):
         t.start()
         t.join()
         self.assertEqual(other, [{}])
-        self.assertEqual(eng.progress, (40, 100))                        # the shared figure /slots reads
+        self.assertEqual(eng.prompt_progress()["read"], 40)
+
+
+class SlotReusedDuringPrefill(unittest.TestCase):
+    """/slots publishes each request's RESUME prefix count on PP/PL before the first token."""
+
+    def test_solo_and_raw_publish_reused_before_first_token(self):
+        tok = ByteTokenizer()
+        template = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                seen = []
+
+                class PeekEngine(MockEngine):
+                    def __init__(self):
+                        super().__init__(tok, "Hi.")
+                        self._tl = threading.local()
+
+                    def prompt_progress(self):
+                        return dict(getattr(self._tl, "state", None) or {})
+
+                    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                        self._tl.state = {"cache": 3, "read": 4, "total": len(ids), "ms": 10.0}
+                        yield None
+                        seen.append(svc.slot_table()[0][0])
+                        # A later RESUME on the same request keeps the first run's reuse count.
+                        self._tl.state = {"cache": 5, "read": 5, "total": len(ids), "ms": 12.0}
+                        yield None
+                        seen.append(svc.slot_table()[0][0])
+                        yield from super().generate(ids, max_new, sampling, cancel, embeddings, session)
+
+                svc = Service(PeekEngine(), tok, template)
+                prompt = tok.encode("hello world")
+                gen = svc.run_raw(prompt, 8, {}, threading.Event()) if raw else svc.run(
+                    prompt, False, None, 8, {}, threading.Event()
+                )
+                for _ in gen:
+                    pass
+                self.assertEqual((seen[0]["state"], seen[0]["reused"]), ("prefill", 3))
+                self.assertEqual((seen[1]["state"], seen[1]["reused"]), ("prefill", 3))
+
+    def test_concurrent_slots_keep_reused_isolated(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "Hi.")
+        eng.batch = 2
+        eng._tl = threading.local()
+        eng.prompt_progress = lambda: dict(getattr(eng._tl, "state", None) or {})
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st0 = {"busy": True, "first_token": None, "started": 1.0, "prompt_tokens": 200, "generated": 0,
+               "reused": None, "slot": 0, "thread": 10}
+        st1 = {"busy": True, "first_token": None, "started": 1.0, "prompt_tokens": 100, "generated": 0,
+               "reused": None, "slot": 1, "thread": 20}
+        svc.live_reqs = {1: (st0, []), 2: (st1, [])}
+
+        def read(st, cache):
+            eng._tl.state = {"cache": cache}
+            svc._note_read_reused(st)
+
+        t0 = threading.Thread(target=read, args=(st0, 120))
+        t1 = threading.Thread(target=read, args=(st1, 25))
+        t0.start()
+        t1.start()
+        t0.join()
+        t1.join()
+        rows, _ = svc.slot_table()
+        self.assertEqual((rows[0]["reused"], rows[1]["reused"]), (120, 25))
+
+    def test_invalid_clamped_and_post_first_token_cases(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "Hi.")
+        eng._tl = threading.local()
+        eng.prompt_progress = lambda: dict(getattr(eng._tl, "state", None) or {})
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        st = {"prompt_tokens": 100, "reused": None, "first_token": None}
+        for bad in (None, True, False, -1, "5"):
+            eng._tl.state = {"cache": bad}
+            svc._note_read_reused(st)
+            self.assertIsNone(st["reused"])
+        eng._tl.state = {"cache": 150}
+        svc._note_read_reused(st)
+        self.assertEqual(st["reused"], 100)
+        st_decoding = {"prompt_tokens": 100, "reused": None, "first_token": 1.0}
+        eng._tl.state = {"cache": 40}
+        svc._note_read_reused(st_decoding)
+        self.assertIsNone(st_decoding["reused"])
 
 
 if __name__ == "__main__":

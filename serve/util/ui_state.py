@@ -12,6 +12,7 @@ class UIState:
         self.clients = threading.BoundedSemaphore(8)
         self.version = 0
         self.frame = None
+        self.edit_frame = None                          # the same for a client that may edit the config: with config_restart
         self.worker = None
 
     def start(self):
@@ -44,9 +45,11 @@ class UIState:
                 if key != previous or time.monotonic() >= deadline:
                     data = self.router.metrics(self.router.shown(), include_slots=True, combined=True) if self.router.services \
                         else self.router.starting_frame()
-                    frame = b"event: state\ndata: " + json.dumps(data, ensure_ascii=False).encode() + b"\n\n"
+                    pack = lambda d: b"event: state\ndata: " + json.dumps(d, ensure_ascii=False).encode() + b"\n\n"
+                    frame, config = pack(data), getattr(getattr(self.router, "shared", None), "config_text", None)
+                    edit_frame = pack({**data, "config_restart": True}) if config is not None and config.pending() else frame
                     with self.cv:
-                        self.frame = frame
+                        self.frame, self.edit_frame = frame, edit_frame
                         self.version += 1
                         self.cv.notify_all()
                     previous, deadline = key, time.monotonic() + 1
@@ -67,7 +70,8 @@ class UIState:
             worker.join(timeout=5)
 
 
-def stream_state(handler, state):
+def stream_state(handler, state, edits: bool = False):
+    """`edits`: this client may change the config file, and hears that it waits for a restart."""
     if not state.clients.acquire(blocking=False):
         handler._json(503, {"error": {"message": "Too many UI streams (maximum 8)"}})
         return
@@ -85,7 +89,7 @@ def stream_state(handler, state):
                 state.cv.wait_for(lambda: state.stop.is_set() or state.version != version, timeout=10)
                 if state.stop.is_set():
                     break
-                frame = state.frame if version != state.version else None
+                frame = (state.edit_frame if edits else state.frame) if version != state.version else None
                 version = state.version
             handler.wfile.write(frame or b": heartbeat\n\n")
             handler.wfile.flush()

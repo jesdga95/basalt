@@ -1,0 +1,38 @@
+{
+  "submitter": "jayrodge",
+  "date": "2026-12-23",
+  "commit": "f570e799e3",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 24.2,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "Intel Core i9-14900K, 24 cores",
+  "ram_gbps": 59.7,
+  "os": "Linux",
+  "quant": "IQ2_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 5699.2,
+  "prefill_64k_tps": 9472.1,
+  "decode_tps": 511.2,
+  "decode_conv_tps": 329.8,
+  "decode_struct_tps": 642.8,
+  "decode_prose_tps": 280.5,
+  "accept_conv_pct": 66.0,
+  "accept_struct_pct": 95.0,
+  "accept_prose_pct": 63.1,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

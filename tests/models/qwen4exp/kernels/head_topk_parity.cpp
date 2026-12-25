@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     double worst = 0;
     long checked = 0;
     for (bool listed : {false, true})
-        for (int columns : {1, 3, 8, 12, 16, 24, 32, 48, 64, 96, 112, 128}) {
+        for (int columns : {1, 3, 8, 9, 12, 16, 17, 24, 32, 48, 64, 96, 112, 128}) {
             const int64_t rows = listed ? (int64_t) ids.size() : R;
             CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
             ht::run(reinterpret_cast<const uint16_t*>(dx), columns, columns, columns, plane, dscales,

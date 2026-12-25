@@ -72,75 +72,101 @@ def _json_str(s: str, i: int):
         raise ValueError(f"invalid JSON string: {e.msg}") from e
 
 
-def _value(s: str, i: int):
-    """(value, end) of the value written at `s[i:]`, or None while the text may still grow into one. A bare value ends
-    before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
-    i = _skip_ws(s, i)
-    if i >= len(s):
+def _key(s: str, i: int):
+    """(key, colon) of the object key at `s[i:]` (with `s[colon] == ':'`), or None while it may still arrive;
+    ValueError when malformed or not followed by `:`."""
+    if s.startswith(QUOTE, i):
+        j = s.find(QUOTE, i + len(QUOTE))
+        if j < 0:
+            return None
+        key, pos = s[i + len(QUOTE):j], j + len(QUOTE)
+    elif len(s) - i < len(QUOTE) and QUOTE.startswith(s[i:]):
         return None
+    elif s[i] == '"':
+        r = _json_str(s, i)
+        if r is None:
+            return None
+        key, pos = r
+    else:
+        j = _colon(s, i)
+        if j is None:
+            return None
+        key, pos = s[i:j].strip(), j
+    pos = _skip_ws(s, pos)
+    if pos >= len(s):
+        return None
+    if s[pos] != ":":
+        raise ValueError("an object key is not followed by :")
+    return key, pos
+
+
+class _Value:
+    """One argument's value, read as its text arrives: `read` goes on where the last call stopped, so each item of a
+    long array or object is read once."""
+
+    def __init__(self):
+        self.at = 0
+        self.open: list = []            # the arrays and objects not closed yet, outermost first
+        self.key = ""                   # of the innermost object: the key its next value belongs to
+        self.want = "value"             # value | item (or the container's end) | after (a comma or that end)
+
+    def _put(self, value) -> None:
+        if isinstance(self.open[-1], list):
+            self.open[-1].append(value)
+        else:
+            self.open[-1][self.key] = value
+
+    def read(self, s: str):
+        """(value, end) once `s`, which only grows between calls, holds it whole, else None; text that cannot be a
+        value is a ValueError."""
+        while True:
+            self.at = _skip_ws(s, self.at)
+            if self.at >= len(s):
+                return None
+            c = s[self.at]
+            if self.want != "value":
+                top = self.open[-1]
+                if c == ("]" if isinstance(top, list) else "}"):
+                    self.open.pop()
+                    self.at += 1
+                    if not self.open:
+                        return top, self.at
+                    self.want = "after"
+                    continue
+                if self.want == "after":
+                    if c != ",":
+                        raise ValueError("an array item is followed by neither , nor ]" if isinstance(top, list) else
+                                         "an object value is followed by neither , nor }")
+                    self.at, self.want = self.at + 1, "item"
+                    continue
+                if isinstance(top, dict):
+                    r = _key(s, self.at)
+                    if r is None:
+                        return None
+                    self.key, self.at, self.want = r[0], r[1] + 1, "value"
+                    continue
+            if c in "[{":
+                new = [] if c == "[" else {}
+                if self.open:
+                    self._put(new)
+                self.open.append(new)
+                self.at, self.want = self.at + 1, "item"
+                continue
+            r = _scalar(s, self.at)
+            if r is None or not self.open:
+                return r
+            self._put(r[0])
+            self.at, self.want = r[1], "after"
+
+
+def _scalar(s: str, i: int):
+    """(value, end) of the string, number or word written at `s[i:]`, or None while the text may still grow into one.
+    A bare value ends before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
     if s.startswith(QUOTE, i):
         j = s.find(QUOTE, i + len(QUOTE))
         return None if j < 0 else (s[i + len(QUOTE):j], j + len(QUOTE))
     if s[i] == '"':
         return _json_str(s, i)
-    if s[i] == "[":
-        pos, items = i + 1, []
-        while True:
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == "]":
-                return items, pos + 1
-            r = _value(s, pos)
-            if r is None:
-                return None
-            items.append(r[0])
-            pos = _skip_ws(s, r[1])
-            if pos >= len(s):
-                return None
-            if s[pos] == ",":
-                pos += 1
-            elif s[pos] != "]":
-                raise ValueError("an array item is followed by neither , nor ]")
-    if s[i] == "{":
-        pos, obj = i + 1, {}
-        while True:
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == "}":
-                return obj, pos + 1
-            if s.startswith(QUOTE, pos):
-                j = s.find(QUOTE, pos + len(QUOTE))
-                if j < 0:
-                    return None
-                key, pos = s[pos + len(QUOTE):j], j + len(QUOTE)
-            elif s[pos] == '"':
-                r = _json_str(s, pos)
-                if r is None:
-                    return None
-                key, pos = r
-            else:
-                j = _colon(s, pos)
-                if j is None:
-                    return None
-                key, pos = s[pos:j].strip(), j
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] != ":":
-                raise ValueError("an object key is not followed by :")
-            r = _value(s, pos + 1)
-            if r is None:
-                return None
-            obj[key], pos = r
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == ",":
-                pos += 1
-            elif s[pos] != "}":
-                raise ValueError("an object value is followed by neither , nor }")
     ends = [k for k in (s.find(c, i) for c in ",}]") if k >= 0]
     if not ends:
         return None
@@ -173,6 +199,7 @@ class Gemma4Parser:
         self.args: dict = {}
         self.first = True               # no argument written yet
         self.key = ""
+        self.value = _Value()
         self._str_chunks: list[str] = []
 
     # ------------------------------------------------------------------ helpers
@@ -313,33 +340,28 @@ class Gemma4Parser:
                 self._end(out)
             return True
         if sub == "key":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith("}"):
                 self.buf = self.buf[1:]
                 self._end(out)
                 return True
-            if self.buf.startswith(QUOTE):
-                j = self.buf.find(QUOTE, len(QUOTE))
-                colon = j + len(QUOTE)
-                if j < 0 or colon >= len(self.buf):
-                    return False
-                key = self.buf[len(QUOTE):j]
-            elif QUOTE.startswith(self.buf):
-                return False
-            else:
-                try:
-                    colon = _colon(self.buf, 0)
-                except ValueError:
-                    self._close(out)
-                    return True
-                if colon is None:
-                    return False
-                key = self.buf[:colon]
-            if self.buf[colon] != ":":
+            try:
+                r = _key(self.buf, 0)
+            except ValueError:
                 self._close(out)
                 return True
+            if r is None:
+                return False
+            key, colon = r
             self.key, self.buf, self.sub = key, self.buf[colon + 1:], "value"
+            self.value = _Value()
             return True
         if sub == "value":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith(QUOTE):
                 self._args(out, ("" if self.first else ",") + _encode_json_str(self.key) + ':"')
                 self.first = False
@@ -349,7 +371,7 @@ class Gemma4Parser:
             if QUOTE.startswith(self.buf):
                 return False
             try:
-                r = _value(self.buf, 0)
+                r = self.value.read(self.buf)
             except ValueError:
                 self._close(out)
                 return True
@@ -378,6 +400,7 @@ class Gemma4Parser:
             self.buf, self.sub = self.buf[end + len(QUOTE):], "after"
             return True
         if sub == "after":
+            self.buf = self.buf.lstrip()
             if not self.buf:
                 return False
             if self.buf[0] == ",":
@@ -477,6 +500,7 @@ class Gemma4(Dialect):
     name = "gemma4"
     stop_texts = (END_TURN, EOS, RESPONSE)  # the turn's end, the end of text, and the wait for the calls' results
     reasoning_close = CLOSE
+    reasoning_ban = CHANNEL             # ban <|channel> for the rest of the turn so thinking cannot reopen
     grammar_bans_thinking = True        # with thinking off the prompt holds the empty channel; forbid reopening it
     call_newlines = 0                   # a call follows the thinking's close or the answer directly
     image_pad = IMAGE_PAD
@@ -509,8 +533,8 @@ class Gemma4(Dialect):
         return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
     def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
-        if thinking and isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object"):
-            # In a fresh turn the model may open a thought channel or answer directly. After a tool result the
+        if thinking:
+            # In a fresh turn the model may open a thought channel, answer or call directly. After a tool result the
             # template has already written HEAD, so even a JSON-looking first token is reasoning until CLOSE.
             if isinstance(prompt, PromptText):
                 prefilled = prompt.text.endswith(HEAD)

@@ -5,6 +5,7 @@
 #include "dense_ops_common.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
@@ -99,6 +100,21 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
     const int64_t r = i / width, c = i % width;
     const float gv = fminf(g[r * ld + c], limit), uv = fminf(fmaxf(u[r * ld + c], -limit), limit);
     h[i] = gv / (1.0f + expf(-gv)) * uv;
+}
+
+__device__ __forceinline__ void swiglu_clamped_q8_1_stage(const float* g, const float* u, float limit, Q81Fm* y,
+                                                          int64_t n, int64_t i) {
+    if (i >= n) return;   // n is a multiple of 32: whole warps return
+    const float gv = fminf(g[i], limit), uv = fminf(fmaxf(u[i], -limit), limit);
+    const float xi = __fmul_rn(gv / (1.0f + expf(-gv)), uv);
+    q8_1_store_fm(xi, y, (size_t) (i >> 5), (int) (i & 31));
+}
+
+__global__ void swiglu_clamped_q8_1_kernel(const float* g, const float* u, float limit, Q81Fm* y, int64_t n) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    swiglu_clamped_q8_1_stage(g, u, limit, y, n, i);
 }
 
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
@@ -361,7 +377,7 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
-// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
+// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
 template <class In, int GP_HV>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
