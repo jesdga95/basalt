@@ -14,7 +14,8 @@ run from RAM with either pack, the standard one keeps more quality.
 | Your machine | Pack | Conversion option / source | Loaded weights | Top-1 against BF16 |
 | --- | --- | --- | ---: | ---: |
 | One 96 GB card (more context headroom) or 96–128 GB RAM + smaller cards | [STQ-Trellis 4.000 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 78.2 GiB | 87.36% |
-| One 96 GB card (maximum context headroom) or 96 GB RAM + smaller cards | [STQ-Trellis 3.500 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 69.5 GiB | 86.32% |
+| One 96 GB card (more context headroom) or 96 GB RAM + smaller cards | [STQ-Trellis 3.500 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 69.5 GiB | 86.32% |
+| One 96 GB card (maximum context headroom) or 64–96 GB RAM + smaller cards | [STQ-Trellis 3.000 bpw](#community-stq-packs) | [Hugging Face](https://huggingface.co/florian862-art/Hy4.1-flash-STQ-Basalt) | about 60.9 GiB | 83.79% |
 | One 96 GB card | NVFP4 | `--nvfp4` | about 85.4 GiB | 85.97% |
 | Smaller cards with the experts mostly in RAM | Q6_K and Q5_K (standard) | none | 110.3 GiB | 89.32% |
 
@@ -40,10 +41,12 @@ The dense trunk (Q8_0 / BF16), the E4M3 Engram table (`59.01 GiB`, kept in the f
 | --- | ---: | ---: | ---: | ---: | --- |
 | `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` | 4.000 | 69.55 GiB | 139.57 GiB | ~78.2 GiB (`137.2 GiB` with `--ple-io ram`) | 96 to 128 GB (or 1× 96 GB VRAM) |
 | `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` | 3.500 | 60.90 GiB | 130.92 GiB | ~69.5 GiB (`128.5 GiB` with `--ple-io ram`) | 96 GB (or 1× 96 GB VRAM) |
+| `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` | 3.000 | 52.25 GiB | 122.27 GiB | ~60.9 GiB (`119.9 GiB` with `--ple-io ram`) | 64 to 96 GB (or 1× 96 GB VRAM) |
 
 SHA-256 checksums:
 - `Hy4.1-Flash-STQ-4.000bpw-exp.basalt`: `fc8a68baeb5908e95226367b7f31e92d17c5c2efb420d5bcde4eefb9ac0f8178`
 - `Hy4.1-Flash-STQ-3.500bpw-exp.basalt`: `e493fa3a3b9baebdf66f2e29f95cc6f5595b778b48ee90e6e1f8969e5b7b73f1`
+- `Hy4.1-Flash-STQ-3.000bpw-exp.basalt`: `3b4586ab65f61f8952434ae34e5720f5a1eae97e5207e3a3f81298081285bf10`
 
 ```sh
 hf download florian862-art/Hy4.1-flash-STQ-Basalt \

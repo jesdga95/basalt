@@ -200,6 +200,7 @@ placement therefore differs from the RTX 5090 + RTX 5060 Ti peer runs above):
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` (`fc8a68ba`) | 4.000 | 139.57 GiB | ~78.2 GiB | 87.36% | 0.19599 | 0.02147 | 3.6763 | 33.3018 |
 | `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` (`e493fa3a`) | 3.500 | 130.92 GiB | ~69.5 GiB | 86.32% | 0.22329 | 0.02695 | 3.6531 | 33.1552 |
+| `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` (`3b4586ab`) | 3.000 | 122.27 GiB | ~60.9 GiB | 83.79% | 0.28973 | 0.03854 | 4.6259 | 34.2807 |
 
 ```sh
 bin/basalt-bench --model Hy4.1-Flash-STQ-4.000bpw-exp.basalt --kld 100 --kld-base hy41flash-bf16-base.kld \
@@ -212,3 +213,4 @@ Decode smoke check with DFly2.1 active on the same two RTX PRO 6000 cards (`basa
 | --- | ---: | ---: | ---: |
 | `Hy4.1-Flash-STQ-4.000bpw-exp.basalt` | 147 (57.0%, 2.32) | 353 (99.2%, 6.95) | 118 (48.2%, 1.37) |
 | `Hy4.1-Flash-STQ-3.500bpw-exp.basalt` | 142 (49.2%, 2.76) | 367 (99.1%, 6.96) | 122 (45.5%, 1.47) |
+| `Hy4.1-Flash-STQ-3.000bpw-exp.basalt` | 113 (57.6%, 2.19) | 286 (99.1%, 6.95) | 94 (50.8%, 1.29) |
