@@ -531,8 +531,12 @@ class ToolMarkupHoldLogprobs(unittest.TestCase):
         from serve.service import Service
         from serve.util.text import ByteTokenizer
 
+        class RawBytes(ByteTokenizer):
+            def token_bytes(self, tid):
+                return bytes([tid]) if tid < 256 else self.decode([tid]).encode()
+
         root = Path(__file__).resolve().parents[2]
-        tok = ByteTokenizer()
+        tok = RawBytes()
         queue = list(scripts)
         prompts = []
 
@@ -576,6 +580,20 @@ class ToolMarkupHoldLogprobs(unittest.TestCase):
                 self.fail(f"unexpected empty-delta chunk carrying content logprobs: {c}")
             seen.append((txt, lps))
         self.assertIn("<tool", [t for t, _ in seen])
+
+    def test_retry_keeps_dsml_logprobs_only_with_the_original_text(self):
+        from serve.tests.test_tool_markup_retry import DSML_BLOCK
+
+        prefix = "<tool_call>\nprose\n"
+        for retry in ("", "ok"):
+            with self.subTest(retry=retry):
+                out, prompts = self._run_service([prefix + DSML_BLOCK, retry])
+                self.assertEqual(len(prompts), 2)
+                choice = out["choices"][0]
+                text = prefix + (retry or DSML_BLOCK)
+                self.assertEqual(choice["message"]["content"], text)
+                raw = bytes(b for e in choice["logprobs"]["content"] for b in e["bytes"])
+                self.assertEqual(raw, text.encode())
 
     def test_dead_markup_retry_drops_dead_tokens_and_keeps_prose_logprobs(self):
         call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>"

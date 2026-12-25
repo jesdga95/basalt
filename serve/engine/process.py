@@ -247,10 +247,16 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     def prompt_progress(self) -> dict:
         return dict(getattr(self._tl, "state", None) or {})
 
+    @property
+    def owns_progress(self) -> bool:
+        """Only the current reader can show the shared figures on its slot's console line."""
+        return getattr(self._tl, "reading", False)
+
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
         tl = self._tl
+        tl.reading = True
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
         try:
@@ -290,6 +296,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
 
     def _reset_read(self) -> None:
         self._tl.state = None
+        self._tl.reading = False
 
     def _start_read(self) -> None:
         """Reset shared progress only once this request owns the prompt read."""
@@ -298,6 +305,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
 
     def _end_read(self) -> None:
         """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
+        self._tl.reading = False
         self.progress = None
         self.prefill_tok_s_mean = None
 

@@ -22,6 +22,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ka = basalt::kernels::adapter;
@@ -436,14 +437,70 @@ void experts(int in, int out, int count, int rank, Num ft) {   // 6
     }
 }
 
+void decode_tiling_parity() {   // 7: decode tiling across row/rank/width boundaries, solo and mixed, matches chunk bit-for-bit
+    constexpr int kIn = 1024, kRows = 19, kPlaces = 2;
+    for (const auto& [out, yt, bias] : std::vector<std::tuple<int, Num, bool>>{
+             {512, Num::F32, false}, {8192, Num::F32, true}, {515, Num::BF16, true}}) {
+        const Pair r16(kIn, out, 16, Num::F32, bias), r17(kIn, out, 17, Num::F32, bias);
+        const Pair r96(kIn, out, 96, Num::F32, bias), c0(kIn, out, 0, Num::F32, true);
+        std::vector<ka::Factors> table(4 * kPlaces);
+        table[0 * kPlaces + 1] = r16.factors();
+        table[1 * kPlaces + 1] = r17.factors();
+        table[2 * kPlaces + 1] = r96.factors();
+        table[3 * kPlaces + 1] = c0.factors();
+        const Pair* of[] = {&r16, &r17, &r96, &c0};
+        const Vals x((size_t) kRows * kIn, Num::F32, 1.0f), base((size_t) kRows * out, yt, 1.0f);
+        const size_t u = size_of(yt), row_b = (size_t) out * u;
+        const Dev dx(x.raw), dt(table);
+        const Dev dz(ka::scratch_floats(1, kRows, 96) * 4);
+        const auto run_solo = [&](int ad, int max_r, int n, bool chunk) {
+            std::vector<int32_t> map((size_t) n, ad);
+            const Dev dm(map);
+            Dev dy(base.raw);
+            const ka::Dest d{dt.at<ka::Factors>(chunk ? (size_t) ad * kPlaces + 1 : 1), dy.p, out, out};
+            if (chunk) ka::chunk(dx.p, Num::F32, kIn, kIn, &d, 1, yt, n, {dz.at<float>(), max_r}, nullptr);
+            else ka::window(dx.p, Num::F32, kIn, kIn, &d, 1, yt, n, {dm.at<int32_t>(), 1, kPlaces}, {dz.at<float>(), max_r}, nullptr);
+            return dy.get();
+        };
+        const auto solo16_w = run_solo(0, 16, kRows, false), solo16_c = run_solo(0, 16, kRows, true);
+        const auto solo17_w = run_solo(1, 17, kRows, false), solo17_c = run_solo(1, 17, kRows, true);
+        const auto solo96_w = run_solo(2, 96, kRows, false), solo96_c = run_solo(2, 96, kRows, true);
+        const auto solo96_1 = run_solo(2, 96, 1, false), solo0_w = run_solo(3, 0, kRows, false);
+        std::vector<int32_t> mix_map((size_t) kRows);
+        for (int t = 0; t < kRows; ++t) mix_map[(size_t) t] = (t % 5) - 1;   // -1, r16, r17, r96, bias-only
+        const Dev dm(mix_map);
+        Dev dy(base.raw);
+        const ka::Dest dm_dest{dt.at<ka::Factors>(1), dy.p, out, out};
+        ka::window(dx.p, Num::F32, kIn, kIn, &dm_dest, 1, yt, kRows, {dm.at<int32_t>(), 1, kPlaces}, {dz.at<float>(), 96}, nullptr);
+        const auto mixed_got = dy.get();
+        bool ok = true, bits = (solo16_w == solo16_c) && (solo17_w == solo17_c) && (solo96_w == solo96_c) &&
+                               same(solo96_1, 0, solo96_w, 0, row_b);
+        Error worst;
+        for (int t = 0; t < kRows; ++t) {
+            const int ad = mix_map[(size_t) t];
+            const std::vector<uint8_t>& want = ad < 0 ? base.raw : (ad == 0 ? solo16_w : ad == 1 ? solo17_w : ad == 2 ? solo96_w : solo0_w);
+            bits &= same(mixed_got, (size_t) t * row_b, want, (size_t) t * row_b, row_b);
+            if (ad >= 0) {
+                const size_t at = (size_t) t * out;
+                ok &= row_ok(*of[ad], 0, of[ad]->scale, yt, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                             [&](int j) { return read(mixed_got, yt, at + j); }, [&](int j) { return base.v[at + j]; }, worst);
+            }
+        }
+        const std::string tag = "tiling out=" + std::to_string(out) + " " + name(yt) + (bias ? " + b" : "");
+        check(ok, tag + told(worst));
+        check(bits, "  " + tag + ": mixed r16/r17/r96/bias matches solo and chunk bit-for-bit");
+    }
+}
+
 }  // namespace
 
 int main() {
     std::printf("adapter_parity\n");
     for (Num x : {Num::F32, Num::F16, Num::BF16})
         for (Num y : {Num::F32, Num::BF16}) widths("q+k+v", 2048, {8192, 512, 512}, 8, x, y, false);
-    for (int r : {1, 2, 7, 16, 37, 64, 256}) widths("qkv+z+a+b", 2048, {8192, 4096, 32, 32}, r, Num::F32, Num::F32, false);
+    for (int r : {1, 2, 7, 16, 17, 37, 64, 96, 256}) widths("qkv+z+a+b", 2048, {8192, 4096, 32, 32}, r, Num::F32, Num::F32, false);
     widths("attention out", 4096, {2048}, 16, Num::F16, Num::F32, false);
+    widths("attention out", 4096, {2048}, 17, Num::F16, Num::F32, false);
     widths("attention out", 6144, {2560}, 32, Num::F32, Num::BF16, true);
     widths("MLP down", 19968, {6656}, 8, Num::BF16, Num::BF16, false);
     widths("shared gate+up", 2048, {512, 512}, 128, Num::F32, Num::F32, false);
@@ -453,10 +510,12 @@ int main() {
     widths("attention out", 4096, {2048}, 32, Num::BF16, Num::F32, true, Num::F16);
     widths("head", 2048, {200064}, 37, Num::F32, Num::F32, false);
     widths("head", 2048, {200064}, 37, Num::F32, Num::F32, false, Num::BF16);
+    widths("head", 2048, {200064}, 96, Num::F32, Num::F32, false);
     widened_exact(Num::BF16);
     widened_exact(Num::F16);
     mixed(2048);
     mixed(32768);
+    decode_tiling_parity();
     residual();
     embedding();
     experts(512, 2048, 256, 2, Num::BF16);
