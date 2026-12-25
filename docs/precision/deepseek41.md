@@ -51,7 +51,8 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
   These are paired standard errors over 100 WikiText-2 chunks with FP8 KV and speculation off
   ([measurement and revisions](https://github.com/jesdga95/basalt/pull/2293)).
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
-  A different RAM tier size can change the text.
+  A different RAM tier size can change the text. Short-prompt CPU/GPU sharing follows the startup RAM placement, so later RAM-cache
+  movement alone does not change which arithmetic path computes an expert.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
 - **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding. W16 type ids `192..212` and `213..216` decode a 16-bit PAIR1 window and W18 type ids `217..227` an 18-bit window (rates 44..64); a mixed `16+18` pack selects the window per expert, with decode bit-exact against the CPU reference for both windows.
 
