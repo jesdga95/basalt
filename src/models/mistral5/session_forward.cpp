@@ -14,10 +14,12 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_stage.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 
 #include <cmath>
+#include <stdexcept>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -253,7 +255,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const bool use_q8 = !w.prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const bool rows_f32 = !use_q8 || touched(w, At::Out);   // an adapter's step reads the attention's rows, not their codes
-    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv) {
+    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const KvRows* row_kv) {
         const float* q = w.proj + (size_t) r0 * ld;
         if (rows_f32)
             sdsa_attend(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr, w.att + (size_t) r0 * qd, stream_, row_kv);
@@ -262,7 +264,17 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                              static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv);
     };
     float* att = w.att;
-    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
+    const auto attend = [&](SdsaCache sc, int row0, int nrows, int64_t kb) {
+        // Each chunk of a block-by-block prompt sees only its own past, including its stores on this stream.
+        const int64_t tail = w.prompt_end - sc.resident;
+        if (!use_q8 && state >= 0 && sc.pages && w.kv_stage && tail > 0 && tail <= (int64_t) nrows * g_.top_k) {
+            // Chunks in a pass visit the same layer in position order. Keep the part already staged.
+            const int64_t first = w.kv_stage_layer == state ? w.kv_stage_end : 0;
+            stage_kv_rows(w.kv_stage, mapped_dev_, layer_offset(state), kv_row_bytes(sc.fmt), first, tail, stream_);
+            w.kv_stage_layer = state;
+            w.kv_stage_end = tail;
+            sc.staged = w.kv_stage;
+        }
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
         const int64_t pos_end = std::min(kb, backed_);

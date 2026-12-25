@@ -29,6 +29,8 @@
 "                       all of it in VRAM. A context of N cells or fewer is not streamed.\n"
 "                       The dense stack: each attention layer keeps its first N cells in VRAM and\n"
 "                       the rest in pinned RAM, read over the bus by every decoded token (no minimum).\n"
+"                       Sparse MQA: first N K/V rows and all index keys in VRAM. Decode reads\n"
+"                       only selected rows beyond N from pinned RAM (no minimum).\n"
 "                       host: back elastic KV cache cells with NVIDIA host NUMA VMM\n"
 "                       (pinned host RAM mapped into the GPU) instead of VRAM, for the models that take it;\n"
 "                       auto keeps as many global layers in VRAM as fit and spills only the overflow\n"

@@ -29,13 +29,6 @@ namespace bk = basalt::kernels;
 
 namespace {
 
-std::vector<uint64_t> tp_cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
-    std::vector<uint64_t> per;
-    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
-    return per;
-}
-
 struct TpOwn {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *tap = nullptr, *h_last = nullptr;
@@ -113,7 +106,6 @@ bool Session::init_tp2(std::string& err) {
     r1_.stream = m_.stream(1), r1_.side = m_.side(1), r1_.fork_ev = m_.fork_ev(1), r1_.join_ev = m_.join_ev(1);
     w_ = m_.batch(0).solo, r1_.w = m_.batch(1).solo;
     const bool mtp = m_.mtp(0) != nullptr;
-    const auto sizes = tp_cell_sizes(g_, m_.kv_fmt(), mtp);
     const int R = w_.R;   // the verification window's rows (both cards' scratch have as many)
     const uint64_t fixed_b = tp_fixed_bytes(g_, mtp, R);
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
@@ -122,16 +114,10 @@ bool Session::init_tp2(std::string& err) {
     auto init_kv_fixed = [&](int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells, std::vector<SdsaCache>& caches,
                              SdsaCache& mtp_cache, Drafts& ds, float*& gs, float*& gs_win, float*& gconv, float*& rec_in,
                              float*& rec_conv, float*& rec_ab, float*& tap, float*& h_last, int32_t*& pick,
-                             cudaEvent_t (&sev)[kStage], std::string& er) -> bool {
+                             cudaEvent_t (&sev)[kStage], std::vector<void*>& bufs, std::string& er) -> bool {
         for (cudaEvent_t& e : sev)
             if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { er = "cannot create stage event"; return false; }
-        std::vector<void*> at;
-        cs = pk.add_cells(sizes, m_.context(), at, er);
-        if (cs == 0) return false;
-        cells = (uint8_t*) *std::min_element(at.begin(), at.end());
-        caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-        for (size_t i = 0; i < caches.size(); ++i) caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
-        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
+        if (!init_cells_rank(rank, pk, cs, cells, caches, mtp_cache, mtp, bufs, er)) return false;
         uint8_t* fixed = (uint8_t*) pk.add_fixed(fixed_b, er);
         if (!fixed) return false;
         TpBump b{fixed, 0};
@@ -150,7 +136,7 @@ bool Session::init_tp2(std::string& err) {
 
     // Rank 0 logits_ via cudaMalloc (not VMM PooledKv) so Rank 1 P2P writes into logits_ + r0 succeed.
     if (!init_kv_fixed(0, pk_, cs_, cells_, caches_, mtp_cache_, ds_, gs_, gs_win_, gconv_, rec_in_, rec_conv_, rec_ab_,
-                       tap_, h_last_, pick_, stage_ev_, err))
+                       tap_, h_last_, pick_, stage_ev_, bufs_, err))
         return false;
     bool ok0 = true;
     const size_t vhs = (m_.vproxy(0) && m_.vproxy(1)) ? bk::mx_vhead_scratch_bytes() : 0;
@@ -171,7 +157,7 @@ bool Session::init_tp2(std::string& err) {
     m_.tp_worker().run([&] {
         int64_t cs1 = 0;
         ok1 = init_kv_fixed(1, r1_.pk, cs1, r1_.cells, r1_.caches, r1_.mtp_cache, r1_.ds, r1_.gs, r1_.gs_win, r1_.gconv,
-                            r1_.rec_in, r1_.rec_conv, r1_.rec_ab, r1_.tap, r1_.h_last, r1_.pick, r1_.stage_ev, e1);
+                            r1_.rec_in, r1_.rec_conv, r1_.rec_ab, r1_.tap, r1_.h_last, r1_.pick, r1_.stage_ev, r1_.bufs, e1);
         if (!ok1) return;
         bool mem_ok = true;
         r1_.logits = (float*) core::device_take(r1_.bufs, (size_t) R * (size_t) m_.head(1).rows * sizeof(float), mem_ok);
@@ -256,6 +242,7 @@ void Session::destroy_tp2() {
         });
     }
     if (backed_ > 0) pk_.trim(0, m_.kv_pool(0));
+    trim_tail(0);
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t& e : mtp_io_ev_[0])
@@ -330,6 +317,19 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
         if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), err)) return false;
         m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
     }
+    if (page_bytes_ && !grow_tail(positions, err)) {
+        m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+        trim_tail(backed_);
+        pk_.trim(backed_, m_.kv_pool(0));
+        m_.tp_worker().run([&] { r1_.pk.trim(backed_, m_.kv_pool(1)); });
+        if (lent) {
+            std::string re;
+            (void) ex->reclaim(m_.tp_worker(), re, true);
+            (void) ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), re);
+            m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+        }
+        return false;
+    }
     backed_ = positions;
     if (lent) {
         std::string re;
@@ -346,8 +346,9 @@ void Session::kv_trim_tp2(int64_t positions) {
     cells_valid_ = std::min(cells_valid_, positions);
     if (positions >= backed_) return;
     m_.tp_worker().run_pair(
-        [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
-        [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
+        [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); clear_tail_tags(0, stream_, true); },
+        [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); clear_tail_tags(1, r1_.stream, true); });
+    trim_tail(positions);
     backed_ = positions;
     div_win_ = div_ready_ = false, mtp_exact_ = -1;
     if (positions == 0) stale_ = false;
@@ -567,7 +568,7 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
 }
 
 void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                       const int32_t* pos, int64_t keys, float* out, bool xq) {
+                       const int32_t* pos, int64_t keys, float* out, bool xq, const bk::TpSync* barrier) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     sdsa_keys_tp2(rank, w, s, c, x, rows, pos, false, xq);
     const int64_t ld = s.qkv.rows;
@@ -580,6 +581,8 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys,
                    w.scores, keys, st);
         idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, w.top_scr, st);
+        // Wait for Rank 0's shared mapped tail writes after idx_scores/idx_topk overlap with the PCIe write.
+        if (r0 == 0 && c.pages && keys > c.resident && barrier) tp_barrier(*barrier, st);
         sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys,
                          w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
     }
@@ -710,7 +713,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         }
 
         if (b.b.kind == Kind::Gdp) gdp_tp2(rank, w, b, rows, window, true);
-        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true);
+        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true, &sync);
 
         if (b.moe.layer < 0) {
             StreamRead nrd[2];
@@ -803,7 +806,8 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                               ((uint32_t) (keys > g_.top_k) << 17) |
                               ((uint32_t) (keys >= 16384) << 18) |
                               ((uint32_t) (keys >= 65536) << 19) |
-                              ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
+                              ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20) |
+                              ((uint32_t) (keys > m_.resident()) << 21);
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
     enum class Mode { Replay, Direct, Capture };
     Mode mode = embeds ? Mode::Direct : Mode::Capture;

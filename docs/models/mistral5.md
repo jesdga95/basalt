@@ -85,7 +85,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Memory
 
-The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
+The projections, the head and, by default, the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
 tier can give some experts a permanent home on the card.
 
@@ -147,6 +147,18 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
   more VRAM for experts or longer contexts rather than peak single-slot speed.
+- **Streaming (`--kv-resident N`):** keep the first N positions of each slot and all index keys on the card.
+  The remaining K/V rows grow and shrink in pinned RAM in pages of 2,048 positions (10.25 MiB each with MTP).
+  The plan leaves room for those pages before placing experts. The shared GPU pool shrinks when N times the slot
+  count is below the context limit. Zero (default) or N at least the context limit keeps everything resident.
+  Decode reads selected rows across the bus, which can slow generation. Prompt buffers include space for one layer's
+  entire tail even for short prompts. With MTP, a 1,048,576 context and N = 20,480, that buffer takes about 518 MiB.
+  The aligned index keys grow to 1,296 MiB on the main card as the conversation fills the context.
+  In `--gpu-mode tensor`, both cards share one portable mapped tail (rank 0 writes tail rows; rank 1 reads after a
+  system-scope barrier), and each card keeps a small 4-way set-associative VRAM tail cache (16,384 slots, ~83 MiB with
+  MTP) so repeated decode
+  reads avoid re-fetching shared rows over PCIe. Because `TpExpertStore` keeps every expert in RAM, the RAM check
+  counts the full shared tail alongside the experts and `--ram-reserve-mib`.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -262,6 +274,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
+- `--kv-resident N`: positions per slot to keep on the card ([memory](#memory), default 0 keeps all).
 
 ## Speed
 

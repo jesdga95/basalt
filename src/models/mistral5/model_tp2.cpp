@@ -718,9 +718,17 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     }
 
     // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
+    if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, 0);
     slots_ = 1;
     batch_rows_ = 0;
-    verify_rows_ = verify_window_rows(req, drafts_);
+    verify_rows_ = sz.verify_rows;
+    resident_ = sz.resident;
+    if (resident_ < want) {
+        const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
+        basalt::log::info("basalt mistral5", "KV streaming (tensor): first %lld positions on card, %.2f MiB per shared mapped page",
+                          (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
+    }
     // the main head's 2-bit verify proxy, split as the head is
     const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
                             bk::mx_vhead_supported((int) E, (int) head_[1].rows, verify_rows_);
@@ -771,20 +779,21 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
 
-    // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
-    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
+    // KV pool on each rank: index keys + resident K/V prefix + halved GDP states (logits outside VMM).
+    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const int64_t offload = std::max<int64_t>(0, want - resident_);
+    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want - kv_bytes * (uint64_t) offload + (4ull << 20);
+    const uint64_t tail_cache = resident_ < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv_, mtp_) : 0;
     const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
     kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
     kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
+    const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
     const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
-    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
-    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
+    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, true, true, false);
+    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, false, true, false);
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
+    const uint64_t need0 = cells + slot_fixed + tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
+    const uint64_t need1 = cells + slot_fixed + tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
@@ -808,28 +817,20 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.n_expert = g.n_expert;
     ecfg.top_k = g.n_used;
     ecfg.n_latent = g.n_latent;
-    ecfg.n_ff_exp = g.n_ff_exp;
-    ecfg.clamp = g.clamp;
-    ecfg.window_rows = window_rows();
-    ecfg.slot_bytes = slot;
-    ecfg.fd = fd_;
-    ecfg.path = req.paths.front();
-    ecfg.experts_range = pack_.experts_range;
-    ecfg.layers = pack_.experts;
+    ecfg.n_ff_exp = g.n_ff_exp; ecfg.clamp = g.clamp;
+    ecfg.window_rows = window_rows(); ecfg.slot_bytes = slot;
+    ecfg.fd = fd_; ecfg.path = req.paths.front();
+    ecfg.experts_range = pack_.experts_range; ecfg.layers = pack_.experts;
     ecfg.expert_profile = req.expert_profile;
-    ecfg.pool_workers = req.pool_workers;
-    ecfg.pool_affinity = req.pool_affinity;
+    ecfg.pool_workers = req.pool_workers; ecfg.pool_affinity = req.pool_affinity;
     ecfg.pool_affinity_given = req.pool_affinity_given;
-    ecfg.vram_reserve_mib = reserve_mib_;
-    ecfg.expert_cache = req.expert_cache;
-    ecfg.diag_tier_vram = req.diag_tier_vram;
-    ecfg.resident_budget = req.resident_budget;
-    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_);
+    ecfg.vram_reserve_mib = reserve_mib_; ecfg.expert_cache = req.expert_cache;
+    ecfg.diag_tier_vram = req.diag_tier_vram; ecfg.resident_budget = req.resident_budget;
+    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_) + sz.host_tail;
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
-    // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
-    // as the conversation grows (matching one-card ExpertTier).
+    // Automatic copies use the unbacked KV tail when fully resident; Session::ensure_tp2 lends it back.
     uint64_t lendable = 0;
-    if (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+    if (resident_ == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
         !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;
@@ -840,6 +841,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         ecfg.profile_layer_lo = 0;
     }
 
+    // Shared portable tail pages grow after load; leave their RAM free when checking RAM fit.
+    reads.planned_ram_bytes += sz.host_tail;
     tp_experts_ = std::make_unique<TpExpertStore>();
     if (!tp_experts_->open(ecfg, *tp_worker_, reads, err)) return fail(err);
 

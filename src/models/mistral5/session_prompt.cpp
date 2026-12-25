@@ -86,6 +86,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             drain.queued = true;
         };
         prompt_->set_kv_pass(pos0 + rows);
+        w.kv_stage_layer = -1;   // a new pass can reuse the scratch for a different slot or position
+        w.prompt_end = pos0 + rows;
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
             body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
@@ -107,6 +109,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
                 prompt_->set_kv_chunk(at(s) + n_of(s));
+                w.prompt_end = at(s) + n_of(s);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
             }
         }

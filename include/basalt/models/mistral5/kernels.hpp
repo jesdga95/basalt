@@ -265,16 +265,39 @@ constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) 
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
-/// One SDSA layer's caches: rows by position.
+inline constexpr int kKvPage = 2048;                             // positions per mapped page, per layer
+inline constexpr int kKvTailSets = 4096;                         // 4-way set-associative VRAM tail cache sets (power of 2)
+inline constexpr int kKvTailWays = 4;                            // ways per set (one 128-bit int4 tag load)
+inline constexpr int kKvTailSlots = kKvTailSets * kKvTailWays;   // 16,384 slots per streamed layer
+inline constexpr int kKvTailTagInts = kKvTailSlots + kKvTailSets; // tags [kKvTailSlots] + per-set lock/RR state [kKvTailSets]
+inline constexpr uint64_t kv_tail_cache_bytes(int sdsa_layers, KvFmt kv, bool mtp) {
+    const auto align256 = [](uint64_t b) { return (b + 255u) & ~uint64_t(255u); };
+    const uint64_t tags = align256((uint64_t) kKvTailTagInts * sizeof(int32_t));
+    return (uint64_t) sdsa_layers * (align256((uint64_t) kKvTailSlots * kv_row_bytes(kv)) + tags) +
+           (mtp ? align256((uint64_t) kKvTailSlots * kv_row_bytes(KvFmt::Bf16)) + tags : 0);
+}
+struct KvRows {
+    uint8_t* kv;
+    uint8_t* const* pages;   // device table of mapped pages, null for a fully resident cache
+};
+
+/// One SDSA layer's caches, with separate index and K/V strides when streaming.
 struct SdsaCache {
-    uint8_t* kv = nullptr;       ///< position p's row at kv + p * kv_stride()
+    uint8_t* kv = nullptr;       ///< resident row p at kv + p * kv_stride()
     uint8_t* idx = nullptr;      ///< position p's indexer key at idx + p * idx_stride()
     KvFmt fmt = KvFmt::Fp8;
     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
     int64_t cs = 0;
-    /// Optional independent stride for `idx` when split from `kv` (e.g., hybrid idx-in-VRAM + kv-in-host-VMM); 0 uses `cs`.
+    /// Optional independent stride for `idx` when split from `kv` (hybrid host VMM or streamed KV); 0 uses `cs`.
     int64_t idx_cs = 0;
+    int resident = 0;         ///< first mapped position
+    uint8_t** pages = nullptr;
+    uint8_t* staged = nullptr;   ///< optional packed prompt copy of rows from resident on
+    uint8_t* tail_data = nullptr; ///< optional 4-way set-associative VRAM cache for streamed decode tail rows
+    int32_t* tail_tags = nullptr; ///< [kKvTailSlots] tags (-1 empty, -2 filling) + [kKvTailSets] lock/RR state
+    bool write_tail = true;      ///< false on a tensor pair's rank 1 (rank 0 writes the shared mapped tail)
+    KvRows rows() const { return {kv, pages}; }
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
@@ -327,14 +350,14 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
 /// `ld_q` floats a row, scores q . k * scale, softmax in fp32, into out [rows][heads][256]. The keys go in fixed chunks,
 /// each a block, merged in order by a second kernel. With `row_kv` (device [rows]) row r reads its keys and values at
-/// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
+/// row_kv[r] (c's format, split and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv = nullptr);
+                 const KvRows* row_kv = nullptr);
 /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
-                      const uint8_t* const* row_kv = nullptr);
+                      const KvRows* row_kv = nullptr);
 /// Row count for a full prompt pass within `limit`, leaving the last pass its remaining rows. When `decouple_scores`
 /// is true (outer attend loop over pre-scored `w.sel`), snaps cleanly to a full GPU wave of `sdsa_attend_rows`.
 int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt = KvFmt::Bf16,
@@ -389,6 +412,9 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
 /// Broadcasts `n` (1..128) device `int32_t` from Rank 0 (`val[0..n)`) to Rank 1 (`val[0..n)`) over `sync`'s 4-slot ring
 /// in one exchange (a verify window's picks to Rank 1's MTP rows).
 void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* stream, int n = 1);
+
+/// One system-scope barrier epoch across the pair (orders Rank 0's mapped host KV writes before Rank 1 reads them).
+void tp_barrier(const basalt::kernels::TpSync& sync, void* stream);
 
 /// A verify window's accepted row by exact match: *a_out = the first row r < rows - 1 with pick[r] != tok[r + 1], else
 /// rows - 1; out [width] = h's row *a_out ([rows][width]). One block; graph-capture & PDL safe.
