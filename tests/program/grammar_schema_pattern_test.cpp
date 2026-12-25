@@ -4,9 +4,8 @@
 #include "grammar_schema_fixture.hpp"
 
 namespace grammar_schema_test {
-// Perl shorthand character classes, inside and outside a class, and negated classes are enforced by the
-// grammar. A word boundary (\b) is a zero-width assertion GBNF cannot express, so it degrades to any
-// string (and warns) rather than failing.
+// Perl shorthand character classes, including negated forms inside classes, are enforced by the grammar.
+// A word boundary (\b) is a zero-width assertion GBNF cannot express, so it degrades to any string (and warns).
 void test_pattern_shorthand_classes() {
     // \d: digits only
     auto d = build(R"({"type":"string","pattern":"^\\d+$"})");
@@ -110,8 +109,104 @@ void test_pattern_shorthand_classes() {
     auto wb = build(R"({"type":"string","pattern":"^\\bfoo\\b$"})");
     CHECK(wb && ok(wb, "\"anything\"") && ok(wb, "\"foo\"") && ok(wb, "\"bar\""));
 
-    // a negated shorthand inside a character class has no member spelling: it degrades too
+    // Negated shorthand inside a class is a set complement, including when the class itself is negated.
     auto ndin = build(R"({"type":"string","pattern":"^[\\D]+$"})");
-    CHECK(ndin && ok(ndin, "\"123\"") && ok(ndin, "\"abc\""));
+    CHECK(ndin && ok(ndin, "\"abc\"") && !ok(ndin, "\"123\"") && !ok(ndin, "\"a1\""));
+    auto ndin_negated = build(R"({"type":"string","pattern":"^[^\\D]+$"})");
+    CHECK(ndin_negated && ok(ndin_negated, "\"123\"") && !ok(ndin_negated, "\"abc\"") &&
+          !ok(ndin_negated, "\"a1\""));
+    auto nwin = build(R"({"type":"string","pattern":"^[\\W]+$"})");
+    CHECK(nwin && ok(nwin, "\"!@#\"") && !ok(nwin, "\"abc\"") && !ok(nwin, "\"a!\""));
+    auto nsin = build(R"({"type":"string","pattern":"^[\\S]+$"})");
+    CHECK(nsin && ok(nsin, "\"abc\"") && !ok(nsin, "\"a b\""));
+    auto any = build(R"({"type":"string","pattern":"^[\\s\\S]+$"})");
+    CHECK(any && ok(any, "\"a\"") && ok(any, "\" \"") && ok(any, "\"\\t\"") && !ok(any, "\"\""));
+
+    // Fully anchored alternatives keep their own full-string semantics, including an empty alternative.
+    auto alternatives = build(R"({"type":"string","pattern":"^foo$|^bar$|^$"})");
+    CHECK(alternatives && ok(alternatives, "\"foo\"") && ok(alternatives, "\"bar\"") &&
+          ok(alternatives, "\"\"") && !ok(alternatives, "\"foobar\"") && !ok(alternatives, "\"baz\""));
+
+    // The URL shape emitted by the T3 tools: empty, one non-whitespace character, or non-whitespace at both ends.
+    auto t3_url = build(R"({"type":"string","pattern":"^\\S[\\s\\S]*\\S$|^\\S$|^$"})");
+    CHECK(t3_url && ok(t3_url, "\"\"") && ok(t3_url, "\"a\"") && ok(t3_url, "\"ab\"") &&
+          ok(t3_url, "\"a b\"") && ok(t3_url, "\"a\\nb\"") && !ok(t3_url, "\" \"") &&
+          !ok(t3_url, "\" a\"") && !ok(t3_url, "\"a \"") && !ok(t3_url, "\"  \""));
+
+    std::string err;
+    const std::string tools = R"([{"name":"preview_open","parameters":{"type":"object","properties":{"url":{"type":"string","pattern":"^\\S[\\s\\S]*\\S$|^\\S$|^$"}},"required":["url"]} }])";
+    const ToolForm saved = tool_form();
+    ToolForm json_form;
+    json_form.call_open = "[TOOL_CALLS]";
+    json_form.fn_mid = "[ARGS]";
+    json_form.json_args = true;
+    json_form.trigger = "[TOOL_CALLS]";
+    set_tool_form(json_form);
+    const std::string tool_gbnf = tool_call_gbnf(tools, ToolGrammarOptions{}, err);
+    auto tool = Grammar::parse(tool_gbnf, err);
+    set_tool_form(saved);
+    const std::string head = "[TOOL_CALLS]preview_open[ARGS]";
+    CHECK(tool && call_ok(tool, head + "{\"url\":\"https://example.com\"}") &&
+          !call_ok(tool, head + "{\"url\":\" \"}"));
+
+    // ECMA-262 escapes supported outside and inside character classes.
+    auto slash = build(R"({"type":"string","pattern":"^https?:\\/\\/\\S+$"})");
+    CHECK(slash && ok(slash, "\"https://example.com\"") && !ok(slash, "\"http:example.com\""));
+    auto cls_meta = build(R"({"type":"string","pattern":"^[\\w\\.\\-\\/\\^]+$"})");
+    CHECK(cls_meta && ok(cls_meta, "\"a_1.-/^\"") && !ok(cls_meta, "\"a b\""));
+    auto ctrl_esc = build(R"({"type":"string","pattern":"^\\f\\v\\0$"})");
+    CHECK(ctrl_esc && ok(ctrl_esc, "\"\\f\\u000b\\u0000\"") && !ok(ctrl_esc, "\"fv0\""));
+    auto cls_bs = build(R"({"type":"string","pattern":"^[\\b\\f\\v]+$"})");
+    CHECK(cls_bs && ok(cls_bs, "\"\\b\\f\\u000b\"") && !ok(cls_bs, "\"bfv\""));
+    // \0 followed by a digit is octal (unsupported) and degrades rather than misparsing.
+    auto oct = build(R"({"type":"string","pattern":"^\\01$"})");
+    CHECK(oct && ok(oct, "\"anything\""));
+
+    // Unanchored and partially anchored patterns follow JSON Schema (ECMA-262) substring semantics
+    // while keeping JSON string soundness (raw quotes and control bytes are never reachable).
+    auto sub = build(R"({"type":"string","pattern":"[0-9]+"})");
+    CHECK(sub && ok(sub, "\"123\"") && ok(sub, "\"abc123def\"") && ok(sub, "\"a\\\"1b\"") &&
+          !ok(sub, "\"abc\"") && !ok(sub, "\"\"") && !ok(sub, std::string("\"a") + "\n" + "1\""));
+    auto sub_ws = build(R"({"type":"string","pattern":"\\S"})");
+    CHECK(sub_ws && ok(sub_ws, "\"a\"") && ok(sub_ws, "\"  a  \"") && !ok(sub_ws, "\"\"") && !ok(sub_ws, "\"   \""));
+    auto start_only = build(R"({"type":"string","pattern":"^foo"})");
+    CHECK(start_only && ok(start_only, "\"foo\"") && ok(start_only, "\"foobar\"") && !ok(start_only, "\"barfoo\""));
+    auto end_only = build(R"({"type":"string","pattern":"bar$"})");
+    CHECK(end_only && ok(end_only, "\"bar\"") && ok(end_only, "\"foobar\"") && !ok(end_only, "\"barfoo\""));
+    auto mixed_alt = build(R"({"type":"string","pattern":"^foo|bar$"})");
+    // Both outer anchors without internal anchors keep llama.cpp's outer-anchored alternation (^A|B|C|D$).
+    CHECK(mixed_alt && ok(mixed_alt, "\"foo\"") && ok(mixed_alt, "\"bar\"") && !ok(mixed_alt, "\"foox\""));
+    auto per_alt = build(R"({"type":"string","pattern":"^foo|^bar$"})");
+    CHECK(per_alt && ok(per_alt, "\"foox\"") && ok(per_alt, "\"bar\"") && !ok(per_alt, "\"xfoo\"") &&
+          !ok(per_alt, "\"barx\""));
+    auto partial_alt = build(R"({"type":"string","pattern":"^foo|bar"})");
+    CHECK(partial_alt && ok(partial_alt, "\"foox\"") && ok(partial_alt, "\"xbarx\"") && !ok(partial_alt, "\"xfoo\""));
+    auto unanchored_alt = build(R"({"type":"string","pattern":"foo|bar"})");
+    CHECK(unanchored_alt && ok(unanchored_alt, "\"xfooy\"") && ok(unanchored_alt, "\"xbary\"") &&
+          !ok(unanchored_alt, "\"xbaz\""));
+    auto esc_end = build(R"({"type":"string","pattern":"^foo\\$"})");
+    CHECK(esc_end && ok(esc_end, "\"foo$\"") && ok(esc_end, "\"foo$x\"") && !ok(esc_end, "\"xfoo$\""));
+    auto esc_start = build(R"({"type":"string","pattern":"\\^bar$"})");
+    CHECK(esc_start && ok(esc_start, "\"^bar\"") && ok(esc_start, "\"x^bar\"") && !ok(esc_start, "\"^barx\""));
+    auto solo_start = build(R"({"type":"string","pattern":"^"})");
+    CHECK(solo_start && ok(solo_start, "\"\"") && ok(solo_start, "\"anything\""));
+    auto solo_end = build(R"({"type":"string","pattern":"$"})");
+    CHECK(solo_end && ok(solo_end, "\"\"") && ok(solo_end, "\"anything\""));
+    // Long string under an unanchored pattern stays responsive and exact.
+    const std::string long_ok = "\"" + std::string(2000, ' ') + "x" + std::string(2000, ' ') + "\"";
+    const std::string long_bad = "\"" + std::string(2000, ' ') + "\"";
+    CHECK(sub_ws && ok(sub_ws, long_ok) && !ok(sub_ws, long_bad));
+    // Internal anchor inside a group still degrades rather than misparsing.
+    auto bad_internal = build(R"({"type":"string","pattern":"^(?:^a$|^b$)$"})");
+    CHECK(bad_internal && ok(bad_internal, "\"anything\""));
+    auto bad_double = build(R"({"type":"string","pattern":"^^a$"})");
+    CHECK(bad_double && ok(bad_double, "\"anything\""));
+    // Empty first alternative and atomic JSON escapes in char* prefix.
+    auto empty_first = build(R"({"type":"string","pattern":"^$|^a$"})");
+    CHECK(empty_first && ok(empty_first, "\"\"") && ok(empty_first, "\"a\"") && !ok(empty_first, "\"b\""));
+    auto esc_n = build(R"({"type":"string","pattern":"n"})");
+    CHECK(esc_n && ok(esc_n, "\"n\"") && ok(esc_n, "\"\\nn\"") && !ok(esc_n, "\"\\n\""));
+    auto sub_rep = build(R"({"type":"string","pattern":"a\\d{2}b"})");
+    CHECK(sub_rep && ok(sub_rep, "\"xxa12byy\"") && !ok(sub_rep, "\"xxa1byy\""));
 }
 }  // namespace grammar_schema_test
