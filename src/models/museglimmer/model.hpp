@@ -152,8 +152,10 @@ inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
                     uint64_t free_b);
 
-/// Selects how many global layers stay in VRAM once `--kv-resident auto` spills (device_kv_fits is false), using the exact
-/// `kv_floor_shape` helper, then recomputes `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout.
+/// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
+/// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes
+/// `floor_shape`/`floor_shapes`/`floor_extra` for the chosen mixed layout. `err`: why the start refuses, for plan() and for
+/// --gpu-plan alike; empty: it does not.
 int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_drafter, int verify_rows,
                            uint64_t gran, int n_sess, uint64_t free_b, uint64_t one_conv, int64_t kv_floor,
                            bool kv_host_vmm, bool kv_host_vmm_auto, std::vector<uint8_t>& host_vmm_layer,

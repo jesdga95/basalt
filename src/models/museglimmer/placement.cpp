@@ -273,13 +273,13 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
                            uint64_t& floor_extra, std::string& err) {
     const Geometry& g = pack.geo;
     host_vmm_layer.assign((size_t) g.n_layers, 0);
-    err.clear();
-    if (!kv_host_vmm) return 0;
-    int total_globals = 0;
-    for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) ++total_globals;
-
     const uint64_t base_conv = floor_shape.plan.conv(want);
+    std::vector<model::KvFloorLaid> first;
+    err = model::plan_kv_floor(kv_floor, {{floor_shape, free_b - std::min(free_b, one_conv), UINT64_MAX, 0, base_conv}}, first);
+    if (!err.empty()) return 0;
+    floor_extra = first[0].extra;
+    if (!kv_host_vmm) return 0;
+    const int total_globals = global_layers(g);
     // attach()'s own check of a KV floor: every slot's cells and window graphs in what the first conversation leaves
     const auto attach_takes = [&](const core::KvFloorShape& s) {
         const uint64_t held = one_conv - std::min(one_conv, base_conv) + kAutoUncounted;

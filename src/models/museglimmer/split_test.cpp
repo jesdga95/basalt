@@ -790,6 +790,21 @@ int main() {
         }
         check(floors_ok, "auto --kv-pool full never keeps a layout attach refuses");
         check(lone_kept(one_conv) == 0, "with no room past the host layout every global layer goes to host memory");
+
+        // A KV floor the card cannot hold: the refusal plan() returns and plan_memory() reports (--gpu-plan's `why`).
+        const auto refusal = [&](bool spills, uint64_t free_bytes) {
+            basalt::core::KvFloorShape two = kv_floor_shape(mp, kv, ctx, 2, true, rows, gran, 0, -1, true, spills);
+            std::vector<basalt::core::KvFloorShape> twos = {two};
+            const int n = assign_host_vmm_layers(mp, ctx, kv, true, rows, gran, 2, free_bytes, one_conv, -1, spills, spills, map, two, twos,
+                                                 extra, err);
+            return n == 0 ? err : "kept " + std::to_string(n);
+        };
+        for (const bool spills : {false, true}) {   // the first slot's conversation is in one_conv
+            const uint64_t second = spills ? host2 : dev_c;
+            check(refusal(spills, one_conv + second).empty() && extra == second, "a KV floor that just fits starts");
+            check(refusal(spills, one_conv + second - 1).find("--kv-pool full") != std::string::npos,
+                  "a KV floor one byte short is refused by name");
+        }
     }
     return fail ? 1 : 0;
 }
