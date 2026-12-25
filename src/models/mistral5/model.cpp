@@ -52,12 +52,18 @@ constexpr int kTypeBF16 = 30;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
+bool automatic_copies(const model::LoadRequest& req) {
+    return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
+           !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
+}
+
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
-    // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card and on a tensor pair alike.
+    // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
     if (req.sessions <= 1 && drafts == kMaxDrafts &&
-        (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor))
+        (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
+         req.gpus.mode == program::GpuMode::Peer))
         return kSoloRows;
     return kRows;
 }
@@ -71,8 +77,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
-        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+    if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     z.pool = z.cells + (uint64_t) z.slots * state;
@@ -622,10 +627,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
-    const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
-    if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer &&
+    const size_t n_cards = req.gpus.cards.size();
+    const bool tensor = n_cards > 1 && req.gpus.mode == program::GpuMode::Tensor;
+    if (req.gpus.mode == program::GpuMode::One && n_cards > 1)
+        return fail("gpu-mode one card takes exactly one card");
+    if (n_cards > 1 && req.gpus.mode != program::GpuMode::Peer &&
         req.gpus.mode != program::GpuMode::Split && !tensor)
         return fail("a second card runs in --gpu-mode peer, split or tensor");
+    if ((req.gpus.mode == program::GpuMode::Peer || req.gpus.mode == program::GpuMode::Split) &&
+        (n_cards < 2 || n_cards > (size_t) (kMaxSecondCards + 1)))
+        return fail(std::string("gpu-mode ") + (req.gpus.mode == program::GpuMode::Peer ? "peer" : "split") +
+                    " takes two to six cards");
     // the MTP block's experts are the pack's last layer: without the MTP block nothing reads them, so the tier leaves them out
     // (idea from #3131 by Amekn)
     if (g.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) g.n_moe);
@@ -767,7 +779,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (req.vision) {
         const core::OnDevice on(device_);
         if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
+        if (!vis_.stage(pack_, fd_, err, platform::ram_reserve())) return fail("vision: " + err);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
@@ -953,13 +965,14 @@ bool Mistral5Model::pack_paired_downs(int card, std::string& err) {
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tp2_) return attach_tp2(sessions);
     std::string err;
+    const bool decode_copies = automatic_copies(req) && !req.reproducible;
     const int ncards = split() ? cards() : 1;
     experts_.resize((size_t) ncards);
     for (int c = 0; c < ncards; ++c) {
         const core::OnDevice on(card_device(c));
         core::ExpertTier* t = tier(c);
         if (!t) return {model::Status::Error, "mistral5: no expert tier on card " + std::to_string(c)};
-        if (!t->attach(err) || !(experts_[(size_t) c] = TierExperts::make(*this, c, *t, tier_rows_[(size_t) c], err)))
+        if (!t->attach(err) || !(experts_[(size_t) c] = TierExperts::make(*this, c, *t, tier_rows_[(size_t) c], decode_copies, err)))
             return {model::Status::Error, "mistral5: " + err};
         if (!pack_paired_downs(c, err)) return {model::Status::Error, "mistral5: " + err};
         // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
@@ -985,7 +998,6 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                               max_off == 1 ? "" : "s");
         }
     }
-    (void) req;
     {
         const core::OnDevice on(card_device(0));
         if (dmap_) {   // the head's rows are on card 0 now

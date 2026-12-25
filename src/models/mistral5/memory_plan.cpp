@@ -47,12 +47,24 @@ bool check_ask(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "mistral5: no card";
         return false;
     }
+    if (mode == program::GpuMode::One && ask.cards.size() != 1) {
+        p.reason = "mistral5: gpu-mode one card takes exactly one card";
+        return false;
+    }
     if (mode == program::GpuMode::Split && ask.cards.size() < 2) {
         p.reason = "mistral5: gpu-mode split takes two or more cards";
         return false;
     }
+    if (mode == program::GpuMode::Split && ask.cards.size() > (size_t) (kMaxSecondCards + 1)) {
+        p.reason = "mistral5: gpu-mode split takes two to six cards";
+        return false;
+    }
     if (mode == program::GpuMode::Peer && ask.cards.size() < 2) {
         p.reason = "mistral5: gpu-mode peer takes two or more cards";
+        return false;
+    }
+    if (mode == program::GpuMode::Peer && ask.cards.size() > (size_t) (kMaxSecondCards + 1)) {
+        p.reason = "mistral5: gpu-mode peer takes two to six cards";
         return false;
     }
     if (mode == program::GpuMode::Tensor && ask.cards.size() != 2) {
@@ -227,8 +239,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.host.available = ask.host_available;
     if (req.sessions > 1) {
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
-    } else if (req.vision) {
-        p.why = "mistral5: --gpu-mode tensor does not support --vision";
+    } else if (req.vision && !g.vision) {
+        p.why = "mistral5: --vision: the pack has no image encoder";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -295,6 +307,12 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
+    if (req.vision && g.vision) {
+        if (const std::string missing = vision_missing(pk, g); !missing.empty()) {
+            p.reason = "mistral5: " + missing + " is missing";
+            return;
+        }
+    }
     const int vr = verify_window_rows(req, drafts);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
@@ -354,8 +372,16 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
     p.host.pinned += ksplit_staging_bytes(pk, mtp);
+    // The image encoder's weights are staged in page-locked RAM (its picture buffers are borrowed from GPU 0's expert
+    // copies while encoding, session_prompt.cpp), so the plan counts the staging and not a second card allocation.
+    if (req.vision && g.vision) {
+        platform::HostMemory vis_hm;
+        const bool have_hm = platform::host_available_memory(vis_hm);
+        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
+                                 : ImageEncoder::staged_bytes_ring(g);
+    }
     platform::HostMemory hm;
-    const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    const uint64_t pin = ask.host_available > 0 ? ask.host_available : (platform::host_available_memory(hm) ? hm.pinnable : 0);
     const bool store_mtp = layers == g.n_moe + 1;
     TpSlotSplit sp, sp_full;
     std::string reason;
@@ -462,7 +488,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     const bool vision = req.vision && g.vision;
     p.host.available = ask.host_available;
     // the token embedding is pinned host memory: counted here alone, never in any card's weights
-    p.host.pinned = tensor_bytes(pack, "token_embd") + (vision ? ImageEncoder::staged_bytes(g) : 0);
+    p.host.pinned = tensor_bytes(pack, "token_embd");
 
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
@@ -561,9 +587,28 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         const MainCardBytes mb = main_card_bytes(pack, g, kv, want, with_mtp, vision);
         const uint64_t prompt_reserve = PromptPath::reserve_bytes(g, want);
         const int window_rows = batch_rows > kRows ? batch_rows : kRows;
-        uint64_t card_expert_bytes = 0;
-        int64_t held_experts = 0;
-        for (int c = 0; c < (int) p.cards.size() && c < (int) cards.size(); ++c) {
+        uint64_t slot = 0;
+        for (const ExpertLayer& e : pack.experts) slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
+        platform::HostMemory host_hm;
+        const bool have_host_hm = platform::host_available_memory(host_hm);
+        const uint64_t host_total = host_hm.capacity(platform::total_physical_memory()).shared_room(true);
+        const uint64_t ram_reserve = platform::ram_reserve();
+        if (vision) {
+            p.host.pinned += have_host_hm ? ImageEncoder::staged_bytes(g, host_hm, ram_reserve)
+                                          : ImageEncoder::staged_bytes_ring(g);
+        }
+        // The token embedding and vision staging are allocated before any tier opens: deduct every planned pin from
+        // the RAM available now, while total capacity keeps its separate calculation.
+        const uint64_t pinned = p.host.pinned;
+        const uint64_t host_avail_raw = have_host_hm ? host_hm.shared_room(true) : ask.host_available;
+        const uint64_t host_phys_raw = have_host_hm ? host_hm.physical().shared_room(true) : 0;
+        const uint64_t host_avail = host_avail_raw > pinned ? host_avail_raw - pinned : 0;
+        const uint64_t host_phys = host_phys_raw > pinned ? host_phys_raw - pinned : 0;
+        const int n_cards = (int) std::min<size_t>(p.cards.size(), cards.size());
+        const int total_expert_layers = (int) pack.experts.size();
+        const int profile_layers = g.mtp_layers > 0 ? g.n_moe + 1 : g.n_moe;
+        uint64_t planned_ram = 0;
+        for (int c = 0; c < n_cards; ++c) {
             model::CardMemory& m = p.cards[(size_t) c];
             const bool card0 = c == 0;
             const int begin = c < (int) plan.block_begin.size() ? plan.block_begin[(size_t) c] : 0;
@@ -581,44 +626,66 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
                                        (card0 ? batch_main_bytes(g, batch_rows, want, with_mtp) : 0);
             const uint64_t runtime = kSplitModuleRoom;
             const uint64_t vision_c = card0 ? mb.vision : 0;
-            uint64_t expert_bytes = card0 && !plan.fixed_experts.empty() ? plan.fixed_experts[0] : 0;
-            uint64_t one_each = 0;
-            int n_layers = 0;
-            const auto count_layer = [&](uint64_t layer_idx) {
-                if (layer_idx < pack.experts.size()) {
-                    const uint64_t blob = pack.experts[(size_t) layer_idx].blob_bytes;
-                    one_each += (blob + 255) / 256 * 256;
-                    ++n_layers;
-                }
-            };
-            for (int b = begin; b < end; ++b) {
-                if (b < (int) plan.layer_experts.size()) expert_bytes += plan.layer_experts[(size_t) b];
-                const int moe = g.blocks[(size_t) b].moe;
-                if (moe >= 0) count_layer((uint64_t) moe);
-            }
-            if (card0 && with_mtp) count_layer((uint64_t) g.n_moe);
-            if (card0 && with_mtp) m.kv_per_token += mtp_cell;
-            const uint64_t moved = workspace + runtime + vision_c + expert_bytes;
+            // The cut's spare-room share for experts is already in its bytes: take it out of the dense part here and
+            // place each card's experts from its own tier below (model_tier.cpp opens the same slice).
+            uint64_t expert_add = card0 && !plan.fixed_experts.empty() ? plan.fixed_experts[0] : 0;
+            for (int b = begin; b < end; ++b)
+                if (b < (int) plan.layer_experts.size()) expert_add += plan.layer_experts[(size_t) b];
+            uint64_t moved = workspace + runtime + vision_c + expert_add;
+            if (card0 && with_mtp) m.kv_per_token += mtp_cell;   // SplitKv's fixed part already holds the MTP cells
             m.weights = m.weights > moved ? m.weights - moved : 0;
             m.workspace = workspace;
             m.runtime = runtime;
             m.vision = vision_c;
-            m.expert_bytes = expert_bytes;
-            card_expert_bytes += expert_bytes;
-            int64_t experts = 0;
-            if (one_each > 0 && n_layers > 0) {
-                const double per_layer = (double) expert_bytes / (double) one_each;
-                experts = (int64_t) (per_layer * (double) n_layers + 0.5);
-                const int64_t full = (int64_t) n_layers * g.n_expert;
-                experts = std::clamp<int64_t>(experts, 0, full);
-            }
-            m.experts = experts;
-            m.experts_full = experts;
-            held_experts += experts;
             m.reserve = kSplitMargin + (card0 ? reserve_bytes : 0);
+
+            const TierLayerSlice slice = split_tier_slice(g, plan.cut.first, c, with_mtp, total_expert_layers);
+            const int n_layers = (int) slice.layers.size();
+            model::TierAsk t;
+            for (int gi : slice.layers)
+                if (gi >= 0 && gi < (int) pack.experts.size()) t.blob.push_back(pack.experts[(size_t) gi].blob_bytes);
+            t.slice_layers = n_layers;
+            t.profile_layers = !slice.layers.empty() && profile_layers >= n_layers ? profile_layers : 0;
+            t.n_expert = g.n_expert;
+            t.top_k = g.n_used;
+            const uint64_t card_fixed = m.weights + m.kv + m.workspace + m.runtime + m.vision;
+            t.free = m.free > card_fixed ? m.free - card_fixed : 0;
+            const uint64_t scratch_c = workspace - prompt_reserve;
+            const uint64_t need_c = m.kv + scratch_c + kSplitModuleRoom;
+            t.copies = need_c;
+            t.homes = need_c + prompt_reserve;
+            t.beside_homes = t.homes > kSplitModuleRoom ? t.homes - kSplitModuleRoom : 0;
+            t.per_off = prompt_reserve ? 2 * slot : 0;
+            t.modules = kSplitModuleRoom;
+            t.vram_floor = card0 ? reserve_bytes : kSplitMargin;
+            t.cap = req.expert_cache > 0 ? req.expert_cache / std::max(n_layers, 1) : -1;
+            if (req.diag_tier_vram >= 0)
+                t.cap = t.cap >= 0 ? std::min<int64_t>(t.cap, req.diag_tier_vram) : req.diag_tier_vram;
+            t.resident_budget = req.resident_budget;
+            t.diag_tier_ram = req.mmap_experts ? 0 : req.diag_tier_ram;
+            t.host_available = host_avail > planned_ram ? host_avail - planned_ram : 0;
+            t.host_physical = host_phys > planned_ram ? host_phys - planned_ram : 0;
+            if (have_host_hm) {
+                t.cgroup_available = host_hm.cgroup_available;
+                t.cgroup_limit = host_hm.cgroup_limit;
+            }
+            t.host_total = host_total;
+            t.host_buffers = p.host.pinned;
+            t.ram_reserve = ram_reserve;
+            const model::TierFit f = model::plan_tier(t);
+            if (n_layers > 0 && f.main == 0 && f.base < t.top_k) {
+                p.why = "mistral5: not enough device memory for the expert tier on GPU " + std::to_string(m.device);
+                return;
+            }
+            m.experts = (int64_t) f.start * n_layers;
+            m.experts_full = m.experts;
+            m.expert_bytes = (uint64_t) f.start * f.one_each;
+            p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - std::min<int64_t>((int64_t) f.start + f.peer, t.n_expert)) *
+                              n_layers;
+            p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
+            const uint64_t ram_extra = (f.file == 0 && f.main == 0 && f.peer == 0) ? 0 : 1;
+            planned_ram += ((uint64_t) f.ram + ram_extra) * f.one_each_ram;
         }
-        p.host.experts = std::max<int64_t>(0, p.experts_total - held_experts);
-        p.host.expert_bytes = p.experts_total_bytes > card_expert_bytes ? p.experts_total_bytes - card_expert_bytes : 0;
         return;
     }
 
@@ -646,7 +713,16 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    if (req.vision && !g.vision) p.why = "mistral5: --vision: the pack has no image encoder";
+    if (req.vision) {
+        if (!g.vision) {
+            p.why = "mistral5: --vision: the pack has no image encoder";
+        } else {
+            platform::HostMemory vis_hm;
+            const bool have_hm = platform::host_available_memory(vis_hm);
+            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
+                                     : ImageEncoder::staged_bytes_ring(g);
+        }
+    }
     c.weights = d.bytes + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
@@ -670,6 +746,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     c.kv_full = sz.pool;
     c.kv_per_token = cell_bytes(g, kv, with_mtp);
     const core::ExpertTier::Reserve r = tier_reserve(sz);
+    const int layers = (int) experts.size();
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
@@ -682,16 +759,20 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     t.modules = r.modules;
     t.caches = r.caches;
     t.vram_floor = c.reserve;
-    const int layers = (int) experts.size();
     t.cap = req.expert_cache > 0 ? req.expert_cache / std::max(layers, 1) : -1;
+    t.resident_budget = req.resident_budget;
+    if (req.mmap_experts) t.diag_tier_ram = 0;
     platform::HostMemory hm;
+    const uint64_t pinned = p.host.pinned;
     if (platform::host_available_memory(hm)) {
-        t.host_available = hm.shared_room(true);
-        t.host_physical = hm.physical().shared_room(true);
+        const uint64_t avail = hm.shared_room(true);
+        const uint64_t phys = hm.physical().shared_room(true);
+        t.host_available = avail > pinned ? avail - pinned : 0;
+        t.host_physical = phys > pinned ? phys - pinned : 0;
         t.cgroup_available = hm.cgroup_available;
         t.cgroup_limit = hm.cgroup_limit;
     } else {
-        t.host_available = ask.host_available;
+        t.host_available = ask.host_available > pinned ? ask.host_available - pinned : 0;
     }
     const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);

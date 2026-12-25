@@ -439,19 +439,11 @@ void Engine::vis_detach() {
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
     std::string e;
-    for (const auto& [i, slot] : p.lent) {
-        const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
-        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            return;
-        }
-        host_res[(size_t) i] = slot;
-    }
-    if (!p.lent.empty() && !p.cache->sync_queued(e)) {
+    if (!p.lent.empty() && !(p.cache->refill_queued(*srcp, p.lent, e) && p.cache->sync_queued(e))) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;
     }
+    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
     p.lent.clear();
     p.lent_chunk = 0;
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
@@ -475,8 +467,10 @@ bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     basalt::vision::Image img;
+    std::vector<uint8_t> alpha;
     std::string err;
-    if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
+    if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha)) return {Status::Error, err};
+    basalt::vision::over_white(img, alpha);
     const basalt::vision::Geometry geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;

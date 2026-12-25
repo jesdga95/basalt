@@ -21,7 +21,7 @@ target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runt
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/session_check.cpp src/model/session_continuation.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(model PUBLIC artifact warnings)
@@ -315,6 +315,14 @@ if(BUILD_TESTING)
   target_include_directories(gemma4_vision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gemma4_vision_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME gemma4_vision_test COMMAND gemma4_vision_test)
+  # the experts off the card with some in the pack's file: the CPU's rows match a tier with every expert in RAM (needs a GPU)
+  add_executable(gemma4_experts_test src/models/gemma4/experts_test.cpp)
+  target_include_directories(gemma4_experts_test PRIVATE ${_gpu_include_directories})
+  target_compile_definitions(gemma4_experts_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(gemma4_experts_test PRIVATE model_gemma4 warnings)
+  basalt_embed_manifest(gemma4_experts_test)
+  basalt_gpu_test(NAME gemma4_experts_test COMMAND gemma4_experts_test)
+  set_tests_properties(gemma4_experts_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the encoder on the real projector: plans, times and the rows for an outside reference (not a ctest: needs the pack)
   add_executable(gemma4_vision_parity src/models/gemma4/vision_parity.cpp src/models/gemma4/vision.cpp)
   target_include_directories(gemma4_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

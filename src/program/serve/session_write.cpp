@@ -470,26 +470,6 @@ bool SessionRuntime::park_untiered(bool handoff) {
     return true;
 }
 
-// A checkpoint of slot `b`, or its committed live end if the source is idle.
-bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) {
-    ckd_finish();
-    if (at == nullptr) {
-        const BSlot& src = bs[(size_t) b];
-        const int64_t pos = (int64_t) src.ids.size();
-        if (!src.cached || src.active || src.partial || src.swapped || !src.imgs.empty() || pos == 0 ||
-            !slot_copy_possible(b, pos)) { e = "the idle prefix is no longer available"; return false; }
-        auto r = session().copy_idle_end(*sessions_[(size_t) b], pos);
-        if (!r.ok()) { e = r.message; return false; }
-        return true;
-    }
-    const int64_t pos = (int64_t) at->ids.size();
-    basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
-    if (r.ok()) r = restore_running_from(at->state_a, pos);
-    if (r.ok()) r = session().set_history(at->ids.data(), pos);
-    if (!r.ok()) { e = r.message; return false; }
-    return true;
-}
-
 // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
 bool SessionRuntime::copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) {
     if (b == 0) return true;
@@ -532,6 +512,20 @@ bool SessionRuntime::running_state_fits(int64_t pos, size_t saved) {
     basalt::core::RunningState rs;
     const auto result = session().running_state(pos, false, rs);
     return parked_state_sized(saved, result.status, result.ok() ? rs.bytes() : 0);
+}
+
+bool SessionRuntime::restore_slot_checkpoint(int b, const ConvCheckpoint& c) {
+    const int prev = active_;
+    struct RestoreActive {
+        SessionRuntime* rt;
+        int prev;
+        ~RestoreActive() { rt->set_active(prev); }
+    } guard{this, prev};
+    set_active(b);
+    basalt::model::Result r = restore_running_from(c.state_a, (int64_t) c.ids.size());
+    if (r.ok()) r = session().set_history(c.ids.data(), (int64_t) c.ids.size());
+    if (!r.ok()) err = r.message;
+    return r.ok();
 }
 
 }  // namespace basalt::program::serve

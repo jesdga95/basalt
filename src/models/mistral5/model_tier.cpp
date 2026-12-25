@@ -112,6 +112,11 @@ core::ExpertTierSpec Mistral5Model::tier_spec(int card) const {
     s.diag_tier_ram = flags_.diag_tier_ram;
     s.diag_tier_vram = flags_.diag_tier_vram;
     s.diag_tier_frozen = flags_.diag_tier_frozen;
+    s.keep_homes = flags_.mmap_experts;
+    if (flags_.mmap_experts) {
+        s.diag_tier_ram = 0;   // keep VRAM homes pinned, back all off-card experts directly from MappedFile (0 pinned RAM)
+        basalt::log::info("basalt mistral5", "mmap-experts: VRAM homes pinned, off-card experts backed by mmap (0 pinned RAM)");
+    }
     s.vram_reserve_mib = split() && card != 0 ? (int) (kSplitMargin >> 20) : reserve_mib_;   // the floor the tier's copies never grow into
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.peer_reserves_mib = flags_.peer_reserves_mib;
@@ -120,7 +125,7 @@ core::ExpertTierSpec Mistral5Model::tier_spec(int card) const {
     if (!split() && flags_.gpus.mode == program::GpuMode::Peer && flags_.gpus.cards.size() == 2 &&
         !flags_.peer_reserve_given && flags_.peer_reserves_mib.empty() &&
         flags_.peer_reserve_mib == model::flag_default::peer_reserve_mib && !flags_.resident_budget &&
-        flags_.diag_tier_ram < 0) {
+        s.diag_tier_ram < 0) {
         uint64_t slot = 0;
         for (const ExpertLayer& el : pack_.experts) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
         const uint64_t unit = slot * (uint64_t) pack_.experts.size();

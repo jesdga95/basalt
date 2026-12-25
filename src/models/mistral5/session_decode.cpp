@@ -11,6 +11,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/residency.hpp"
 #include "models/mistral5/tp_experts.hpp"
 
 #include <algorithm>
@@ -29,6 +30,12 @@ std::vector<core::ExpertTier*> tiers_of(const Mistral5Model& m) {
 }
 }  // namespace
 
+void Session::end_prompt() {
+    if (!m_.tp2() && m_.slots() == 1)
+        for (int c = 0; c < m_.cards(); ++c)
+            if (TierExperts* ex = m_.experts(c)) ex->new_request();
+}
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
@@ -39,6 +46,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     window_cold_ = false;
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
@@ -179,6 +187,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         return {model::Status::Error, "mistral5: the window failed"};
     }
     stale_ = false;
+    cells_valid_ = r.pos + r.n_tokens;
     return {};
 }
 
@@ -236,13 +245,26 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const std::vector<core::ExpertTier*> ts = tiers_of(m_);
-    return core::tier_counts(ts);
+    ExpertCounts n = core::tier_counts(ts);
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::ExpertTier* t = m_.tier(c);
+        const TierExperts* ex = m_.experts(c);
+        if (t && ex && ex->off_card()) n.hits += ex->copy_hits();
+    }
+    return n;
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     const std::vector<core::ExpertTier*> ts = tiers_of(m_);
-    return core::tier_cards(ts);
+    auto cards = core::tier_cards(ts);
+    if (cards.size() == ts.size()) {
+        for (size_t c = 0; c < ts.size(); ++c) {
+            if (!ts[c]) continue;
+            if (TierExperts* ex = m_.experts((int) c)) ex->report_copies(cards[c].slots, cards[c].bytes);
+        }
+    }
+    return cards;
 }
 
 bool Session::can_resize() const {
@@ -252,11 +274,23 @@ bool Session::can_resize() const {
 
 // Between requests: finish any staging loan, settle pending promotions and refresh the tables used by the graphs.
 bool Session::sync_experts(std::string& err) {
-    if (cudaStreamSynchronize(stream_) == cudaSuccess && prompt_end(err) && m_.experts()->prompt_begin(stream_, err) &&
-        cudaStreamSynchronize(stream_) == cudaSuccess)
-        return true;
-    if (err.empty()) err = "the session stream failed";
-    return false;
+    if (m_.tp2()) {
+        if (cudaStreamSynchronize(stream_) == cudaSuccess && prompt_end(err) && m_.experts()->prompt_begin(stream_, err) &&
+            cudaStreamSynchronize(stream_) == cudaSuccess)
+            return true;
+        if (err.empty()) err = "the session stream failed";
+        return false;
+    }
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        const cudaStream_t st = stream_of(c);
+        if (cudaStreamSynchronize(st) != cudaSuccess || !prompt_end(err) ||
+            !m_.experts(c)->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+            if (err.empty()) err = "the session stream failed";
+            return false;
+        }
+    }
+    return true;
 }
 
 model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
@@ -339,12 +373,16 @@ bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
     return any;
 }
 
-// The share of the routed experts no card holds (tensor mode; the start's window policy). One card and peer report none.
+// The share of the routed experts no card holds (tensor and split modes; the start's window policy). One card and peer report none.
 double Session::off_card_expert_share() const {
-    const TpExpertStore* t = m_.tp2() ? m_.tp_experts() : nullptr;
     const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
-    if (!t || total <= 0) return 0.0;
-    return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
+    if (total <= 0) return 0.0;
+    if (m_.tp2()) {
+        const TpExpertStore* t = m_.tp_experts();
+        return t ? off_card_share(total, t->gpu_slots()) : 0.0;
+    }
+    if (!m_.split()) return 0.0;
+    return off_card_share(total, tiers_of(m_));
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the

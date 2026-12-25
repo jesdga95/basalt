@@ -82,6 +82,11 @@ promotions from peers) and evictions back to RAM, not refills of the peer cache.
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
 
+When a decoding slot makes room for its KV by moving idle conversations out of VRAM, its timing report
+also gives the count and total wall time of completed parks. The time includes any overlapping work and
+is already part of the requesting slot's elapsed decode time. Parks during prompt admission and refused
+moves are excluded.
+
 Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
 engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
 The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
@@ -97,6 +102,15 @@ candidates it examined and the eligible history length. An exact match uses the 
 match can keep different token cuts of the same rendered text. Markers without bytes must match by ID.
 A changed reply, an image boundary or insufficient context can rule out a continuation. The prompt read
 line gives actual reuse, which can still include a shorter shared prefix. The check logs counts only.
+
+For a final turn without tool calls, keep sending the same `tools` list and set `tool_choice` to
+`"none"`. Basalt keeps the tool declarations in the prompt and adds a short instruction at the end
+of the history. The reply parser treats tool markup as text. Omitting the list instead can change
+the start of the prompt and leave very little to reuse.
+
+For chat completions, send the same `messages` and `tools` to `POST /apply-template` twice, once with
+`"tool_choice": "auto"` and once with `"tool_choice": "none"`. Compare the returned `prompt` strings
+to find the first difference. The engine's prompt read line reports how many tokens it reused.
 
 ## Dumps and speculation tests
 

@@ -500,10 +500,10 @@ bool Mistral5Model::shared_init(std::string& err) {
         int prio_least = 0, prio_greatest = 0;
         cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
         // On one card let the mixer's short kernels run between waves of the routed products.
-        // A peer tier (and a split) keeps the side stream at high priority for its handoffs.
-        const bool peer = split() || (experts(0) && experts(0)->peer());
-        if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
-            cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
+        // A split keeps the side stream at high priority for its handoffs; otherwise the mixer stays high.
+        const bool side_high = split();
+        if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, side_high ? 0 : prio_greatest) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, side_high ? prio_greatest : 0) != cudaSuccess) {
             err = "cannot create a stream";
             return false;
         }

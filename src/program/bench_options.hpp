@@ -26,6 +26,7 @@ struct Options {
     bool community = false, hardware = false;
     std::string submitter;
     int community_power_w = 0;          // the system limit for an integrated GPU, in whole watts
+    std::string notes;                   // --notes: optional note written into the community row
     std::string community_dir;           // --community-dir: the community folder the run file is written under
     int kld_chunks = 20, kld_t = 3;
     std::string quality_ref;

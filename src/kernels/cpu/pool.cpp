@@ -27,6 +27,11 @@
 namespace basalt::kernels::cpu {
 
 namespace {
+/// The logical CPUs the auto count of a hybrid CPU leaves free beside the host thread: an eighth, at least two. On 8 P-cores
+/// and 16 E-cores without SMT whole replies were 4 to 6% slower with none or one free, where the workers moved between cores
+/// far more often, and fastest with three. With 10 to 20 of those CPUs, two free were within 1% of the best count.
+int spare_cpus(int cpus) { return std::max(2, cpus / 8); }
+
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -36,13 +41,16 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
     return detect_cpu_topology(skip_first, affinity).worker_cores;
 }
 
-int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity) {
+int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity, int cpus) {
     int n = worker_cores;
     if (hybrid && affinity != PoolAffinity::All) {
-        // The P-cores but the host's.  The auto affinity adds every E-core: they run the expert kernels slower, but a
-        // layer's CPU share is split into many small tasks, so each one still shortens it.
+        // The P-cores but the host's.  The auto affinity adds the E-cores up to the spare CPUs, and at least half of them:
+        // they run the expert kernels slower, but a layer's CPU share is split into many small tasks, so each still shortens it.
         n = std::max(1, p_cores - 1);
-        if (affinity == PoolAffinity::Auto) n = std::min(n + e_cores, worker_cores);   // never past the free cores
+        if (affinity == PoolAffinity::Auto) {
+            const int half = n + e_cores / 2, room = cpus > 0 ? cpus - 1 - spare_cpus(cpus) : worker_cores;
+            n = std::min({n + e_cores, worker_cores, std::max(half, room)});   // never past the free cores
+        }
     }
     // A CPU quota throttles the whole group once spent: the workers and the host thread together must fit it.
     if (cpu_quota > 0) {
@@ -52,9 +60,9 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
     return std::max(1, n);
 }
 
-int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota) {
-    const int low = auto_pool_workers(worker_cores, p_cores, e_cores / 2, hybrid, cpu_quota, PoolAffinity::Auto);
-    return low < auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, PoolAffinity::Auto) ? low : 0;
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, int cpus) {
+    const int low = auto_pool_workers(worker_cores, p_cores, e_cores / 2, hybrid, cpu_quota, PoolAffinity::Auto, 0);
+    return low < auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, PoolAffinity::Auto, cpus) ? low : 0;
 }
 
 PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
@@ -65,9 +73,9 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
                                                                                : PoolAffinity::All;
     const int cores = (int) topo.worker_cores.size();
     const double quota = cgroup_cpu_quota();
-    const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick);
+    const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick, topo.cpus);
     if (affinity_given) return {n};
-    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota)};
+    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, topo.cpus)};
 }
 
 namespace {

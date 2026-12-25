@@ -92,10 +92,17 @@ public:
     /// waited for (finish, close).
     /// Sets the target peer expert share used to size armed grouped-kernel grid width (0 keeps legacy `2 * T + 1`).
     void set_group_share(double share) { group_share_ = share; }
+    /// open_plain: when peer access from this card to `dst_device` is available, scatter expert outputs directly into
+    /// `dst_rows` on `dst_device` instead of mapped host rows, and (when `dst_join` is non-null) write the nonzero
+    /// `signal_val` passed to `raise()` into `dst_join` once all rows for the share have landed.  Returns true if
+    /// direct P2P output was enabled; leaves the mapped host fallback active otherwise.
+    bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr);
+    bool p2p_output() const { return p2p_rows_ != nullptr; }
+    bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
-    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
+    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
@@ -286,6 +293,9 @@ private:
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
+    float* p2p_rows_ = nullptr;                       ///< optional direct P2P destination rows on the primary card
+    uint32_t* p2p_join_ = nullptr;                    ///< optional direct P2P completion word on the primary card
+    int p2p_device_ = -1;
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them

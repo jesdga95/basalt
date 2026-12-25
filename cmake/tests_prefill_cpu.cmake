@@ -221,7 +221,8 @@ if(BUILD_TESTING)
     tests/models/qwen4exp/kernels/dec_moe_parity.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_support.cpp
     tests/models/qwen4exp/kernels/dec_moe_parity_two_card.cpp
-    tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp)
+    tests/models/qwen4exp/kernels/dec_moe_parity_window.cpp
+    tests/models/qwen4exp/kernels/dec_moe_parity_exl3.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
@@ -229,6 +230,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_exl3 COMMAND dec_moe_parity --a3b-exl3)   # the peer's EXL3/STQ product vs the grouped kernels and a CPU reference
   # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
   add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
   target_include_directories(dec_moe_peer_tile_parity PRIVATE ${_gpu_include_directories})
@@ -297,6 +299,11 @@ if(BUILD_TESTING)
   target_link_libraries(ple_bf16_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
+  add_executable(ple_f8_parity tests/kernels/ple_f8_parity.cpp)
+  target_include_directories(ple_f8_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_f8_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  basalt_embed_manifest(ple_f8_parity)
+  basalt_cpu_test(NAME ple_f8_parity COMMAND ple_f8_parity)
   # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
   # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
   # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with

@@ -1,6 +1,7 @@
 // src/models/mistral5/session_tp2_forward.cpp - a tensor-pair session's decode window forward: graph capture/replay,
 // launch gating, and the lazy exact-logit re-gather after a split head.
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/tp2_graph_mode.hpp"
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -18,7 +19,7 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                          bool exact_logits, bool div) {
+                          bool exact_logits, bool div, const float* embeds) {
     TpExpertStore* ex = m_.tp_experts();
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
@@ -55,14 +56,10 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                               ((uint32_t) (keys >= 65536) << 19) |
                               ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
-    enum class Mode { Replay, Direct, Capture };
-    Mode mode = Mode::Capture;
-    if (graphs_.count(key) && r1_.graphs.count(key)) {
-        mode = Mode::Replay;
-        graph_lru_[key] = ++graph_use_;
-    } else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) {
-        mode = Mode::Direct;
-    }
+    using Mode = Tp2GraphMode;
+    const bool have_graphs = graphs_.count(key) && r1_.graphs.count(key);
+    Mode mode = tp2_select_graph_mode(embeds, have_graphs, direct_, nocapture_, key, skip_first);
+    if (!embeds && have_graphs) graph_lru_[key] = ++graph_use_;
 
     // Keep VRAM bounded: prune graphs from older keys buckets, cap per-bucket cache via LRU, and retry once on OOM.
     constexpr size_t kMaxTpGraphs = 16;
@@ -162,7 +159,10 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 auto& gmap = rank == 0 ? graphs_ : r1_.graphs;
                 if (!gmap.at(key).launch(st, er)) { m_.tp_abort_all(); return false; }
             } else {
-                embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                if (embeds) {
+                    cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st);
+                    replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
+                } else embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                 body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }

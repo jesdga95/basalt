@@ -910,6 +910,61 @@ void test_dry_run_split() {
     }
 }
 
+// The MTP split dry run keeps the MTP cells once in card 0's KV and not in its weights.
+void test_dry_run_split_mtp_accounting() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, true);
+    g.mtp_layers = 1;
+    g.mtp_depth = 1;
+    Pack pack = make_pack(g, kBlockBytes);
+    complete_dry_run_pack(pack, g, kBlockBytes);
+    pack.experts.resize((size_t) g.n_moe + 1);
+    for (ExpertLayer& e : pack.experts) e.blob_bytes = 8 * kMiB;
+    add_tensor(pack, "output", 16 * kMiB);
+    for (const char* n : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"})
+        add_tensor(pack, std::string("mtp.") + n, 0);
+    add_tensor(pack, "mtp.enorm", 1 * kMiB);
+    add_tensor(pack, "mtp.eh_proj", 2 * kMiB);
+    for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"})
+        add_tensor(pack, std::string("mtp.") + n, 0);
+    for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
+        add_tensor(pack, std::string("mtp.") + n, 0);
+    draft_vocab_file() = "none";
+    model::MemoryAsk ask;
+    ask.req.gpus.mode = program::GpuMode::Split;
+    ask.req.gpus.given.assign(2, 0.5);
+    ask.req.spec = 2;
+    ask.req.vram_reserve_given = true;
+    ask.req.vram_reserve_mib = 256;
+    ask.context = 2048;
+    ask.kv = "fp8";
+    for (int i = 0; i < 2; ++i) {
+        model::CardRoom r;
+        r.device = i;
+        r.visible = i;
+        r.free = 8 * kGiB;
+        r.total = 16 * kGiB;
+        ask.cards.push_back(r);
+    }
+    model::MemoryPlan p;
+    plan_memory_from_pack(ask, pack, p);
+    draft_vocab_file().clear();
+    check(p.reason.empty() && p.why.empty() && p.cards.size() == 2, "the MTP split dry run plans two cards");
+    if (!(p.reason.empty() && p.why.empty() && p.cards.size() == 2)) return;
+    const uint64_t mtp_cell = cell_bytes_for_card(g, KvFmt::Fp8, true, 0, 0);
+    const MainCardBytes mb = main_card_bytes(pack, g, KvFmt::Fp8, ask.context, true, false);
+    const int state_slots = 1;
+    const uint64_t expect_kv = (uint64_t) state_slots * (session_fixed_bytes(g, true, true, kRows) + kSlotWindowGraphBytes) +
+                               1ull * (4ull * kMiB) + mtp_cell * (uint64_t) ask.context +
+                               block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[0], ask.context, state_slots, kRows);
+    const uint64_t expect_w = block_weight_bytes(pack, g.blocks[0]) + mb.head + mb.mtp_weights + mb.drafter;
+    check(p.cards[0].kv == expect_kv && p.cards[0].kv_per_token == mtp_cell && p.cards[0].weights == expect_w &&
+              p.cards[0].used() == expect_w + expect_kv + p.cards[0].workspace + p.cards[0].runtime +
+                                          p.cards[0].vision + p.cards[0].expert_bytes,
+          "the MTP split dry run reports the KV/weight split and used bytes without double-counting the MTP cells");
+}
+
 // The dry run's validation at its own entry, the one-card and peer plans, and its refusals.
 void test_dry_run_one_peer_and_refusals() {
     Geometry g = base_geometry();
@@ -1034,6 +1089,15 @@ void test_dry_run_one_peer_and_refusals() {
           "the dry run refuses a split with fewer than two cards");
     check(short_peer.reason.find("two or more cards") != std::string::npos && short_peer.cards.empty(),
           "the dry run refuses a peer with fewer than two cards");
+    const model::MemoryPlan one_two = plan_of(ask_for(program::GpuMode::One, 2), nullptr, false);
+    const model::MemoryPlan seven_peer = plan_of(ask_for(program::GpuMode::Peer, 7), nullptr, false);
+    const model::MemoryPlan seven_split = plan_of(ask_for(program::GpuMode::Split, 7), nullptr, false);
+    check(one_two.reason.find("exactly one card") != std::string::npos && one_two.cards.empty(),
+          "the dry run refuses one-card mode with two cards");
+    check(seven_peer.reason.find("two to six cards") != std::string::npos && seven_peer.cards.empty(),
+          "the dry run refuses seven cards in peer mode");
+    check(seven_split.reason.find("two to six cards") != std::string::npos && seven_split.cards.empty(),
+          "the dry run refuses seven cards in split mode");
     check(bad_same.reason.find("--diag-gpu-same") != std::string::npos && bad_same.cards.empty(),
           "the dry run refuses --diag-gpu-same outside split");
 }
@@ -1108,6 +1172,68 @@ void test_mxfp4_sector_layers() {
           "another expert count keeps the pack layout");
 }
 
+// The tensor dry run validates --vision and prices the staged encoder in pinned host RAM (its device buffers are borrowed).
+void test_dry_run_tensor_vision() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, true);
+    Pack pack = make_pack(g, kBlockBytes);
+    complete_dry_run_pack(pack, g, kBlockBytes);
+    pack.experts.resize((size_t) g.n_moe);
+    for (ExpertLayer& e : pack.experts) e.blob_bytes = 8 * kMiB;
+    add_tensor(pack, "output", 16 * kMiB);
+    add_tensor(pack, "token_embd", 32 * kMiB);
+    model::MemoryAsk ask;
+    ask.host_available = 1ull << 40;
+    ask.req.gpus.mode = program::GpuMode::Tensor;
+    ask.context = 2048;
+    ask.kv = "fp8";
+    for (int i = 0; i < 2; ++i) ask.cards.push_back({i, i, 8 * kGiB, 16 * kGiB, 0});
+    const auto plan_of = [&](const model::MemoryAsk& a, const Pack& p) {
+        model::MemoryPlan out;
+        plan_memory_from_pack(a, p, out);
+        return out;
+    };
+    model::MemoryAsk vis_ask = ask;
+    vis_ask.req.vision = true;
+    const model::MemoryPlan no_enc = plan_of(vis_ask, pack);
+    check(no_enc.why.find("--vision") != std::string::npos,
+          "the tensor dry run refuses --vision when the pack has no image encoder");
+
+    Geometry gv = g;
+    gv.vision = true;
+    gv.v_layers = 2;
+    gv.v_width = 768;
+    gv.v_ff = 2048;
+    gv.v_heads = 12;
+    gv.v_patch = 14;
+    gv.v_image = 1540;
+    gv.v_merge = 2;
+    Pack vpack = make_pack(gv, kBlockBytes);
+    complete_dry_run_pack(vpack, gv, kBlockBytes);
+    vpack.experts.resize((size_t) gv.n_moe);
+    for (ExpertLayer& e : vpack.experts) e.blob_bytes = 8 * kMiB;
+    add_tensor(vpack, "output", 16 * kMiB);
+    add_tensor(vpack, "token_embd", 32 * kMiB);
+    for (const char* n : {"v.patch_embd", "v.ln_pre", "v.pre_proj_norm", "v.merger", "v.adapter_in", "v.adapter_out"})
+        add_tensor(vpack, n, 1);
+    for (int l = 0; l < gv.v_layers; ++l)
+        for (const char* n : {"attn_qkv", "attn_out", "ffn_gate_up", "ffn_down", "attn_norm", "ffn_norm"})
+            add_tensor(vpack, "v.blk." + std::to_string(l) + "." + n, 1);
+    const model::MemoryPlan base = plan_of(ask, vpack);
+    check(base.reason.empty() && base.why.empty() && base.cards.size() == 2,
+          "the tensor dry run plans two cards without vision");
+    const model::MemoryPlan vis = plan_of(vis_ask, vpack);
+    check(vis.reason.empty() && vis.why.empty() && vis.cards.size() == 2 &&
+              vis.host.pinned == base.host.pinned + ImageEncoder::staged_bytes(gv),
+          "the tensor dry run counts the staged vision weights once in pinned host memory");
+    Pack missing = vpack;
+    missing.tensors.erase("v.patch_embd");
+    const model::MemoryPlan bad = plan_of(vis_ask, missing);
+    check(bad.reason.find("mistral5: v.patch_embd is missing") != std::string::npos && bad.cards.empty() && bad.why.empty(),
+          "the tensor dry run refuses --vision when a vision tensor is missing");
+}
+
 }  // namespace
 
 int main() {
@@ -1124,6 +1250,8 @@ int main() {
     test_split_part_and_main_card_bytes();
     test_split_batch_scratch();
     test_dry_run_split();
+    test_dry_run_split_mtp_accounting();
+    test_dry_run_tensor_vision();
     test_dry_run_one_peer_and_refusals();
     test_multi_slot_split_sizing();
     test_mxfp4_sector_layers();
