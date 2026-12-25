@@ -43,8 +43,10 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
+    // Count parking decisions independently of the runtime's memory accounting.
+    template<class Held> static Held held_type(bool (Runtime::*)(Held, int64_t));
     int park_calls = 0;
-    bool park_current(size_t, int64_t) override { ++park_calls; return true; }
+    bool park_current(decltype(held_type(&Runtime::park_current)), int64_t) override { ++park_calls; return true; }
     int64_t slot_ctx = 4096;
     std::function<bool(int, const ConvCheckpoint*, std::string&)> on_copy;
     bool copy_from_slot(int s, const ConvCheckpoint* ck, std::string& e) override { return on_copy ? on_copy(s, ck, e) : false; }

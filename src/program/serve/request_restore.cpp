@@ -443,9 +443,7 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
-    const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->adapter == runtime_.adapter_cached &&
-        basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
-    const bool keep_document = runtime_.o.keep_parked_document && untiered && !incoming && !from_live &&
+    const bool keep_on_miss = runtime_.o.keep_parked_document && untiered && !incoming && !from_live &&
         !resumed_partial && !resumed_from0 &&
         slot_source < 0 && !resume && !parked.tokens && runtime_.live_ok && runtime_.adapter_cached == want_adapter &&
         runtime_.o.batch == 1 && runtime_.o.prompt_cache >= 6 && runtime_.check_pool >= 4 &&
@@ -456,7 +454,10 @@ Flow Request::restore() {
         ram_at_start == basalt::platform::RamLevel::Ok && !runtime_.halted() &&
         runtime_.conversations->slot_size() == 1 && runtime_.capture_admit(0, runtime_.untiered_park_floor()) &&
         keep_parked_document(*runtime_.conversations, ids32, runtime_.live, runtime_.checks, runtime_.o.turn_token, want_adapter);
-    if (!keep_document && !skip_untiered && (!from_live || incoming || slot_source >= 0) &&
+    const bool skip_untiered = !incoming ? keep_on_miss :
+        untiered && runtime_.live_ok && incoming->adapter == runtime_.adapter_cached &&
+        basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
+    if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;

@@ -685,7 +685,7 @@ public:
     bool defer_untiered_park(uint8_t limit, Keep keep) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
         auto& image = entries_.front();
-        if (image.park_deferrals >= limit || !keep(std::as_const(image))) return false;
+        if (!image.from_slot || image.park_deferrals >= limit || !keep(std::as_const(image))) return false;
         ++image.park_deferrals;
         return true;
     }
