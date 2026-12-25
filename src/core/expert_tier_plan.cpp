@@ -928,10 +928,10 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     return true;
 }
-
 void ExpertTier::grow_start() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
-    const int64_t n = ext_n_;
+    const int64_t n = fit_ext_slots(ext_n_);
+    if (n < 1) return;
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;
