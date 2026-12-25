@@ -210,10 +210,20 @@ class Hy4FlashBf16Test(unittest.TestCase):
         pack = ModelFile(str(out))
         for section in ("experts", "experts.layout", "dense", "gguf", "engram"):
             self.assertEqual(pack.read(section), reference.read(section), section)
-        self.assertTrue(verify_pack.verify(str(out), str(backbone), 2, hf_dir=self.hf))
+        self.assertEqual(verify_pack._main([str(out), "--gguf", str(backbone), "--workers", "2", "--hf-dir", str(self.hf)]), 0)
+        # The Engram table alone may come from the checkpoint, and a split GGUF's first shard may hold only the metadata.
+        tableless, first, second = GGUFWriter(), GGUFWriter(), GGUFWriter()
+        tableless.metadata, tableless.tensors = g.metadata, [t for t in g.tensors if t.name != H.ENGRAM_TENSOR]
+        tableless = tableless.write(self.t / "Hy4.1-flash-tableless.gguf")
+        first.metadata, second.tensors = dict(g.metadata), g.tensors
+        for i, shard in enumerate((first, second)):
+            for key, value in (("no", i), ("count", 2), ("tensors.count", len(g.tensors))):
+                shard.add("split." + key, value, "u32")
+        first = first.write(self.t / "Hy4.1-flash-BF16-00001-of-00002.gguf")
+        second.write(self.t / "Hy4.1-flash-BF16-00002-of-00002.gguf")
         # Hy4.1 chooses K-quant experts without a quantization flag, for both checkpoint and full GGUF inputs. The Q5_K
         # layers default only for the real layer set, so this two-layer model stays Q6_K.
-        for src in (backbone, full):
+        for src in (backbone, full, tableless, first):
             dest = self.t / (src.stem + ".basalt")
             argv = ["convert.py", "--gguf", str(src), "--hf-dir", str(self.hf), "--mmproj", str(self.mmproj),
                     "--out", str(dest), "--workers", "2", "--dfly", str(self.dfly)]

@@ -525,6 +525,8 @@ def _main(argv=None) -> int:
     ap.add_argument("pack", help="the .basalt file")
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--hf-dir", metavar="DIR",
+                    help="the BF16 checkpoint a Hy4 pack took its routed experts or Engram table from, when the GGUF has none")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time in bounded slices)")
@@ -534,7 +536,7 @@ def _main(argv=None) -> int:
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.hf_dir)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

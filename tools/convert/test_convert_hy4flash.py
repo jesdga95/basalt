@@ -122,7 +122,9 @@ class Hy4FlashTest(unittest.TestCase):
     def test_hy41_pack_name(self):
         from gguf_reader import GGUFFile
         arch = Hy4Flash()
-        self.assertFalse(arch.is_hy41_bf16(GGUFFile(self.gguf), "Hy4.1-flash Q4_K_M"))
+        quantized = GGUFFile(self.gguf)
+        self.assertTrue(arch.is_hy41(quantized, "Hy4.1-flash Q4_K_M"))
+        self.assertFalse(arch.is_hy41(quantized, None) or arch.is_bf16([quantized]))
         self.assertEqual(arch.default_name("Hy4.1-flash-Q4_K_M-00001-of-00004.gguf", {}), "Hy4.1-flash Q4_K_M")
         self.assertEqual(arch.default_name("model.gguf", {"general.name": "Hy4.1 Flash"}), "Hy4.1-flash")
         self.assertEqual(arch.default_name("Hy4-flash-Q4_K_M.gguf", {}), "Hy4-flash Q4_K_M")

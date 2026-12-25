@@ -77,7 +77,7 @@ to differ. It preserves the original target config. The standalone FP8 drafter h
 ## Smaller intermediate GGUF
 
 To save intermediate disk space during either conversion, the BF16 GGUF can omit **all** routed expert
-matrices. Keep the routers and shared experts. Pass the original BF16 checkpoint as `--hf-dir` for both
+matrices, the Engram table or both. Keep the routers and shared experts. Pass the original BF16 checkpoint as `--hf-dir` for both
 conversion and `--verify`. Basalt reads each expert's gate and up halves from the fused `gate_up_proj` and
 the matching `down_proj` from the checkpoint, then applies the same rounding as for a complete GGUF.
 The source files must come from the same checkpoint revision. A partially populated expert set fails conversion.

@@ -81,14 +81,15 @@ class Hy4Flash(Arch):
         return "Hy4-flash"
 
     @classmethod
-    def is_hy41_bf16(cls, first, name):
-        """Keep already quantized GGUFs on the pass-through path."""
-        if first.metadata.get("general.architecture") != cls.gguf_architecture:
-            return False
-        family = cls.family_name(first.path, first.metadata)
-        if family != "Hy4.1-flash" and cls.family_name(name or "", {}) != "Hy4.1-flash":
-            return False
-        return {"BF16"} <= set(first.by_type()) <= {"BF16", "F32"}
+    def is_hy41(cls, first, name):
+        """Whether the GGUF (or its first shard) is a Hy4.1-flash, by its own name, its file's or the pack's."""
+        return first.metadata.get("general.architecture") == cls.gguf_architecture and \
+            "Hy4.1-flash" in (cls.family_name(first.path, first.metadata), cls.family_name(name or "", {}))
+
+    @staticmethod
+    def is_bf16(files):
+        """Whether the GGUF's shards hold BF16 and F32 tensors only. A quantized GGUF stays on the pass-through path."""
+        return {"BF16"} <= {t for f in files for t in f.by_type()} <= {"BF16", "F32"}
 
     def default_name(self, first_gguf, kv, sections_from=False):
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", Path(first_gguf).stem)

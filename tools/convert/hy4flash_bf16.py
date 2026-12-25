@@ -251,10 +251,13 @@ class Plan:
         exps = sorted(int(m.group(1)) for n in T if (m := re.fullmatch(r"blk\.(\d+)\.ffn_gate_inp\.weight", n)))
         if not exps:
             raise S.ConvertError("the model has no expert routers")
+        own_experts = any(S.is_expert(n) for n in T)
+        missing = [part for part, there in (("routed experts", own_experts), ("Engram table", ENGRAM_TENSOR in T)) if not there]
         ck = None
-        if not any(S.is_expert(n) for n in T):
+        if missing:
             if not hf_dir:
-                raise S.ConvertError("the GGUF has no routed experts, supply their BF16 checkpoint with --hf-dir")
+                raise S.ConvertError(f"the GGUF has no {' and no '.join(missing)}, supply the BF16 checkpoint with --hf-dir")
+            print(f"{' and '.join(missing)} from {hf_dir} (the GGUF has none)", flush=True)
             ck = C.Checkpoint(hf_dir)
             if ck.config.get("model_type") != "hy_v4_flash" or exps != list(range(1, ck.text["num_hidden_layers"])):
                 raise S.ConvertError("the GGUF routers do not match the Hy4-flash checkpoint")
@@ -263,11 +266,9 @@ class Plan:
         if ENGRAM_TENSOR in T:
             self.engram = T[ENGRAM_TENSOR]
             self.engram_ranges = [model.abs_range(ENGRAM_TENSOR)]
-        elif ck:
+        else:
             self.engram, self.engram_ranges = checkpoint_engram(ck, model.files[0].metadata)
             self.checkpoint_paths.update(p for p, _, _ in self.engram_ranges)
-        else:
-            raise S.ConvertError(f"the model has no {ENGRAM_TENSOR} (the Engram table)")
         self.layers = exps
         self.n_expert = int(T[f"blk.{exps[0]}.ffn_gate_inp.weight"].shape[1])
         if ck and self.n_expert != ck.text["n_routed_experts"]:
@@ -276,7 +277,7 @@ class Plan:
         for l in exps:
             if int(T[f"blk.{l}.ffn_gate_inp.weight"].shape[1]) != self.n_expert:
                 raise S.ConvertError(f"layer {l}: inconsistent router width")
-            if ck:
+            if not own_experts:
                 self.mats[l] = checkpoint_experts(ck, l)
                 self.checkpoint_paths.update(m[0] for m in self.mats[l])
                 self.dims = [(m[2], m[3]) for m in self.mats[l]]
@@ -613,7 +614,7 @@ def verify(pack: str, first_gguf, workers: int = 16, hf_dir=None) -> bool:
         ggufs = [Path(p) for p in first_gguf]
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
     model = S.SourceModel(paths, frozenset())
-    # Earlier native packs only supported NVFP4 and did not record an expert variant.
+    # A pack that records no expert variant has NVFP4 experts.
     plan = Plan(model, q["dense_variant"] == "Q6_K", hf_dir, q.get("expert_variant", "NVFP4"),
                 q.get("expert_q5k_layers", ()))
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(model.where)} tensors")

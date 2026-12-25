@@ -11,7 +11,7 @@ type 14 (Q6_K) or 13 (Q5_K) for both gate/up and down. The dense projections sta
 tables use E4M3. The optional `dfly` section holds the original BF16 DFly2.1 shard.
 
 `meta.quantized_from.expert_variant` selects the rounding used by verification, independently of
-`dense_variant`. Earlier BF16 conversions without this field use NVFP4. The `--nvfp4` option
+`dense_variant`. A pack without this field has NVFP4 experts. The `--nvfp4` option
 retains that expert format for Hy4.1. `--experts-q5k LAYERS` names other Q5_K layers and `--experts-q5k none`
 stores all of them as Q6_K. Both formats use ggml's reference rounding. `expert_variant` is `Q5_K` when that covers every
 layer. Otherwise it stays `Q6_K` and `expert_q5k_layers` lists them. Already quantized GGUFs follow the existing import path.

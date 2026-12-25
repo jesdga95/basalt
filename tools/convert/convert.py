@@ -252,7 +252,10 @@ def source_paths(given) -> list[Path]:
     for p in paths:
         if not p.is_file():
             die(f"missing input: {p}")
-    return S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    try:
+        return S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    except S.ConvertError as e:
+        die(str(e))
 
 
 def same_tokens(a, b) -> bool:
@@ -269,10 +272,7 @@ def convert(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     base = None
     dry = getattr(a, "dry_run", False)
-    try:
-        paths = source_paths(a.gguf)
-    except S.ConvertError as e:
-        die(str(e))
+    paths = source_paths(a.gguf)
     arch = A.for_architecture(source_architecture(paths[0]))
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
@@ -949,7 +949,7 @@ def main():
     from arch.hy4flash import Hy4Flash
     first = GGUFFile(Path(a.gguf[0]))
     src_arch = first.metadata.get("general.architecture")
-    if a.nvfp4 or Hy4Flash.is_hy41_bf16(first, a.name):
+    if a.nvfp4 or (Hy4Flash.is_hy41(first, a.name) and Hy4Flash.is_bf16(map(GGUFFile, source_paths(a.gguf)))):
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
             ap.error("Hy4 BF16 conversion cannot reuse sections or attach MTP or DSpark")
         if src_arch != Hy4Flash.gguf_architecture or not a.hf_dir:
