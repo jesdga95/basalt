@@ -42,7 +42,7 @@ bool Verifier::WindowRecorder::run() {
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) &&
                    ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
-                   !cvec().covers(g.n_layers - 1);
+                   !steered(g.n_layers - 1);
     // one pre / post per visit: the layers themselves without an adapter
     si = 0;
     if (!pre(plan[0].layer)) return false;
