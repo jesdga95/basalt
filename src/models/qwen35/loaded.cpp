@@ -1,7 +1,10 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
+#include "models/qwen35/tier_room.hpp"
+#include <cstdio>
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/expert_bell.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
@@ -139,6 +142,7 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
 
 Loaded::~Loaded() {
     model_.reset();
+    tier_.reset();   // the tier reads the pack's expert sections through its descriptor and writes into the rows
     for (auto& [dev, b] : blocks_) {
         const core::OnDevice on(dev);
         cudaFree(b.base);
@@ -149,6 +153,8 @@ Loaded::~Loaded() {
         cudaFree(embd_dev_);
     }
     if (experts_dev_) cudaFree(experts_dev_);
+    if (tier_rows_) cudaFreeHost(tier_rows_);
+    if (tier_fd_ >= 0) platform::close_fd(tier_fd_);
 }
 
 std::string Loaded::gpu_report(int card) const {
@@ -169,6 +175,9 @@ model::Result Loaded::plan(const model::LoadRequest& req, core::LoadPlan& reads,
 }
 
 model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    // the expert tier attaches once the experts have landed (ExpertTier::attach): the tier's pages are pinned and its
+    // copies seeded from the loaded weights, so it must run after the load's reads, not before them
+    if (std::string err; tiered_ && !dense::attach_tier(*model_, err)) return {model::Status::Error, err};
     if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
     if (stage_.device >= 0) {
         std::string err;
@@ -232,7 +241,22 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     plan_file_ = plan_.file(path);
-    if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
+    if (moe_) {
+        // beside the experts: the dense weights, the sessions' cells (the KV pool's one conversation), the experts' scratch,
+        // a full chunk's prompt workspaces, the decode windows' copies, the reserve and the spare the KV pool leaves
+        // (what dense::size_kv_pool keeps free)
+        uint64_t dense_b = 0;
+        for (const auto& [name, t] : tensors_)
+            if (name != "token_embd.weight" && name.rfind("mtp.", 0) != 0) dense_b += tensor_payload_bytes(t);
+        const uint64_t sess_b = dense::session_bytes(g, o.max_context, want_mtp, o.kv_format(), o.kv_resident, 0, 0);
+        const uint64_t beside = dense_b + dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+                                (o.kv_pool ? sess_b : (uint64_t) o.sessions * sess_b) +
+                                dense::start_scratch_bytes(g, o, dense::BlockDrafter{}) +
+                                decode_copies_bytes(gg, g, o, want_mtp) + ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) +
+                                dense::pool_spare_bytes(o);
+        // (--diag-tier-vram sizes a tier's homes, so it puts a pack whose experts fit in a tier too)
+        if (!plan_experts(path, g, want_mtp, beside, req.diag_tier_vram >= 0, err)) return false;
+    }
     dense::BlockDrafter bd_meta;
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
     if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
@@ -403,8 +427,18 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         err = basalt::core::refuse_settings(why);
         return false;
     }
+    // (the KV pool leaves its spare beside what the start placed: dense::size_kv_pool, so the tier leaves it as well)
+    if (tiered_ && !open_tier(req, g, mtp, tier_need(gg, g, o, req, mtp, split_at_) + (req.gpus.cards.size() < 2 ? 0
+                                                                                                      : split_at_ > 0 ? dense::stage_main_bytes(g, w.dflash)
+                                                                                                                  : dense::prompt_split_main_bytes(g, w.dflash, o.max_context)),
+                              free_b, reads, o, err))
+        return false;
     model_ = dense::make_model(g, w, o, err);
     if (!model_) return false;
+    // The tier attaches once, in Loaded::attach, after the load's reads have landed (ExpertTier::attach's contract).
+    // Attaching here as well registered the RAM tier's spans twice: the second registration fails, overwrites the tier's
+    // record of the first, and leaves cuda_pinned false, so promote() skips every expert and the routed experts fall to
+    // the CPU instead of the card.
     if (many) {
         std::vector<int> devs;
         devs.reserve(req.gpus.cards.size());
@@ -591,13 +625,16 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
         !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
         return false;
     L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    // with an expert tier the layer's experts are the tier's places, not one allocation on the card
+    L.experts = experts_dev_ ? experts_dev_ + (uint64_t) il * layer_bytes_ : nullptr;
+    L.tier_layer = tiered_ ? il : -1;
     return L.router != nullptr;
 }
 
 // every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
 // `experts` and `mtp/experts` sections in the start's pass
-bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err) {
+bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, uint64_t beside, bool force_tier,
+                             std::string& err) {
     core::ModelFile file;
     core::ModelSources srcs;
     if (!file.open(path, err)) return false;
@@ -609,6 +646,15 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
               std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
               std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
         return false;
+    }
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    if (force_tier || main_bytes + mtp_bytes + beside > free_b) {
+        // the experts do not fit the card beside the rest of the model: an expert tier keeps some of them there and the
+        // rest in RAM or the pack's file (open_tier)
+        tiered_ = true;
+        srcs_ = srcs;
+        return true;
     }
     if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -628,6 +674,77 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
     add(srcs.experts, 0);
     if (mtp) add(srcs.mtp_experts, main_bytes);
     dev_bytes_ += main_bytes + mtp_bytes;
+    return true;
+}
+
+// The expert tier, when the experts do not fit the card (plan_experts): the card keeps h of each layer's experts (its
+// homes) beside the `need` bytes the rest of the model takes, and a prompt stages the other n_expert - h of a layer in
+// two buffers, so h one_each + 2 (n_expert - h) slot <= what `need` leaves (gemma4's sizing); the rest live in RAM and
+// the CPU pool computes a decode window's pairs among them.  The drafter's experts are the tier's last layer.
+bool Loaded::open_tier(const model::LoadRequest& req, const dense::Geometry& g, bool mtp, uint64_t need, uint64_t free_b,
+                       core::LoadPlan& reads, dense::Options& o, std::string& err) {
+    const uint64_t blob = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff), slot = (blob + 255) / 256 * 256;
+    const int tier_layers = g.n_layers + (mtp ? 1 : 0);
+    const TierRoom th = tier_room(free_b, need, slot, tier_layers, g.moe_experts, req.expert_cache, req.diag_tier_vram);
+    const int64_t h = th.homes;
+    const int stage = (int) th.stage;
+    tier_fd_ = platform::open_fd_utf8(req.paths.front());
+    if (tier_fd_ < 0) {
+        err = "qwen35moe: cannot open " + req.paths.front() + " for the expert tier";
+        return false;
+    }
+    core::ExpertTierSpec s;
+    s.area = "basalt qwen35moe";
+    s.name = "qwen35moe";
+    s.n_layers = tier_layers;
+    s.n_expert = g.moe_experts;
+    s.top_k = g.moe_used;
+    s.n_embd = g.n_embd;
+    s.n_ff = g.moe_ff;
+    for (int l = 0; l < tier_layers; ++l) {   // offsets inside the range, which covers both sections
+        core::ExpertTierSpec::Layer lay;
+        lay.gu_type = lay.d_type = kTypeNvfp4;
+        lay.offset = l < g.n_layers ? (uint64_t) l * layer_bytes_ : srcs_.mtp_experts.offset - srcs_.experts.offset;
+        lay.blob_bytes = blob;
+        s.layers.push_back(lay);
+    }
+    s.path = req.paths.front();
+    s.fd = tier_fd_;
+    s.range = srcs_.experts;
+    if (mtp) s.range.bytes = srcs_.mtp_experts.offset + srcs_.mtp_experts.bytes - srcs_.experts.offset;
+    s.gpus = req.gpus;
+    s.diag_tier_ram = req.diag_tier_ram;
+    s.diag_tier_vram = req.diag_tier_vram;
+    s.diag_tier_frozen = req.diag_tier_frozen;
+    s.vram_reserve_mib = 0;   // the card's spare is in `need`
+    s.expert_cache = req.expert_cache;
+    s.resident_budget = req.resident_budget;
+    s.pool_workers = req.pool_workers;
+    s.pool_affinity = req.pool_affinity;
+    s.pool_affinity_given = req.pool_affinity_given;
+    s.expert_profile = req.expert_profile;
+    s.keep_homes = true;   // a prompt stages the RAM experts beside the homes, it borrows no slot
+    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kernels::kBellPairs * g.n_embd * sizeof(float),
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        tier_rows_ = nullptr;
+        err = "qwen35moe: cannot pin the experts' host rows";
+        return false;
+    }
+    tier_ = std::make_unique<core::ExpertTier>(std::move(s));
+    core::ExpertTier::Reserve res;
+    res.copies = res.homes = need + 2 * (uint64_t) stage * slot;
+    res.beside_homes = need;
+    if (!tier_->open(res, tier_rows_, reads, err)) {
+        err = "qwen35moe: " + err;
+        return false;
+    }
+    o.tier = tier_.get();
+    o.tier_rows = tier_rows_;
+    o.stage_experts = stage;
+    o.stage_slot = slot;
+    basalt::log::info("basalt qwen35moe", "expert tier: %lld of %d experts a layer on the card, the rest in RAM; a prompt "
+                      "stages up to %d a layer", (long long) h, g.moe_experts, stage);
     return true;
 }
 

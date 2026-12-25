@@ -2,6 +2,7 @@
 // and the gpu-mode split's plan, from the pack's tensor table alone.
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
+#include "models/qwen35/tier_room.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -111,22 +112,33 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
         const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
         const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
+        // The experts go to an expert tier when they do not fit the card beside the rest of the model (plan_experts makes
+        // the same call). A tiered pack's experts are not one allocation on the card: the tier keeps h of each layer's
+        // experts there and the rest in RAM or the pack's file, so only the homes and the staging's room are charged here.
+        const uint64_t expert_bytes = layer * layers;
+        const uint64_t need = tier_need(gg, g, o, req, mtp);   // what the rest of the model takes beside the tier's homes
+        const bool tiered = req.diag_tier_vram >= 0 || expert_bytes + c.weights + need > c.free;
+        if (tiered) {
+            // The tier's homes: the experts it keeps on the card, and a prompt's staging room beside them. The loader
+            // sizes these the same way (tier_room), so the plan's verdict and the loader's placement agree: the card's
+            // room beside the dense weights, less what the rest of the model takes, is what the homes share.
+            const uint64_t blob = layer / (uint64_t) g.moe_experts, slot = (blob + 255) / 256 * 256;
+            const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;   // the room beside the dense weights
+            const TierRoom th = tier_room(free_b, need, slot, (int) layers, g.moe_experts, req.expert_cache,
+                                          req.diag_tier_vram);
+            c.expert_bytes = core::cuda_malloc_bytes((uint64_t) th.homes * layers * slot);
+            c.reserve += core::cuda_malloc_bytes(2 * (uint64_t) th.stage * slot);   // a prompt's staging of the rest
+            // the experts the card holds, and the ones the CPU computes
+            p.experts_total = (int64_t) g.moe_experts * (int64_t) layers;
+            p.experts_total_bytes = blob * (uint64_t) g.moe_experts * layers;
+            c.experts = c.experts_full = th.homes * (int64_t) layers;
+            p.host.experts = p.experts_total - c.experts;
+            p.host.expert_bytes = blob * (uint64_t) (g.moe_experts - th.homes) * layers;
+        } else {
+            c.weights += core::cuda_malloc_bytes(expert_bytes);
+        }
         copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
-        // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
-        for (const TensorInfo& t : gg.tensors()) {
-            const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
-            if (stack && t.shape.size() == 2 && on_card(t.name, o, 0, g.n_layers) && !t.name.ends_with("ffn_gate_inp.weight") &&
-                !t.name.ends_with("ffn_gate_inp_shexp.weight"))
-                copies += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, (int64_t) t.shape[1], (int64_t) t.shape[0]));
-        }
-        // and the drafter's head as NVFP4 planes of its listed tokens (an F8 head)
-        const TensorInfo* head = gg.find("output.weight");
-        if (mtp && head && (int) head->type == 44) {
-            const int64_t nv = dense::mtp_head_rows(44, (int64_t) head->shape[1], g.n_vocab);
-            if (nv < g.n_vocab && kernels::nvfp4p::fits(nv, (int64_t) head->shape[0]))
-                copies += core::cuda_malloc_bytes(kernels::nvfp4p::bytes(nv, (int64_t) head->shape[0])) + core::cuda_malloc_bytes(16);
-        }
+        copies += decode_copies_bytes(gg, g, o, mtp);
     }
     if (o.drafter == dense::Drafter::Block) {   // the block drafter's copies for decode windows (decode_drafter)
         for (const TensorInfo& t : gg.tensors()) {
@@ -150,8 +162,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv = o.kv_pool ? 0 : (uint64_t) o.sessions * full_s;   // the pool maps a conversation's pages as it grows
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
         p.host.pinned += (uint64_t) o.sessions * host_b;
-    // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
-    const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
+    // plan_load's check: the sessions against what the weights leave, past the reserve and a margin. The tier's homes
+    // are the card's resident bytes too (expert_bytes), so they are counted with the weights.
+    const uint64_t loaded = c.weights + c.expert_bytes, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
     const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);

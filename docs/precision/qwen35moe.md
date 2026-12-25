@@ -30,6 +30,38 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 - A token's output rows do not depend on the other tokens in the chunk: for the same tokens, a batch of 4,096 and a batch of 2,048
   give the same bits.
 
+## Experts in RAM
+
+A pack whose routed experts do not all fit on the card keeps the others in page-locked RAM, as the same NVFP4 blobs.
+
+- **Decode windows, and prompts under 64 rows:** the CPU computes the pairs of a RAM expert. The token's normed row reaches it in
+  FP32 and is rounded there to Q8_0, 8-bit integers with one scale per 32 values, where the card rounds it to FP16. The products
+  are integer dots with FP32 sums, the SwiGLU is FP32, and its output is rounded to Q8_0 for the down product. The pair's row goes
+  back in FP32 and is weighted and added with the card's own pairs.
+- **Prompt chunks of 64 rows or more:** the layer's RAM experts are copied to the card first and take the FP4 path above.
+- A token's bits do not depend on the other rows of its window, but they do depend on which of its experts are on the card. Experts
+  move there while it runs, so two runs can pick different greedy tokens. `--diag-tier-vram N --diag-tier-frozen` holds them still
+  for a comparison.
+
+How far the prompt path is from the decode path (`tools/chunk_window_agreement.py`, KL(chunk‖window) in nats over the last 64 rows of
+each text), Ornith-1.5-35B-A3B, `--spec 0`. With 12 of each layer's 256 experts on the card the CPU computes nearly every decode pair:
+
+| Text | Every expert on the card: mean KL | Top-1 | 12 of 256 on the card: mean KL | Top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| `docs/model-file.md`, 1,824 tokens | 0.0033 | 98.4% | 0.0042 | 96.9% |
+| `docs/building.md`, 2,353 tokens | 0.0130 | 92.2% | 0.0124 | 93.8% |
+| `README.md`, 4,889 tokens | 0.0074 | 93.8% | 0.0071 | 95.3% |
+
+The quality suite's smoke slice on Qwen3.6-35B-A3B (21 conversations, 10,558 rows) is the same at both placements. It reads the
+conversations as prompts, so it scores mostly the prompt path with experts copied from RAM, not the CPU's products:
+
+| Experts a layer on the card | Mean KLD | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| 200 of 256 | 0.0107 ± 0.0014 | 97.24 ± 0.36% | 1.0110 |
+| 64 of 256 | 0.0107 ± 0.0014 | 97.17 ± 0.37% | 1.0105 |
+
+Ornith-1.5-122B has no BF16 reference to score against.
+
 ## Measured error
 
 Real experts from the first layer, random tokens routed as in a chunk, against a double-precision reference (dequantize the blob,

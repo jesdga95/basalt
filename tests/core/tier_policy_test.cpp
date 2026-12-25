@@ -24,6 +24,11 @@ int main() {
     CHECK(repeat_miss(10 + 1, 10 + kPromoteWindow, kPromoteWindow));
     CHECK(!repeat_miss(10 + 1, 10 + kPromoteWindow + 1, kPromoteWindow));
 
+    // a prompt's staging needs what the copies beside the homes do not give back, and never less than nothing
+    CHECK(staging_room(2000, 0) == 2000);
+    CHECK(staging_room(2000, 500) == 1500);
+    CHECK(staging_room(500, 2000) == 0);
+
     // ghost reset: a stream where one expert misses every 40 tokens is admitted on its second miss, one every 100 never
     for (int period : {40, 100}) {
         uint64_t last = 0;

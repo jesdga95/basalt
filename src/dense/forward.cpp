@@ -124,7 +124,18 @@ bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, in
         const core::OnDevice on(m.split_dev);
         if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree)) return false;
     }
-    return launch_window(m, st, tokens, T, pos, pos3, err, tree);
+    // an expert tier: the last window's choices through its lookups and promotions before this one, this one's copies
+    // behind its layers once it is launched, and its choices logged for the next
+    if (m.tier_experts && !m.tier_experts->begin_window(st.stream, err)) {
+        err = m.o.arch + ": " + err;
+        return false;
+    }
+    if (!launch_window(m, st, tokens, T, pos, pos3, err, tree)) return false;
+    if (m.tier_experts) {
+        m.tier_experts->issue_copies();
+        m.tier_experts->end_window(T, st.stream);
+    }
+    return true;
 }
 
 }  // namespace basalt::dense

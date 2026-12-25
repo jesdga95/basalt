@@ -14,6 +14,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/prompt_stage.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -69,7 +70,9 @@ private:
     bool plan_stage_memory(const dense::Weights& sw, std::string& err);
     bool layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::Layer& L, std::string& err);
     bool moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::string& p, int il, dense::Layer& L, std::string& err);
-    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err);
+    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, uint64_t beside, bool force_tier, std::string& err);
+    bool open_tier(const model::LoadRequest& req, const dense::Geometry& g, bool mtp, uint64_t need, uint64_t free_b,
+                   core::LoadPlan& reads, dense::Options& o, std::string& err);
     bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err);
     const uint16_t* bf16_concat(const GgufFile& gg, const std::string& a, int64_t ea, const std::string& b, int64_t eb,
                                 std::string& err);
@@ -98,6 +101,13 @@ private:
     int embd_dev_id_ = -1;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
+    // an expert tier, when the experts do not fit the card (plan_experts, open_tier): the tier, its descriptor of the
+    // pack, the pinned rows of its hand-off, and the pack's expert sections
+    std::unique_ptr<core::ExpertTier> tier_;
+    int tier_fd_ = -1;
+    float* tier_rows_ = nullptr;
+    bool tiered_ = false;
+    core::ModelSources srcs_;
     uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held

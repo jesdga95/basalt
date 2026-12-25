@@ -349,8 +349,15 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
+    // With an expert tier, the layer's experts are not all on the card: a decode window hands the pairs the card does not
+    // hold to the host (the tier's ring and merge, core/tier_experts.hpp), and a prompt chunk stages them instead.
+    core::TierExperts* tier = L.tier_layer >= 0 ? m.tier_experts.get() : nullptr;
+    const bool hand_off = tier && !chunk && tier->off_card();
+    const unsigned long long* tab = !tier ? L.expert_blobs : chunk ? m.staging.tab(L.tier_layer) : tier->tab(L.tier_layer);
+    const int step = hand_off ? kernels::kBellRows : kMoeTile;
+    if (tier && chunk) m.staging.before(L.tier_layer, s);
+    for (int t0 = 0; t0 < T; t0 += step) {
+        const int n = std::min(step, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
@@ -362,7 +369,8 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
             fp4::Product p;
-            p.base = L.experts;
+            if (tier) p.blobs = tab;
+            else p.base = L.experts;
             p.stride = ex.blob;
             p.blk_off = ms.blk_off;
             p.blocks = fp4::max_blocks(pairs, E);
@@ -399,14 +407,17 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+            if (hand_off) tier->ring(L.tier_layer, n, x, nullptr, ms.idx, s);
+            kernels::moe_plan(ms.idx, n, K, E, tab, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+            if (hand_off) tier->merge(L.tier_layer, n, ms.idx, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
     }
+    if (tier && chunk) m.staging.after(L.tier_layer, s);
 }
 
 static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
