@@ -240,7 +240,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (cover_ <= 0) continue;
         const uint64_t extra_slot = spare_[(size_t) l] >= 0 ? 1 : 0;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * ((uint64_t) cover_ + extra_slot);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope, card_slots)) {
+        const bool pin_layer = s_.diag_tier_pin_layers < 0 || l < s_.diag_tier_pin_layers;
+        if (!ram_allocations_[(size_t) l].allocate(span, pin_layer, huge, all_devices, scope, card_slots)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -371,6 +372,7 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    open_promo_stage();
     for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
     return true;
 }
@@ -543,6 +545,55 @@ void ExpertTier::close_fetch_scratch() {
     fetch_scratch_used_ = false;
 }
 
+// Small pinned host ring for staging async VRAM promotions from pageable RAM layers (when host registration hits a pin
+// cap such as WDDM or RLIMIT_MEMLOCK). Allocated only when at least one RAM layer is not CUDA-pinned and dynamic copy
+// slots exist, keeping host memory overhead bounded and falling back cleanly if allocation fails.
+void ExpertTier::open_promo_stage() {
+    if (cover_ <= 0 || promo_stage_ != nullptr) return;
+    if (homes_.main > 0 && ext_n_ == 0 && ext_per_layer_ == 0) return;
+    int unpinned = 0;
+    uint64_t max_blob = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (cuda_pinned(l)) continue;
+        ++unpinned;
+        max_blob = std::max<uint64_t>(max_blob, s_.layers[(size_t) l].blob_bytes);
+    }
+    if (unpinned == 0 || max_blob == 0) return;
+    const uint64_t stride = (max_blob + 255ull) & ~uint64_t(255u);
+    constexpr uint64_t kCapBytes = 64ull << 20;
+    constexpr int kMaxSlots = 32;
+    int n = (int) std::clamp<uint64_t>(kCapBytes / stride, 1, (uint64_t) kMaxSlots);
+    while (n >= 1) {
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, (size_t) n * (size_t) stride, cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+            promo_stage_ = static_cast<uint8_t*>(p);
+            promo_stage_stride_ = stride;
+            free_stage_.clear();
+            free_stage_.reserve((size_t) n);
+            for (int i = n - 1; i >= 0; --i) free_stage_.push_back(i);
+            basalt::log::info(s_.area.c_str(),
+                              "RAM expert tier: %d pinned promotion staging slot%s (%.1f MiB) for %d pageable layer%s",
+                              n, n == 1 ? "" : "s", (double) ((uint64_t) n * stride) / 1048576.0,
+                              unpinned, unpinned == 1 ? "" : "s");
+            return;
+        }
+        (void) cudaGetLastError();
+        n /= 2;
+    }
+    basalt::log::warn(s_.area.c_str(),
+                      "RAM expert tier: cannot allocate pinned promotion staging for %d pageable layer%s",
+                      unpinned, unpinned == 1 ? "" : "s");
+}
+
+void ExpertTier::close_promo_stage() {
+    if (promo_stage_) {
+        cudaFreeHost(promo_stage_);
+        promo_stage_ = nullptr;
+    }
+    promo_stage_stride_ = 0;
+    free_stage_.clear();
+}
+
 bool ExpertTier::held(int layer, int e) const {
     return res_[(size_t) layer * n_expert_ + e] >= 0 || peer_blob(layer, e) != nullptr;
 }
@@ -615,7 +666,16 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        if (ram_pins_.empty()) {
+        if (s_.diag_tier_pin_layers >= 0 && s_.diag_tier_pin_layers < n_layers_) {
+            ram_pins_.assign((size_t) n_layers_, {});
+            for (int l = 0; l < s_.diag_tier_pin_layers; ++l)
+                ram_pins_[(size_t) l] = core::pin_ram(ram_allocations_[(size_t) l], {}, /*mapped=*/false);
+            for (int l = s_.diag_tier_pin_layers; l < n_layers_; ++l) {
+                ram_pins_[(size_t) l].capped = true;
+                ram_pins_[(size_t) l].refused = "diag pin layer cap";
+                ram_pins_[(size_t) l].lock_note = "none (kept pageable)";
+            }
+        } else if (ram_pins_.empty()) {
             ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
         } else {
             for (size_t i = 0; i < ram_pins_.size(); ++i)
