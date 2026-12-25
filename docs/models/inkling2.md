@@ -145,10 +145,11 @@ At default settings one card is the fastest setup up to 1M tokens of context: th
 and the elastic copies bring them back while the caches leave room, so most runs need neither mode. Use a mode when a card is too
 small or held back (a desktop, another process).
 
-- **Peer:** the main card runs every layer, and the hottest experts that spilled from it live in the second card's VRAM (no RAM
+- **Peer:** the main card runs every layer, and the coldest experts that spilled from it live in the second card's VRAM (no RAM
   copy). In decode the peer computes those experts' rows beside the CPU pool and the card merges them; in a prompt a layer the arena
-  does not cover sends its peer-held rows to the peer and its partial sums come back. The elastic copies also bring a peer's experts
-  to the main card while it has room, and a layer all of whose experts are copied runs on the main card alone. A peer that would
+  does not cover sends its peer-held rows to the peer and its partial sums come back. The elastic copies take the
+  hottest experts the second card does not hold. When the copies' room and the second card's together hold fewer experts than
+  spilled, the ones between the two stay in RAM. A peer that would
   hold nothing (the main card holds every expert) is refused with `use gpu 0`. A layer is held in the peer prefill arena when the
   second card's host link is the slower of the two and the price's win clears the margin, and the price then decides, per chunk, how
   many of the layer's second-card experts the second card computes; a layer whose share does not clear it is not held in the peer
@@ -169,8 +170,7 @@ small or held back (a desktop, another process).
     313 (conversation, struct, prose) and the peer 8,895 and 357, 645 and 311: the peer buys nothing there.
   - Quality: with the experts on the peer the BF16 KLD is level with the CPU's (`--expert-cache 1500`: 0.00440 and 97.25% top-1
     against 0.00444 and 97.15% on one card, 100 chunks of wikitext KLD). A peer's prompt differs from a resident card's at summation-order rounding
-    (about 0.01 KLD on `--diag-gpu-check`, the same as reordering any expert sum); its decode rows are exact, and with every spilled
-    expert copied back it is bitwise one card.
+    (about 0.01 KLD on `--diag-gpu-check`, the same as reordering any expert sum); its decode rows are exact.
 - **Split:** the second card runs the layers from the cut on, with their experts, caches and rings; the first runs the rest, the
   embedding gather, the head and the drafter. Every expert stays on a card: the cut divides each layer's experts, dense rows and
   caches at the asked context by the shares (free VRAM by default), and a part that does not fit its card is refused with its

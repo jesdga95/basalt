@@ -191,7 +191,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 | Mistral 5 Nano | 6 cards: experts by layer block | refused | refused |
 
-`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM, Mistral 5) share `core::ExpertTier`,
+`peer_ada` is set for Flash-Next, GLM-5.3-Flash and Inkling 2 Mini. The block-deal models (DeepSeek, Hy4, ERNIE, GLM, Mistral 5) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
 and Inkling's `InklingModel` derive both hooks.
 
@@ -240,7 +240,7 @@ compares: bitwise steps, greedy identity, KLD (mean, worst), top-1; exit 0 only 
 | peer, prompt stages, Flash-Next normal run | one card | KLD and top-1 the same or better |
 | peer, experts | per expert: its rows on the main card | bitwise rows (a kernel parity test per expert format) |
 | peer, experts, whole model | the same mode with the tier frozen; a single card is not bitwise, its spill runs on the CPU | greedy identical; decode-path KLD against the BF16 base and top-1 the same or better |
-| peer, Inkling | one card (CPU experts) | KLD and top-1 the same or better; a peer's rows equal the main card's for the same experts; every spilled expert copied back: bitwise |
+| peer, Inkling | one card (CPU experts) | KLD and top-1 the same or better; a peer's decode rows equal the main card's for the same experts |
 | split | one card where the model fits at the check's context; otherwise the same split with every part on one GPU (`--diag-gpu-same`) | bitwise: KLD 0, greedy identical |
 | tensor (reserved) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
 

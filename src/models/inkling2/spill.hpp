@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +24,13 @@ namespace basalt::models::inkling2 {
 /// must hold finite values. A resident layer's are its allocation's neighbours; a spilled layer's would be the shared
 /// staging, which holds whatever layer copied there last.
 constexpr uint64_t kSlotGuard = 64 << 10;
+
+/// `blob` rounded up to whole blocks of each of its types (`blocks`: their bytes) and to `align` bytes: the products step from
+/// one expert to the next in whole blocks, so a stride that cuts a block would read every expert but the first out of place.
+inline uint64_t blob_stride(uint64_t blob, uint64_t align, std::initializer_list<uint64_t> blocks) {
+    for (const uint64_t b : blocks) align = std::lcm(align, b);
+    return (blob + align - 1) / align * align;
+}
 
 struct SpillPlan {
     /// [layer][expert] the expert's slot: the kept ones first in expert order, then the ones in RAM in expert order.
@@ -99,6 +108,23 @@ bool give_back(uint64_t free, Room room, Copies copies, Demote demote) {
 /// `base` nor past `context`.
 inline int64_t kept_positions(int64_t need, int64_t step, int64_t base, int64_t context) {
     return std::min(context, std::max(base, (need + step - 1) / step * step));
+}
+
+/// Maps a peer deal offer index into `SpillPlan::ram` in reverse (coldest first), so the peer card takes the cold
+/// tail while the main card's elastic copy tier covers the hot head without duplicating experts across both cards.
+inline size_t peer_ram_index(size_t n_ram, size_t offer_i) { return n_ram - 1 - offer_i; }
+
+/// The `(layer, expert)` flat indices in `ram` eligible for main-card elastic copies: neither already copied on the
+/// main card (`has_copy(pair)`) nor held on the peer card (`is_peer(l, e)`).
+template <class HasCopy, class IsPeer>
+inline std::vector<size_t> filter_copy_candidates(const std::vector<std::pair<int32_t, int32_t>>& ram, size_t n_expert,
+                                                  HasCopy&& has_copy, IsPeer&& is_peer) {
+    std::vector<size_t> pairs;
+    for (const auto& [l, e] : ram) {
+        const size_t pair = (size_t) l * n_expert + (size_t) e;
+        if (!has_copy(pair) && !is_peer(l, e)) pairs.push_back(pair);
+    }
+    return pairs;
 }
 
 /// Whether a prompt that resumes past position 0 trims caches backing `backed` positions down to `keep`: only when that

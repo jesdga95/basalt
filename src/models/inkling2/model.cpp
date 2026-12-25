@@ -672,7 +672,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                           (double) spill_.staging / (double) kMiB, (long long) want);
                     }
                 }
-                if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1) {   // the second card takes the hottest of what spilled
+                if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1) {   // the second card takes the coldest of what spilled
                     if (!peer_open(req.gpus, err)) return {model::Status::Error, err};
                     int64_t held = 0;
                     for (int n : peer_n_) held += n;
