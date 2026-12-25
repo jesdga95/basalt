@@ -255,6 +255,34 @@ class Api(unittest.TestCase):
         status, body = self._post("/api/model-catalog/dir", b"dir=/tmp", content_type="text/plain")
         self.assertEqual(status, 415, body)
 
+    def test_the_folder_route_refuses_while_a_download_is_running_or_paused(self):
+        from serve.pack_download import Manager
+        shared = self.httpd.router.shared
+        old_manager, old_dir = getattr(shared, "pack_downloads", None), getattr(shared, "model_dir", None)
+        manager = Manager()
+        manager.records["Alpha-Model"] = {"state": "paused", "file": "Alpha.basalt", "done": 0, "total": 1,
+                                          "speed": 0, "error": None, "repo": "org/Alpha", "dir": self.tmp.name,
+                                          "paused": True, "cancel": False}
+        shared.pack_downloads = manager
+        try:
+            status, body = self._post("/api/model-catalog/dir", {"dir": str(Path(self.tmp.name) / "other")})
+            self.assertEqual(status, 409, body)
+            self.assertIn("Alpha-Model", body["error"]["message"])
+            self.assertEqual(getattr(shared, "model_dir", None), old_dir)
+            manager.records["Alpha-Model"]["state"] = "downloading"
+            status, body = self._post("/api/model-catalog/dir", {"dir": None})
+            self.assertEqual(status, 409, body)
+            self.assertEqual(getattr(shared, "model_dir", None), old_dir)
+            manager.records["Alpha-Model"]["state"] = "done"
+            status, body = self._post("/api/model-catalog/dir", {"dir": None})
+            self.assertEqual(status, 200, body)
+        finally:
+            shared.pack_downloads = old_manager
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
+
     def test_the_catalog_says_which_packs_the_server_can_load(self):
         router = self.httpd.router
         front = router.front

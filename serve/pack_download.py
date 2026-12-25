@@ -158,6 +158,11 @@ class Manager:
         with self.lock:
             return {model: {k: rec.get(k) for k in fields} for model, rec in self.records.items()}
 
+    def busy(self) -> list[str]:
+        """The models whose download is resolving, downloading or paused: a folder change would detach them."""
+        with self.lock:
+            return [model for model, rec in self.records.items() if rec.get("state") in (*RUNNING, "paused")]
+
     def cancel(self, model_id: str) -> bool:
         """Stop a running download or drop a paused one, and remove its .part: the bytes are given up."""
         with self.lock:
