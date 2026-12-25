@@ -26,6 +26,10 @@ if(BASALT_MODELS STREQUAL "all")
 endif()
 
 list(REMOVE_DUPLICATES BASALT_MODELS)
+if(BASALT_CUDA_CC LESS 120 AND NOT BASALT_MODELS STREQUAL "deepseek41")
+  message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} (a card before the RTX 50 series) builds DeepSeek-V4.1-Flash only: "
+                      "add -DBASALT_MODELS=deepseek41")
+endif()
 foreach(_m IN LISTS BASALT_MODELS)
   if(NOT _m IN_LIST BASALT_BUILTIN_MODELS)
     message(FATAL_ERROR "BASALT_MODELS names '${_m}', which is not a Basalt model. Valid: all, ${_basalt_valid}")

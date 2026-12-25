@@ -66,8 +66,11 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
                  (cc_known ? cc_text(c.cc_major, c.cc_minor) : std::string("compute capability unknown")) + ")";
     }
     if (cards.empty())
-        return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a Blackwell GPU of compute "
-                      "capability " + need};
+        return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a " +
+                      std::string(build_cc < 120 ? "" : "Blackwell ") + "GPU of compute capability " + need};
+    if (!usable && build_cc < 120)
+        return {true, "no GPU of compute capability " + need + " is visible (found " + found +
+                          "): this build is for an RTX " + (build_cc == 89 ? "40" : "30") + "-series card"};
     if (!usable)
         return {true, "no Blackwell GPU of compute capability " + need + " is visible (found " + found +
                           "): this build runs on " + (build_cc == 121 ? "the integrated GPU of a DGX Spark or RTX Spark"

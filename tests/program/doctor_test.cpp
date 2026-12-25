@@ -44,6 +44,11 @@ int main() {
               "an Ada card alone: a problem naming what was found");
     }
     check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
+    check(!check_gpus({b4090}, true, 89).problem, "an 8.9 build takes a 40-series card");
+    {
+        const Finding f = check_gpus({b5090}, true, 89);
+        check(f.problem && has(f.text, "RTX 40-series"), "an 8.9 build refuses a 50-series card and names its own");
+    }
     check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
     {
         const Finding f = check_gpus({}, true, 120);
