@@ -214,10 +214,9 @@ after loading, compared with 1,130 MiB in the smaller-cache runs.
 
 ## Port checks
 
-The [community run](../community/runs/hy4.1-flash/241fa01bc866.json) used build
-`86b32e230f`, an RTX 5090 at 475 W and an RTX 5060 Ti at 180 W. The checks below used
-that engine with FP16 KV, 15 CPU workers, 3,444 primary expert copies and promotions
-disabled. The GPU checks use the same Hy4.1 Q6_K pack on both sides.
+The checks below used build `86b32e230f`, an RTX 5090 at 475 W and an RTX 5060 Ti at 180 W, with FP16 KV,
+15 CPU workers, 3,444 primary expert copies and promotions disabled. The GPU checks use the same
+Hy4.1 Q6_K pack on both sides.
 
 ```bash
 pack=models/Hy4.1-flash-Q6_K.basalt
