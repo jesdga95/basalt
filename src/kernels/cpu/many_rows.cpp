@@ -1,4 +1,4 @@
-// src/kernels/cpu/many_rows.cpp - lab: ManyRows over the pool's threads, on the kernel of iq1s_many.hpp.
+// src/kernels/cpu/many_rows.cpp - lab: ManyRows over the pool's threads, on the kernel of iq1s_many.hpp. Built for any processor: the kernel has a file of its own.
 #include "basalt/kernels/cpu/many_rows.hpp"
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -12,8 +12,12 @@
 
 #include "iq1s_many.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <functional>
+#include <memory>
+#include <vector>
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -139,13 +143,7 @@ void ManyRows::run(const NativeFmt& f, const std::vector<Expert>& experts, int k
             many::strip(down, experts[e].blob + f.down_off, 0, 1, f.d_row, F, grid_of(down), y.data(), n, r0, r1, sums.data(), stride, s, next);
             for (int i = 0; i < n; ++i) {
                 const int32_t p = experts[e].pairs[(size_t) i];
-                float* const o = out + (sum ? (size_t) (p / k) : (size_t) (first[e] + i)) * (size_t) N;
-                if (sum) {
-                    const float a = w[p];
-                    for (int r = r0; r < r1; ++r) o[r] += a * sums[(size_t) (r - r0) * stride + (size_t) i];
-                } else {
-                    for (int r = r0; r < r1; ++r) o[r] = sums[(size_t) (r - r0) * stride + (size_t) i];
-                }
+                many::take(sums.data() + i, stride, r0, r1, sum ? w + p : nullptr, out + (sum ? (size_t) (p / k) : (size_t) (first[e] + i)) * (size_t) N);
             }
         }
     });
