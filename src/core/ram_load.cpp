@@ -496,7 +496,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 if constexpr (platform::kBoundHostRegistration) {
                     MappedVram vram;
                     if (min_mapped_vram(vram)) {
-                        const uint64_t vram_cap = vram.pin_limit();
+                        const uint64_t vram_cap = vram.pin_limit(shared);
                         track.initial_vram_ok = true;
                         track.initial_has_nvml = vram.has_nvml;
                         track.initial_nvml_free = vram.nvml;
@@ -539,7 +539,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         if constexpr (platform::kBoundHostRegistration) {
                             MappedVram vram;
                             if (min_mapped_vram(vram)) {
-                                const uint64_t rb_cap = vram.pin_limit();
+                                const uint64_t rb_cap = vram.pin_limit(shared);
                                 track.initial_budget = std::min<uint64_t>(track.pinned, rb_cap);
                                 basalt::log::warn(
                                     "RAM allocation",
