@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/places.hpp"
 
@@ -36,6 +37,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_batch, at most, in one call (the matvec parity test's widest window)
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
@@ -100,6 +102,8 @@ struct Drafts {
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
+class Session;
+
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
@@ -114,6 +118,18 @@ struct BatchScratch {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
+    /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
+    /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
+    struct History {
+        struct Item {
+            Session* s;
+            int row0, rows;
+        };
+        bool on = false;
+        int rows = 0, cap = 0;
+        std::vector<int32_t> tok, pos;
+        std::vector<Item> items;
+    } hist;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
@@ -231,10 +247,17 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    bool copies_cells() const override { return !m_.tp2(); }
+    bool copies_cells() const override { return !m_.tp2() && kv_layers_.empty(); }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    size_t cells_bytes(int64_t positions) const override {
+        if (!kv_layers_.empty()) {
+            size_t row = (size_t) idx_cs_;
+            for (int64_t c : kv_layer_cs_) row += (size_t) c;
+            return (size_t) positions * row;
+        }
+        return (size_t) positions * (size_t) (cs_ + idx_cs_);
+    }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
@@ -348,6 +371,9 @@ private:
                         bool* compact = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
+    bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
+    bool history_flush(std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
@@ -453,8 +479,12 @@ private:
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
-    int64_t cs_ = 0;                          // the cell stride
-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
+    int64_t cs_ = 0;                          // the KV cell stride (single-array path)
+    uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
+    int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
+    uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
+    std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host NUMA VMM
+    std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
