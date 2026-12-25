@@ -275,7 +275,7 @@ queue and in free RAM above the guard. The writer releases that RAM after the wr
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
-Zero disables queueing. A supported session can still write directly under memory pressure as described below.
+Zero disables queueing; a supported session still writes directly over the queue cap unless `image` mode is forced ([configuration](configuration/index.md#conversation-cache)).
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
